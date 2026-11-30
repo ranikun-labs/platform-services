@@ -33,7 +33,7 @@ public final class SyntheticJournalPlatformServer {
     private static final char[] PASSWORD = "synthetic".toCharArray();
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final String INTERPRETATION = """
-        {"summary":"Recorded facts: action field equals \\\"buy\\\".","observations":["User-provided reasoning: reasoning field equals \\\"Synthetic note\\\"."],"assumptions":["Possible assumptions: The Journal may omit context that could affect how its fields are understood."],"nextChecks":["Missing evidence/checks: No separately cited external source is attached to this Journal.","Neutral next question: Which Journal field would you like to clarify?"],"evidenceNote":"Evidence: Journal fields assetName, action, reasoning, emotion, occurredLocalAt, timeZone; Journal is the only source."}
+        {"summary":"Recorded facts: action field equals \\\"buy\\\".","observations":["User-provided reasoning: reasoning field equals \\\"Synthetic note\\\"."],"assumptions":["Possible assumptions: The Journal may omit context that could affect how its fields are understood."],"nextChecks":["Missing evidence/checks: No separately cited external source is attached to this Journal.","Neutral next question: Which Journal field would you like to clarify?"],"evidenceNote":"Evidence: Journal fields assetName, action, reasoning; Journal is the only source."}
         """;
 
     @TestConfiguration(proxyBeanMethods = false)
