@@ -50,6 +50,7 @@ class OpenAiProviderConfiguration {
         val options = OpenAiChatOptions.builder()
             .apiKey(properties.apiKey)
             .model(properties.model)
+            .store(false)
             .maxCompletionTokens(properties.maxOutputTokens)
             .timeout(properties.timeout)
             .maxRetries(0)

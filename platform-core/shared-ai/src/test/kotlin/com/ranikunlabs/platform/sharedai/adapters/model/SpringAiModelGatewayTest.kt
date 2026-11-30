@@ -119,10 +119,43 @@ class SpringAiModelGatewayTest {
 
                 val options = context.getBean(OpenAiChatModel::class.java).options
                 assertThat(options.model).isEqualTo("test-model-id")
+                assertThat(options.store).isFalse()
                 assertThat(options.maxCompletionTokens).isEqualTo(64)
                 assertThat(options.timeout).isEqualTo(java.time.Duration.ofSeconds(7))
                 assertThat(options.maxRetries).isZero()
             }
+    }
+
+    @Test
+    fun `configured OpenAI chat options serialize store false on a synthetic loopback`() {
+        val captured = java.util.concurrent.atomic.AtomicReference<String>()
+        val path = java.util.concurrent.atomic.AtomicReference<String>()
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            path.set(exchange.requestURI.path)
+            captured.set(exchange.requestBody.bufferedReader().use { it.readText() })
+            val response = """{"id":"synthetic","object":"chat.completion","created":1,"model":"synthetic-model","choices":[{"index":0,"message":{"role":"assistant","content":"synthetic response"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}""".toByteArray()
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, response.size.toLong())
+            exchange.responseBody.use { it.write(response) }
+        }
+        server.start()
+        try {
+            contextRunner.withUserConfiguration(ExternalProductPortsFixture::class.java)
+                .withPropertyValues(
+                    "platform.shared-ai.spring-ai.enabled=true",
+                    "platform.shared-ai.openai.api-key=synthetic-test-key",
+                    "platform.shared-ai.openai.model=synthetic-model",
+                ).run { context ->
+                    assertThat(context).hasNotFailed()
+                    val configured = context.getBean(OpenAiChatModel::class.java).options
+                    val loopbackOptions = configured.mutate().baseUrl("http://127.0.0.1:${server.address.port}/v1").build()
+                    val model = OpenAiChatModel.builder().options(loopbackOptions).build()
+                    assertThat(model.call("synthetic prompt")).isEqualTo("synthetic response")
+                }
+            assertThat(path.get()).isEqualTo("/v1/chat/completions")
+            assertThat(captured.get()).containsPattern("\\\"store\\\"\\s*:\\s*false")
+        } finally { server.stop(0) }
     }
 
     @Test
