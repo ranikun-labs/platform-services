@@ -1,0 +1,30 @@
+name: Shared AI isolated synthetic storage check
+on:
+  push:
+    branches: [review/journal-store-false-ci]
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 5986e9c4856f580738b57d00493e1b8d330349c0
+          persist-credentials: false
+      - name: Verify exact candidate
+        run: test "$(git rev-parse HEAD)" = 5986e9c4856f580738b57d00493e1b8d330349c0
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Run synthetic model and trust-boundary checks
+        run: |
+          ./gradlew -p platform-core :shared-ai:test --no-daemon --stacktrace --console=plain \
+            --tests 'com.ranikunlabs.platform.sharedai.adapters.model.SpringAiModelGatewayTest' \
+            --tests 'com.ranikunlabs.platform.sharedai.adapters.model.SpringAiModelGatewayContractTest' \
+            --tests 'com.ranikunlabs.platform.sharedai.adapters.model.OpenAiProviderFailureMapperTest'
+          ./gradlew -p platform-core :app:test --no-daemon --stacktrace --console=plain \
+            --tests 'com.ranikunlabs.platform.core.sharedai.SyntheticJournalMtlsHttpIntegrationTest' \
+            --tests 'com.ranikunlabs.platform.core.sharedai.SyntheticJournalServiceGateConfigurationTest'
