@@ -6,15 +6,22 @@ import com.ranikunlabs.platform.sharedai.adapters.model.OpenAiProviderProperties
 import com.ranikunlabs.platform.sharedai.ports.ProductToolPort;
 import com.ranikunlabs.platform.sharedai.ports.RetrieverPort;
 import java.time.Duration;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.ApplicationContext;
+import org.springframework.context.ApplicationContextInitializer;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.core.env.StandardEnvironment;
+import org.springframework.core.env.SystemEnvironmentPropertySource;
+import org.springframework.test.context.ContextConfiguration;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @Import(SyntheticOpenAiEnvironmentBindingTest.Ports.class)
+@ContextConfiguration(initializers = SyntheticOpenAiEnvironmentBindingTest.SyntheticEnvironment.class)
 @SpringBootTest(classes = PlatformCoreApplication.class, properties = {
     "server.port=0", "management.server.port=0",
     "platform.identity.datasource.url=jdbc:postgresql://postgres:5432/platform",
@@ -26,6 +33,18 @@ import static org.assertj.core.api.Assertions.assertThat;
     "spring.autoconfigure.exclude=org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration,org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration,org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration"
 })
 class SyntheticOpenAiEnvironmentBindingTest {
+    static class SyntheticEnvironment implements ApplicationContextInitializer<ConfigurableApplicationContext> {
+        @Override public void initialize(ConfigurableApplicationContext context) {
+            context.getEnvironment().getPropertySources().replace(
+                StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
+                new SystemEnvironmentPropertySource(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME, Map.of(
+                    "OPENAI_API_KEY", "synthetic-fixture-key",
+                    "SHARED_AI_OPENAI_MODEL", "synthetic-fixture-model",
+                    "SHARED_AI_SPRING_AI_ENABLED", "true"
+                ))
+            );
+        }
+    }
     static class Ports {
         @Bean ProductToolPort productToolPort() { return new InMemoryProductToolAdapter(); }
         @Bean RetrieverPort retrieverPort() { return new InMemoryRetrieverAdapter(); }
@@ -34,7 +53,7 @@ class SyntheticOpenAiEnvironmentBindingTest {
     @Autowired ApplicationContext context;
 
     @Test void actualCoreYamlBindsSyntheticEnvironmentAndDefaultsWithoutProviderCall() {
-        assertThat(properties.getApiKey()).isEqualTo("synthetic-fixture-key");
+        assertThat("synthetic-fixture-key".equals(properties.getApiKey())).isTrue();
         assertThat(properties.getModel()).isEqualTo("synthetic-fixture-model");
         assertThat(properties.getMaxOutputTokens()).isEqualTo(128);
         assertThat(properties.getTimeout()).isEqualTo(Duration.ofSeconds(30));
