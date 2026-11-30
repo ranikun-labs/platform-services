@@ -1,0 +1,46 @@
+name: Shared AI isolated Core binding check
+on:
+  push:
+    branches: [review/core-binding-0af8-ci]
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 0af8a7d0825d16deae0b865715f149ac157cb3a6
+          persist-credentials: false
+      - name: Verify exact candidate
+        run: test "$(git rev-parse HEAD)" = 0af8a7d0825d16deae0b865715f149ac157cb3a6
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify synthetic Core binding in clean environment
+        run: >-
+          env -u OPENAI_API_KEY -u SHARED_AI_OPENAI_MODEL -u SHARED_AI_SPRING_AI_ENABLED
+          -u SHARED_AI_OPENAI_MAX_OUTPUT_TOKENS -u SHARED_AI_OPENAI_TIMEOUT -u SHARED_AI_FOUNDATION_ENABLED
+          ./gradlew -p platform-core :app:test --no-daemon --stacktrace --console=plain
+          --tests 'com.ranikunlabs.platform.core.SyntheticOpenAiEnvironmentBindingTest'
+      - name: Verify isolation from conflicting synthetic environment and JVM properties
+        env:
+          OPENAI_API_KEY: hostile-synthetic-only
+          SHARED_AI_OPENAI_MODEL: hostile-model
+          SHARED_AI_SPRING_AI_ENABLED: 'false'
+          SHARED_AI_OPENAI_MAX_OUTPUT_TOKENS: '1'
+          SHARED_AI_OPENAI_TIMEOUT: 1s
+          SHARED_AI_FOUNDATION_ENABLED: 'true'
+          JAVA_TOOL_OPTIONS: >-
+            -DOPENAI_API_KEY=hostile-synthetic-property
+            -Dplatform.shared-ai.openai.api-key=hostile-synthetic-property
+            -Dplatform.shared-ai.openai.model=hostile-property-model
+            -Dplatform.shared-ai.spring-ai.enabled=false
+            -Dplatform.shared-ai.openai.max-output-tokens=1
+            -Dplatform.shared-ai.openai.timeout=1s
+            -Dplatform.shared-ai.foundation.enabled=true
+        run: >-
+          ./gradlew -p platform-core :app:test --rerun-tasks --no-daemon --stacktrace --console=plain
+          --tests 'com.ranikunlabs.platform.core.SyntheticOpenAiEnvironmentBindingTest'
