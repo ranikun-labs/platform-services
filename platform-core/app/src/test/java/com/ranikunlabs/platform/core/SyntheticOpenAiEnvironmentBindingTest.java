@@ -7,6 +7,7 @@ import com.ranikunlabs.platform.sharedai.ports.ProductToolPort;
 import com.ranikunlabs.platform.sharedai.ports.RetrieverPort;
 import java.time.Duration;
 import java.util.Map;
+import java.util.HashMap;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -17,6 +18,7 @@ import org.springframework.context.ApplicationContextInitializer;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
+import org.springframework.core.env.MapPropertySource;
 import org.springframework.test.context.ContextConfiguration;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -35,6 +37,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 class SyntheticOpenAiEnvironmentBindingTest {
     static class SyntheticEnvironment implements ApplicationContextInitializer<ConfigurableApplicationContext> {
         @Override public void initialize(ConfigurableApplicationContext context) {
+            Map<String, Object> safeSystemProperties = new HashMap<>();
+            System.getProperties().forEach((key, value) -> {
+                String name = key.toString();
+                if (!name.equals("OPENAI_API_KEY") && !name.startsWith("SHARED_AI_")
+                        && !name.startsWith("platform.shared-ai.")) {
+                    safeSystemProperties.put(name, value);
+                }
+            });
+            context.getEnvironment().getPropertySources().replace(
+                StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME,
+                new MapPropertySource(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME, safeSystemProperties)
+            );
             context.getEnvironment().getPropertySources().replace(
                 StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
                 new SystemEnvironmentPropertySource(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME, Map.of(
