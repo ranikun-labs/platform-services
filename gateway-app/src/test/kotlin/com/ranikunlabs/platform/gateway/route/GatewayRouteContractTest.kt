@@ -116,8 +116,50 @@ class GatewayRouteContractTest(
         assertThat(oauthFailClosedRateLimiter.config.keys).containsExactlyInAnyOrder(
             "kakao-oauth-authorization",
             "kakao-oauth-exchange",
-            "carelog-registration"
+            "carelog-registration",
+            "finance-reference-signup",
+            "finance-reference-login"
         )
+    }
+
+    @Test
+    fun `finance reference signup and login POST select rate limited routes before general auth`() {
+        val routes = routeLocator.routes.collectList().block()!!
+        val signup = route(routes, "finance-reference-signup")
+        val login = route(routes, "finance-reference-login")
+        val identityAuth = route(routes, "platform-identity-auth")
+        val signupPath = "/api/v1/auth/finance-reference/signup"
+        val loginPath = "/api/v1/auth/finance-reference/login"
+
+        assertThat(signup.order).isEqualTo(-25)
+        assertThat(login.order).isEqualTo(-25)
+        assertThat(routes.indexOf(signup)).isLessThan(routes.indexOf(identityAuth))
+        assertThat(routes.indexOf(login)).isLessThan(routes.indexOf(identityAuth))
+        assertThat(signup.uri).isEqualTo(URI.create("http://platform-core.test:8081"))
+        assertThat(login.uri).isEqualTo(URI.create("http://platform-core.test:8081"))
+        assertThat(firstMatching(routes, HttpMethod.POST, signupPath).id).isEqualTo("finance-reference-signup")
+        assertThat(firstMatching(routes, HttpMethod.POST, loginPath).id).isEqualTo("finance-reference-login")
+        // Non-POST, extra-segment and alias paths must not enter the limited buckets.
+        for (method in listOf(HttpMethod.GET, HttpMethod.PUT, HttpMethod.OPTIONS)) {
+            assertThat(firstMatching(routes, method, signupPath).id).isEqualTo("platform-identity-auth")
+            assertThat(firstMatching(routes, method, loginPath).id).isEqualTo("platform-identity-auth")
+        }
+        assertThat(signup.matches(HttpMethod.POST, "$signupPath/extra")).isFalse()
+        // Gateway Path matching tolerates a trailing slash, so the trailing-slash alias also hits the limited bucket.
+        assertThat(firstMatching(routes, HttpMethod.POST, "$loginPath/").id).isEqualTo("finance-reference-login")
+        assertThat(firstMatching(routes, HttpMethod.POST, "$signupPath/").id).isEqualTo("finance-reference-signup")
+    }
+
+    @Test
+    fun `finance reference signup and login reuse registration and exchange limit policies`() {
+        assertThat(gatewayConfig.oauthRateLimit.registration.replenishRate).isEqualTo(2)
+        assertThat(gatewayConfig.oauthRateLimit.registration.burstCapacity).isEqualTo(4)
+        assertThat(gatewayConfig.oauthRateLimit.exchange.replenishRate).isEqualTo(3)
+        assertThat(gatewayConfig.oauthRateLimit.exchange.burstCapacity).isEqualTo(6)
+        assertThat(oauthFailClosedRateLimiter.config["finance-reference-signup"]!!.replenishRate).isEqualTo(2)
+        assertThat(oauthFailClosedRateLimiter.config["finance-reference-signup"]!!.burstCapacity).isEqualTo(4)
+        assertThat(oauthFailClosedRateLimiter.config["finance-reference-login"]!!.replenishRate).isEqualTo(3)
+        assertThat(oauthFailClosedRateLimiter.config["finance-reference-login"]!!.burstCapacity).isEqualTo(6)
     }
 
     private fun route(routes: List<Route>, id: String): Route = routes.single { it.id == id }
