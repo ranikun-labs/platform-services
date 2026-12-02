@@ -108,7 +108,7 @@ class PlatformCoreCarelogRegistrationHostIntegrationTest {
         for (int i = 0; i < 2; i++) {
             mvc.perform(post("/api/v1/auth/carelog/registration").header("Idempotency-Key", key)
                             .contentType("application/json").content(body))
-                    .andExpect(status().isCreated()).andExpect(header().string("Cache-Control", "no-store"))
+                    .andExpect(status().isAccepted()).andExpect(header().string("Cache-Control", "no-store"))
                     .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("test-password"))));
         }
         assertThat(REQUESTS.get()).isEqualTo(1);

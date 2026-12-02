@@ -48,7 +48,7 @@ public final class CarelogRegistrationStore implements RegistrationStore {
                 lock(operationKey);
                 List<Row> rows = rows(operationKey);
                 if (!rows.isEmpty()) return loadMatching(rows.getFirst(), details, rawPassword);
-                if (credentials.existsByLoginId(details.userId())) return new Reservation(State.CONFLICT, null);
+                if (credentials.existsByLoginId(details.userId())) return new Reservation(State.IDENTIFIER_TAKEN, null);
                 String encoded = passwords.encode(rawPassword);
                 PlatformAccountEntity account = accounts.saveAndFlush(PlatformAccountEntity.createPending(details.email()));
                 PasswordCredentialEntity credential = credentials.saveAndFlush(
@@ -61,7 +61,7 @@ public final class CarelogRegistrationStore implements RegistrationStore {
             }));
         } catch (DataIntegrityViolationException failure) {
             if (IdentityConstraintViolationTranslator.isPasswordCredentialLoginIdViolation(failure)) {
-                return new Reservation(State.CONFLICT, null);
+                return new Reservation(State.IDENTIFIER_TAKEN, null);
             }
             throw failure;
         }
@@ -84,7 +84,7 @@ public final class CarelogRegistrationStore implements RegistrationStore {
             List<Row> rows = rows(operationKey);
             if (rows.isEmpty() || !rows.getFirst().accountId().equals(accountId)) return Outcome.CONFLICT;
             Row row = rows.getFirst();
-            if (row.state() != State.PENDING) return Outcome.valueOf(row.state().name());
+            if (row.state() != State.PENDING) return terminalOutcome(row.state());
             PlatformAccountEntity account = accounts.findByIdForSessionReplacement(accountId)
                     .orElseThrow(() -> new IllegalStateException("Registration account missing"));
             if (account.getStatus() != AccountStatus.INACTIVE) {
@@ -97,12 +97,18 @@ public final class CarelogRegistrationStore implements RegistrationStore {
                 account.activatePendingRegistration();
                 accounts.saveAndFlush(account);
             }
+            // Stored as CONFLICT for both causes; the public outcome is derived from the caller's path below.
             String state = activate ? "COMPLETED" : "CONFLICT";
             int updated = jdbc.update("update identity.carelog_registration_operation set state = ?, updated_at = CURRENT_TIMESTAMP "
                     + "where operation_key = ? and account_id = ? and state = 'PENDING'", state, operationKey, accountId);
             if (updated != 1) throw new IllegalStateException("Registration transition failed");
-            return Outcome.valueOf(state);
+            if (activate) return Outcome.COMPLETED;
+            return complete ? Outcome.CONFLICT : Outcome.IDENTIFIER_TAKEN;
         }));
+    }
+
+    private static Outcome terminalOutcome(State state) {
+        return state == State.COMPLETED ? Outcome.COMPLETED : Outcome.IDENTIFIER_TAKEN;
     }
 
     private Reservation loadMatching(Row row, AccountDetails details, String rawPassword) {
@@ -115,6 +121,7 @@ public final class CarelogRegistrationStore implements RegistrationStore {
                 || !passwords.matches(rawPassword, credential.getPasswordHash())) {
             return new Reservation(State.CONFLICT, null);
         }
+        if (row.state() == State.CONFLICT) return new Reservation(State.IDENTIFIER_TAKEN, null);
         return new Reservation(row.state(), row.accountId());
     }
 

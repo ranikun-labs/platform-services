@@ -45,7 +45,7 @@ class CarelogRegistrationEnabledSecurityTest {
                         .header("Idempotency-Key", "abcdef12-3333-4333-8333-333333333333")
                         .contentType("application/json")
                         .content("{\"userId\":\"user\",\"email\":\"a@example.test\",\"password\":\"password\",\"name\":\"Name\"}"))
-                .andExpect(status().isCreated());
+                .andExpect(status().isAccepted());
         mvc.perform(get(CarelogRegistrationController.PATH)).andExpect(status().isUnauthorized());
         mvc.perform(post(CarelogRegistrationController.PATH + "/other")).andExpect(status().isUnauthorized());
     }

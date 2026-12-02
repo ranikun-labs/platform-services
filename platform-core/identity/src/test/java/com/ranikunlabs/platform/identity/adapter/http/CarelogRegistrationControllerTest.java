@@ -21,7 +21,7 @@ class CarelogRegistrationControllerTest {
     @Test void completedPendingAndConflictReturnGenericNoStoreResponses() throws Exception {
         when(coordinator.register(eq(KEY), anyString(), anyString(), anyString(), anyString()))
                 .thenReturn(Outcome.COMPLETED, Outcome.PENDING, Outcome.CONFLICT);
-        for (int expected : new int[]{201, 503, 409}) {
+        for (int expected : new int[]{202, 503, 409}) {
             mvc.perform(post(CarelogRegistrationController.PATH).header("Idempotency-Key", KEY)
                     .contentType("application/json").content(body("password")))
                     .andExpect(status().is(expected)).andExpect(header().string("Cache-Control", "no-store"))
@@ -29,12 +29,25 @@ class CarelogRegistrationControllerTest {
         }
     }
 
+    @Test void existingAndNewIdentifiersReturnIdenticalPublicResponse() throws Exception {
+        when(coordinator.register(eq(KEY), anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(Outcome.COMPLETED, Outcome.IDENTIFIER_TAKEN);
+        var created = mvc.perform(post(CarelogRegistrationController.PATH).header("Idempotency-Key", KEY)
+                .contentType("application/json").content(body("password")))
+                .andExpect(status().isAccepted()).andReturn().getResponse();
+        var existing = mvc.perform(post(CarelogRegistrationController.PATH).header("Idempotency-Key", KEY)
+                .contentType("application/json").content(body("password")))
+                .andExpect(status().isAccepted()).andReturn().getResponse();
+        org.assertj.core.api.Assertions.assertThat(existing.getContentAsString()).isEqualTo(created.getContentAsString());
+        org.assertj.core.api.Assertions.assertThat(existing.getHeader("Cache-Control")).isEqualTo(created.getHeader("Cache-Control"));
+    }
+
     @Test void normalizesFieldsBeforeEmailValidationAndReservation() throws Exception {
         when(coordinator.register(eq(KEY), anyString(), anyString(), anyString(), anyString())).thenReturn(Outcome.COMPLETED);
         mvc.perform(post(CarelogRegistrationController.PATH).header("Idempotency-Key", KEY)
                 .contentType("application/json")
                 .content("{\"userId\":\"  User \",\"email\":\"  Person@example.test  \",\"password\":\" password \",\"name\":\" Name \"}"))
-                .andExpect(status().isCreated());
+                .andExpect(status().isAccepted());
         verify(coordinator).register(KEY, "User", "Person@example.test", " password ", "Name");
     }
 

@@ -38,7 +38,8 @@ final class CarelogRegistrationController {
         if (keys == null || keys.size() != 1 || keys.getFirst().contains(",")) return response(HttpStatus.BAD_REQUEST, "Invalid registration request.");
         try {
             return switch (coordinator.register(keys.getFirst(), request.userId(), request.email(), request.password(), request.name())) {
-                case COMPLETED -> response(HttpStatus.CREATED, "Registration completed.");
+                // Identifier-taken shares the completed response so existing IDs are not enumerable.
+                case COMPLETED, IDENTIFIER_TAKEN -> response(HttpStatus.ACCEPTED, "Registration accepted.");
                 case PENDING -> response(HttpStatus.SERVICE_UNAVAILABLE, "Registration pending. Retry with the same key.");
                 case CONFLICT -> response(HttpStatus.CONFLICT, "Registration conflict.");
             };

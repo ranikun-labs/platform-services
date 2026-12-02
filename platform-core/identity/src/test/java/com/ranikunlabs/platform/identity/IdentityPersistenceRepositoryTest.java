@@ -319,6 +319,23 @@ class IdentityPersistenceRepositoryTest {
     }
 
     @Test
+    void carelogRegistrationNewKeyForExistingLoginIsIndistinguishableAndCreatesNoAccount() {
+        var login = unique("carelog-existing-id");
+        var first = new CarelogRegistrationCoordinator(registrationStore(), (account, name) -> { });
+        assertThat(first.register(UUID.randomUUID().toString(), login, "first@example.test", "password", "Name"))
+                .isEqualTo(Outcome.COMPLETED);
+        var accountsBefore = new JdbcTemplate(dataSource).queryForObject("select count(*) from identity.platform_accounts", Integer.class);
+        var key = UUID.randomUUID().toString();
+        var coordinator = new CarelogRegistrationCoordinator(registrationStore(), (account, name) -> { throw new AssertionError("no enrollment for existing ID"); });
+        assertThat(coordinator.register(key, login, "second@example.test", "password", "Name"))
+                .isEqualTo(Outcome.IDENTIFIER_TAKEN);
+        assertThat(coordinator.register(key, login, "second@example.test", "password", "Name"))
+                .isEqualTo(Outcome.IDENTIFIER_TAKEN);
+        assertThat(new JdbcTemplate(dataSource).queryForObject("select count(*) from identity.platform_accounts", Integer.class))
+                .isEqualTo(accountsBefore);
+    }
+
+    @Test
     void carelogRegistrationRejectsPasswordRotationDuringEnrollmentBeforeActivation() {
         var key = UUID.randomUUID().toString();
         var login = unique("carelog-rotation-during-enrollment");
@@ -392,7 +409,7 @@ class IdentityPersistenceRepositoryTest {
             var conflict = executor.submit(() -> store.markConflict(key, accountId));
             var result = success.get(20, TimeUnit.SECONDS);
             assertThat(conflict.get(20, TimeUnit.SECONDS)).isEqualTo(result);
-            assertThat(result).isIn(Outcome.COMPLETED, Outcome.CONFLICT);
+            assertThat(result).isIn(Outcome.COMPLETED, Outcome.IDENTIFIER_TAKEN);
             assertThat(registrationStore().complete(key, accountId)).isEqualTo(result);
             assertThat(platformAccountRepository.findById(accountId).orElseThrow().getStatus())
                     .isEqualTo(result == Outcome.COMPLETED
@@ -418,7 +435,7 @@ class IdentityPersistenceRepositoryTest {
             var second = executor.submit(() -> { gate.await(); return coordinator.register(UUID.randomUUID().toString(), login, email2, "password", "Name"); });
             gate.countDown();
             assertThat(java.util.List.of(first.get(20, TimeUnit.SECONDS), second.get(20, TimeUnit.SECONDS)))
-                    .containsExactlyInAnyOrder(Outcome.PENDING, Outcome.CONFLICT);
+                    .containsExactlyInAnyOrder(Outcome.PENDING, Outcome.IDENTIFIER_TAKEN);
             assertThat(new JdbcTemplate(dataSource).queryForObject("select count(*) from identity.password_credentials where login_id = ?", Integer.class, login)).isEqualTo(1);
             assertThat(new JdbcTemplate(dataSource).queryForObject("select count(*) from identity.platform_accounts where primary_email in (?, ?)", Integer.class, email1, email2)).isEqualTo(1);
         } finally {

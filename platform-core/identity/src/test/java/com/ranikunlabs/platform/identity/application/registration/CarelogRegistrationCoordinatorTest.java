@@ -56,6 +56,13 @@ class CarelogRegistrationCoordinatorTest {
         verify(store, never()).complete(anyString(), any());
     }
 
+    @Test void existingIdentifierIsReportedWithoutEnrollmentOrCompletion() {
+        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.IDENTIFIER_TAKEN, null));
+        assertThat(coordinator.register(KEY, "User", "a@b", "password", "Name")).isEqualTo(Outcome.IDENTIFIER_TAKEN);
+        verifyNoInteractions(enrollment);
+        verify(store, never()).complete(anyString(), any());
+    }
+
     @Test void pendingCompletionCannotBeReportedAsSuccess() {
         when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT));
         when(store.complete(KEY, ACCOUNT)).thenReturn(Outcome.PENDING);
@@ -66,8 +73,8 @@ class CarelogRegistrationCoordinatorTest {
         when(store.reserveOrLoad(eq(KEY), any(), anyString()))
                 .thenReturn(new Reservation(State.PENDING, ACCOUNT), new Reservation(State.CONFLICT, ACCOUNT));
         doThrow(new EnrollmentConflictException()).when(enrollment).ensureEnrolled(eq(ACCOUNT), any(EnrollmentDetails.class));
-        when(store.markConflict(KEY, ACCOUNT)).thenReturn(Outcome.CONFLICT);
-        assertThat(coordinator.register(KEY, "User", "a@b", "password", "Name")).isEqualTo(Outcome.CONFLICT);
+        when(store.markConflict(KEY, ACCOUNT)).thenReturn(Outcome.IDENTIFIER_TAKEN);
+        assertThat(coordinator.register(KEY, "User", "a@b", "password", "Name")).isEqualTo(Outcome.IDENTIFIER_TAKEN);
         assertThat(coordinator.register(KEY, "User", "a@b", "password", "Name")).isEqualTo(Outcome.CONFLICT);
         verify(enrollment, times(1)).ensureEnrolled(eq(ACCOUNT), any(EnrollmentDetails.class));
         verify(store).markConflict(KEY, ACCOUNT);

@@ -28,6 +28,7 @@ public final class CarelogRegistrationCoordinator {
         validatePassword(password);
         Reservation reservation = Objects.requireNonNull(store.reserveOrLoad(key, request, password));
         if (reservation.state() == State.CONFLICT) return Outcome.CONFLICT;
+        if (reservation.state() == State.IDENTIFIER_TAKEN) return Outcome.IDENTIFIER_TAKEN;
         if (reservation.state() == State.COMPLETED) return Outcome.COMPLETED;
         UUID accountId = Objects.requireNonNull(reservation.accountId());
         try {
@@ -87,8 +88,13 @@ public final class CarelogRegistrationCoordinator {
         }
     }
 
-    public enum Outcome { PENDING, COMPLETED, CONFLICT }
-    public enum State { PENDING, COMPLETED, CONFLICT }
+    /**
+     * IDENTIFIER_TAKEN is a terminal result for an already-registered or product-conflicting identifier.
+     * It must be publicly indistinguishable from COMPLETED. CONFLICT is only for an idempotency-key
+     * replay that does not match the original request.
+     */
+    public enum Outcome { PENDING, COMPLETED, CONFLICT, IDENTIFIER_TAKEN }
+    public enum State { PENDING, COMPLETED, CONFLICT, IDENTIFIER_TAKEN }
 
     public record Reservation(State state, UUID accountId) {
         public Reservation {
@@ -138,7 +144,7 @@ public final class CarelogRegistrationCoordinator {
          */
         Outcome complete(String key, UUID accountId);
         /**
-         * Atomically mark only the matching pending key/account as terminal conflict, leaving it
+         * Atomically mark only the matching pending key/account as terminal identifier conflict, leaving it
          * ineligible to log in. Return the actual durable outcome if a concurrent transition won.
          * A failed or ambiguous persistence operation must throw, never claim a durable conflict.
          */
