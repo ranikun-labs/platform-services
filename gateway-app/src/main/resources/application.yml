@@ -28,6 +28,32 @@ spring:
                 rate-limiter: "#{@oauthFailClosedRateLimiter}"
                 redis-rate-limiter.replenishRate: ${platform.gateway.oauth-rate-limit.registration.replenish-rate}
                 redis-rate-limiter.burstCapacity: ${platform.gateway.oauth-rate-limit.registration.burst-capacity}
+        - id: finance-reference-signup
+          uri: ${PLATFORM_GATEWAY_AUTH_URI}
+          order: -25
+          predicates:
+            - Path=/api/v1/auth/finance-reference/signup
+            - Method=POST
+          filters:
+            - name: RequestRateLimiter
+              args:
+                key-resolver: "#{@oauthClientIpKeyResolver}"
+                rate-limiter: "#{@oauthFailClosedRateLimiter}"
+                redis-rate-limiter.replenishRate: ${platform.gateway.oauth-rate-limit.registration.replenish-rate}
+                redis-rate-limiter.burstCapacity: ${platform.gateway.oauth-rate-limit.registration.burst-capacity}
+        - id: finance-reference-login
+          uri: ${PLATFORM_GATEWAY_AUTH_URI}
+          order: -25
+          predicates:
+            - Path=/api/v1/auth/finance-reference/login
+            - Method=POST
+          filters:
+            - name: RequestRateLimiter
+              args:
+                key-resolver: "#{@oauthClientIpKeyResolver}"
+                rate-limiter: "#{@oauthFailClosedRateLimiter}"
+                redis-rate-limiter.replenishRate: ${platform.gateway.oauth-rate-limit.exchange.replenish-rate}
+                redis-rate-limiter.burstCapacity: ${platform.gateway.oauth-rate-limit.exchange.burst-capacity}
         - id: kakao-oauth-authorization
           uri: ${PLATFORM_GATEWAY_AUTH_URI}
           order: -20
