@@ -101,6 +101,8 @@ server:
 platform:
   gateway:
     carelog-registration-enabled: ${PLATFORM_GATEWAY_CARELOG_REGISTRATION_ENABLED:false}
+    # DEV only: answer 503 + product marker when a product route cannot connect (RouteUpstreamUnavailableFilter).
+    upstream-unavailable-marker-enabled: ${PLATFORM_GATEWAY_UPSTREAM_UNAVAILABLE_MARKER_ENABLED:false}
     redis-host: ${PLATFORM_GATEWAY_REDIS_HOST}
     redis-port: ${PLATFORM_GATEWAY_REDIS_PORT}
     redis-key-prefix: ${PLATFORM_GATEWAY_REDIS_KEY_PREFIX}

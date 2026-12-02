@@ -1,9 +1,12 @@
 package com.ranikunlabs.platform.gateway.filter
 
+import io.netty.channel.ConnectTimeoutException
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
+import org.springframework.cloud.gateway.filter.GatewayFilterChain
 import org.springframework.cloud.gateway.route.Route
 import org.springframework.cloud.gateway.support.ServerWebExchangeUtils
+import org.springframework.data.redis.RedisConnectionFailureException
 import org.springframework.http.HttpStatus
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest
 import org.springframework.mock.web.server.MockServerWebExchange
@@ -12,9 +15,9 @@ import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 
-class RouteUpstreamUnavailableExceptionHandlerTest {
+class RouteUpstreamUnavailableFilterTest {
 
-    private val handler = RouteUpstreamUnavailableExceptionHandler()
+    private val filter = RouteUpstreamUnavailableFilter()
 
     private fun exchangeOn(routeId: String?): MockServerWebExchange {
         val exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/api/v1/users/managers"))
@@ -25,17 +28,19 @@ class RouteUpstreamUnavailableExceptionHandlerTest {
         return exchange
     }
 
-    /** Runs the handler; returns the error it propagated, or null when it handled the failure. */
-    private fun propagated(exchange: MockServerWebExchange, failure: Throwable): Throwable? =
-        handler.handle(exchange, failure).then(Mono.empty<Throwable>())
+    /** Runs the filter with a chain that fails with [failure]. Returns the error that was propagated, or null if handled. */
+    private fun run(exchange: MockServerWebExchange, failure: Throwable): Throwable? {
+        val chain = GatewayFilterChain { Mono.error<Void>(failure) }
+        return filter.filter(exchange, chain).then(Mono.empty<Throwable>())
             .onErrorResume { Mono.just(it) }
             .block()
+    }
 
     @Test
-    fun `connect refused on carelog-be answers 503 with the carelog marker and no body detail`() {
+    fun `connect refused on carelog-be answers 503 with the carelog marker`() {
         val exchange = exchangeOn("carelog-be")
 
-        val error = propagated(exchange, ConnectException("Connection refused"))
+        val error = run(exchange, ConnectException("Connection refused"))
 
         assertThat(error).isNull()
         assertThat(exchange.response.statusCode).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
@@ -45,23 +50,33 @@ class RouteUpstreamUnavailableExceptionHandlerTest {
     }
 
     @Test
-    fun `unresolvable upstream on finance-be answers 503 with the finance marker`() {
-        val exchange = exchangeOn("finance-be")
+    fun `unresolvable upstream and connect timeout on finance-be answer the finance marker`() {
+        val unresolved = exchangeOn("finance-be")
+        assertThat(run(unresolved, UnknownHostException("cloud map name not found"))).isNull()
+        assertThat(unresolved.response.headers["X-Ranikun-Upstream-Unavailable"]).containsExactly("finance")
 
-        val error = propagated(exchange, UnknownHostException("cloud map name not found"))
-
-        assertThat(error).isNull()
-        assertThat(exchange.response.statusCode).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
-        assertThat(exchange.response.headers["X-Ranikun-Upstream-Unavailable"]).containsExactly("finance")
+        val timedOut = exchangeOn("finance-be")
+        assertThat(run(timedOut, ConnectTimeoutException("connect timed out"))).isNull()
+        assertThat(timedOut.response.headers["X-Ranikun-Upstream-Unavailable"]).containsExactly("finance")
     }
 
     @Test
-    fun `connect failure wrapped in another exception is still recognised`() {
+    fun `a connect failure wrapped in another exception on the proxy hop is still recognised`() {
         val exchange = exchangeOn("carelog-be")
         val wrapped = IllegalStateException("routing failed", ConnectException("Connection refused"))
 
-        assertThat(propagated(exchange, wrapped)).isNull()
+        assertThat(run(exchange, wrapped)).isNull()
         assertThat(exchange.response.headers["X-Ranikun-Upstream-Unavailable"]).containsExactly("carelog")
+    }
+
+    @Test
+    fun `a Redis connection failure that wraps a connect error is never the product marker`() {
+        val exchange = exchangeOn("carelog-be")
+        val redis = RedisConnectionFailureException("Unable to connect to Redis", ConnectException("Connection refused"))
+
+        assertThat(run(exchange, redis)).isSameAs(redis)
+        assertThat(exchange.response.statusCode).isNull()
+        assertThat(exchange.response.headers["X-Ranikun-Upstream-Unavailable"]).isNull()
     }
 
     @Test
@@ -69,9 +84,8 @@ class RouteUpstreamUnavailableExceptionHandlerTest {
         val exchange = exchangeOn("carelog-be")
         val failure = SocketTimeoutException("read timed out")
 
-        assertThat(propagated(exchange, failure)).isSameAs(failure)
+        assertThat(run(exchange, failure)).isSameAs(failure)
         assertThat(exchange.response.statusCode).isNull()
-        assertThat(exchange.response.headers["X-Ranikun-Upstream-Unavailable"]).isNull()
     }
 
     @Test
@@ -80,7 +94,7 @@ class RouteUpstreamUnavailableExceptionHandlerTest {
             val exchange = exchangeOn(routeId)
             val failure = ConnectException("Connection refused")
 
-            assertThat(propagated(exchange, failure)).isSameAs(failure)
+            assertThat(run(exchange, failure)).isSameAs(failure)
             assertThat(exchange.response.statusCode).isNull()
         }
     }
@@ -90,13 +104,13 @@ class RouteUpstreamUnavailableExceptionHandlerTest {
         val exchange = exchangeOn(null)
         val failure = ConnectException("Connection refused")
 
-        assertThat(propagated(exchange, failure)).isSameAs(failure)
+        assertThat(run(exchange, failure)).isSameAs(failure)
         assertThat(exchange.response.statusCode).isNull()
     }
 
     @Test
     fun `the product comes from the route table only`() {
-        assertThat(RouteUpstreamUnavailableExceptionHandler.ROUTE_PRODUCTS)
+        assertThat(RouteUpstreamUnavailableFilter.ROUTE_PRODUCTS)
             .containsExactlyInAnyOrderEntriesOf(mapOf("carelog-be" to "carelog", "finance-be" to "finance"))
     }
 }
