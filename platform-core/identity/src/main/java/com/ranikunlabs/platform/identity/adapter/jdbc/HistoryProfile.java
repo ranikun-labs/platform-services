@@ -104,6 +104,7 @@ public record HistoryProfile(
     private static List<MigrationExpectation> canonicalIdentityMigrations() {
         List<MigrationExpectation> migrations = new ArrayList<>(identityMigrations());
         migrations.add(MigrationExpectation.fromScriptName("V3__carelog_registration_operation.sql", 1006919839));
+        migrations.add(MigrationExpectation.fromScriptName("V4__carelog_registration_identifier_taken.sql", -1464129039));
         return List.copyOf(migrations);
     }
 

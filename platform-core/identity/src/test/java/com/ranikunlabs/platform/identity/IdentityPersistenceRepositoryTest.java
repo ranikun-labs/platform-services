@@ -336,6 +336,56 @@ class IdentityPersistenceRepositoryTest {
     }
 
     @Test
+    void carelogRegistrationExistingIdKeyReplayIsBoundToOriginalPayload() {
+        var login = unique("carelog-taken-replay");
+        var seed = new CarelogRegistrationCoordinator(registrationStore(), (account, name) -> { });
+        assertThat(seed.register(UUID.randomUUID().toString(), login, login + "-seed@example.test", "password", "Name"))
+                .isEqualTo(Outcome.COMPLETED);
+        var jdbc = new JdbcTemplate(dataSource);
+        var accountsBefore = jdbc.queryForObject("select count(*) from identity.platform_accounts", Integer.class);
+        var key = UUID.randomUUID().toString();
+        var email = login + "-second@example.test";
+        var coordinator = new CarelogRegistrationCoordinator(registrationStore(), (account, name) -> { throw new AssertionError("no enrollment for existing ID"); });
+        assertThat(coordinator.register(key, login, email, "password", "Name")).isEqualTo(Outcome.IDENTIFIER_TAKEN);
+        assertThat(coordinator.register(key, login, email, "password", "Name")).isEqualTo(Outcome.IDENTIFIER_TAKEN);
+        assertThat(coordinator.register(key, login, login + "-other@example.test", "password", "Name")).isEqualTo(Outcome.CONFLICT);
+        assertThat(coordinator.register(key, login, email, "other-password", "Name")).isEqualTo(Outcome.CONFLICT);
+        assertThat(coordinator.register(key, login, email, "password", "Other")).isEqualTo(Outcome.CONFLICT);
+        assertThat(coordinator.register(key, unique("carelog-taken-other"), email, "password", "Name")).isEqualTo(Outcome.CONFLICT);
+        assertThat(jdbc.queryForObject("select count(*) from identity.platform_accounts", Integer.class)).isEqualTo(accountsBefore);
+        assertThat(jdbc.queryForObject("select count(*) from identity.carelog_registration_operation where operation_key = ?",
+                Integer.class, UUID.fromString(key))).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select state from identity.carelog_registration_operation where operation_key = ?",
+                String.class, UUID.fromString(key))).isEqualTo("IDENTIFIER_TAKEN");
+    }
+
+    @Test
+    void carelogRegistrationHashesPasswordOnExistingIdAndCreatePaths() {
+        var encodes = new java.util.concurrent.atomic.AtomicInteger();
+        PasswordEncoder counting = new PasswordEncoder() {
+            @Override public String encode(CharSequence raw) { encodes.incrementAndGet(); return passwordEncoder.encode(raw); }
+            @Override public boolean matches(CharSequence raw, String encoded) { return passwordEncoder.matches(raw, encoded); }
+        };
+        var store = new CarelogRegistrationStore(platformAccountRepository, passwordCredentialRepository,
+                counting, new JdbcTemplate(dataSource), applicationContext.getBean(PlatformTransactionManager.class));
+        var taken = unique("carelog-hash-taken");
+        var seed = new CarelogRegistrationCoordinator(registrationStore(), (account, name) -> { });
+        assertThat(seed.register(UUID.randomUUID().toString(), taken, taken + "-seed@example.test", "password", "Name"))
+                .isEqualTo(Outcome.COMPLETED);
+        encodes.set(0);
+        var existing = new CarelogRegistrationCoordinator(store, (account, name) -> { throw new AssertionError("no enrollment for existing ID"); });
+        assertThat(existing.register(UUID.randomUUID().toString(), taken, taken + "-new@example.test", "password", "Name"))
+                .isEqualTo(Outcome.IDENTIFIER_TAKEN);
+        int existingPathHashes = encodes.getAndSet(0);
+        var fresh = unique("carelog-hash-new");
+        var create = new CarelogRegistrationCoordinator(store, (account, name) -> { });
+        assertThat(create.register(UUID.randomUUID().toString(), fresh, fresh + "@example.test", "password", "Name"))
+                .isEqualTo(Outcome.COMPLETED);
+        assertThat(existingPathHashes).isEqualTo(1);
+        assertThat(encodes.get()).isEqualTo(1);
+    }
+
+    @Test
     void carelogRegistrationRejectsPasswordRotationDuringEnrollmentBeforeActivation() {
         var key = UUID.randomUUID().toString();
         var login = unique("carelog-rotation-during-enrollment");

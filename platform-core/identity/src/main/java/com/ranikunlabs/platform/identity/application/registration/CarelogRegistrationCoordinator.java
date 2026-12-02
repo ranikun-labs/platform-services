@@ -136,6 +136,11 @@ public final class CarelogRegistrationCoordinator {
      * mismatch. The methods below are durable compare-and-set operations, not in-memory flags.
      */
     public interface RegistrationStore {
+        /**
+         * Every key's first outcome is durable, including IDENTIFIER_TAKEN (recorded with no account), so
+         * a replay of the same key is bound to the original payload: same payload -> same outcome,
+         * different payload -> CONFLICT.
+         */
         Reservation reserveOrLoad(String key, AccountDetails details, String rawPassword);
         /**
          * Atomically complete only the matching pending key/account and make that account

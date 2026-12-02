@@ -70,7 +70,7 @@ class IdentitySchemaMigrationTest {
         var result = flyway().migrate();
 
         assertThat(result.success).isTrue();
-        assertThat(result.migrationsExecuted).isEqualTo(3);
+        assertThat(result.migrationsExecuted).isEqualTo(4);
         assertThat(flyway().migrate().migrationsExecuted).isZero();
 
         try (Connection connection = connection()) {
@@ -145,7 +145,7 @@ class IdentitySchemaMigrationTest {
         Map<String, Integer> checksumsBefore = migrationChecksums();
 
         Flyway currentConfiguration = flyway();
-        assertThat(currentConfiguration.migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(currentConfiguration.migrate().migrationsExecuted).isEqualTo(2);
         currentConfiguration.validate();
 
         try (Connection connection = connection();
@@ -157,7 +157,7 @@ class IdentitySchemaMigrationTest {
                 assertThat(result.getString("status")).isEqualTo("ACTIVE");
             }
         }
-        assertThat(migrationChecksums()).containsAllEntriesOf(checksumsBefore).containsKey("3");
+        assertThat(migrationChecksums()).containsAllEntriesOf(checksumsBefore).containsKeys("3", "4");
     }
 
     @Test

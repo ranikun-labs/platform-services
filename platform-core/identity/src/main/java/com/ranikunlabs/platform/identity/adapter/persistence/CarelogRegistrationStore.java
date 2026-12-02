@@ -42,13 +42,15 @@ public final class CarelogRegistrationStore implements RegistrationStore {
 
     @Override
     public Reservation reserveOrLoad(String key, AccountDetails details, String rawPassword) {
+        UUID operationKey = UUID.fromString(key);
         try {
             return Objects.requireNonNull(transaction.execute(status -> {
-                UUID operationKey = UUID.fromString(key);
                 lock(operationKey);
                 List<Row> rows = rows(operationKey);
                 if (!rows.isEmpty()) return loadMatching(rows.getFirst(), details, rawPassword);
-                if (credentials.existsByLoginId(details.userId())) return new Reservation(State.IDENTIFIER_TAKEN, null);
+                if (credentials.existsByLoginId(details.userId())) {
+                    return recordIdentifierTaken(operationKey, details, rawPassword);
+                }
                 String encoded = passwords.encode(rawPassword);
                 PlatformAccountEntity account = accounts.saveAndFlush(PlatformAccountEntity.createPending(details.email()));
                 PasswordCredentialEntity credential = credentials.saveAndFlush(
@@ -60,11 +62,32 @@ public final class CarelogRegistrationStore implements RegistrationStore {
                 return new Reservation(State.PENDING, account.getId());
             }));
         } catch (DataIntegrityViolationException failure) {
-            if (IdentityConstraintViolationTranslator.isPasswordCredentialLoginIdViolation(failure)) {
-                return new Reservation(State.IDENTIFIER_TAKEN, null);
-            }
-            throw failure;
+            if (!IdentityConstraintViolationTranslator.isPasswordCredentialLoginIdViolation(failure)) throw failure;
+            // A competing key won the login after our existence check. The losing transaction rolled back,
+            // so its terminal outcome is recorded in a fresh transaction instead.
+            return Objects.requireNonNull(transaction.execute(status -> {
+                lock(operationKey);
+                List<Row> rows = rows(operationKey);
+                if (!rows.isEmpty()) return loadMatching(rows.getFirst(), details, rawPassword);
+                return recordIdentifierTaken(operationKey, details, rawPassword);
+            }));
         }
+    }
+
+    /**
+     * Persists the terminal IDENTIFIER_TAKEN outcome for this key without creating an account, so that
+     * replays of the same key are deterministic. The password is hashed on this path as on the create
+     * path, which keeps CPU cost comparable. Residual DB-write timing difference (account and credential
+     * inserts on the create path only) is DEV-accepted.
+     */
+    private Reservation recordIdentifierTaken(UUID operationKey, AccountDetails details, String rawPassword) {
+        String verifier = passwords.encode(rawPassword);
+        jdbc.update("insert into identity.carelog_registration_operation "
+                        + "(operation_key, account_id, display_name, original_login_id, original_email, original_credential_revision, "
+                        + "state, identifier_taken_password_hash) "
+                        + "values (?, null, ?, ?, ?, null, 'IDENTIFIER_TAKEN', ?)",
+                operationKey, details.name(), details.userId(), details.email(), verifier);
+        return new Reservation(State.IDENTIFIER_TAKEN, null);
     }
 
     @Override
@@ -82,7 +105,7 @@ public final class CarelogRegistrationStore implements RegistrationStore {
             UUID operationKey = UUID.fromString(key);
             lock(operationKey);
             List<Row> rows = rows(operationKey);
-            if (rows.isEmpty() || !rows.getFirst().accountId().equals(accountId)) return Outcome.CONFLICT;
+            if (rows.isEmpty() || !accountId.equals(rows.getFirst().accountId())) return Outcome.CONFLICT;
             Row row = rows.getFirst();
             if (row.state() != State.PENDING) return terminalOutcome(row.state());
             PlatformAccountEntity account = accounts.findByIdForSessionReplacement(accountId)
@@ -112,6 +135,7 @@ public final class CarelogRegistrationStore implements RegistrationStore {
     }
 
     private Reservation loadMatching(Row row, AccountDetails details, String rawPassword) {
+        if (row.accountId() == null) return loadIdentifierTaken(row, details, rawPassword);
         accounts.findByIdForSessionReplacement(row.accountId())
                 .orElseThrow(() -> new IllegalStateException("Registration account missing"));
         PasswordCredentialEntity credential = credentials.findByIdForRegistration(row.accountId())
@@ -125,6 +149,15 @@ public final class CarelogRegistrationStore implements RegistrationStore {
         return new Reservation(row.state(), row.accountId());
     }
 
+    /** Replay of a key whose terminal outcome was recorded without an account. Hashes on every replay too. */
+    private Reservation loadIdentifierTaken(Row row, AccountDetails details, String rawPassword) {
+        boolean sameRequest = row.originalLogin().equals(details.userId())
+                && row.originalEmail().equals(details.email()) && row.name().equals(details.name());
+        boolean samePassword = passwords.matches(rawPassword, row.identifierTakenPasswordHash());
+        if (!sameRequest || !samePassword) return new Reservation(State.CONFLICT, null);
+        return new Reservation(State.IDENTIFIER_TAKEN, null);
+    }
+
     private void lock(UUID key) {
         jdbc.execute("select pg_advisory_xact_lock(hashtextextended(?, 0))", (org.springframework.jdbc.core.PreparedStatementCallback<Void>) statement -> {
             statement.setString(1, key.toString());
@@ -134,13 +167,15 @@ public final class CarelogRegistrationStore implements RegistrationStore {
     }
 
     private List<Row> rows(UUID key) {
-        return jdbc.query("select account_id, display_name, state, original_login_id, original_email, original_credential_revision from identity.carelog_registration_operation where operation_key = ?",
+        return jdbc.query("select account_id, display_name, state, original_login_id, original_email, original_credential_revision, "
+                        + "identifier_taken_password_hash from identity.carelog_registration_operation where operation_key = ?",
                 (result, rowNum) -> new Row(result.getObject(1, UUID.class), result.getString(2), State.valueOf(result.getString(3)),
-                        result.getString(4), result.getString(5), result.getLong(6)), key);
+                        result.getString(4), result.getString(5), result.getLong(6), result.getString(7)), key);
     }
 
+    /** credentialRevision is meaningful only for account rows; the table shape constraint guarantees it. */
     private record Row(UUID accountId, String name, State state, String originalLogin,
-                       String originalEmail, long credentialRevision) {
+                       String originalEmail, long credentialRevision, String identifierTakenPasswordHash) {
         @Override public String toString() { return "RegistrationRow[redacted]"; }
     }
 }
