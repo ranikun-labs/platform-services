@@ -23,7 +23,18 @@ jobs:
           java-version: '21'
       - name: Run synthetic HTTP composition
         working-directory: platform-core
-        run: ../gradlew :app:test --tests com.ranikunlabs.platform.core.FinanceSyntheticGatewayHttpTest --no-daemon
+        run: |
+          cat > "$RUNNER_TEMP/synthetic-init.gradle" <<'GRADLE'
+          allprojects {
+              if (name == 'app') {
+                  dependencies {
+                      testImplementation 'org.springframework.ai:spring-ai-client-chat:2.0.1'
+                      testImplementation 'org.springframework.ai:spring-ai-openai:2.0.1'
+                  }
+              }
+          }
+          GRADLE
+          ../gradlew -I "$RUNNER_TEMP/synthetic-init.gradle" :app:test --tests com.ranikunlabs.platform.core.FinanceSyntheticGatewayHttpTest --no-daemon
       - name: Require exact passing XML
         working-directory: platform-core
         run: |
