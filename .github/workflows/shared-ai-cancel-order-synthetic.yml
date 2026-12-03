@@ -1,0 +1,36 @@
+name: Shared AI synthetic cancellation ordering
+on:
+  push:
+    branches: [review/shared-ai-cancel-order-synthetic-ci]
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 8d20ce1c86acb705e7ccd5b11fb93cc5af90066b
+          persist-credentials: false
+      - name: Verify source
+        run: |
+          test "$(git rev-parse HEAD)" = 8d20ce1c86acb705e7ccd5b11fb93cc5af90066b
+          test "$(git rev-parse HEAD^{tree})" = 8d90323ae786721bc083c6657918636b03456e14
+      - uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Run synthetic state tests
+        working-directory: platform-core
+        run: ../gradlew :app:test --tests com.ranikunlabs.platform.core.SyntheticCancellationSeamTest --no-daemon
+      - name: Require exact passing XML
+        working-directory: platform-core
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          p = Path('app/build/test-results/test/TEST-com.ranikunlabs.platform.core.SyntheticCancellationSeamTest.xml')
+          root = ET.parse(p).getroot()
+          assert root.get('tests') == '2' and all(root.get(x) == '0' for x in ('failures', 'errors', 'skipped'))
+          PY
