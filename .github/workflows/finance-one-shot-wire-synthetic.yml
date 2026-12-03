@@ -1,0 +1,36 @@
+name: Finance one-shot synthetic gateway wire
+on:
+  push:
+    branches: [review/finance-one-shot-wire-33518d2-ci]
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: cd99734546036f14f8cd2c8fffed31e440750fed
+          persist-credentials: false
+      - name: Verify exact source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = cd99734546036f14f8cd2c8fffed31e440750fed
+          test "$(git rev-parse HEAD^{tree})" = fb3f07b4417a65ee3a17a7dbfa8b613bd7bbffb9
+      - uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Test fake gateway wire
+        working-directory: platform-core
+        run: ../gradlew :shared-ai:test --tests com.ranikunlabs.platform.sharedai.adapters.model.FinanceOneShotWireSyntheticTest --no-daemon
+      - name: Require exact passing XML
+        working-directory: platform-core
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          p = Path('shared-ai/build/test-results/test/TEST-com.ranikunlabs.platform.sharedai.adapters.model.FinanceOneShotWireSyntheticTest.xml')
+          root = ET.parse(p).getroot()
+          assert root.get('tests') == '1' and all(root.get(x) == '0' for x in ('failures', 'errors', 'skipped'))
+          PY
