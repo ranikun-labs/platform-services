@@ -1,0 +1,36 @@
+name: Finance one-shot synthetic state test
+on:
+  push:
+    branches: [review/finance-one-shot-33518d2-ci]
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 868f35a9f410bfc7e5eec8d67e9ac5eeadb20de9
+          persist-credentials: false
+      - name: Verify exact source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = 868f35a9f410bfc7e5eec8d67e9ac5eeadb20de9
+          test "$(git rev-parse HEAD^{tree})" = dad0698e0d2d10d0824924021bf4917653b2c97f
+      - uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Run synthetic state test
+        working-directory: platform-core
+        run: ./gradlew :app:test --tests com.ranikunlabs.platform.core.FinanceOneShotAdmissionSyntheticTest --no-daemon
+      - name: Require exact XML with two passing tests
+        working-directory: platform-core
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          p = Path('app/build/test-results/test/TEST-com.ranikunlabs.platform.core.FinanceOneShotAdmissionSyntheticTest.xml')
+          root = ET.parse(p).getroot()
+          assert root.get('tests') == '2' and all(root.get(x) == '0' for x in ('failures', 'errors', 'skipped'))
+          PY
