@@ -25,11 +25,11 @@ jobs:
         working-directory: platform-core
         run: |
           cat > "$RUNNER_TEMP/synthetic-init.gradle" <<'GRADLE'
-          allprojects {
-              if (name == 'app') {
-                  dependencies {
-                      testImplementation 'org.springframework.ai:spring-ai-client-chat:2.0.1'
-                      testImplementation 'org.springframework.ai:spring-ai-openai:2.0.1'
+          allprojects { app ->
+              if (app.name == 'app') {
+                  app.plugins.withId('java') {
+                      app.dependencies.add('testImplementation', 'org.springframework.ai:spring-ai-client-chat:2.0.1')
+                      app.dependencies.add('testImplementation', 'org.springframework.ai:spring-ai-openai:2.0.1')
                   }
               }
           }
