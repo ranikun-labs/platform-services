@@ -59,7 +59,7 @@ class FinanceExternalSyntheticGatewayTest {
         server.createContext("/v1/chat/completions", exchange -> {
             arrivals.incrementAndGet();
             wire.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-            byte[] response = "{\"id\":\"synthetic\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"gpt-5.4-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"금리가 오르면 채권 가격이 하락할 수 있습니다.\\\",\\\"observations\\\":[\\\"채권 가격의 변동 가능성을 살펴볼 수 있습니다.\\\"],\\\"assumptions\\\":[\\\"조건은 달라질 수 있습니다.\\\"],\\\"nextChecks\\\":[\\\"금리와 만기를 확인하세요.\\\"],\\\"evidenceNote\\\":\\\"합성 교육 자료\\\"}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}".getBytes(StandardCharsets.UTF_8);
+            byte[] response = "{\"id\":\"synthetic\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"gpt-5.4-mini\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"금리가 오르면 채권 가격이 하락할 수 있습니다.\\\",\\\"observations\\\":[\\\"채권 가격의 변동 가능성을 살펴볼 수 있습니다.\\\"],\\\"assumptions\\\":[\\\"조건은 달라질 수 있습니다.\\\"],\\\"nextChecks\\\":[\\\"채권의 만기와 위험을 확인하세요.\\\"],\\\"evidenceNote\\\":\\\"합성 교육 자료\\\"}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}".getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, response.length);
             try (var stream = exchange.getResponseBody()) { stream.write(response); }
