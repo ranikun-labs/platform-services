@@ -89,6 +89,7 @@ class FinanceSyntheticGatewayHttpTest {
             var endpoint = URI.create("http://127.0.0.1:" + port + "/internal/shared-ai/v1/executions");
             state.set(1); // fixture-only arming, after setup
             var foreign = submit(client, endpoint, REQUEST.replace(REF, "foreign-request"));
+            assertTechnicalFailureWithoutResult(foreign);
             assertThat(arrivals.get()).isZero();
             var response = submit(client, endpoint, REQUEST);
             assertThat(response.statusCode()).isEqualTo(200);
@@ -101,10 +102,17 @@ class FinanceSyntheticGatewayHttpTest {
             assertThat(JsonPath.<String>read(output, "$.evidence.items[0].executionReference")).isEqualTo(execution);
             assertThat(JsonPath.<String>read(output, "$.evidence.items[1].executionReference")).isEqualTo(execution);
             assertThat(JsonPath.<String>read(output, "$.evidence.items[1].sourceReferences[0]")).isEqualTo(JsonPath.<String>read(output, "$.evidence.items[0].evidenceId"));
-            submit(client, endpoint, REQUEST);
+            var duplicate = submit(client, endpoint, REQUEST);
+            assertTechnicalFailureWithoutResult(duplicate);
             assertThat(arrivals.get()).isEqualTo(1);
             assertThat(wire.get()).containsPattern("\\\"store\\\"\\s*:\\s*false").containsPattern("\\\"max_completion_tokens\\\"\\s*:\\s*1024");
         } finally { state.set(0); server.stop(0); }
+    }
+    private static void assertTechnicalFailureWithoutResult(HttpResponse<String> response) {
+        assertThat(response.statusCode()).isEqualTo(200);
+        java.util.Map<String, Object> result = JsonPath.read(response.body(), "$");
+        assertThat(result).containsEntry("outcome", "technicalFailure").containsEntry("category", "MODEL_FAILURE");
+        assertThat(result).doesNotContainKeys("interpretation", "evidence");
     }
     private static HttpResponse<String> submit(HttpClient client, URI endpoint, String json) throws Exception {
         return client.send(HttpRequest.newBuilder(endpoint).header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json)).build(), HttpResponse.BodyHandlers.ofString());
