@@ -1,0 +1,36 @@
+name: Finance synthetic HTTP gateway composition
+on:
+  push:
+    branches: [review/finance-one-shot-http-33518d2-ci]
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 30cf21329a28f6b2950c829d72e62117acf504f1
+          persist-credentials: false
+      - name: Verify source
+        run: |
+          test "$(git rev-parse HEAD)" = 30cf21329a28f6b2950c829d72e62117acf504f1
+          test "$(git rev-parse HEAD^{tree})" = 994b51823a37eb5782d09d18c8069104e1977bca
+      - uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Run synthetic HTTP composition
+        working-directory: platform-core
+        run: ../gradlew :app:test --tests com.ranikunlabs.platform.core.FinanceSyntheticGatewayHttpTest --no-daemon
+      - name: Require exact passing XML
+        working-directory: platform-core
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          p = Path('app/build/test-results/test/TEST-com.ranikunlabs.platform.core.FinanceSyntheticGatewayHttpTest.xml')
+          root = ET.parse(p).getroot()
+          assert root.get('tests') == '1' and all(root.get(x) == '0' for x in ('failures', 'errors', 'skipped'))
+          PY
