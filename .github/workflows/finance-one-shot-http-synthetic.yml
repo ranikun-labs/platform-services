@@ -11,12 +11,12 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: 30cf21329a28f6b2950c829d72e62117acf504f1
+          ref: 1e35e286e5a84cc89f603b67cd813d2b8be9d906
           persist-credentials: false
       - name: Verify source
         run: |
-          test "$(git rev-parse HEAD)" = 30cf21329a28f6b2950c829d72e62117acf504f1
-          test "$(git rev-parse HEAD^{tree})" = 994b51823a37eb5782d09d18c8069104e1977bca
+          test "$(git rev-parse HEAD)" = 1e35e286e5a84cc89f603b67cd813d2b8be9d906
+          test "$(git rev-parse HEAD^{tree})" = 02ee98162047222d7f7273b0249b85bb4562cbc8
       - uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165
         with:
           distribution: temurin
