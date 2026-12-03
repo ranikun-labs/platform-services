@@ -16,6 +16,8 @@ import java.net.ConnectException;
 import java.net.NoRouteToHostException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.net.http.HttpConnectTimeoutException;
+import java.net.http.HttpTimeoutException;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -56,7 +58,8 @@ public final class CarelogEnrollmentHttpAdapter implements CarelogEnrollment {
                             logFailure("other", "201", null);
                             return Result.UNAVAILABLE;
                         } catch (IOException exception) {
-                            logFailure(reasonOf(exception), "-", exception);
+                            Failure failure = classify(exception);
+                            logFailure(failure.reason(), "-", failure.cause());
                             return Result.UNAVAILABLE;
                         }
                     });
@@ -65,10 +68,8 @@ public final class CarelogEnrollmentHttpAdapter implements CarelogEnrollment {
         } catch (EnrollmentConflictException | EnrollmentUnavailableException exception) {
             throw exception;
         } catch (RuntimeException exception) {
-            // RestClient wraps transport failures; classify by the underlying cause when present.
-            Throwable cause = exception instanceof ResourceAccessException && exception.getCause() != null
-                    ? exception.getCause() : exception;
-            logFailure(reasonOf(cause), "-", cause);
+            Failure failure = classify(exception);
+            logFailure(failure.reason(), "-", failure.cause());
             // Deliberately exclude response text, request data, and token from propagated errors.
             throw new EnrollmentUnavailableException();
         }
@@ -84,14 +85,41 @@ public final class CarelogEnrollmentHttpAdapter implements CarelogEnrollment {
         log.warn("carelog_enrollment_failed reason={} status={} exception={}", reason, status, exceptionName);
     }
 
-    private static String reasonOf(Throwable throwable) {
-        if (throwable instanceof SocketTimeoutException) return "timeout";
+    /** Upper bound on cause-chain walking; also guards against pathological or cyclic causes. */
+    private static final int MAX_CAUSE_DEPTH = 10;
+
+    /** Reason plus the throwable whose simple class name is logged. */
+    private record Failure(String reason, Throwable cause) {}
+
+    /**
+     * Walks the cause chain from the outermost throwable and returns the first typed match. Typed checks
+     * run most-specific first ({@code HttpConnectTimeoutException} before {@code HttpTimeoutException}), so
+     * JDK transport timeouts never fall through to the generic {@code io} bucket. {@code io} is used only
+     * when no typed match exists and the chain contains some other IOException.
+     */
+    private static Failure classify(Throwable throwable) {
+        Throwable firstIo = null;
+        Throwable current = throwable;
+        for (int depth = 0; current != null && depth < MAX_CAUSE_DEPTH; depth++) {
+            String reason = typedReason(current);
+            if (reason != null) return new Failure(reason, current);
+            if (firstIo == null && current instanceof IOException) firstIo = current;
+            current = current.getCause();
+        }
+        if (firstIo != null) return new Failure("io", firstIo);
+        Throwable concrete = throwable instanceof ResourceAccessException && throwable.getCause() != null
+                ? throwable.getCause() : throwable;
+        return new Failure("other", concrete);
+    }
+
+    private static String typedReason(Throwable throwable) {
+        if (throwable instanceof HttpConnectTimeoutException) return "connect_timeout";
+        if (throwable instanceof HttpTimeoutException || throwable instanceof SocketTimeoutException) return "timeout";
         if (throwable instanceof SSLException) return "tls";
         if (throwable instanceof ConnectException
                 || throwable instanceof UnknownHostException
                 || throwable instanceof NoRouteToHostException) return "connect";
-        if (throwable instanceof IOException) return "io";
-        return "other";
+        return null;
     }
 
     private enum Result { SUCCESS, CONFLICT, UNAVAILABLE }

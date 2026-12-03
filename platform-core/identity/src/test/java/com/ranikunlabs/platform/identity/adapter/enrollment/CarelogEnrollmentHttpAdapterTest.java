@@ -24,8 +24,14 @@ import org.springframework.web.client.RestClient;
 import javax.net.ssl.SSLHandshakeException;
 import java.io.IOException;
 import java.net.ConnectException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
+import java.net.http.HttpTimeoutException;
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 
@@ -145,6 +151,89 @@ class CarelogEnrollmentHttpAdapterTest {
                         new SocketTimeoutException("Read timed out")); });
         assertThatThrownBy(() -> adapter.ensureEnrolled(ACCOUNT, DETAILS)).isInstanceOf(EnrollmentUnavailableException.class);
         assertSingleFailureLog("reason=timeout status=- exception=SocketTimeoutException");
+    }
+
+    /** JDK HttpClient read timeout: Spring wraps the IOException once in ResourceAccessException. */
+    @Test
+    void jdkReadTimeoutLogsTimeoutNotIo() {
+        server.expect(requestTo(ORIGIN + "/api/v1/internal/v1/identity/carelog/enrollments/" + ACCOUNT))
+                .andRespond(request -> { throw new ResourceAccessException("I/O error on PUT",
+                        new HttpTimeoutException("request timed out")); });
+        assertThatThrownBy(() -> adapter.ensureEnrolled(ACCOUNT, DETAILS)).isInstanceOf(EnrollmentUnavailableException.class);
+        assertSingleFailureLog("reason=timeout status=- exception=HttpTimeoutException");
+    }
+
+    /** Same JDK read timeout, but buried one level deeper in the cause chain. */
+    @Test
+    void jdkReadTimeoutWrappedTwiceLogsTimeout() {
+        server.expect(requestTo(ORIGIN + "/api/v1/internal/v1/identity/carelog/enrollments/" + ACCOUNT))
+                .andRespond(request -> { throw new ResourceAccessException("I/O error on PUT",
+                        new IOException("transport", new HttpTimeoutException("request timed out"))); });
+        assertThatThrownBy(() -> adapter.ensureEnrolled(ACCOUNT, DETAILS)).isInstanceOf(EnrollmentUnavailableException.class);
+        assertSingleFailureLog("reason=timeout status=- exception=HttpTimeoutException");
+    }
+
+    /** JDK connect timeout must be checked before the broader HttpTimeoutException (its superclass). */
+    @Test
+    void jdkConnectTimeoutLogsConnectTimeoutNotIo() {
+        server.expect(requestTo(ORIGIN + "/api/v1/internal/v1/identity/carelog/enrollments/" + ACCOUNT))
+                .andRespond(request -> { throw new ResourceAccessException("I/O error on PUT",
+                        new HttpConnectTimeoutException("HTTP connect timed out")); });
+        assertThatThrownBy(() -> adapter.ensureEnrolled(ACCOUNT, DETAILS)).isInstanceOf(EnrollmentUnavailableException.class);
+        assertSingleFailureLog("reason=connect_timeout status=- exception=HttpConnectTimeoutException");
+    }
+
+    @Test
+    void jdkConnectTimeoutWrappedTwiceLogsConnectTimeout() {
+        server.expect(requestTo(ORIGIN + "/api/v1/internal/v1/identity/carelog/enrollments/" + ACCOUNT))
+                .andRespond(request -> { throw new ResourceAccessException("I/O error on PUT",
+                        new IOException("transport", new HttpConnectTimeoutException("HTTP connect timed out"))); });
+        assertThatThrownBy(() -> adapter.ensureEnrolled(ACCOUNT, DETAILS)).isInstanceOf(EnrollmentUnavailableException.class);
+        assertSingleFailureLog("reason=connect_timeout status=- exception=HttpConnectTimeoutException");
+    }
+
+    /** A typed cause deeper in the chain wins over an outer generic IOException. */
+    @Test
+    void typedCauseBeatsOuterGenericIoException() {
+        server.expect(requestTo(ORIGIN + "/api/v1/internal/v1/identity/carelog/enrollments/" + ACCOUNT))
+                .andRespond(request -> { throw new ResourceAccessException("I/O error on PUT",
+                        new IOException("outer", new ConnectException("Connection refused"))); });
+        assertThatThrownBy(() -> adapter.ensureEnrolled(ACCOUNT, DETAILS)).isInstanceOf(EnrollmentUnavailableException.class);
+        assertSingleFailureLog("reason=connect status=- exception=ConnectException");
+    }
+
+    /** A self-referencing cause must terminate via the depth bound and fall back to io. */
+    @Test
+    void selfCyclicCauseChainTerminates() {
+        server.expect(requestTo(ORIGIN + "/api/v1/internal/v1/identity/carelog/enrollments/" + ACCOUNT))
+                .andRespond(request -> { throw new ResourceAccessException("I/O error on PUT", new SelfCausingIoException()); });
+        assertThatThrownBy(() -> adapter.ensureEnrolled(ACCOUNT, DETAILS)).isInstanceOf(EnrollmentUnavailableException.class);
+        assertSingleFailureLog("reason=io status=- exception=SelfCausingIoException");
+    }
+
+    private static final class SelfCausingIoException extends IOException {
+        @Override
+        public synchronized Throwable getCause() { return this; }
+    }
+
+    /**
+     * Real JDK transport through the production factory setup (JdkClientHttpRequestFactory with a read
+     * timeout) against a local socket that accepts the connection but never responds.
+     */
+    @Test
+    void realJdkReadTimeoutThroughProductionTransportLogsTimeout() throws Exception {
+        try (ServerSocket stalled = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2))
+                    .followRedirects(HttpClient.Redirect.NEVER).build();
+            var factory = new org.springframework.http.client.JdkClientHttpRequestFactory(httpClient);
+            factory.setReadTimeout(Duration.ofMillis(300));
+            RestClient realClient = RestClient.builder()
+                    .baseUrl("http://127.0.0.1:" + stalled.getLocalPort())
+                    .requestFactory(factory).build();
+            var realAdapter = new CarelogEnrollmentHttpAdapter(realClient, TOKEN);
+            assertThatThrownBy(() -> realAdapter.ensureEnrolled(ACCOUNT, DETAILS)).isInstanceOf(EnrollmentUnavailableException.class);
+            assertSingleFailureLog("reason=timeout status=- exception=HttpTimeoutException");
+        }
     }
 
     @Test
