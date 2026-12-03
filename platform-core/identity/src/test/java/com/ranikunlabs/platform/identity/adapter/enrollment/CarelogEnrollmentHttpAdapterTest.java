@@ -222,7 +222,8 @@ class CarelogEnrollmentHttpAdapterTest {
      */
     @Test
     void realJdkReadTimeoutThroughProductionTransportLogsTimeout() throws Exception {
-        try (ServerSocket stalled = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+        // 클라이언트 URL이 127.0.0.1 고정이므로 소켓도 같은 IPv4 주소에 명시적으로 바인드한다 (IPv6 우선 환경 대비).
+        try (ServerSocket stalled = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
             HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2))
                     .followRedirects(HttpClient.Redirect.NEVER).build();
             var factory = new org.springframework.http.client.JdkClientHttpRequestFactory(httpClient);
