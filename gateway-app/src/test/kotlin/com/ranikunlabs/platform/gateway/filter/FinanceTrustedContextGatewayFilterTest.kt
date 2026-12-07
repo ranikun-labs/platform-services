@@ -534,6 +534,102 @@ class FinanceTrustedContextGatewayFilterTest {
     }
 
     @Test
+    fun `dart earnings analysis forwards only the exact POST route with one envelope value per header`() {
+        val path = "/api/finance/dart-earnings/analysis"
+        val token = validToken(subjectA)
+        `when`(redisTemplate.hasKey("blacklist:$token")).thenReturn(Mono.just(false))
+        val exchange = MockServerWebExchange.from(
+            MockServerHttpRequest.post(path)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer $token")
+                .header(FinanceTrustedContextWire.SUBJECT_HEADER, "attacker", "second-attacker")
+                .header(FinanceTrustedContextWire.SERVICE_SECRET_HEADER, "forged-secret")
+                .build()
+        )
+        val forwarded = mutableListOf<ServerWebExchange>()
+        val chain = org.springframework.cloud.gateway.filter.GatewayFilterChain { verified ->
+            financeFilter.filter(verified, downstream(forwarded))
+        }
+
+        jwtFilter.filter(exchange, chain).block()
+
+        assertThat(exchange.response.statusCode).isNull()
+        assertThat(forwarded).hasSize(1)
+        val headers = forwarded.single().request.headers
+        assertThat(headers.keys.filter { it.startsWith("X-Finance-", ignoreCase = true) }).hasSize(5)
+        assertThat(headers[FinanceTrustedContextWire.VERSION_HEADER]).containsExactly("1")
+        assertThat(headers[FinanceTrustedContextWire.SERVICE_ID_HEADER]).containsExactly("gateway-app")
+        assertThat(headers[FinanceTrustedContextWire.SERVICE_SECRET_HEADER]).containsExactly(serviceSecret)
+        assertThat(headers[FinanceTrustedContextWire.AUDIENCE_HEADER]).containsExactly("finance-journal")
+        assertThat(headers[FinanceTrustedContextWire.SUBJECT_HEADER]).containsExactly(canonicalBase64Url(subjectA))
+        assertThat(headers[HttpHeaders.AUTHORIZATION]).isNull()
+    }
+
+    @Test
+    fun `dart earnings analysis rejects every other method path and encoding with 403 after authentication`() {
+        val token = validToken(subjectA)
+        `when`(redisTemplate.hasKey("blacklist:$token")).thenReturn(Mono.just(false))
+        val rejected = listOf(
+            HttpMethod.GET to "/api/finance/dart-earnings/analysis",
+            HttpMethod.PUT to "/api/finance/dart-earnings/analysis",
+            HttpMethod.DELETE to "/api/finance/dart-earnings/analysis",
+            HttpMethod.PATCH to "/api/finance/dart-earnings/analysis",
+            HttpMethod.POST to "/api/finance/dart-earnings/analysis/x",
+            HttpMethod.POST to "/api/finance/dart-earnings/analysis/",
+            HttpMethod.POST to "/api/finance/Dart-Earnings/analysis",
+            HttpMethod.POST to "/api/finance/dart-earnings/Analysis",
+            HttpMethod.POST to "/api/finance/dart-earnings",
+            HttpMethod.POST to "/api/finance/dart-earnings/%61nalysis",
+            HttpMethod.POST to "/api/finance/dart-earnings%2Fanalysis"
+        )
+        rejected.forEach { (method, path) ->
+            val exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.method(method, java.net.URI.create(path))
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer $token")
+                    .build()
+            )
+            val forwarded = mutableListOf<ServerWebExchange>()
+            val chain = org.springframework.cloud.gateway.filter.GatewayFilterChain { verified ->
+                financeFilter.filter(verified, downstream(forwarded))
+            }
+
+            jwtFilter.filter(exchange, chain).block()
+
+            assertThat(exchange.response.statusCode).describedAs("$method $path").isEqualTo(HttpStatus.FORBIDDEN)
+            assertThat(forwarded).describedAs("$method $path").isEmpty()
+        }
+    }
+
+    @Test
+    fun `dart earnings analysis without a valid token is 401 and never forwarded`() {
+        val path = "/api/finance/dart-earnings/analysis"
+        val forgedToken = Jwts.builder()
+            .subject(subjectA)
+            .expiration(Date(4102444800000L))
+            .signWith(Keys.hmacShaKeyFor("wrong-key-wrong-key-wrong-key-00".toByteArray(StandardCharsets.UTF_8)))
+            .compact()
+        val captured = mutableListOf<ServerWebExchange>()
+
+        // Without any verified subject, the finance filter itself must refuse the otherwise allowed route.
+        val unverified = MockServerWebExchange.from(MockServerHttpRequest.post(path).build())
+        financeFilter.filter(unverified, downstream(captured)).block()
+        assertThat(unverified.response.statusCode).isEqualTo(HttpStatus.UNAUTHORIZED)
+
+        listOf("Bearer ", "Bearer not-a-jwt", "Bearer $forgedToken").forEach { authorization ->
+            val exchange = MockServerWebExchange.from(
+                MockServerHttpRequest.post(path).header(HttpHeaders.AUTHORIZATION, authorization).build()
+            )
+            val chain = org.springframework.cloud.gateway.filter.GatewayFilterChain { verified ->
+                financeFilter.filter(verified, downstream(captured))
+            }
+
+            jwtFilter.filter(exchange, chain).block()
+
+            assertThat(exchange.response.statusCode).describedAs(authorization.take(12)).isEqualTo(HttpStatus.UNAUTHORIZED)
+        }
+        assertThat(captured).isEmpty()
+    }
+
+    @Test
     fun `journal lifecycle routes reject wrong methods noncanonical ids and encoded paths`() {
         val invalid = listOf(
             HttpMethod.POST to "/api/finance/journals/deleted",

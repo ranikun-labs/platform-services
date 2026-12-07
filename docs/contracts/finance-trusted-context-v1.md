@@ -17,6 +17,8 @@ and `POST /finance/journals/{lowercase-canonical-UUID}/restore`, the reference e
 | `X-Finance-Audience` | `finance-journal` |
 | `X-Finance-Subject` | Stable JWT subject UTF-8 bytes encoded with canonical Base64URL without padding |
 
+The Gateway also forwards exactly one additional route, `POST /finance/dart-earnings/analysis` (Gateway path `POST /api/finance/dart-earnings/analysis`), after the same verified authentication, with the same five headers and exactly one value each. The match is exact: no prefix, wildcard, or letter-case folding is applied. Any other method on that path, any sub-path (including a trailing slash), `/finance/dart-earnings` itself, and any percent-encoded variant are rejected with 403 and never forwarded. A missing or invalid token on that route is 401.
+
 Before authentication, the Gateway removes every inbound `X-Finance-*`, existing Carelog identity/service headers, and spoofed gateway credentials. After JWT and blacklist success, only the verified-subject exchange attribute enters the fixture filter. The filter removes the raw bearer token, cookie, Carelog identity projection, and Carelog gateway credential before setting the five Finance headers. It does not call the Identity claims projection endpoint.
 
 The subject is preserved as an opaque string: no trimming, case folding, UUID parsing, or Unicode normalization. The encoded input must be well-formed UTF-8, 1–256 bytes, non-whitespace, and contain no CR, LF, or NUL. Duplicate or comma-joined values are never copied from the request. The total UTF-8 byte length of the five outgoing values must not exceed 2,048 bytes.

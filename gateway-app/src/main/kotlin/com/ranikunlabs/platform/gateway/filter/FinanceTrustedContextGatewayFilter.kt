@@ -179,6 +179,8 @@ internal object FinanceTrustedContextWire {
     // Gateway-facing namespace. The route strips "/api" and forwards to the upstream "/finance/**".
     private const val GATEWAY_NAMESPACE = "/api/finance"
     private const val JOURNALS_PATH = "$GATEWAY_NAMESPACE/journals"
+    // Exact-match only: one POST route for the DART earnings analysis. No prefix, wildcard, or case folding.
+    private const val DART_EARNINGS_ANALYSIS_PATH = "$GATEWAY_NAMESPACE/dart-earnings/analysis"
     private const val UUID_PATH = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
     private val journalId = Regex(UUID_PATH)
     private val retrospectiveCollection = Regex("$JOURNALS_PATH/$UUID_PATH/retrospectives")
@@ -194,6 +196,7 @@ internal object FinanceTrustedContextWire {
             path == "$JOURNALS_PATH/deleted" -> method == HttpMethod.GET
             retrospectiveCollection.matches(path) -> method == HttpMethod.GET || method == HttpMethod.POST
             retrospectiveDetail.matches(path) -> method == HttpMethod.GET
+            path == DART_EARNINGS_ANALYSIS_PATH -> method == HttpMethod.POST
             path.startsWith("$JOURNALS_PATH/") && method == HttpMethod.POST -> {
                 val entryPath = path.removePrefix("$JOURNALS_PATH/")
                 when {
