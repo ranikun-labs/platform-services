@@ -175,6 +175,37 @@ class FinanceReferenceDevHttpIntegrationTest {
     }
 
     @Test
+    fun `dart earnings analysis reaches the upstream exact path only with verified identity`() {
+        val accessToken = referenceToken(ACCOUNT_A, "access")
+        val body = """{"synthetic":true}"""
+
+        webTestClient.post()
+            .uri("/api/finance/dart-earnings/analysis")
+            .contentType(MediaType.APPLICATION_JSON)
+            .headers { headers -> headers.setBearerAuth(accessToken) }
+            .header(FinanceTrustedContextWire.SUBJECT_HEADER, ACCOUNT_B)
+            .bodyValue(body)
+            .exchange()
+            .expectStatus().isOk
+
+        webTestClient.post()
+            .uri("/api/finance/dart-earnings/analysis/extra")
+            .headers { headers -> headers.setBearerAuth(accessToken) }
+            .exchange()
+            .expectStatus().isForbidden
+
+        val forwarded = SyntheticFinanceUpstream.requests.toList()
+        assertThat(forwarded.map { it.method to it.path }).containsExactly(
+            // Gateway "/api/finance/**" is forwarded to upstream "/finance/**".
+            "POST" to "/finance/dart-earnings/analysis"
+        )
+        assertThat(forwarded.single().body).isEqualTo(body)
+        assertThat(forwarded.single().headers[FinanceTrustedContextWire.SUBJECT_HEADER])
+            .containsExactly(ENCODED_ACCOUNT_A)
+        assertThat(forwarded.single().headers).doesNotContainKey(HttpHeaders.AUTHORIZATION)
+    }
+
+    @Test
     fun `missing bearer Core token and unsupported method are rejected before Finance upstream`() {
         webTestClient.get()
             .uri("/api/finance/journals/deleted")
