@@ -1,20 +1,30 @@
-# Platform services DEV release candidate
+# Platform services DEV release
 
-The manual **Platform services DEV release** workflow selects Gateway or Core on
-`main`. It checks out the dispatch SHA and runs the selected service's Gradle
-tests before calling the shared DEV release workflow with that SHA. Gateway's
-canonical image uses `gateway-app` as its context; Core's uses `platform-core`.
-The deploy option defaults to false, so the default action is publish only.
-Deploy requires explicitly selecting it and the service-specific protected DEV
-environment configured by the shared workflow.
+The **Platform services DEV release** workflow runs on every push to `main` that
+changes `gateway-app/`, `platform-core/`, or the root Gradle build files
+(`gradle/`, `gradlew*`, `build.gradle.kts`, `settings.gradle.kts`). It releases
+only the services whose paths changed; a root build-file change releases both.
+A change to `.github/workflows/` alone releases nothing. Each selected service
+runs its Gradle tests at the pushed SHA, then calls the shared DEV release
+workflow with `deploy` enabled and `deploy_ref: main`, so a superseded run
+skips its ECS write.
 
-This caller is a preparation candidate, not an enabled release path. It depends
-on `ranikun-labs/platform-infra/.github/workflows/dev-ecs-release.yml` being
-published and reviewed. The caller is pinned to `369b6e42de0dbd93d05b4dec56ac5acdf74f8ba0`; publish and retain that exact commit before enabling releases. Configure and verify the service-specific GitHub
+Manual runs (`workflow_dispatch`) select Gateway or Core. Their deploy option
+defaults to false, so the default action is publish only.
+
+Core carries a database migration gate (`migration_path_regex` covers
+`platform-core/identity/src/main/resources/db/migration/`). It is fed by the
+repository variable `DB_APPLIED_SHA_CORE`. While that variable is empty, a Core
+deploy is skipped and publish still runs. An operator sets the variable only
+after the migrations up to that SHA are applied. Gateway has no database and
+passes no migration input.
+
+The caller is pinned to `ee4c93c21a3df7d63517c1cb931fd3b917f106f0` in
+`ranikun-labs/platform-infra`. Configure and verify the service-specific GitHub
 environments, AWS OIDC trust, ECR repositories, and deploy roles described by
-the shared workflow before use. No production or automatic deployment is
-provided here. A successful local static check does not establish that GitHub,
-AWS, deployment, or runtime smoke tests work.
+the shared workflow before relying on it. No production deployment is provided
+here. A successful static check does not establish that GitHub, AWS, deployment,
+or runtime smoke tests work.
 
 ## Redis TLS configuration
 
