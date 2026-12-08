@@ -2,17 +2,7 @@ name: Platform services DEV release
 
 on:
   push:
-    branches: [main]
-    # Workflow-file-only pushes do not match these paths and deploy nothing. A pipeline definition change does not
-    # change service artifacts, so it is validated by PR CI and by the next code push or a manual dispatch.
-    paths:
-      - gateway-app/**
-      - platform-core/**
-      - gradle/**
-      - gradlew
-      - gradlew.bat
-      - build.gradle.kts
-      - settings.gradle.kts
+    branches: [dev]
   workflow_dispatch:
     inputs:
       service:
@@ -31,74 +21,18 @@ permissions:
   contents: read
 
 jobs:
-  plan:
-    name: Select services to release
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      gateway: ${{ steps.select.outputs.gateway }}
-      core: ${{ steps.select.outputs.core }}
-      deploy: ${{ steps.select.outputs.deploy }}
-    steps:
-      - name: Check out history for changed-path detection
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Select services
-        id: select
-        env:
-          EVENT: ${{ github.event_name }}
-          INPUT_SERVICE: ${{ inputs.service }}
-          INPUT_DEPLOY: ${{ inputs.deploy }}
-          BEFORE: ${{ github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          gateway=false
-          core=false
-          deploy=true
-          if [[ "$EVENT" == workflow_dispatch ]]; then
-            case "$INPUT_SERVICE" in
-              gateway) gateway=true ;;
-              core) core=true ;;
-              *) echo "Unknown service: $INPUT_SERVICE" >&2; exit 1 ;;
-            esac
-            deploy=$INPUT_DEPLOY
-          elif [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            # Diff covers every commit in the push. Build wiring at the repository root is shared by both services.
-            changed=$(git diff --name-only --no-renames "$BEFORE" "$HEAD_SHA")
-            while IFS= read -r path; do
-              case "$path" in
-                gateway-app/*) gateway=true ;;
-                platform-core/*) core=true ;;
-                gradle/*|gradlew|gradlew.bat|build.gradle.kts|settings.gradle.kts) gateway=true; core=true ;;
-              esac
-            done <<<"$changed"
-          else
-            # New branch or unreachable base (force push): fail toward releasing both services.
-            echo "::notice::Push base is unknown; treating both services as changed"
-            gateway=true
-            core=true
-          fi
-          echo "gateway=$gateway" >> "$GITHUB_OUTPUT"
-          echo "core=$core" >> "$GITHUB_OUTPUT"
-          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
-          echo "event=$EVENT gateway=$gateway core=$core deploy=$deploy"
-
   test-gateway:
     name: Test Gateway at release SHA
-    needs: plan
-    if: needs.plan.outputs.gateway == 'true'
+    if: github.event_name == 'push' || inputs.service == 'gateway'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
       test_sha: ${{ steps.verified.outputs.sha }}
     steps:
-      - name: Require main
-        if: github.repository != 'ranikun-labs/platform-services' || github.ref != 'refs/heads/main'
+      - name: Require dev
+        if: github.repository != 'ranikun-labs/platform-services' || github.ref != 'refs/heads/dev'
         run: |
-          echo 'DEV releases must run from main.' >&2
+          echo 'DEV releases must run from dev.' >&2
           exit 1
       - name: Check out release SHA
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -125,17 +59,16 @@ jobs:
 
   test-core:
     name: Test Core at release SHA
-    needs: plan
-    if: needs.plan.outputs.core == 'true'
+    if: github.event_name == 'push' || inputs.service == 'core'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
       test_sha: ${{ steps.verified.outputs.sha }}
     steps:
-      - name: Require main
-        if: github.repository != 'ranikun-labs/platform-services' || github.ref != 'refs/heads/main'
+      - name: Require dev
+        if: github.repository != 'ranikun-labs/platform-services' || github.ref != 'refs/heads/dev'
         run: |
-          echo 'DEV releases must run from main.' >&2
+          echo 'DEV releases must run from dev.' >&2
           exit 1
       - name: Check out release SHA
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -164,8 +97,8 @@ jobs:
 
   release-gateway:
     name: Release Gateway to DEV
-    needs: [plan, test-gateway]
-    if: needs.plan.outputs.gateway == 'true'
+    needs: [test-gateway]
+    if: ${{ always() && needs.test-gateway.result == 'success' }}
     permissions:
       contents: read
       id-token: write
@@ -178,14 +111,14 @@ jobs:
       service: gateway
       dockerfile: gateway-app/Dockerfile
       context: gateway-app
-      deploy_enabled: ${{ needs.plan.outputs.deploy == 'true' }}
+      deploy_enabled: ${{ github.event_name == 'push' || inputs.deploy }}
       test_sha: ${{ needs.test-gateway.outputs.test_sha }}
-      deploy_ref: main
+      deploy_ref: dev
 
   release-core:
     name: Release Core to DEV
-    needs: [plan, test-core]
-    if: needs.plan.outputs.core == 'true'
+    needs: [test-core]
+    if: ${{ always() && needs.test-core.result == 'success' }}
     permissions:
       contents: read
       id-token: write
@@ -197,9 +130,9 @@ jobs:
       service: core
       dockerfile: platform-core/app/Dockerfile
       context: platform-core
-      deploy_enabled: ${{ needs.plan.outputs.deploy == 'true' }}
+      deploy_enabled: ${{ github.event_name == 'push' || inputs.deploy }}
       test_sha: ${{ needs.test-core.outputs.test_sha }}
-      deploy_ref: main
+      deploy_ref: dev
       # Empty until the Owner sets the repository variable to the SHA up to which Core migrations are applied.
       # While empty, a Core deploy is skipped (publish still runs) and the shared workflow emits a notice.
       db_applied_sha: ${{ vars.DB_APPLIED_SHA_CORE }}

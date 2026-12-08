@@ -7,7 +7,7 @@ permissions: {}
 
 jobs:
   mirror:
-    if: github.repository == 'ranikun-labs/platform-services' && github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main'
+    if: github.repository == 'ranikun-labs/platform-services' && github.ref == 'refs/heads/dev' && github.event.repository.default_branch == 'dev'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: dev-gateway-publish

@@ -1,16 +1,22 @@
 # Platform services DEV release
 
-The **Platform services DEV release** workflow runs on every push to `main` that
-changes `gateway-app/`, `platform-core/`, or the root Gradle build files
-(`gradle/`, `gradlew*`, `build.gradle.kts`, `settings.gradle.kts`). It releases
-only the services whose paths changed; a root build-file change releases both.
-A change to `.github/workflows/` alone releases nothing. Each selected service
-runs its Gradle tests at the pushed SHA, then calls the shared DEV release
-workflow with `deploy` enabled and `deploy_ref: main`, so a superseded run
-skips its ECS write.
+The **Platform services DEV release** workflow runs on every push to `dev`.
+Each push tests and releases both Gateway and Core, so no change is skipped by
+path detection. (The earlier path-based selection was removed: a skipped push
+could leave a changed service undeployed when pushes followed each other.)
 
-Manual runs (`workflow_dispatch`) select Gateway or Core. Their deploy option
-defaults to false, so the default action is publish only.
+Manual runs (`workflow_dispatch`) must be started from `dev` and select Gateway
+or Core. Their deploy option defaults to false, so the default action is
+publish only. Each selected service runs its Gradle tests at the release SHA,
+then calls the shared DEV release workflow with `deploy_ref: dev`, so a
+superseded run skips its ECS write.
+
+Pushes queue per service. While one release runs, a newer push waits; if another
+push arrives while it waits, the waiting run is replaced by the latest push. This
+is safe because every push releases both services from the newest commit.
+
+Rollback: revert the bad commit through a PR into `dev` and let the push release
+it. Do not roll back by hand-editing ECS as the normal path.
 
 Core carries a database migration gate (`migration_path_regex` covers
 `platform-core/identity/src/main/resources/db/migration/`). It is fed by the

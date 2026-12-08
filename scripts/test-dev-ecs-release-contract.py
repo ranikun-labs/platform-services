@@ -31,11 +31,10 @@ def main():
     jobs = doc["jobs"]
 
     push = triggers.get("push", {})
-    check(push.get("branches") == ["main"], "push must be limited to branches: [main]")
-    paths = push.get("paths", [])
-    check(not any(p.startswith(".github") for p in paths), "push paths must not match workflow files")
-    for required in ("gateway-app/**", "platform-core/**"):
-        check(required in paths, f"push paths must include {required}")
+    check(push.get("branches") == ["dev"], "push must be limited to branches: [dev]")
+    check("paths" not in push and "paths-ignore" not in push,
+          "push must not use path filters: every dev push releases both services")
+    check("plan" not in jobs, "the path-based plan job must not exist")
 
     dispatch = triggers.get("workflow_dispatch", {})
     inputs = dispatch.get("inputs", {})
@@ -44,13 +43,20 @@ def main():
 
     check(doc.get("permissions") == {"contents": "read"}, "top-level permissions must be contents: read")
 
+    for name in ("test-gateway", "test-core"):
+        step_text = yaml.safe_dump(jobs[name])
+        check("refs/heads/dev" in step_text, f"{name} must guard on refs/heads/dev")
+        check("refs/heads/main" not in step_text, f"{name} must not reference refs/heads/main")
+
     for name in ("release-gateway", "release-core"):
         job = jobs[name]
+        check("github.event_name == 'push'" in job["with"]["deploy_enabled"],
+              f"{name} must deploy on every push")
         check(job.get("permissions") == {"contents": "read", "id-token": "write"},
               f"{name} permissions must be contents read and id-token write only")
         check(job["uses"].startswith(SHARED), f"{name} must call the shared workflow")
         check(SHA40.match(job["uses"].split("@", 1)[1]) is not None, f"{name} shared workflow pin must be a full SHA")
-        check(job["with"].get("deploy_ref") == "main", f"{name} must set deploy_ref: main")
+        check(job["with"].get("deploy_ref") == "dev", f"{name} must set deploy_ref: dev")
         check(job.get("concurrency", {}).get("cancel-in-progress") is False, f"{name} must not cancel in progress")
 
     gw_group = jobs["release-gateway"]["concurrency"]["group"]
@@ -74,6 +80,9 @@ def main():
             if uses and not uses.startswith("./"):
                 ref = uses.split("@", 1)[1] if "@" in uses else ""
                 check(SHA40.match(ref) is not None, f"{name}: external action {uses} must be pinned to a full SHA")
+
+    pr_ci = yaml.safe_load((ROOT / ".github/workflows/dev-ecs-release-pr-ci.yml").read_text(encoding="utf-8"))
+    check(pr_ci[True]["pull_request"].get("branches") == ["dev"], "PR CI must target branches: [dev]")
 
     if failures:
         for message in failures:
