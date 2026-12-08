@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.sharedai
 import com.ranikunlabs.platform.sharedai.adapters.fixture.DeterministicModelGateway
 import com.ranikunlabs.platform.sharedai.adapters.fixture.InMemoryProductToolAdapter
 import com.ranikunlabs.platform.sharedai.adapters.fixture.InMemoryRetrieverAdapter
+import com.ranikunlabs.platform.sharedai.adapters.model.EarningsInterpretationConfiguration
 import com.ranikunlabs.platform.sharedai.adapters.model.OpenAiProviderConfiguration
 import com.ranikunlabs.platform.sharedai.adapters.model.OpenAiProviderProperties
 import com.ranikunlabs.platform.sharedai.adapters.model.SpringAiModelGateway
@@ -34,7 +35,7 @@ import org.springframework.core.env.Profiles
 import java.time.Clock
 
 @Configuration(proxyBeanMethods = false)
-@Import(SharedAiRuntimeConfiguration::class, OpenAiProviderConfiguration::class)
+@Import(SharedAiRuntimeConfiguration::class, OpenAiProviderConfiguration::class, EarningsInterpretationConfiguration::class)
 class SharedAiModuleConfiguration
 
 @Configuration(proxyBeanMethods = false)

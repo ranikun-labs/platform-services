@@ -45,6 +45,10 @@ platform:
       model: ${SHARED_AI_OPENAI_MODEL:}
       max-output-tokens: ${SHARED_AI_OPENAI_MAX_OUTPUT_TOKENS:128}
       timeout: ${SHARED_AI_OPENAI_TIMEOUT:30s}
+    # DART 실적 해석(RPL-360). 기본 꺼짐. local/test 프로필에서만 배선된다. 모델명은 설정으로만 받는다.
+    earnings-interpretation:
+      enabled: ${SHARED_AI_EARNINGS_INTERPRETATION_ENABLED:false}
+      model: ${SHARED_AI_EARNINGS_INTERPRETATION_MODEL:}
   shared-audit:
     enabled: ${SHARED_AUDIT_ENABLED:false}
   identity:
