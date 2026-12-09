@@ -35,7 +35,7 @@ class CarelogConnectFailureHttpIntegrationTest(
     @Test
     fun `refused carelog-be upstream answers 503 with the carelog marker when enabled`() {
         webTestClient.get()
-            .uri("/api/v1/users/managers")
+            .uri("/api/v1/swagger-ui")
             .exchange()
             .expectStatus().isEqualTo(503)
             .expectHeader().valueEquals("X-Ranikun-Upstream-Unavailable", "carelog")

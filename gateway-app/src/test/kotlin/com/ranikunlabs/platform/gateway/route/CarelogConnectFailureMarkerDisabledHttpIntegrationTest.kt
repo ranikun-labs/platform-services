@@ -31,7 +31,7 @@ class CarelogConnectFailureMarkerDisabledHttpIntegrationTest(
     @Test
     fun `with the marker disabled a refused carelog-be upstream keeps the default error and no marker`() {
         webTestClient.get()
-            .uri("/api/v1/users/managers")
+            .uri("/api/v1/swagger-ui")
             .exchange()
             .expectStatus().is5xxServerError
             .expectHeader().doesNotExist("X-Ranikun-Upstream-Unavailable")

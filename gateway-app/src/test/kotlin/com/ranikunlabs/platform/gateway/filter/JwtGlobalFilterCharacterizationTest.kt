@@ -69,7 +69,7 @@ class JwtGlobalFilterCharacterizationTest {
         redisTemplate = mock(ReactiveStringRedisTemplate::class.java)
         val config = GatewayConfig(
             publicPaths = listOf(
-                "/api/v1/users/managers"
+                "/api/v1/swagger-ui"
             ),
             internalSecret = internalSecret,
             jwtVerificationSecret = secret
@@ -88,7 +88,7 @@ class JwtGlobalFilterCharacterizationTest {
     fun `configured Product public prefix preserves startsWith behavior and injects only gateway secret`() {
         val exchange = exchange(
             HttpMethod.GET,
-            "/api/v1/users/managers/extra",
+            "/api/v1/swagger-ui/extra",
             mapOf(
                 "X-User-Id" to "spoofed-user",
                 "X-Gateway-Secret" to "spoofed-secret",
@@ -103,6 +103,21 @@ class JwtGlobalFilterCharacterizationTest {
         assertThat(headerOf("X-User-Id")).isNull()
         assertThat(headerOf("X-Service-Id")).isNull()
         assertThat(headerOf("X-Service-Secret")).isNull()
+        verifyNoInteractions(redisTemplate)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = [
+        "/api/v1/users/managers",
+        "/api/v1/users/managers/extra"
+    ])
+    fun `retired carelog signup path is no longer public and requires authentication`(path: String) {
+        val request = exchange(HttpMethod.POST, path)
+
+        filter.filter(request, chain).block()
+
+        assertThat(request.response.statusCode).isEqualTo(HttpStatus.UNAUTHORIZED)
+        assertThat(capturedExchange).isNull()
         verifyNoInteractions(redisTemplate)
     }
 
