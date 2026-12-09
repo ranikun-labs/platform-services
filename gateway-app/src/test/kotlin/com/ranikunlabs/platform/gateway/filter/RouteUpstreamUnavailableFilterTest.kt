@@ -20,7 +20,7 @@ class RouteUpstreamUnavailableFilterTest {
     private val filter = RouteUpstreamUnavailableFilter()
 
     private fun exchangeOn(routeId: String?): MockServerWebExchange {
-        val exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/api/v1/users/managers"))
+        val exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/api/v1/swagger-ui"))
         if (routeId != null) {
             val route = Route.async().id(routeId).uri("http://127.0.0.1:1").predicate { true }.build()
             exchange.attributes[ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR] = route

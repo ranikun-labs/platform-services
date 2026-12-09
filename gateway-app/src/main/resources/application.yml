@@ -107,7 +107,6 @@ platform:
     redis-port: ${PLATFORM_GATEWAY_REDIS_PORT}
     redis-key-prefix: ${PLATFORM_GATEWAY_REDIS_KEY_PREFIX}
     public-paths:
-      - /api/v1/users/managers
       - /api/v1/swagger-ui
       - /api/v1/v3/api-docs
     internal-secret: ${PLATFORM_GATEWAY_INTERNAL_SECRET}
