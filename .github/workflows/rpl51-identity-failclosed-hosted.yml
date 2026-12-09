@@ -61,3 +61,41 @@ jobs:
           ./gradlew -p platform-core :identity:test --no-daemon
           --tests com.ranikunlabs.platform.identity.adapter.persistence.IdentityFlywayDatasourceConfigurationTest
           --tests com.ranikunlabs.platform.identity.adapter.persistence.IdentitySchemaPrivilegeIntegrationTest
+          --tests '*IdentityLegacySchemaGuard*'
+          --tests '*IdentityFlywayConnectRetriesBindingTest'
+          --tests '*IdentityDatasourceInitializationFailTimeoutTest'
+
+      - name: Summarize executed Identity test counts
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob
+          import sys
+          import xml.etree.ElementTree as ET
+
+          files = sorted(glob.glob('platform-core/identity/build/test-results/test/*.xml'))
+          print(f'RESULT_FILES={len(files)}')
+          if not files:
+              print('ERROR: 테스트 결과 XML이 없다.')
+              sys.exit(1)
+
+          keys = ('tests', 'failures', 'errors', 'skipped')
+          totals = {k: 0 for k in keys}
+          for path in files:
+              root = ET.parse(path).getroot()
+              suites = [root] if root.tag == 'testsuite' else list(root.iter('testsuite'))
+              for suite in suites:
+                  counts = {k: int(suite.get(k, '0')) for k in keys}
+                  for k in keys:
+                      totals[k] += counts[k]
+                  print(f"CLASS {suite.get('name', '?')} " + ' '.join(f'{k}={counts[k]}' for k in keys))
+
+          print('TOTAL ' + ' '.join(f'{k}={totals[k]}' for k in keys))
+          if totals['tests'] == 0:
+              print('ERROR: 실행된 테스트가 0건이다. PASS로 보지 않는다.')
+              sys.exit(1)
+          if totals['skipped'] > 0:
+              print('ERROR: skipped 테스트가 있다. PASS로 보지 않는다.')
+              sys.exit(1)
+          PY
