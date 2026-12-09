@@ -16,13 +16,32 @@ public final class IdentityLegacySchemaGuard {
     private static final String PUBLIC_SCHEMA = "public";
     private static final String LEGACY_HISTORY_TABLE = IdentityDatabaseSchema.FLYWAY_HISTORY_TABLE;
 
+    /** Waits between connection attempts; injectable so tests never sleep. */
+    @FunctionalInterface
+    interface Sleeper {
+        void sleep(long millis) throws InterruptedException;
+    }
+
+    private final Sleeper sleeper;
+
+    public IdentityLegacySchemaGuard() {
+        this(Thread::sleep);
+    }
+
+    IdentityLegacySchemaGuard(Sleeper sleeper) {
+        this.sleeper = sleeper;
+    }
+
     /**
      * This method is the FlywayMigrationStrategy seam. It must inspect first and invoke Flyway only
      * after the legacy-state check has passed.
      */
     public void migrate(Flyway flyway) {
         try {
-            assertNoLegacyIdentityState(flyway.getConfiguration().getDataSource());
+            assertNoLegacyIdentityState(
+                    flyway.getConfiguration().getDataSource(),
+                    flyway.getConfiguration().getConnectRetries(),
+                    flyway.getConfiguration().getConnectRetriesInterval());
         } catch (SQLException exception) {
             throw new IllegalStateException(
                     "Unable to verify legacy Shared Identity persistence; Identity migration is blocked.",
@@ -31,10 +50,39 @@ public final class IdentityLegacySchemaGuard {
         flyway.migrate();
     }
 
-    private void assertNoLegacyIdentityState(DataSource dataSource) throws SQLException {
-        try (Connection connection = dataSource.getConnection()) {
+    void assertNoLegacyIdentityState(DataSource dataSource, int connectRetries, int maxIntervalSeconds)
+            throws SQLException {
+        try (Connection connection = openConnection(dataSource, connectRetries, maxIntervalSeconds)) {
             if (!publicIdentityTables(connection).isEmpty() || hasLegacyIdentityHistory(connection)) {
                 throw new IdentityLegacySchemaDetectedException();
+            }
+        }
+    }
+
+    /**
+     * Only connection acquisition is retried, with Flyway's own backoff (1s, doubling, capped by the connect
+     * retries interval) and Flyway's spring.flyway.connect-retries count. With the default of 0 this is a single
+     * attempt, identical to the previous behavior. After the last failure the SQLException propagates and the
+     * caller blocks startup (fail-closed).
+     */
+    private Connection openConnection(DataSource dataSource, int connectRetries, int maxIntervalSeconds)
+            throws SQLException {
+        long waitSeconds = 1;
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return dataSource.getConnection();
+            } catch (SQLException exception) {
+                if (attempt >= connectRetries) {
+                    throw exception;
+                }
+                try {
+                    sleeper.sleep(waitSeconds * 1000L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    exception.addSuppressed(interrupted);
+                    throw exception;
+                }
+                waitSeconds = Math.min(waitSeconds * 2, Math.max(1, maxIntervalSeconds));
             }
         }
     }

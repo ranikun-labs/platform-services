@@ -71,12 +71,17 @@ public class IdentityPersistenceConfiguration {
 
     DataSource dataSource(IdentityRuntimeProperties properties) {
         IdentityRuntimeProperties.Datasource datasource = properties.datasource();
-        return DataSourceBuilder.create()
+        InstrumentedHikariDataSource dataSource = DataSourceBuilder.create()
                 .type(InstrumentedHikariDataSource.class)
                 .url(datasource.url())
                 .username(datasource.username())
                 .password(datasource.password())
                 .build();
+        // Optional: only an explicit value overrides the Hikari default, so unset keeps current behavior.
+        if (datasource.initializationFailTimeout() != null) {
+            dataSource.setInitializationFailTimeout(datasource.initializationFailTimeout().toMillis());
+        }
+        return dataSource;
     }
 
     @Bean
