@@ -30,6 +30,10 @@ public class PlatformAccountEntity {
     @Column(name = "status", length = 20, nullable = false)
     private AccountStatus status;
 
+    /** Aurora-side version of the account status; bumped by the transition service only (contract §3.5). */
+    @Column(name = "version", nullable = false)
+    private long version;
+
     @Column(name = "primary_email", length = 255)
     private String primaryEmail;
 
@@ -47,6 +51,7 @@ public class PlatformAccountEntity {
     private PlatformAccountEntity(String primaryEmail, AccountStatus status) {
         this.id = UUID.randomUUID();
         this.status = status;
+        this.version = 0L;
         this.primaryEmail = primaryEmail;
     }
 
@@ -69,6 +74,22 @@ public class PlatformAccountEntity {
 
     public AccountStatus getStatus() {
         return status;
+    }
+
+    public long getVersion() {
+        return version;
+    }
+
+    /**
+     * Applies a lifecycle transition decided by the transition service. The caller is responsible for
+     * the account lock and for checking the transition rules.
+     */
+    public void applyLifecycleTransition(AccountStatus nextStatus, long nextVersion) {
+        if (nextVersion <= version) {
+            throw new IllegalStateException("Account status version must increase");
+        }
+        this.status = nextStatus;
+        this.version = nextVersion;
     }
 
     public String getPrimaryEmail() {

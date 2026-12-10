@@ -34,6 +34,10 @@ dependencies {
     // no production code needs it, and RestClient/Boot auto-detect Jackson 3 for JSON handling.
     implementation("tools.jackson.core:jackson-databind")
     implementation("io.jsonwebtoken:jjwt-api:0.12.3")
+    // DynamoDB mirror adapter for account status and identity handoff (RPL-447, RPL-449). SDK types stay
+    // below the adapter boundary. Version comes from the BOM so that module versions stay aligned.
+    implementation(platform("software.amazon.awssdk:bom:2.60.3"))
+    implementation("software.amazon.awssdk:dynamodb")
 
     runtimeOnly("io.jsonwebtoken:jjwt-impl:0.12.3")
     runtimeOnly("io.jsonwebtoken:jjwt-jackson:0.12.3")

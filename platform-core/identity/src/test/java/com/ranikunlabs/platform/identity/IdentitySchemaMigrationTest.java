@@ -70,7 +70,7 @@ class IdentitySchemaMigrationTest {
         var result = flyway().migrate();
 
         assertThat(result.success).isTrue();
-        assertThat(result.migrationsExecuted).isEqualTo(3);
+        assertThat(result.migrationsExecuted).isEqualTo(4);
         assertThat(flyway().migrate().migrationsExecuted).isZero();
 
         try (Connection connection = connection()) {
@@ -84,6 +84,7 @@ class IdentitySchemaMigrationTest {
             assertColumn(connection, "platform_accounts", "id", "uuid", "NO", null);
             assertColumn(connection, "platform_accounts", "status", "varchar", "NO", 20);
             assertColumn(connection, "platform_accounts", "primary_email", "varchar", "YES", 255);
+            assertColumn(connection, "platform_accounts", "version", "int8", "NO", null);
             assertColumn(connection, "password_credentials", "account_id", "uuid", "NO", null);
             assertColumn(connection, "password_credentials", "login_id", "varchar", "NO", 255);
             assertColumn(connection, "password_credentials", "password_hash", "varchar", "NO", 255);
@@ -145,7 +146,7 @@ class IdentitySchemaMigrationTest {
         Map<String, Integer> checksumsBefore = migrationChecksums();
 
         Flyway currentConfiguration = flyway();
-        assertThat(currentConfiguration.migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(currentConfiguration.migrate().migrationsExecuted).isEqualTo(2);
         currentConfiguration.validate();
 
         try (Connection connection = connection();
@@ -180,6 +181,10 @@ class IdentitySchemaMigrationTest {
 
         assertSqlState("INSERT INTO platform_accounts (id, status, created_at, updated_at) VALUES (?, ?, ?, ?)",
                 "23514", UUID.randomUUID(), "BROKEN", now(), now());
+        try (Connection connection = connection()) {
+            insertAccount(connection, UUID.randomUUID(), "SUSPENDED");
+            insertAccount(connection, UUID.randomUUID(), "WITHDRAWN");
+        }
 
         UUID firstAccount = UUID.randomUUID();
         UUID secondAccount = UUID.randomUUID();
