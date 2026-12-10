@@ -370,27 +370,49 @@ class JwtGlobalFilterCharacterizationTest {
         assertThat(headerOf("X-Service-Secret")).isNull()
     }
 
-    @Test
-    fun `missing optional claims preserve empty role and omitted optional headers`() {
-        val token = Jwts.builder()
+    @ParameterizedTest
+    @ValueSource(strings = ["/api/v1/patients", "/rag/x"])
+    fun `refresh-shaped JWT with only sub and jti is rejected before downstream`(path: String) {
+        val refreshToken = Jwts.builder()
             .subject(emailSubject)
+            .id("33333333-3333-3333-3333-333333333333")
             .expiration(Date(4102444800000L))
             .signWith(key)
             .compact()
+
+        assertRejectedBeforeDownstream(refreshToken, path)
+    }
+
+    @Test
+    fun `complete access token reaches rag route with trusted headers`() {
+        val token = signedAccessToken(identityClaims())
         `when`(redisTemplate.hasKey("blacklist:$token")).thenReturn(Mono.just(false))
-        val exchange = exchange(
-            HttpMethod.GET,
-            "/api/v1/patients",
-            mapOf("Authorization" to "Bearer $token")
-        )
 
-        filter.filter(exchange, chain).block()
+        filter.filter(exchange(HttpMethod.GET, "/rag/x", mapOf("Authorization" to "Bearer $token")), chain)
+            .block()
 
+        assertThat(capturedExchange).isNotNull
         assertThat(headerOf("X-User-Id")).isEqualTo(emailSubject)
-        assertThat(headerOf("X-Organization-Id")).isNull()
-        assertThat(headerOf("X-Role")).isEqualTo("")
-        assertThat(headerOf("X-Public-Id")).isNull()
+        assertThat(headerOf("X-Organization-Id")).isEqualTo(organizationId)
+        assertThat(headerOf("X-Role")).isEqualTo("MANAGER")
+        assertThat(headerOf("X-Public-Id")).isEqualTo(publicId)
         assertThat(headerOf("X-Gateway-Secret")).isEqualTo(internalSecret)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["organizationId", "publicId"])
+    fun `access token missing an identity claim is rejected before downstream`(missingClaim: String) {
+        val token = signedAccessToken(identityClaims() - missingClaim)
+
+        assertRejectedBeforeDownstream(token, "/api/v1/patients")
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["", "   "])
+    fun `access token with blank role is rejected before downstream`(role: String) {
+        val token = signedAccessToken(identityClaims() + ("role" to role))
+
+        assertRejectedBeforeDownstream(token, "/api/v1/patients")
     }
 
     @Test
@@ -409,6 +431,30 @@ class JwtGlobalFilterCharacterizationTest {
         )
 
         filter.filter(exchange, downstreamFixture).block()
+    }
+
+    private fun identityClaims(): Map<String, Any> = mapOf(
+        "organizationId" to organizationId,
+        "role" to "MANAGER",
+        "publicId" to publicId
+    )
+
+    private fun signedAccessToken(claims: Map<String, Any>): String {
+        val builder = Jwts.builder()
+            .subject(emailSubject)
+            .expiration(Date(4102444800000L))
+        claims.forEach { (name, value) -> builder.claim(name, value) }
+        return builder.signWith(key).compact()
+    }
+
+    private fun assertRejectedBeforeDownstream(token: String, path: String) {
+        `when`(redisTemplate.hasKey("blacklist:$token")).thenReturn(Mono.just(false))
+        val request = exchange(HttpMethod.GET, path, mapOf("Authorization" to "Bearer $token"))
+
+        filter.filter(request, chain).block()
+
+        assertThat(request.response.statusCode).isEqualTo(HttpStatus.UNAUTHORIZED)
+        assertThat(capturedExchange).isNull()
     }
 
     private fun validToken(subject: String): String = Jwts.builder()
