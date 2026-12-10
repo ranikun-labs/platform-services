@@ -427,6 +427,69 @@ class IdentityPersistenceRepositoryTest {
         }
     }
 
+    @Test
+    void carelogRegistrationRetryWithNewKeyResumesPendingAfterEnrollmentFailure() throws Exception {
+        var login = unique("carelog-resume");
+        var email = login + "@example.test";
+        var calls = new AtomicInteger();
+        var coordinator = new CarelogRegistrationCoordinator(registrationStore(), (account, name) -> {
+            if (calls.getAndIncrement() == 0) throw new EnrollmentUnavailableException();
+        });
+        assertThat(coordinator.register(UUID.randomUUID().toString(), login, email, "password", "Name"))
+                .isEqualTo(Outcome.PENDING);
+        assertThatThrownBy(() -> applicationContext.getBean(CredentialPort.class).authenticate(login, "password"))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(coordinator.register(UUID.randomUUID().toString(), login, email, "password", "Name"))
+                .isEqualTo(Outcome.COMPLETED);
+        assertThat(calls).hasValue(2);
+        var accountId = passwordCredentialRepository.findByLoginId(login).orElseThrow().getAccountId();
+        assertThat(platformAccountRepository.findById(accountId).orElseThrow().getStatus())
+                .isEqualTo(com.ranikunlabs.platform.identity.core.AccountStatus.ACTIVE);
+        assertThat(applicationContext.getBean(CredentialPort.class).authenticate(login, "password").accountId())
+                .isEqualTo(accountId);
+        assertThat(coordinator.register(UUID.randomUUID().toString(), login, email, "password", "Name"))
+                .isEqualTo(Outcome.CONFLICT);
+    }
+
+    @Test
+    void carelogRegistrationRetryWithNewKeyKeepsConflictForWrongPasswordOrEmail() throws Exception {
+        var login = unique("carelog-resume-mismatch");
+        var email = login + "@example.test";
+        var calls = new AtomicInteger();
+        var coordinator = new CarelogRegistrationCoordinator(registrationStore(), (account, name) -> {
+            if (calls.getAndIncrement() == 0) throw new EnrollmentUnavailableException();
+        });
+        assertThat(coordinator.register(UUID.randomUUID().toString(), login, email, "password", "Name"))
+                .isEqualTo(Outcome.PENDING);
+        assertThat(coordinator.register(UUID.randomUUID().toString(), login, email, "other-password", "Name"))
+                .isEqualTo(Outcome.CONFLICT);
+        assertThat(coordinator.register(UUID.randomUUID().toString(), login, login + "-other@example.test", "password", "Name"))
+                .isEqualTo(Outcome.CONFLICT);
+        assertThat(calls).hasValue(1);
+        var accountId = passwordCredentialRepository.findByLoginId(login).orElseThrow().getAccountId();
+        assertThat(platformAccountRepository.findById(accountId).orElseThrow().getStatus())
+                .isEqualTo(com.ranikunlabs.platform.identity.core.AccountStatus.INACTIVE);
+        assertThat(coordinator.register(UUID.randomUUID().toString(), login, email, "password", "Name"))
+                .isEqualTo(Outcome.COMPLETED);
+    }
+
+    @Test
+    void carelogRegistrationRetryWithNewKeyDoesNotReviveTerminalConflict() throws Exception {
+        var login = unique("carelog-conflict-terminal");
+        var email = login + "@example.test";
+        var rejecting = new CarelogRegistrationCoordinator(registrationStore(), (account, name) -> {
+            throw new CarelogRegistrationCoordinator.EnrollmentConflictException();
+        });
+        assertThat(rejecting.register(UUID.randomUUID().toString(), login, email, "password", "Name"))
+                .isEqualTo(Outcome.CONFLICT);
+        var accepting = new CarelogRegistrationCoordinator(registrationStore(), (account, name) -> { });
+        assertThat(accepting.register(UUID.randomUUID().toString(), login, email, "password", "Name"))
+                .isEqualTo(Outcome.CONFLICT);
+        var accountId = passwordCredentialRepository.findByLoginId(login).orElseThrow().getAccountId();
+        assertThat(platformAccountRepository.findById(accountId).orElseThrow().getStatus())
+                .isEqualTo(com.ranikunlabs.platform.identity.core.AccountStatus.INACTIVE);
+    }
+
     private CarelogRegistrationStore registrationStore() {
         return new CarelogRegistrationStore(platformAccountRepository, passwordCredentialRepository,
                 passwordEncoder, new JdbcTemplate(dataSource), applicationContext.getBean(PlatformTransactionManager.class));

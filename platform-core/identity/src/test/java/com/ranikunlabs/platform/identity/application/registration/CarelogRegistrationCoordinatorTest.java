@@ -19,7 +19,7 @@ class CarelogRegistrationCoordinatorTest {
     @BeforeEach void setup() { coordinator = new CarelogRegistrationCoordinator(store, enrollment); }
 
     @Test void reservesCanonicalFieldsThenCompletesOnlyAfterEnrollment() throws Exception {
-        when(store.reserveOrLoad(eq(KEY), any(), eq(" pass Word "))).thenReturn(new Reservation(State.PENDING, ACCOUNT));
+        when(store.reserveOrLoad(eq(KEY), any(), eq(" pass Word "))).thenReturn(new Reservation(State.PENDING, ACCOUNT, KEY));
         when(store.complete(KEY, ACCOUNT)).thenReturn(Outcome.COMPLETED);
         assertThat(coordinator.register(KEY, "  User  ", "  Mail@Example.test ", " pass Word ", " Name "))
                 .isEqualTo(Outcome.COMPLETED);
@@ -38,7 +38,7 @@ class CarelogRegistrationCoordinatorTest {
     }
 
     @Test void unavailableEnrollmentKeepsPendingAndRetryCompletes() throws Exception {
-        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT));
+        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT, KEY));
         doThrow(new EnrollmentUnavailableException()).doNothing().when(enrollment).ensureEnrolled(eq(ACCOUNT), any(EnrollmentDetails.class));
         when(store.complete(KEY, ACCOUNT)).thenReturn(Outcome.COMPLETED);
         assertThat(coordinator.register(KEY, "User", "a@b", "password", "Name")).isEqualTo(Outcome.PENDING);
@@ -49,7 +49,7 @@ class CarelogRegistrationCoordinatorTest {
 
     @Test void completedAndConflictNeverCallEnrollment() {
         when(store.reserveOrLoad(eq(KEY), any(), anyString()))
-                .thenReturn(new Reservation(State.COMPLETED, ACCOUNT), new Reservation(State.CONFLICT, null));
+                .thenReturn(new Reservation(State.COMPLETED, ACCOUNT, KEY), new Reservation(State.CONFLICT, null, null));
         assertThat(coordinator.register(KEY, "User", "a@b", "password", "Name")).isEqualTo(Outcome.COMPLETED);
         assertThat(coordinator.register(KEY, "User", "a@b", "password", "Name")).isEqualTo(Outcome.CONFLICT);
         verifyNoInteractions(enrollment);
@@ -57,14 +57,14 @@ class CarelogRegistrationCoordinatorTest {
     }
 
     @Test void pendingCompletionCannotBeReportedAsSuccess() {
-        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT));
+        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT, KEY));
         when(store.complete(KEY, ACCOUNT)).thenReturn(Outcome.PENDING);
         assertThat(coordinator.register(KEY, "User", "a@b", "password", "Name")).isEqualTo(Outcome.PENDING);
     }
 
     @Test void authenticatedEnrollmentConflictIsDistinctFromUnavailable() throws Exception {
         when(store.reserveOrLoad(eq(KEY), any(), anyString()))
-                .thenReturn(new Reservation(State.PENDING, ACCOUNT), new Reservation(State.CONFLICT, ACCOUNT));
+                .thenReturn(new Reservation(State.PENDING, ACCOUNT, KEY), new Reservation(State.CONFLICT, ACCOUNT, KEY));
         doThrow(new EnrollmentConflictException()).when(enrollment).ensureEnrolled(eq(ACCOUNT), any(EnrollmentDetails.class));
         when(store.markConflict(KEY, ACCOUNT)).thenReturn(Outcome.CONFLICT);
         assertThat(coordinator.register(KEY, "User", "a@b", "password", "Name")).isEqualTo(Outcome.CONFLICT);
@@ -75,7 +75,7 @@ class CarelogRegistrationCoordinatorTest {
     }
 
     @Test void failedConflictWriteDoesNotClaimADurableConflict() throws Exception {
-        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT));
+        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT, KEY));
         doThrow(new EnrollmentConflictException()).when(enrollment).ensureEnrolled(eq(ACCOUNT), any(EnrollmentDetails.class));
         when(store.markConflict(KEY, ACCOUNT)).thenThrow(new IllegalStateException("store unavailable"));
         assertThatThrownBy(() -> coordinator.register(KEY, "User", "a@b", "password", "Name"))
@@ -84,14 +84,14 @@ class CarelogRegistrationCoordinatorTest {
     }
 
     @Test void concurrentCompletionWinsOverTerminalConflict() throws Exception {
-        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT));
+        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT, KEY));
         doThrow(new EnrollmentConflictException()).when(enrollment).ensureEnrolled(eq(ACCOUNT), any(EnrollmentDetails.class));
         when(store.markConflict(KEY, ACCOUNT)).thenReturn(Outcome.COMPLETED);
         assertThat(coordinator.register(KEY, "User", "a@b", "password", "Name")).isEqualTo(Outcome.COMPLETED);
     }
 
     @Test void failureToPersistCompletionDoesNotReturnSuccessAndRetryCanComplete() throws Exception {
-        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT));
+        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT, KEY));
         when(store.complete(KEY, ACCOUNT))
                 .thenThrow(new IllegalStateException("store unavailable"))
                 .thenReturn(Outcome.COMPLETED);
@@ -103,7 +103,7 @@ class CarelogRegistrationCoordinatorTest {
     }
 
     @Test void trimsJavascriptWhitespaceWithoutChangingCase() throws Exception {
-        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT));
+        when(store.reserveOrLoad(eq(KEY), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT, KEY));
         when(store.complete(KEY, ACCOUNT)).thenReturn(Outcome.COMPLETED);
         coordinator.register(KEY, "\u00a0User\u3000", "\ufeffMail@Example.test\u2028", "password", "\u2003Name\u202f");
         var details = org.mockito.ArgumentCaptor.forClass(AccountDetails.class);
@@ -111,6 +111,17 @@ class CarelogRegistrationCoordinatorTest {
         assertThat(details.getValue().userId()).isEqualTo("User");
         assertThat(details.getValue().email()).isEqualTo("Mail@Example.test");
         assertThat(details.getValue().name()).isEqualTo("Name");
+    }
+
+    @Test void resumedPendingRegistrationCompletesUnderTheStoredOperationKey() throws Exception {
+        // A retry with a new Idempotency-Key resumes the operation stored under KEY and must not reuse the retry key.
+        String retryKey = "fedcba98-4444-4444-8444-444444444444";
+        when(store.reserveOrLoad(eq(retryKey), any(), anyString())).thenReturn(new Reservation(State.PENDING, ACCOUNT, KEY));
+        when(store.complete(KEY, ACCOUNT)).thenReturn(Outcome.COMPLETED);
+        assertThat(coordinator.register(retryKey, "User", "a@b", "password", "Name")).isEqualTo(Outcome.COMPLETED);
+        verify(enrollment).ensureEnrolled(eq(ACCOUNT), any(EnrollmentDetails.class));
+        verify(store).complete(KEY, ACCOUNT);
+        verify(store, never()).complete(eq(retryKey), any());
     }
 
     @Test void rejectsInvalidKeysAndPasswordsBeforeStoreAccess() {
