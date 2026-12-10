@@ -46,6 +46,7 @@ class RouteUpstreamUnavailableFilterTest {
         assertThat(exchange.response.statusCode).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
         assertThat(exchange.response.headers["X-Ranikun-Upstream-Unavailable"]).containsExactly("carelog")
         assertThat(exchange.response.headers.contentType.toString()).startsWith("application/json")
+        assertThat(exchange.response.headers["Retry-After"]).containsExactly("10")
         assertThat(exchange.response.bodyAsString.block()).isEqualTo("{\"code\":\"upstream_unavailable\"}")
     }
 
@@ -89,6 +90,28 @@ class RouteUpstreamUnavailableFilterTest {
     }
 
     @Test
+    fun `connect refused on a Platform Core route answers 503 with Retry-After and no product marker`() {
+        for (routeId in RouteUpstreamUnavailableFilter.PLATFORM_CORE_ROUTES) {
+            val exchange = exchangeOn(routeId)
+
+            assertThat(run(exchange, ConnectException("Connection refused"))).isNull()
+            assertThat(exchange.response.statusCode).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
+            assertThat(exchange.response.headers["Retry-After"]).containsExactly("10")
+            assertThat(exchange.response.headers["X-Ranikun-Upstream-Unavailable"]).isNull()
+            assertThat(exchange.response.bodyAsString.block()).isEqualTo("{\"code\":\"upstream_unavailable\"}")
+        }
+    }
+
+    @Test
+    fun `a read timeout on a Platform Core route is not reclassified (a retried POST could duplicate)`() {
+        val exchange = exchangeOn("finance-reference-signup")
+        val failure = SocketTimeoutException("read timed out")
+
+        assertThat(run(exchange, failure)).isSameAs(failure)
+        assertThat(exchange.response.statusCode).isNull()
+    }
+
+    @Test
     fun `other routes keep the default error handling even on connect failure`() {
         for (routeId in listOf("auth-login", "carelog-rag", "gateway-auth")) {
             val exchange = exchangeOn(routeId)
@@ -97,6 +120,16 @@ class RouteUpstreamUnavailableFilterTest {
             assertThat(run(exchange, failure)).isSameAs(failure)
             assertThat(exchange.response.statusCode).isNull()
         }
+    }
+
+    @Test
+    fun `the Platform Core route set matches every application yml route that targets the auth uri`() {
+        val yml = requireNotNull(javaClass.classLoader.getResource("application.yml")).readText()
+        val coreIds = Regex("""- id: ([\w-]+)\s+uri: \$\{PLATFORM_GATEWAY_AUTH_URI}""")
+            .findAll(yml).map { it.groupValues[1] }.toSet()
+
+        assertThat(coreIds).isNotEmpty()
+        assertThat(RouteUpstreamUnavailableFilter.PLATFORM_CORE_ROUTES).isEqualTo(coreIds)
     }
 
     @Test
