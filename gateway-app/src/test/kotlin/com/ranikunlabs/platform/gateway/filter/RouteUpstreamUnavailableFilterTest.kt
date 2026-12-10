@@ -113,7 +113,7 @@ class RouteUpstreamUnavailableFilterTest {
 
     @Test
     fun `other routes keep the default error handling even on connect failure`() {
-        for (routeId in listOf("auth-login", "carelog-rag", "gateway-auth")) {
+        for (routeId in listOf("auth-login", "gateway-auth")) {
             val exchange = exchangeOn(routeId)
             val failure = ConnectException("Connection refused")
 

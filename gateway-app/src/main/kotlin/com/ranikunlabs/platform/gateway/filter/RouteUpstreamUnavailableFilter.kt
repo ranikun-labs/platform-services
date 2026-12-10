@@ -70,7 +70,7 @@ class RouteUpstreamUnavailableFilter : GlobalFilter, Ordered {
         /** Internal marker for Platform Core routes: 503 + Retry-After, but no product header (not a wakeable product). */
         internal const val PLATFORM_CORE = "platform-core"
 
-        /** Route id to product. carelog-rag is deliberately absent: it is not the carelog-dev-api service. */
+        /** Route id to product. */
         internal val ROUTE_PRODUCTS: Map<String, String> = mapOf(
             "carelog-be" to "carelog",
             "finance-be" to "finance"

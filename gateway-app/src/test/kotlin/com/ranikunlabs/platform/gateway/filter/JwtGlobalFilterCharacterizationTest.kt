@@ -371,7 +371,7 @@ class JwtGlobalFilterCharacterizationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["/api/v1/patients", "/rag/x"])
+    @ValueSource(strings = ["/api/v1/patients", "/api/v1/patients/x"])
     fun `refresh-shaped JWT with only sub and jti is rejected before downstream`(path: String) {
         val refreshToken = Jwts.builder()
             .subject(emailSubject)
@@ -384,11 +384,11 @@ class JwtGlobalFilterCharacterizationTest {
     }
 
     @Test
-    fun `complete access token reaches rag route with trusted headers`() {
+    fun `complete access token reaches protected api route with trusted headers`() {
         val token = signedAccessToken(identityClaims())
         `when`(redisTemplate.hasKey("blacklist:$token")).thenReturn(Mono.just(false))
 
-        filter.filter(exchange(HttpMethod.GET, "/rag/x", mapOf("Authorization" to "Bearer $token")), chain)
+        filter.filter(exchange(HttpMethod.GET, "/api/v1/patients/x", mapOf("Authorization" to "Bearer $token")), chain)
             .block()
 
         assertThat(capturedExchange).isNotNull

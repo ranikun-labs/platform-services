@@ -19,7 +19,6 @@ import org.springframework.core.env.Environment;
                 "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
                 "PLATFORM_GATEWAY_AUTH_URI=http://localhost:8082",
                 "PLATFORM_GATEWAY_CARELOG_BE_URI=http://localhost:8080",
-                "PLATFORM_GATEWAY_CARELOG_RAG_URI=http://localhost:8081",
                 "PLATFORM_GATEWAY_INTERNAL_SECRET=readiness-test-secret",
                 "PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET=platform-gateway-readiness-test-secret-key-long-enough",
                 "management.server.port=0"

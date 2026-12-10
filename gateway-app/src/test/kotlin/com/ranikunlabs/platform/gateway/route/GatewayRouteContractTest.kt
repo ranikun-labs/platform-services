@@ -26,7 +26,6 @@ import java.net.URI
         "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
         "PLATFORM_GATEWAY_AUTH_URI=http://platform-core.test:8081",
         "PLATFORM_GATEWAY_CARELOG_BE_URI=http://localhost:8080",
-        "PLATFORM_GATEWAY_CARELOG_RAG_URI=http://localhost:8081",
         "PLATFORM_GATEWAY_INTERNAL_SECRET=integration-secret",
         "PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET=platform-gateway-integration-secret-key-long-enough"
     ]
@@ -38,7 +37,7 @@ class GatewayRouteContractTest(
 ) {
 
     @Test
-    fun `preserves API and RAG routes and places auth routes before Carelog`() {
+    fun `preserves API routes and places auth routes before Carelog`() {
         val routes = routeLocator.routes.collectList().block()!!
 
         assertThat(routes.map(Route::getId)).doesNotContain("finance-be")
@@ -46,8 +45,7 @@ class GatewayRouteContractTest(
             "kakao-oauth-authorization",
             "kakao-oauth-exchange",
             "platform-identity-auth",
-            "carelog-be",
-            "carelog-rag"
+            "carelog-be"
         )
         assertThat(routes.indexOf(route(routes, "kakao-oauth-authorization")))
             .isLessThan(routes.indexOf(route(routes, "platform-identity-auth")))
@@ -58,7 +56,6 @@ class GatewayRouteContractTest(
         assertThat(route(routes, "platform-identity-auth").order).isEqualTo(-10)
         assertThat(route(routes, "carelog-be").order).isEqualTo(0)
         assertThat(route(routes, "carelog-be").matches(HttpMethod.GET, "/api/v1/patients")).isTrue()
-        assertThat(route(routes, "carelog-rag").matches(HttpMethod.POST, "/rag/query")).isTrue()
     }
 
     @Test

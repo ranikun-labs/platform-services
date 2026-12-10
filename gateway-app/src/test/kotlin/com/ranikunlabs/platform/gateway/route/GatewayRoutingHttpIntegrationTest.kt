@@ -43,7 +43,6 @@ import java.util.concurrent.atomic.AtomicReference
         "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
         "PLATFORM_GATEWAY_AUTH_URI=http://127.0.0.1:39155",
         "PLATFORM_GATEWAY_CARELOG_BE_URI=http://127.0.0.1:39156",
-        "PLATFORM_GATEWAY_CARELOG_RAG_URI=http://127.0.0.1:39157",
         "PLATFORM_GATEWAY_INTERNAL_SECRET=http-routing-test-secret",
         "PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET=platform-gateway-http-routing-test-secret-key"
     ]
@@ -93,6 +92,19 @@ class GatewayRoutingHttpIntegrationTest {
         webTestClient.post().uri("/api/v1/auth/carelog/registration")
             .header("Authorization", "Bearer arbitrary")
             .exchange().expectStatus().isNotFound
+        assertThat(authInvocations).hasValue(0)
+        assertThat(carelogInvocations).hasValue(0)
+    }
+
+    @Test
+    fun `removed rag route is not routed even with a valid access token`() {
+        val token = validToken()
+
+        webTestClient.get().uri("/rag/x")
+            .header("Authorization", "Bearer $token")
+            .exchange()
+            .expectStatus().isNotFound
+
         assertThat(authInvocations).hasValue(0)
         assertThat(carelogInvocations).hasValue(0)
     }

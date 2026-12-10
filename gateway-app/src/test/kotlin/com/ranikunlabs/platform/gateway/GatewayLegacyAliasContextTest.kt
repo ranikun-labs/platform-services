@@ -16,7 +16,6 @@ import org.springframework.boot.test.context.SpringBootTest
         "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
         "PLATFORM_GATEWAY_AUTH_URI=http://localhost:8082",
         "CARELOG_BE_URI=http://localhost:8080",
-        "CARELOG_RAG_URI=http://localhost:8081",
         "GATEWAY_INTERNAL_SECRET=legacy-internal-secret",
         "JWT_SECRET_KEY=platform-gateway-legacy-secret-key-long-enough"
     ]

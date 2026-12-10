@@ -37,7 +37,6 @@ import java.util.Date
         "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
         "PLATFORM_GATEWAY_AUTH_URI=http://127.0.0.1:39158",
         "PLATFORM_GATEWAY_CARELOG_BE_URI=http://127.0.0.1:39167",
-        "PLATFORM_GATEWAY_CARELOG_RAG_URI=http://127.0.0.1:39168",
         "PLATFORM_GATEWAY_INTERNAL_SECRET=redis-outage-test-secret",
         "PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET=platform-gateway-redis-outage-test-secret-key-0123456789",
         "PLATFORM_GATEWAY_UPSTREAM_UNAVAILABLE_MARKER_ENABLED=true"

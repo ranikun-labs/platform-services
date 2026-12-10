@@ -25,7 +25,6 @@ import java.net.URI
         "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
         "PLATFORM_GATEWAY_AUTH_URI=http://127.0.0.1:1",
         "PLATFORM_GATEWAY_CARELOG_BE_URI=http://127.0.0.1:1",
-        "PLATFORM_GATEWAY_CARELOG_RAG_URI=http://127.0.0.1:1",
         "PLATFORM_GATEWAY_FINANCE_BE_URI=http://127.0.0.1:1",
         "PLATFORM_GATEWAY_INTERNAL_SECRET=path-safety-internal-secret-long-enough-for-test",
         "PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET=path-safety-jwt-secret-long-enough-for-hs256-test"

@@ -18,7 +18,6 @@ object GatewayEnvironmentAliases {
         Alias("PLATFORM_GATEWAY_REDIS_CLUSTER_NODES", null, required = false),
         Alias("PLATFORM_GATEWAY_AUTH_URI", null, required = true),
         Alias("PLATFORM_GATEWAY_CARELOG_BE_URI", "CARELOG_BE_URI", required = true),
-        Alias("PLATFORM_GATEWAY_CARELOG_RAG_URI", "CARELOG_RAG_URI", required = true),
         Alias("PLATFORM_GATEWAY_INTERNAL_SECRET", "GATEWAY_INTERNAL_SECRET", required = true),
         Alias("PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET", "JWT_SECRET_KEY", required = true),
         Alias(
