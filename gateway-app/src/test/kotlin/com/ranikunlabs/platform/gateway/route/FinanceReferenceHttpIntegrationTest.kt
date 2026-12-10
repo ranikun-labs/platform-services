@@ -49,7 +49,6 @@ import java.util.concurrent.ConcurrentLinkedQueue
         "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
         "PLATFORM_GATEWAY_AUTH_URI=http://127.0.0.1:39155",
         "PLATFORM_GATEWAY_CARELOG_BE_URI=http://127.0.0.1:39156",
-        "PLATFORM_GATEWAY_CARELOG_RAG_URI=http://127.0.0.1:39157",
         "PLATFORM_GATEWAY_INTERNAL_SECRET=Gateway-D1-Reference-Public-Dummy-Carelog-Secret-Do-Not-Use-In-Production-2026",
         "PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET=Gateway-D1-Reference-Public-Dummy-JWT-Key-Do-Not-Use-In-Production-2026",
         "platform.gateway.finance-trusted-context.enabled=false",

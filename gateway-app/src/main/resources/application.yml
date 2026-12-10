@@ -90,10 +90,6 @@ spring:
           order: 0
           predicates:
             - Path=/api/**
-        - id: carelog-rag
-          uri: ${PLATFORM_GATEWAY_CARELOG_RAG_URI}
-          predicates:
-            - Path=/rag/**
 
 server:
   port: ${PLATFORM_GATEWAY_PORT}

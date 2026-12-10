@@ -126,7 +126,6 @@ services:
       SPRING_DATA_REDIS_TIMEOUT: 2s
       PLATFORM_GATEWAY_AUTH_URI: http://platform-core-app:8081
       PLATFORM_GATEWAY_CARELOG_BE_URI: http://unused-carelog.invalid:8080
-      PLATFORM_GATEWAY_CARELOG_RAG_URI: http://unused-rag.invalid:8080
       PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET: issue24-e2e-synthetic-jwt-secret-material-32-bytes
       PLATFORM_GATEWAY_INTERNAL_SECRET: issue24-e2e-synthetic-gateway-secret
       PLATFORM_GATEWAY_OAUTH_RATE_LIMIT_TRUSTED_PROXY_HOPS: "1"

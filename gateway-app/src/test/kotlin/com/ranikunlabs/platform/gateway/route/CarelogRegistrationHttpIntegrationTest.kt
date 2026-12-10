@@ -31,7 +31,6 @@ import java.util.concurrent.atomic.AtomicReference
         "PLATFORM_GATEWAY_REDIS_PORT=6379",
         "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
         "PLATFORM_GATEWAY_CARELOG_BE_URI=http://localhost:8080",
-        "PLATFORM_GATEWAY_CARELOG_RAG_URI=http://localhost:8081",
         "PLATFORM_GATEWAY_INTERNAL_SECRET=test-secret",
         "PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET=registration-test-secret-long-enough-123456",
         "PLATFORM_GATEWAY_CARELOG_REGISTRATION_ENABLED=true",

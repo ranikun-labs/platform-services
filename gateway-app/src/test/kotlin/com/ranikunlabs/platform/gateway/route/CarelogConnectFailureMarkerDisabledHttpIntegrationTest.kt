@@ -18,7 +18,6 @@ import org.springframework.test.web.reactive.server.WebTestClient
         "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
         "PLATFORM_GATEWAY_AUTH_URI=http://127.0.0.1:39158",
         "PLATFORM_GATEWAY_CARELOG_BE_URI=http://127.0.0.1:39165",
-        "PLATFORM_GATEWAY_CARELOG_RAG_URI=http://127.0.0.1:39166",
         "PLATFORM_GATEWAY_INTERNAL_SECRET=marker-disabled-test-secret",
         "PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET=platform-gateway-marker-disabled-test-secret-key"
     ]

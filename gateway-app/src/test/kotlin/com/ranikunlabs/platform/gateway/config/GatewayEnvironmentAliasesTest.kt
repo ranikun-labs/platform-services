@@ -176,7 +176,6 @@ class GatewayEnvironmentAliasesTest {
                 "--PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
                 "--PLATFORM_GATEWAY_AUTH_URI=http://platform-core",
                 "--PLATFORM_GATEWAY_CARELOG_BE_URI=http://carelog-be",
-                "--PLATFORM_GATEWAY_CARELOG_RAG_URI=http://carelog-rag",
                 "--PLATFORM_GATEWAY_INTERNAL_SECRET=internal-secret",
                 "--PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET=platform-gateway-secret-key-long-enough"
             )
@@ -189,7 +188,6 @@ class GatewayEnvironmentAliasesTest {
             .withProperty("PLATFORM_GATEWAY_REDIS_PORT", "6379")
             .withProperty("PLATFORM_GATEWAY_REDIS_KEY_PREFIX", "platform:gateway:")
             .withProperty("PLATFORM_GATEWAY_CARELOG_BE_URI", "http://carelog-be")
-            .withProperty("PLATFORM_GATEWAY_CARELOG_RAG_URI", "http://carelog-rag")
             .withProperty("PLATFORM_GATEWAY_INTERNAL_SECRET", "internal-secret")
             .withProperty("PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET", "jwt-secret")
         if (includeAuth) {

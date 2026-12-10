@@ -42,7 +42,6 @@ compose=("${docker_cli[@]}" compose --project-name "$project" --file "$compose_f
 # Valkey is started. These process-local placeholders never start those apps.
 export PLATFORM_POSTGRES_PASSWORD="${PLATFORM_POSTGRES_PASSWORD:-local-only}"
 export PLATFORM_GATEWAY_CARELOG_BE_URI="${PLATFORM_GATEWAY_CARELOG_BE_URI:-http://carelog-be:8080}"
-export PLATFORM_GATEWAY_CARELOG_RAG_URI="${PLATFORM_GATEWAY_CARELOG_RAG_URI:-http://carelog-rag:8000}"
 export PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET="${PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET:-local-only}"
 export PLATFORM_GATEWAY_INTERNAL_SECRET="${PLATFORM_GATEWAY_INTERNAL_SECRET:-local-only}"
 

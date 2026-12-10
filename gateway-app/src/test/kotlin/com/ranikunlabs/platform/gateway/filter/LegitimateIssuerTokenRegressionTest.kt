@@ -130,7 +130,7 @@ class LegitimateIssuerTokenRegressionTest {
     @Test
     fun `Core Kakao OAuth access token passes and gets trusted headers`() {
         // OAuthLoginService.issueEligibleClaims -> AuthTokenIssuanceService.issue -> JwtTokenProvider (same shape).
-        assertCoreTokenForwarded(coreAccessToken(), "/rag/x")
+        assertCoreTokenForwarded(coreAccessToken(), "/api/v1/patients")
     }
 
     @Test

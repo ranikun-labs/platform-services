@@ -52,7 +52,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
                 "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
                 "PLATFORM_GATEWAY_AUTH_URI=http://127.0.0.1:39155",
                 "PLATFORM_GATEWAY_CARELOG_BE_URI=http://127.0.0.1:39156",
-                "PLATFORM_GATEWAY_CARELOG_RAG_URI=http://127.0.0.1:39157",
                 "PLATFORM_GATEWAY_INTERNAL_SECRET=metrics-test-secret",
                 "PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET=platform-gateway-metrics-test-secret-key",
                 "management.endpoints.web.exposure.include=health,info,prometheus",

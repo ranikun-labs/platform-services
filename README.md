@@ -208,7 +208,6 @@ or explicitly set `PLATFORM_GATEWAY_AUTH_URI` back to the Carelog upstream.
 ```sh
 PLATFORM_POSTGRES_PASSWORD='local-only' \
 PLATFORM_GATEWAY_CARELOG_BE_URI='http://carelog-be:8080' \
-PLATFORM_GATEWAY_CARELOG_RAG_URI='http://carelog-rag:8000' \
 PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET='local-only' \
 PLATFORM_GATEWAY_INTERNAL_SECRET='local-only' \
 docker compose up --build gateway-app platform-core-app
