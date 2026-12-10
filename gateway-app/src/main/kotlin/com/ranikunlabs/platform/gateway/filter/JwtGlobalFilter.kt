@@ -164,11 +164,16 @@ class JwtGlobalFilter(
                 }
                 return chain.filter(sanitizedExchange.withVerifiedIdentitySubject(claims.subject))
             }
-            if (claims.subject.isNullOrBlank() || !hasFinanceAccessMarkers(claims)) {
+            if (claims.subject.isNullOrBlank() || !hasAccessTokenMarkers(claims)) {
                 exchange.response.statusCode = HttpStatus.UNAUTHORIZED
                 return exchange.response.setComplete()
             }
             return chain.filter(sanitizedExchange.withVerifiedIdentitySubject(claims.subject))
+        }
+        // Refresh tokens share the signing key and carry only sub/jti, so the access-token markers must be enforced here too.
+        if (claims.subject.isNullOrBlank() || !hasAccessTokenMarkers(claims)) {
+            exchange.response.statusCode = HttpStatus.UNAUTHORIZED
+            return exchange.response.setComplete()
         }
         return chain.filter(
             sanitizedExchange.withVerifiedIdentitySubject(claims.subject).withTrustedClaims(
@@ -197,7 +202,7 @@ class JwtGlobalFilter(
         path == "/api/v1/internal" || path.startsWith("/api/v1/internal/") ||
             path == "/internal/v1/identity" || path.startsWith("/internal/v1/identity/")
 
-    private fun hasFinanceAccessMarkers(claims: Claims): Boolean {
+    private fun hasAccessTokenMarkers(claims: Claims): Boolean {
         val organizationId = claims["organizationId"] as? String ?: return false
         val role = claims["role"] as? String ?: return false
         val publicId = claims["publicId"] as? String ?: return false
