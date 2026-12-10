@@ -16,4 +16,9 @@ public interface PlatformAccountJpaRepository extends JpaRepository<PlatformAcco
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select account from PlatformAccountEntity account where account.id = :accountId")
     Optional<PlatformAccountEntity> findByIdForSessionReplacement(@Param("accountId") UUID accountId);
+
+    /** Row lock that serializes account status transitions per account (contract §3.5). */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select account from PlatformAccountEntity account where account.id = :accountId")
+    Optional<PlatformAccountEntity> findByIdForAccountStatusTransition(@Param("accountId") UUID accountId);
 }

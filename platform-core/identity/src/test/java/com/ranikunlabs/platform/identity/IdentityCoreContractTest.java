@@ -39,7 +39,7 @@ class IdentityCoreContractTest {
 
     @Test
     void coreEnumsAndValuesRetainSourceSemantics() {
-        assertArrayEquals(new AccountStatus[]{AccountStatus.ACTIVE, AccountStatus.INACTIVE}, AccountStatus.values());
+        assertArrayEquals(new AccountStatus[]{AccountStatus.ACTIVE, AccountStatus.INACTIVE, AccountStatus.SUSPENDED, AccountStatus.WITHDRAWN}, AccountStatus.values());
         assertArrayEquals(new Product[]{Product.CARELOG, Product.FINANCE_HARNESS, Product.DEV_HARNESS}, Product.values());
         assertArrayEquals(
                 new ProductClientChannel[]{
