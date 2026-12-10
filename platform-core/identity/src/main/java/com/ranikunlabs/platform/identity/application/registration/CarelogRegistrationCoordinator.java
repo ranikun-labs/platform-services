@@ -30,16 +30,18 @@ public final class CarelogRegistrationCoordinator {
         if (reservation.state() == State.CONFLICT) return Outcome.CONFLICT;
         if (reservation.state() == State.COMPLETED) return Outcome.COMPLETED;
         UUID accountId = Objects.requireNonNull(reservation.accountId());
+        // The stored operation key can differ from the request key when a retry resumes a pending registration.
+        String operationKey = Objects.requireNonNull(reservation.operationKey());
         try {
             // This call must run outside the store's transaction and be idempotent for accountId.
             enrollment.ensureEnrolled(accountId,
                     new EnrollmentDetails(request.userId(), request.email(), request.name()));
         } catch (EnrollmentConflictException conflict) {
-            return Objects.requireNonNull(store.markConflict(key, accountId));
+            return Objects.requireNonNull(store.markConflict(operationKey, accountId));
         } catch (EnrollmentUnavailableException unavailable) {
             return Outcome.PENDING;
         }
-        return Objects.requireNonNull(store.complete(key, accountId));
+        return Objects.requireNonNull(store.complete(operationKey, accountId));
     }
 
     private static String trimRequired(String value) {
@@ -90,10 +92,17 @@ public final class CarelogRegistrationCoordinator {
     public enum Outcome { PENDING, COMPLETED, CONFLICT }
     public enum State { PENDING, COMPLETED, CONFLICT }
 
-    public record Reservation(State state, UUID accountId) {
+    /**
+     * {@code operationKey} is the key durably stored for the registration. For a resumed pending
+     * registration it can differ from the key the retry sent, so completion must use this value.
+     */
+    public record Reservation(State state, UUID accountId, String operationKey) {
         public Reservation {
             Objects.requireNonNull(state);
-            if (state == State.PENDING) Objects.requireNonNull(accountId);
+            if (state == State.PENDING) {
+                Objects.requireNonNull(accountId);
+                Objects.requireNonNull(operationKey);
+            }
         }
     }
 
