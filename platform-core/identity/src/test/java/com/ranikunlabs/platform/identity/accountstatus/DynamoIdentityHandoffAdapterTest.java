@@ -1,0 +1,51 @@
+package com.ranikunlabs.platform.identity.accountstatus;
+
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoIdentityHandoffAdapter;
+import com.ranikunlabs.platform.identity.application.port.handoff.HandoffRecord;
+import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
+
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentCaptor.forClass;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+
+class DynamoIdentityHandoffAdapterTest {
+
+    private final UUID account = UUID.randomUUID();
+    private final DynamoDbClient dynamo = mock(DynamoDbClient.class);
+
+    @Test
+    void handoffPutIsConditionalOnNonceHashAndHasNoReadOrConsume() {
+        DynamoIdentityHandoffAdapter handoff = new DynamoIdentityHandoffAdapter(dynamo, "test-handoff");
+        HandoffRecord record = new HandoffRecord("a".repeat(64), account, "b".repeat(64), 1L, 61L, 91L);
+
+        assertThat(handoff.putIfAbsent(record)).isTrue();
+
+        var captor = forClass(PutItemRequest.class);
+        verify(dynamo).putItem(captor.capture());
+        assertThat(captor.getValue().conditionExpression()).isEqualTo("attribute_not_exists(#h)");
+        assertThat(captor.getValue().item()).containsEntry("ttl", AttributeValue.builder().n("91").build());
+        verify(dynamo, never()).getItem(any(GetItemRequest.class));
+        verify(dynamo, never()).updateItem(any(UpdateItemRequest.class));
+    }
+
+    @Test
+    void handoffCollisionIsAConditionFailureNotAnError() {
+        DynamoIdentityHandoffAdapter handoff = new DynamoIdentityHandoffAdapter(dynamo, "test-handoff");
+        doThrow(ConditionalCheckFailedException.builder().message("exists").build())
+                .when(dynamo).putItem(any(PutItemRequest.class));
+
+        assertThat(handoff.putIfAbsent(new HandoffRecord("c".repeat(64), account, "b".repeat(64), 1L, 61L, 91L))).isFalse();
+    }
+}
