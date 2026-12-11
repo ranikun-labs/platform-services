@@ -59,22 +59,23 @@ public class AccountStatusReconciler {
 
     public Outcome reconcile(UUID accountId) {
         Objects.requireNonNull(accountId);
+        // Set inside the lock when a dev AI revoke was committed. Audited after the commit succeeds.
+        boolean[] revokedDevAi = {false};
         try {
-            return ledger.withLockedAccount(accountId, locked -> {
+            Outcome outcome = ledger.withLockedAccount(accountId, locked -> {
                 Optional<AccountStatusMirror> beforeDevAi = mirror.read(accountId);
-                boolean revokedDevAi = false;
                 if (beforeDevAi.isPresent() && beforeDevAi.get().devAiGranted()
                         && !DevAiAccessService.GRANTED.equals(locked.devAiAccess())) {
                     // Block direction: revoke regardless of version. Otherwise a restored mirror keeps the grant.
                     devAi.revokeForReconciliation(accountId, locked, beforeDevAi.get());
-                    revokedDevAi = true;
+                    revokedDevAi[0] = true;
                 }
 
                 Outcome account = reconcileAccountStatus(accountId, locked);
                 if (account != Outcome.IN_SYNC) {
                     return account;
                 }
-                if (revokedDevAi) {
+                if (revokedDevAi[0]) {
                     return Outcome.REVOKED_DEV_AI;
                 }
                 boolean mirrorGranted = mirror.read(accountId).map(AccountStatusMirror::devAiGranted).orElse(false);
@@ -83,6 +84,10 @@ public class AccountStatusReconciler {
                 }
                 return Outcome.IN_SYNC;
             });
+            if (revokedDevAi[0]) {
+                devAi.auditReconcileRevoke(accountId);
+            }
+            return outcome;
         } catch (AccountStatusNotFoundException missing) {
             return Outcome.NOT_FOUND_IN_AURORA;
         }

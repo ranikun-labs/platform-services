@@ -33,13 +33,43 @@ class DevAiAccessServiceTest {
     private FakeMirror mirror;
     private DevAiAccessService devAi;
     private AccountStatusTransitionService transitions;
+    private AccountStatusFakes.FakeAudit audit;
+
+    @Test
+    void grantAndRevokeEachWriteOneAuditRecord() {
+        devAi.grant(account);
+        devAi.revoke(account);
+
+        assertThat(audit.records).containsExactly("GRANT:COMPLETED", "REVOKE:COMPLETED");
+    }
+
+    @Test
+    void refusedGrantIsAuditedAndFailedRevokeIsAuditedAsFailed() {
+        ledger.rows.get(account).status = AccountStatus.SUSPENDED;
+        devAi.grant(account);
+        ledger.rows.get(account).status = AccountStatus.ACTIVE;
+        devAi.grant(account);
+        mirror.failWrite = true;
+        assertThatThrownBy(() -> devAi.revoke(account)).isInstanceOf(AccountStatusStoreException.class);
+
+        assertThat(audit.records).containsExactly("GRANT:REFUSED", "GRANT:COMPLETED", "REVOKE:FAILED");
+    }
+
+    @Test
+    void phaseTwoAlertIsAuditedWithItsOutcome() {
+        mirror.forcedConflicts = 1;
+        devAi.grant(account);
+
+        assertThat(audit.records).containsExactly("GRANT:ALERT_MIRROR_NOT_GRANTED");
+    }
 
     @BeforeEach
     void setUp() {
         ledger = new FakeLedger();
         mirror = new FakeMirror();
         Clock clock = Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC);
-        devAi = new DevAiAccessService(ledger, mirror, clock, SKEW);
+        audit = new AccountStatusFakes.FakeAudit();
+        devAi = new DevAiAccessService(ledger, mirror, clock, SKEW, audit);
         transitions = new AccountStatusTransitionService(ledger, mirror, new FakeSessions(), clock, SKEW);
         ledger.rows.put(account, new Row(AccountStatus.ACTIVE, 5));
         mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null));
