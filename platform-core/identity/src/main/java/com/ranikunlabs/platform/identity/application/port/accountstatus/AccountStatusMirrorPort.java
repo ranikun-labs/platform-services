@@ -29,4 +29,18 @@ public interface AccountStatusMirrorPort {
      * are never touched.
      */
     boolean activateIfSuspendedAtOrBefore(UUID accountId, long expectedVersion);
+
+    /**
+     * Dev AI eligibility write (contract §3.10 I2). Only {@code devAiAccess} and {@code version} change,
+     * plus {@code mcpRevokedAfter} when {@code nextMcpRevokedAfter} is not {@code null}. The condition is
+     * that the stored {@code version}, {@code accountStatus}, and both markers still equal {@code expected}.
+     * {@code accountStatus} and {@code revokedAfter} are never written.
+     */
+    boolean replaceDevAiIfUnchanged(
+            UUID accountId,
+            AccountStatusMirror expected,
+            String nextDevAiAccess,
+            long nextVersion,
+            Long nextMcpRevokedAfter
+    );
 }

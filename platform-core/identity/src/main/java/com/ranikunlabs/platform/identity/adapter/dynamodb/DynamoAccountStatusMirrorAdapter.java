@@ -33,6 +33,8 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
     private static final String REVOKED_AFTER = "revokedAfter";
     private static final String MCP_REVOKED_AFTER = "mcpRevokedAfter";
     private static final String UPDATED_AT = "updatedAt";
+    /** Dev AI eligibility copy (contract §3.10, §17.2.a). Only the dev AI write path sets it. */
+    private static final String DEV_AI_ACCESS = "devAiAccess";
 
     private final DynamoDbClient dynamo;
     private final String tableName;
@@ -64,7 +66,8 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
                     AccountStatus.valueOf(item.get(STATUS).s()),
                     Long.parseLong(item.get(VERSION).n()),
                     optionalNumber(item, REVOKED_AFTER),
-                    optionalNumber(item, MCP_REVOKED_AFTER)));
+                    optionalNumber(item, MCP_REVOKED_AFTER),
+                    optionalString(item, DEV_AI_ACCESS)));
         } catch (RuntimeException malformed) {
             // Unknown status or missing attribute: unusable data is treated as a storage failure (fail-closed).
             throw new AccountStatusStoreException("account-status item is malformed", malformed);
@@ -152,6 +155,55 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
         } catch (SdkException failure) {
             throw new AccountStatusStoreException("account-status activate failed", failure);
         }
+    }
+
+    @Override
+    public boolean replaceDevAiIfUnchanged(
+            UUID accountId,
+            AccountStatusMirror expected,
+            String nextDevAiAccess,
+            long nextVersion,
+            Long nextMcpRevokedAfter
+    ) {
+        Map<String, String> names = new HashMap<>(Map.of(
+                "#d", DEV_AI_ACCESS, "#v", VERSION, "#s", STATUS,
+                "#ra", REVOKED_AFTER, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT));
+        Map<String, AttributeValue> values = new HashMap<>();
+        values.put(":dev", AttributeValue.builder().s(nextDevAiAccess).build());
+        values.put(":newV", n(nextVersion));
+        values.put(":expStatus", AttributeValue.builder().s(expected.status().name()).build());
+        values.put(":readV", n(expected.version()));
+        values.put(":now", n(clock.instant().getEpochSecond()));
+
+        String update = "SET #d = :dev, #v = :newV, #u = :now";
+        if (nextMcpRevokedAfter != null) {
+            values.put(":newMRA", n(nextMcpRevokedAfter));
+            update += ", #mra = :newMRA";
+        }
+        String condition = "#v = :readV AND #s = :expStatus AND "
+                + markerCondition("#ra", ":readRA", expected.revokedAfter(), values)
+                + " AND " + markerCondition("#mra", ":readMRA", expected.mcpRevokedAfter(), values);
+
+        try {
+            dynamo.updateItem(UpdateItemRequest.builder()
+                    .tableName(tableName)
+                    .key(Map.of(KEY, s(accountId)))
+                    .updateExpression(update)
+                    .conditionExpression(condition)
+                    .expressionAttributeNames(names)
+                    .expressionAttributeValues(values)
+                    .build());
+            return true;
+        } catch (ConditionalCheckFailedException conflict) {
+            return false;
+        } catch (SdkException failure) {
+            throw new AccountStatusStoreException("account-status dev AI update failed", failure);
+        }
+    }
+
+    private static String optionalString(Map<String, AttributeValue> item, String name) {
+        AttributeValue value = item.get(name);
+        return value == null ? null : value.s();
     }
 
     /** Absent expected marker means {@code attribute_not_exists}; otherwise the stored value must match. */

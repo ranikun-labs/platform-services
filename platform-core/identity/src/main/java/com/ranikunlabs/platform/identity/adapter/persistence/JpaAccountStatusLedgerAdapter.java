@@ -63,5 +63,15 @@ public class JpaAccountStatusLedgerAdapter implements AccountStatusLedgerPort {
         public void recordTransition(AccountStatus nextStatus, long nextVersion) {
             account.applyLifecycleTransition(nextStatus, nextVersion);
         }
+
+        @Override
+        public String devAiAccess() {
+            return account.getDevAiAccess();
+        }
+
+        @Override
+        public void recordDevAiAccess(String value, long nextVersion) {
+            account.applyDevAiAccess(value, nextVersion);
+        }
     }
 }
