@@ -30,6 +30,17 @@ public class PlatformAccountEntity {
     @Column(name = "status", length = 20, nullable = false)
     private AccountStatus status;
 
+    /** Aurora-side version of the account status; bumped by the transition service only (contract §3.5). */
+    @Column(name = "version", nullable = false)
+    private long version;
+
+    /**
+     * Dev AI eligibility (contract §3.10, O-18). {@code null} means none, which denies. Shares {@code version}
+     * with the account status. Written only through {@link #applyDevAiAccess}.
+     */
+    @Column(name = "dev_ai_access", length = 16)
+    private String devAiAccess;
+
     @Column(name = "primary_email", length = 255)
     private String primaryEmail;
 
@@ -47,6 +58,7 @@ public class PlatformAccountEntity {
     private PlatformAccountEntity(String primaryEmail, AccountStatus status) {
         this.id = UUID.randomUUID();
         this.status = status;
+        this.version = 0L;
         this.primaryEmail = primaryEmail;
     }
 
@@ -69,6 +81,41 @@ public class PlatformAccountEntity {
 
     public AccountStatus getStatus() {
         return status;
+    }
+
+    public long getVersion() {
+        return version;
+    }
+
+    /**
+     * Applies a lifecycle transition decided by the transition service. The caller is responsible for
+     * the account lock and for checking the transition rules.
+     */
+    public void applyLifecycleTransition(AccountStatus nextStatus, long nextVersion) {
+        if (nextVersion <= version) {
+            throw new IllegalStateException("Account status version must increase");
+        }
+        this.status = nextStatus;
+        this.version = nextVersion;
+    }
+
+    public String getDevAiAccess() {
+        return devAiAccess;
+    }
+
+    /**
+     * Applies a Dev AI eligibility change with the shared version (contract §3.10 I1). Only
+     * {@code GRANTED} and {@code REVOKED} are accepted. The caller holds the account lock.
+     */
+    public void applyDevAiAccess(String value, long nextVersion) {
+        if (!"GRANTED".equals(value) && !"REVOKED".equals(value)) {
+            throw new IllegalArgumentException("Unsupported dev AI access value");
+        }
+        if (nextVersion <= version) {
+            throw new IllegalStateException("Account status version must increase");
+        }
+        this.devAiAccess = value;
+        this.version = nextVersion;
     }
 
     public String getPrimaryEmail() {

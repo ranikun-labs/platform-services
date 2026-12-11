@@ -42,7 +42,8 @@ import java.util.Optional;
         ExternalIdentityLookupJpaAdapter.class,
         ProductClientReaderJpaAdapter.class,
         TokenSessionJpaAdapter.class,
-        PlatformAccountStatusJpaAdapter.class
+        PlatformAccountStatusJpaAdapter.class,
+        JpaAccountStatusLedgerAdapter.class
 })
 public class IdentityPersistenceConfiguration {
 

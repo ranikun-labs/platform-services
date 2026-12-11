@@ -1,0 +1,198 @@
+package com.ranikunlabs.platform.identity.application.accountstatus;
+
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusLedgerPort;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.DevAiAuditPort;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorConflictException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.LockedAccountStatus;
+import com.ranikunlabs.platform.identity.core.AccountStatus;
+
+import java.time.Clock;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+
+/**
+ * Grants and revokes Dev AI eligibility (contract §3.10, O-18). This is the only writer of
+ * {@code devAiAccess} besides the reconciler's revoke direction.
+ *
+ * <p>Grant is two phases. Phase 1 writes Aurora {@code GRANTED} under the account lock. Phase 2 writes the
+ * mirror copy outside the lock with conditions on version and status. A failed phase 2 is not retried. It
+ * is reported as an alert, and reconciliation or a grant re-run closes it.
+ *
+ * <p>Revoke writes the mirror first with a conditional write, then commits Aurora under the lock. If the mirror
+ * write fails, Aurora is not committed. A failed revoke is never reported as success.
+ *
+ * <p>Account block and unblock never read or write {@code devAiAccess} (contract §3.10 condition f).
+ */
+public class DevAiAccessService {
+
+    public static final String GRANTED = "GRANTED";
+    public static final String REVOKED = "REVOKED";
+
+    public enum GrantResult {
+        /** Both Aurora and the mirror are {@code GRANTED}. */
+        COMPLETED,
+        /** Premise failed (not ACTIVE, no mirror row, or an unfinished revoke is in the mirror). Nothing was written. */
+        REFUSED,
+        /** Aurora is {@code GRANTED}, but the phase-2 mirror write did not hold. Alert only, no retry. */
+        ALERT_MIRROR_NOT_GRANTED
+    }
+
+    public enum RevokeResult {
+        /** The mirror and Aurora were both written as {@code REVOKED}. */
+        COMPLETED,
+        /** The mirror row was missing. Only Aurora was written (contract §3.10 "회수 시 행 없음"). */
+        AURORA_ONLY,
+        /** Both sides already had the target value. Nothing was written (I3). */
+        NO_OP
+    }
+
+    private final AccountStatusLedgerPort ledger;
+    private final AccountStatusMirrorPort mirror;
+    private final Clock clock;
+    private final long clockSkewSeconds;
+    private final DevAiAuditPort audit;
+
+    public DevAiAccessService(
+            AccountStatusLedgerPort ledger,
+            AccountStatusMirrorPort mirror,
+            Clock clock,
+            long clockSkewSeconds,
+            DevAiAuditPort audit
+    ) {
+        if (clockSkewSeconds < 0) {
+            throw new IllegalArgumentException("clockSkewSeconds must not be negative");
+        }
+        this.ledger = Objects.requireNonNull(ledger);
+        this.mirror = Objects.requireNonNull(mirror);
+        this.clock = Objects.requireNonNull(clock);
+        this.clockSkewSeconds = clockSkewSeconds;
+        this.audit = Objects.requireNonNull(audit);
+    }
+
+    /** Audit record for a reconciler revoke. Called by the reconciler after its commit succeeds. */
+    public void auditReconcileRevoke(UUID accountId) {
+        audit.record("RECONCILE_REVOKE", accountId, "COMPLETED");
+    }
+
+    private void audit(String operation, UUID accountId, String outcome) {
+        audit.record(operation, accountId, outcome);
+    }
+
+    /** Result of phase 1, returned out of the lock. */
+    private record Pending(boolean refused, AccountStatusMirror snapshot, long newVersion) {
+    }
+
+    public GrantResult grant(UUID accountId) {
+        Objects.requireNonNull(accountId);
+        Pending pending = ledger.withLockedAccount(accountId, locked -> {
+            if (locked.status() != AccountStatus.ACTIVE) {
+                return new Pending(true, null, 0L);
+            }
+            Optional<AccountStatusMirror> stored = mirror.read(accountId);
+            if (stored.isEmpty() || stored.get().status() != AccountStatus.ACTIVE) {
+                return new Pending(true, null, 0L);
+            }
+            AccountStatusMirror snapshot = stored.get();
+            if (REVOKED.equals(snapshot.devAiAccess()) && snapshot.version() > locked.version()) {
+                // Unfinished revoke (contract §3.10 I4). A grant must not reverse it (DEC-127).
+                return new Pending(true, null, 0L);
+            }
+            long newVersion = Math.max(locked.version(), snapshot.version()) + 1;
+            locked.recordDevAiAccess(GRANTED, newVersion);
+            return new Pending(false, snapshot, newVersion);
+        });
+        if (pending.refused()) {
+            audit("GRANT", accountId, GrantResult.REFUSED.name());
+            return GrantResult.REFUSED;
+        }
+        // Phase 2, outside the lock. Not retried: a failed condition is left to reconciliation (I0, I2).
+        boolean written = mirror.replaceDevAiIfUnchanged(
+                accountId, pending.snapshot(), GRANTED, pending.newVersion(), null);
+        GrantResult result = written ? GrantResult.COMPLETED : GrantResult.ALERT_MIRROR_NOT_GRANTED;
+        audit("GRANT", accountId, result.name());
+        return result;
+    }
+
+    /**
+     * Revokes Dev AI eligibility. Any failure is thrown, and no success is returned.
+     *
+     * @throws AccountStatusMirrorConflictException when the conditional mirror write keeps failing
+     * @throws com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException
+     *         when storage fails. Aurora is not committed in that case.
+     */
+    public RevokeResult revoke(UUID accountId) {
+        Objects.requireNonNull(accountId);
+        RevokeResult result;
+        try {
+            result = revokeInLedger(accountId);
+        } catch (RuntimeException failure) {
+            audit("REVOKE", accountId, "FAILED");
+            throw failure;
+        }
+        audit("REVOKE", accountId, result.name());
+        return result;
+    }
+
+    private RevokeResult revokeInLedger(UUID accountId) {
+        return ledger.withLockedAccount(accountId, locked -> {
+            Optional<AccountStatusMirror> stored = mirror.read(accountId);
+            if (stored.isEmpty()) {
+                if (REVOKED.equals(locked.devAiAccess())) {
+                    return RevokeResult.NO_OP;
+                }
+                // No mirror row: the decision already denies. Do not write DynamoDB.
+                locked.recordDevAiAccess(REVOKED, locked.version() + 1);
+                return RevokeResult.AURORA_ONLY;
+            }
+            AccountStatusMirror snapshot = stored.get();
+            if (REVOKED.equals(locked.devAiAccess()) && REVOKED.equals(snapshot.devAiAccess())) {
+                return RevokeResult.NO_OP;
+            }
+            if (REVOKED.equals(snapshot.devAiAccess()) && snapshot.version() > locked.version()) {
+                // I4: step 1 already succeeded in an earlier attempt. Finish Aurora only, keeping the mirror version.
+                locked.recordDevAiAccess(REVOKED, snapshot.version());
+                return RevokeResult.COMPLETED;
+            }
+            writeRevokeToMirror(accountId, locked, snapshot);
+            return RevokeResult.COMPLETED;
+        });
+    }
+
+    /**
+     * Reconciler revoke direction (contract §3.10 I5 case 1). Used when Aurora is not {@code GRANTED} and the mirror
+     * still is. Runs inside the caller's account lock. The version is not compared.
+     */
+    void revokeForReconciliation(UUID accountId, LockedAccountStatus locked, AccountStatusMirror snapshot) {
+        writeRevokeToMirror(accountId, locked, snapshot);
+    }
+
+    /**
+     * Conditional mirror write for revoke (I1, I2, I5). Retries the condition by re-reading the mirror while the
+     * account lock is still held. Aurora is recorded only after the mirror write succeeds.
+     */
+    private void writeRevokeToMirror(UUID accountId, LockedAccountStatus locked, AccountStatusMirror first) {
+        AccountStatusMirror snapshot = first;
+        for (int attempt = 1; attempt <= AccountStatusTransitionService.MAX_CONDITION_ATTEMPTS; attempt++) {
+            long newVersion = Math.max(locked.version(), snapshot.version()) + 1;
+            long target = clock.instant().getEpochSecond() + clockSkewSeconds;
+            long mcpRevokedAfter = Math.max(orZero(snapshot.mcpRevokedAfter()), target);
+            if (mirror.replaceDevAiIfUnchanged(accountId, snapshot, REVOKED, newVersion, mcpRevokedAfter)) {
+                locked.recordDevAiAccess(REVOKED, newVersion);
+                return;
+            }
+            Optional<AccountStatusMirror> reread = mirror.read(accountId);
+            if (reread.isEmpty()) {
+                throw new AccountStatusMirrorConflictException(attempt);
+            }
+            snapshot = reread.get();
+        }
+        throw new AccountStatusMirrorConflictException(AccountStatusTransitionService.MAX_CONDITION_ATTEMPTS);
+    }
+
+    private static long orZero(Long value) {
+        return value == null ? 0L : value;
+    }
+}
