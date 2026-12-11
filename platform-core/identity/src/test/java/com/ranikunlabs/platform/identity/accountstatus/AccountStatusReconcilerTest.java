@@ -5,6 +5,7 @@ import com.ranikunlabs.platform.identity.accountstatus.AccountStatusFakes.FakeMi
 import com.ranikunlabs.platform.identity.accountstatus.AccountStatusFakes.FakeSessions;
 import com.ranikunlabs.platform.identity.accountstatus.AccountStatusFakes.Row;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusReconciler;
+import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessService;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusReconciler.Outcome;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusTransitionService;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
@@ -34,7 +35,62 @@ class AccountStatusReconcilerTest {
         Clock clock = Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC);
         AccountStatusTransitionService transitions =
                 new AccountStatusTransitionService(ledger, mirror, new FakeSessions(), clock, 30L);
-        reconciler = new AccountStatusReconciler(ledger, mirror, transitions);
+        DevAiAccessService devAi = new DevAiAccessService(ledger, mirror, clock, 30L);
+        reconciler = new AccountStatusReconciler(ledger, mirror, transitions, devAi);
+    }
+
+    @Test
+    void inactiveAuroraWithStaleSuspendedMirrorIsRewrittenNotTreatedAsInSync() {
+        ledger.rows.put(account, new Row(AccountStatus.INACTIVE, 4));
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.SUSPENDED, 4, NOW, NOW));
+
+        assertThat(reconciler.reconcile(account)).isEqualTo(Outcome.REPAIRED_BLOCK);
+        assertThat(mirror.items.get(account).status()).isEqualTo(AccountStatus.INACTIVE);
+        assertThat(mirror.items.get(account).revokedAfter()).isEqualTo(NOW + 30);
+    }
+
+    @Test
+    void inactiveAuroraWithActiveMirrorBecomesBlockedAndDevAiRevoked() {
+        ledger.rows.put(account, new Row(AccountStatus.INACTIVE, 4));
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 4, null, null, "GRANTED"));
+
+        assertThat(reconciler.reconcile(account)).isEqualTo(Outcome.REPAIRED_BLOCK);
+        assertThat(mirror.items.get(account).status()).isEqualTo(AccountStatus.INACTIVE);
+        assertThat(mirror.items.get(account).devAiAccess()).isEqualTo("REVOKED");
+    }
+
+    @Test
+    void blockedAuroraWithMatchingMarkersStaysInSync() {
+        ledger.rows.put(account, new Row(AccountStatus.SUSPENDED, 2));
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.SUSPENDED, 2, NOW, NOW));
+
+        assertThat(reconciler.reconcile(account)).isEqualTo(Outcome.IN_SYNC);
+        assertThat(mirror.writes).isEmpty();
+    }
+
+    @Test
+    void mirrorGrantedWhileAuroraNotGrantedIsRevokedRegardlessOfVersion() {
+        ledger.rows.put(account, new Row(AccountStatus.ACTIVE, 5));
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+
+        assertThat(reconciler.reconcile(account)).isEqualTo(Outcome.REVOKED_DEV_AI);
+        AccountStatusMirror stored = mirror.items.get(account);
+        assertThat(stored.devAiAccess()).isEqualTo("REVOKED");
+        assertThat(stored.version()).isEqualTo(6);
+        assertThat(stored.mcpRevokedAfter()).isEqualTo(NOW + 30);
+        assertThat(stored.status()).isEqualTo(AccountStatus.ACTIVE);
+        assertThat(ledger.rows.get(account).devAiAccess).isEqualTo("REVOKED");
+    }
+
+    @Test
+    void auroraGrantedWhileMirrorNotGrantedAlertsWithoutWriting() {
+        ledger.rows.put(account, new Row(AccountStatus.ACTIVE, 5));
+        ledger.rows.get(account).devAiAccess = "GRANTED";
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null));
+
+        assertThat(reconciler.reconcile(account)).isEqualTo(Outcome.ALERT_DEV_AI_OPEN_DIRECTION);
+        assertThat(mirror.items.get(account).devAiAccess()).isNull();
+        assertThat(mirror.writes).isEmpty();
     }
 
     @Test

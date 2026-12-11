@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusMirrorAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoIdentityHandoffAdapter;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusReconciler;
+import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessService;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusTransitionService;
 import com.ranikunlabs.platform.identity.application.handoff.IdentityBridgeHandoffService;
 import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
@@ -58,12 +59,23 @@ public class IdentityAccountStatusConfiguration {
     }
 
     @Bean
+    DevAiAccessService devAiAccessService(
+            AccountStatusLedgerPort ledger,
+            AccountStatusMirrorPort mirror,
+            IdentityAccountStatusProperties properties
+    ) {
+        properties.requireCompleteWhenEnabled();
+        return new DevAiAccessService(ledger, mirror, Clock.systemUTC(), properties.clockSkewSeconds());
+    }
+
+    @Bean
     AccountStatusReconciler accountStatusReconciler(
             AccountStatusLedgerPort ledger,
             AccountStatusMirrorPort mirror,
-            AccountStatusTransitionService transitions
+            AccountStatusTransitionService transitions,
+            DevAiAccessService devAi
     ) {
-        return new AccountStatusReconciler(ledger, mirror, transitions);
+        return new AccountStatusReconciler(ledger, mirror, transitions, devAi);
     }
 
     @Bean
