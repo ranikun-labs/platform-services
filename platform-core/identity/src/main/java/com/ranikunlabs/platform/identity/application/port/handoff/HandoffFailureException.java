@@ -8,6 +8,8 @@ public class HandoffFailureException extends RuntimeException {
         INVALID_BINDING,
         INVALID_CLIENT,
         ACCOUNT_NOT_ACTIVE,
+        /** Dev AI eligibility is not exactly GRANTED (contract §3.10). Absent, REVOKED, and other values are refused. */
+        DEV_AI_NOT_GRANTED,
         NONCE_COLLISION
     }
 

@@ -80,11 +80,13 @@ public class IdentityBridgeHandoffService {
         if (bindingHash == null || !BINDING_HASH.matcher(bindingHash).matches()) {
             throw new HandoffFailureException(Reason.INVALID_BINDING);
         }
-        // TODO(O-18): Dev AI 이용 자격 확인이 들어갈 자리다. 결정 전까지 구현하지 않는다.
-
         Optional<AccountStatusMirror> stored = accountStatus.read(accountId);
         if (stored.isEmpty() || stored.get().status() != AccountStatus.ACTIVE) {
             throw new HandoffFailureException(Reason.ACCOUNT_NOT_ACTIVE);
+        }
+        // Dev AI eligibility (contract §3.10, O-18). Fast refusal only. The OAuth Lambda decides at consume time.
+        if (!stored.get().devAiGranted()) {
+            throw new HandoffFailureException(Reason.DEV_AI_NOT_GRANTED);
         }
 
         String nonce = newNonce();
@@ -96,7 +98,11 @@ public class IdentityBridgeHandoffService {
                 bindingHash,
                 createdAt,
                 expiresAt,
-                createdAt + HANDOFF_LIFETIME_SECONDS + clockSkewSeconds);
+                createdAt + HANDOFF_LIFETIME_SECONDS + clockSkewSeconds,
+                // Core verified the consent submission (session, interaction, CSRF) at this moment.
+                // #98 미발효 계약 의존: §17.2.b consentedAt semantics.
+                createdAt,
+                clientId);
         if (!handoffStore.putIfAbsent(record)) {
             throw new HandoffFailureException(Reason.NONCE_COLLISION);
         }

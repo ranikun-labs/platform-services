@@ -53,8 +53,29 @@ class IdentityBridgeHandoffServiceTest {
         store = mock(IdentityHandoffStorePort.class);
         Clock clock = Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC);
         service = new IdentityBridgeHandoffService(mirror, store, clock, SKEW, new SecureRandom());
-        when(mirror.read(account)).thenReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null)));
+        when(mirror.read(account)).thenReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null, "GRANTED")));
         when(store.putIfAbsent(any())).thenReturn(true);
+    }
+
+    @Test
+    void devAiNotExactlyGrantedIsRefusedBeforeAnyWrite() {
+        for (String value : new String[] {null, "REVOKED", "", "granted"}) {
+            when(mirror.read(account)).thenReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null, value)));
+            assertThatThrownBy(() -> service.createHandoff(account, "client", BINDING, true))
+                    .isInstanceOfSatisfying(HandoffFailureException.class,
+                            e -> assertThat(e.reason()).isEqualTo(Reason.DEV_AI_NOT_GRANTED));
+        }
+        verifyNoInteractions(store);
+    }
+
+    @Test
+    void recordCarriesConsentTimeAndClientIdWithoutRawNonce() {
+        service.createHandoff(account, "client-42", BINDING, true);
+
+        var captor = forClass(HandoffRecord.class);
+        verify(store).putIfAbsent(captor.capture());
+        assertThat(captor.getValue().consentedAt()).isEqualTo(NOW);
+        assertThat(captor.getValue().clientId()).isEqualTo("client-42");
     }
 
     @Test

@@ -28,7 +28,7 @@ class DynamoIdentityHandoffAdapterTest {
     @Test
     void handoffPutIsConditionalOnNonceHashAndHasNoReadOrConsume() {
         DynamoIdentityHandoffAdapter handoff = new DynamoIdentityHandoffAdapter(dynamo, "test-handoff");
-        HandoffRecord record = new HandoffRecord("a".repeat(64), account, "b".repeat(64), 1L, 61L, 91L);
+        HandoffRecord record = new HandoffRecord("a".repeat(64), account, "b".repeat(64), 1L, 61L, 91L, 1L, "client-42");
 
         assertThat(handoff.putIfAbsent(record)).isTrue();
 
@@ -36,6 +36,8 @@ class DynamoIdentityHandoffAdapterTest {
         verify(dynamo).putItem(captor.capture());
         assertThat(captor.getValue().conditionExpression()).isEqualTo("attribute_not_exists(#h)");
         assertThat(captor.getValue().item()).containsEntry("ttl", AttributeValue.builder().n("91").build());
+        assertThat(captor.getValue().item()).containsEntry("consentedAt", AttributeValue.builder().n("1").build());
+        assertThat(captor.getValue().item()).containsEntry("clientId", AttributeValue.builder().s("client-42").build());
         verify(dynamo, never()).getItem(any(GetItemRequest.class));
         verify(dynamo, never()).updateItem(any(UpdateItemRequest.class));
     }
@@ -46,6 +48,6 @@ class DynamoIdentityHandoffAdapterTest {
         doThrow(ConditionalCheckFailedException.builder().message("exists").build())
                 .when(dynamo).putItem(any(PutItemRequest.class));
 
-        assertThat(handoff.putIfAbsent(new HandoffRecord("c".repeat(64), account, "b".repeat(64), 1L, 61L, 91L))).isFalse();
+        assertThat(handoff.putIfAbsent(new HandoffRecord("c".repeat(64), account, "b".repeat(64), 1L, 61L, 91L, 1L, "client-42"))).isFalse();
     }
 }
