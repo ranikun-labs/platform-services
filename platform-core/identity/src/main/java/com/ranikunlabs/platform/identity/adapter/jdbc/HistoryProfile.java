@@ -105,6 +105,7 @@ public record HistoryProfile(
         List<MigrationExpectation> migrations = new ArrayList<>(identityMigrations());
         migrations.add(MigrationExpectation.fromScriptName("V3__carelog_registration_operation.sql", 1006919839));
         migrations.add(MigrationExpectation.fromScriptName("V4__account_status_lifecycle.sql", -388694971));
+        migrations.add(MigrationExpectation.fromScriptName("V5__dev_ai_access_eligibility.sql", 855838378));
         return List.copyOf(migrations);
     }
 
