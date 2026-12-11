@@ -28,6 +28,7 @@ final class AccountStatusFakes {
     static final class Row {
         AccountStatus status;
         long version;
+        String devAiAccess;
 
         Row(AccountStatus status, long version) {
             this.status = status;
@@ -35,7 +36,9 @@ final class AccountStatusFakes {
         }
 
         Row copy() {
-            return new Row(status, version);
+            Row copy = new Row(status, version);
+            copy.devAiAccess = devAiAccess;
+            return copy;
         }
     }
 
@@ -65,6 +68,20 @@ final class AccountStatusFakes {
                 @Override
                 public void recordTransition(AccountStatus nextStatus, long nextVersion) {
                     working.status = nextStatus;
+                    working.version = nextVersion;
+                }
+
+                @Override
+                public String devAiAccess() {
+                    return working.devAiAccess;
+                }
+
+                @Override
+                public void recordDevAiAccess(String value, long nextVersion) {
+                    if (nextVersion <= working.version) {
+                        throw new IllegalStateException("version must increase");
+                    }
+                    working.devAiAccess = value;
                     working.version = nextVersion;
                 }
             });
@@ -122,7 +139,30 @@ final class AccountStatusFakes {
                     || !same(stored.mcpRevokedAfter(), expected.mcpRevokedAfter())) {
                 return false;
             }
-            items.put(accountId, next);
+            // DynamoDB SET leaves attributes it does not name (devAiAccess) untouched.
+            items.put(accountId, new AccountStatusMirror(
+                    next.status(), next.version(), next.revokedAfter(), next.mcpRevokedAfter(), stored.devAiAccess()));
+            return true;
+        }
+
+        @Override
+        public synchronized boolean replaceDevAiIfUnchanged(
+                UUID accountId, AccountStatusMirror expected, String nextDevAiAccess, long nextVersion, Long nextMcpRevokedAfter) {
+            writes.add("devai");
+            checkWrite();
+            if (forcedConflicts > 0) {
+                forcedConflicts--;
+                return false;
+            }
+            AccountStatusMirror stored = items.get(accountId);
+            if (stored == null || stored.version() != expected.version() || stored.status() != expected.status()
+                    || !same(stored.revokedAfter(), expected.revokedAfter())
+                    || !same(stored.mcpRevokedAfter(), expected.mcpRevokedAfter())) {
+                return false;
+            }
+            Long mra = nextMcpRevokedAfter == null ? stored.mcpRevokedAfter() : nextMcpRevokedAfter;
+            items.put(accountId, new AccountStatusMirror(
+                    stored.status(), nextVersion, stored.revokedAfter(), mra, nextDevAiAccess));
             return true;
         }
 
@@ -135,7 +175,7 @@ final class AccountStatusFakes {
                 return false;
             }
             items.put(accountId, new AccountStatusMirror(
-                    AccountStatus.ACTIVE, expectedVersion, stored.revokedAfter(), stored.mcpRevokedAfter()));
+                    AccountStatus.ACTIVE, expectedVersion, stored.revokedAfter(), stored.mcpRevokedAfter(), stored.devAiAccess()));
             return true;
         }
 
