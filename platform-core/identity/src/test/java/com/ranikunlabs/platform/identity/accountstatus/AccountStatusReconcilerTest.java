@@ -35,7 +35,7 @@ class AccountStatusReconcilerTest {
         Clock clock = Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC);
         AccountStatusTransitionService transitions =
                 new AccountStatusTransitionService(ledger, mirror, new FakeSessions(), clock, 30L);
-        DevAiAccessService devAi = new DevAiAccessService(ledger, mirror, clock, 30L);
+        DevAiAccessService devAi = new DevAiAccessService(ledger, mirror, clock, 30L, new AccountStatusFakes.FakeAudit());
         reconciler = new AccountStatusReconciler(ledger, mirror, transitions, devAi);
     }
 

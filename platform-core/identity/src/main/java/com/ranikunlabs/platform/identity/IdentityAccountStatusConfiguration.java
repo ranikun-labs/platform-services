@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity;
 
+import com.ranikunlabs.platform.identity.adapter.audit.Slf4jDevAiAuditAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusMirrorAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoIdentityHandoffAdapter;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusReconciler;
@@ -65,7 +66,8 @@ public class IdentityAccountStatusConfiguration {
             IdentityAccountStatusProperties properties
     ) {
         properties.requireCompleteWhenEnabled();
-        return new DevAiAccessService(ledger, mirror, Clock.systemUTC(), properties.clockSkewSeconds());
+        return new DevAiAccessService(
+                ledger, mirror, Clock.systemUTC(), properties.clockSkewSeconds(), new Slf4jDevAiAuditAdapter());
     }
 
     @Bean

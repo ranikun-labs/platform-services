@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.application.accountstatus;
 
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusLedgerPort;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.DevAiAuditPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorConflictException;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
@@ -52,12 +53,14 @@ public class DevAiAccessService {
     private final AccountStatusMirrorPort mirror;
     private final Clock clock;
     private final long clockSkewSeconds;
+    private final DevAiAuditPort audit;
 
     public DevAiAccessService(
             AccountStatusLedgerPort ledger,
             AccountStatusMirrorPort mirror,
             Clock clock,
-            long clockSkewSeconds
+            long clockSkewSeconds,
+            DevAiAuditPort audit
     ) {
         if (clockSkewSeconds < 0) {
             throw new IllegalArgumentException("clockSkewSeconds must not be negative");
@@ -66,6 +69,16 @@ public class DevAiAccessService {
         this.mirror = Objects.requireNonNull(mirror);
         this.clock = Objects.requireNonNull(clock);
         this.clockSkewSeconds = clockSkewSeconds;
+        this.audit = Objects.requireNonNull(audit);
+    }
+
+    /** Audit record for a reconciler revoke. Called by the reconciler after its commit succeeds. */
+    public void auditReconcileRevoke(UUID accountId) {
+        audit.record("RECONCILE_REVOKE", accountId, "COMPLETED");
+    }
+
+    private void audit(String operation, UUID accountId, String outcome) {
+        audit.record(operation, accountId, outcome);
     }
 
     /** Result of phase 1, returned out of the lock. */
@@ -92,12 +105,15 @@ public class DevAiAccessService {
             return new Pending(false, snapshot, newVersion);
         });
         if (pending.refused()) {
+            audit("GRANT", accountId, GrantResult.REFUSED.name());
             return GrantResult.REFUSED;
         }
         // Phase 2, outside the lock. Not retried: a failed condition is left to reconciliation (I0, I2).
         boolean written = mirror.replaceDevAiIfUnchanged(
                 accountId, pending.snapshot(), GRANTED, pending.newVersion(), null);
-        return written ? GrantResult.COMPLETED : GrantResult.ALERT_MIRROR_NOT_GRANTED;
+        GrantResult result = written ? GrantResult.COMPLETED : GrantResult.ALERT_MIRROR_NOT_GRANTED;
+        audit("GRANT", accountId, result.name());
+        return result;
     }
 
     /**
@@ -109,6 +125,18 @@ public class DevAiAccessService {
      */
     public RevokeResult revoke(UUID accountId) {
         Objects.requireNonNull(accountId);
+        RevokeResult result;
+        try {
+            result = revokeInLedger(accountId);
+        } catch (RuntimeException failure) {
+            audit("REVOKE", accountId, "FAILED");
+            throw failure;
+        }
+        audit("REVOKE", accountId, result.name());
+        return result;
+    }
+
+    private RevokeResult revokeInLedger(UUID accountId) {
         return ledger.withLockedAccount(accountId, locked -> {
             Optional<AccountStatusMirror> stored = mirror.read(accountId);
             if (stored.isEmpty()) {

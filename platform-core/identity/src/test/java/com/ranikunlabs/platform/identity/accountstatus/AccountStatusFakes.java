@@ -190,6 +190,16 @@ final class AccountStatusFakes {
         }
     }
 
+    /** Keeps every audit record in order so tests can check what was written. */
+    static final class FakeAudit implements com.ranikunlabs.platform.identity.application.port.accountstatus.DevAiAuditPort {
+        final java.util.List<String> records = new ArrayList<>();
+
+        @Override
+        public void record(String operation, UUID accountId, String outcome) {
+            records.add(operation + ":" + outcome);
+        }
+    }
+
     static final class FakeSessions implements TokenSessionPort {
         int deleteForAccountCalls;
 
