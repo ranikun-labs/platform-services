@@ -40,12 +40,15 @@ public class IdentityBridgeHandoffService {
     /** 32 random bytes (256 bits). The contract requires at least 128 bits. */
     private static final int NONCE_BYTES = 32;
     private static final Pattern BINDING_HASH = Pattern.compile("^[0-9a-f]{64}$");
+    /** Opaque caller-made token: printable ASCII without spaces, bounded. The exact format is not fixed by the contract. */
+    private static final Pattern OPAQUE_TOKEN = Pattern.compile("^[\\x21-\\x7e]{1,128}$");
 
     private final AccountStatusMirrorPort accountStatus;
     private final IdentityHandoffStorePort handoffStore;
     private final Clock clock;
     private final long clockSkewSeconds;
     private final SecureRandom random;
+    private final boolean disconnectEnabled;
 
     public IdentityBridgeHandoffService(
             AccountStatusMirrorPort accountStatus,
@@ -53,6 +56,22 @@ public class IdentityBridgeHandoffService {
             Clock clock,
             long clockSkewSeconds,
             SecureRandom random
+    ) {
+        this(accountStatus, handoffStore, clock, clockSkewSeconds, random, false);
+    }
+
+    /**
+     * @param disconnectEnabled the Core-side switch for {@code purpose = disconnect} issuance (contract §10.2.b).
+     *                          It stays false until every OAuth Lambda checks {@code purpose}, so an old Lambda
+     *                          can never consume a disconnect handoff as a login.
+     */
+    public IdentityBridgeHandoffService(
+            AccountStatusMirrorPort accountStatus,
+            IdentityHandoffStorePort handoffStore,
+            Clock clock,
+            long clockSkewSeconds,
+            SecureRandom random,
+            boolean disconnectEnabled
     ) {
         if (clockSkewSeconds < 0) {
             throw new IllegalArgumentException("clockSkewSeconds must not be negative");
@@ -62,6 +81,7 @@ public class IdentityBridgeHandoffService {
         this.clock = Objects.requireNonNull(clock);
         this.clockSkewSeconds = clockSkewSeconds;
         this.random = Objects.requireNonNull(random);
+        this.disconnectEnabled = disconnectEnabled;
     }
 
     /**
@@ -103,7 +123,7 @@ public class IdentityBridgeHandoffService {
         String nonce = newNonce();
         long createdAt = clock.instant().getEpochSecond();
         long expiresAt = createdAt + HANDOFF_LIFETIME_SECONDS;
-        HandoffRecord record = new HandoffRecord(
+        HandoffRecord record = HandoffRecord.loginBridge(
                 sha256Hex(nonce),
                 accountId,
                 bindingHash,
@@ -112,8 +132,60 @@ public class IdentityBridgeHandoffService {
                 createdAt + HANDOFF_LIFETIME_SECONDS + clockSkewSeconds,
                 // consentedAt is the instant Core first confirmed consent (DEC-131). A retry passes the same value.
                 consentedAt,
+                clientId);
+        if (!handoffStore.putIfAbsent(record)) {
+            throw new HandoffFailureException(Reason.NONCE_COLLISION);
+        }
+        return new HandoffGrant(nonce, expiresAt);
+    }
+
+    /**
+     * Creates the one-time {@code purpose = disconnect} handoff (contract §10.2.b steps 2 to 3). The caller has
+     * already authenticated the Bearer token, so {@code accountId} is the authenticated account and is never read
+     * from the request body. The browser binding comes from the OAuth Lambda: Core checks only the format of
+     * {@code bindingHash}. No consent is created and Dev AI eligibility is not required, so a user whose access
+     * was revoked can still disconnect.
+     *
+     * @param disconnectKey  the idempotency key the browser made before its first request (contract §10.2 (h))
+     * @param interactionUid the disconnect interaction created by the OAuth Lambda
+     * @throws HandoffFailureException with a fixed reason for refusals
+     */
+    public HandoffGrant createDisconnectHandoff(UUID accountId, String clientId, String disconnectKey,
+                                                String bindingHash, String interactionUid) {
+        Objects.requireNonNull(accountId);
+        if (!disconnectEnabled) {
+            throw new HandoffFailureException(Reason.DISCONNECT_DISABLED);
+        }
+        if (clientId == null || clientId.isBlank()) {
+            throw new HandoffFailureException(Reason.INVALID_CLIENT);
+        }
+        if (disconnectKey == null || !OPAQUE_TOKEN.matcher(disconnectKey).matches()) {
+            throw new HandoffFailureException(Reason.INVALID_DISCONNECT_KEY);
+        }
+        if (interactionUid == null || !OPAQUE_TOKEN.matcher(interactionUid).matches()) {
+            throw new HandoffFailureException(Reason.INVALID_INTERACTION);
+        }
+        if (bindingHash == null || !BINDING_HASH.matcher(bindingHash).matches()) {
+            throw new HandoffFailureException(Reason.INVALID_BINDING);
+        }
+        Optional<AccountStatusMirror> stored = accountStatus.read(accountId);
+        if (stored.isEmpty() || stored.get().status() != AccountStatus.ACTIVE) {
+            throw new HandoffFailureException(Reason.ACCOUNT_NOT_ACTIVE);
+        }
+
+        String nonce = newNonce();
+        long createdAt = clock.instant().getEpochSecond();
+        long expiresAt = createdAt + HANDOFF_LIFETIME_SECONDS;
+        HandoffRecord record = HandoffRecord.disconnect(
+                sha256Hex(nonce),
+                accountId,
+                bindingHash,
+                createdAt,
+                expiresAt,
+                createdAt + HANDOFF_LIFETIME_SECONDS + clockSkewSeconds,
                 clientId,
-                PURPOSE_LOGIN_BRIDGE);
+                disconnectKey,
+                interactionUid);
         if (!handoffStore.putIfAbsent(record)) {
             throw new HandoffFailureException(Reason.NONCE_COLLISION);
         }

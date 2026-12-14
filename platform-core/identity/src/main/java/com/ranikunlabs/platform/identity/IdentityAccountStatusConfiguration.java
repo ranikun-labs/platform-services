@@ -14,6 +14,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 
@@ -84,7 +85,8 @@ public class IdentityAccountStatusConfiguration {
     IdentityBridgeHandoffService identityBridgeHandoffService(
             AccountStatusMirrorPort mirror,
             DynamoDbClient client,
-            IdentityAccountStatusProperties properties
+            IdentityAccountStatusProperties properties,
+            Environment environment
     ) {
         properties.requireCompleteWhenEnabled();
         return new IdentityBridgeHandoffService(
@@ -92,6 +94,8 @@ public class IdentityAccountStatusConfiguration {
                 new DynamoIdentityHandoffAdapter(client, properties.handoffTable()),
                 Clock.systemUTC(),
                 properties.clockSkewSeconds(),
-                new SecureRandom());
+                new SecureRandom(),
+                // Disconnect issuance is a separate switch, OFF by default (contract §10.2.b rollout rule).
+                environment.getProperty("platform.identity.disconnect.enabled", Boolean.class, false));
     }
 }

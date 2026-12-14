@@ -93,6 +93,19 @@ class IdentityBridgeHandoffServiceTest {
     }
 
     @Test
+    void loginBridgeKeepsItsShapeAndOnlyAddsThePurposeValue() {
+        service.createHandoff(account, "client-42", BINDING, true, NOW);
+
+        var captor = forClass(HandoffRecord.class);
+        verify(store).putIfAbsent(captor.capture());
+        HandoffRecord record = captor.getValue();
+        assertThat(record.purpose()).isEqualTo("login_bridge");
+        assertThat(record.consentedAt()).isEqualTo(NOW);
+        assertThat(record.disconnectKey()).isNull();
+        assertThat(record.interactionUid()).isNull();
+    }
+
+    @Test
     void withoutConsentNothingIsReadOrWritten() {
         assertThatThrownBy(() -> service.createHandoff(account, "client", BINDING, false, NOW))
                 .isInstanceOfSatisfying(HandoffFailureException.class, e -> assertThat(e.reason()).isEqualTo(Reason.CONSENT_MISSING));

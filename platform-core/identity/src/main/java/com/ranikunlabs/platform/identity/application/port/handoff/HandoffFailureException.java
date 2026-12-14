@@ -10,7 +10,13 @@ public class HandoffFailureException extends RuntimeException {
         ACCOUNT_NOT_ACTIVE,
         /** Dev AI eligibility is not exactly GRANTED (contract §3.10). Absent, REVOKED, and other values are refused. */
         DEV_AI_NOT_GRANTED,
-        NONCE_COLLISION
+        NONCE_COLLISION,
+        /** The disconnect feature switch is OFF (contract §10.2.b rollout rule). Nothing is written. */
+        DISCONNECT_DISABLED,
+        /** disconnectKey is absent or malformed (contract §10.2 (h)). */
+        INVALID_DISCONNECT_KEY,
+        /** interactionUid is absent or malformed (contract §10.2.b step 2). */
+        INVALID_INTERACTION
     }
 
     private final Reason reason;
