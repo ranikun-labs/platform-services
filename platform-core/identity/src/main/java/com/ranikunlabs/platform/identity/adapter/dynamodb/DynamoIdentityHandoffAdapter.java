@@ -9,6 +9,7 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
@@ -28,17 +29,23 @@ public class DynamoIdentityHandoffAdapter implements IdentityHandoffStorePort {
 
     @Override
     public boolean putIfAbsent(HandoffRecord record) {
-        Map<String, AttributeValue> item = Map.of(
-                "nonceHash", s(record.nonceHash()),
-                "accountId", s(record.accountId().toString()),
-                "bindingHash", s(record.bindingHash()),
-                "createdAt", n(record.createdAt()),
-                "expiresAt", n(record.expiresAt()),
-                "ttl", n(record.ttl()),
-                // #98 미발효 계약 의존: §17.2.b attribute names and formats.
-                "consentedAt", n(record.consentedAt()),
-                "clientId", s(record.clientId()),
-                "purpose", s(record.purpose()));
+        Map<String, AttributeValue> item = new HashMap<>();
+        item.put("nonceHash", s(record.nonceHash()));
+        item.put("accountId", s(record.accountId().toString()));
+        item.put("bindingHash", s(record.bindingHash()));
+        item.put("createdAt", n(record.createdAt()));
+        item.put("expiresAt", n(record.expiresAt()));
+        item.put("ttl", n(record.ttl()));
+        // #98 미발효 계약 의존: §17.2.b attribute names and formats.
+        item.put("clientId", s(record.clientId()));
+        item.put("purpose", s(record.purpose()));
+        if (HandoffRecord.PURPOSE_LOGIN_BRIDGE.equals(record.purpose())) {
+            item.put("consentedAt", n(record.consentedAt()));
+        } else {
+            // disconnect never carries consentedAt: a disconnect does not create consent (§10.2.b).
+            item.put("disconnectKey", s(record.disconnectKey()));
+            item.put("interactionUid", s(record.interactionUid()));
+        }
         try {
             dynamo.putItem(PutItemRequest.builder()
                     .tableName(tableName)

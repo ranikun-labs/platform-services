@@ -13,6 +13,7 @@ import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentCaptor.forClass;
 import static org.mockito.Mockito.doThrow;
@@ -28,7 +29,7 @@ class DynamoIdentityHandoffAdapterTest {
     @Test
     void handoffPutIsConditionalOnNonceHashAndHasNoReadOrConsume() {
         DynamoIdentityHandoffAdapter handoff = new DynamoIdentityHandoffAdapter(dynamo, "test-handoff");
-        HandoffRecord record = new HandoffRecord("a".repeat(64), account, "b".repeat(64), 1L, 61L, 91L, 1L, "client-42", "login_bridge");
+        HandoffRecord record = HandoffRecord.loginBridge("a".repeat(64), account, "b".repeat(64), 1L, 61L, 91L, 1L, "client-42");
 
         assertThat(handoff.putIfAbsent(record)).isTrue();
 
@@ -39,6 +40,7 @@ class DynamoIdentityHandoffAdapterTest {
         assertThat(captor.getValue().item()).containsEntry("consentedAt", AttributeValue.builder().n("1").build());
         assertThat(captor.getValue().item()).containsEntry("clientId", AttributeValue.builder().s("client-42").build());
         assertThat(captor.getValue().item()).containsEntry("purpose", AttributeValue.builder().s("login_bridge").build());
+        assertThat(captor.getValue().item()).doesNotContainKeys("disconnectKey", "interactionUid");
         verify(dynamo, never()).getItem(any(GetItemRequest.class));
         verify(dynamo, never()).updateItem(any(UpdateItemRequest.class));
     }
@@ -49,6 +51,42 @@ class DynamoIdentityHandoffAdapterTest {
         doThrow(ConditionalCheckFailedException.builder().message("exists").build())
                 .when(dynamo).putItem(any(PutItemRequest.class));
 
-        assertThat(handoff.putIfAbsent(new HandoffRecord("c".repeat(64), account, "b".repeat(64), 1L, 61L, 91L, 1L, "client-42", "login_bridge"))).isFalse();
+        assertThat(handoff.putIfAbsent(HandoffRecord.loginBridge("c".repeat(64), account, "b".repeat(64), 1L, 61L, 91L, 1L, "client-42"))).isFalse();
+    }
+
+    @Test
+    void disconnectItemCarriesItsOwnFieldsAndNeverConsentedAt() {
+        DynamoIdentityHandoffAdapter handoff = new DynamoIdentityHandoffAdapter(dynamo, "test-handoff");
+        HandoffRecord record = HandoffRecord.disconnect("d".repeat(64), account, "b".repeat(64), 1L, 61L, 91L,
+                "client-42", "disconnect-key-0001", "interaction-uid-0001");
+
+        assertThat(handoff.putIfAbsent(record)).isTrue();
+
+        var captor = forClass(PutItemRequest.class);
+        verify(dynamo).putItem(captor.capture());
+        var item = captor.getValue().item();
+        assertThat(captor.getValue().conditionExpression()).isEqualTo("attribute_not_exists(#h)");
+        assertThat(item).containsEntry("purpose", AttributeValue.builder().s("disconnect").build());
+        assertThat(item).containsEntry("disconnectKey", AttributeValue.builder().s("disconnect-key-0001").build());
+        assertThat(item).containsEntry("interactionUid", AttributeValue.builder().s("interaction-uid-0001").build());
+        assertThat(item).containsEntry("bindingHash", AttributeValue.builder().s("b".repeat(64)).build());
+        assertThat(item).containsEntry("clientId", AttributeValue.builder().s("client-42").build());
+        assertThat(item).doesNotContainKey("consentedAt");
+    }
+
+    @Test
+    void purposeSpecificFieldsCannotBeMixed() {
+        // disconnect with consentedAt set
+        assertThatThrownBy(() -> new HandoffRecord("a".repeat(64), account, "b".repeat(64), 1L, 61L, 91L,
+                1L, "client", "disconnect", "key", "uid"))
+                .isInstanceOf(IllegalArgumentException.class);
+        // login_bridge with disconnect fields
+        assertThatThrownBy(() -> new HandoffRecord("a".repeat(64), account, "b".repeat(64), 1L, 61L, 91L,
+                1L, "client", "login_bridge", "key", null))
+                .isInstanceOf(IllegalArgumentException.class);
+        // disconnect without interactionUid
+        assertThatThrownBy(() -> new HandoffRecord("a".repeat(64), account, "b".repeat(64), 1L, 61L, 91L,
+                0L, "client", "disconnect", null, "uid"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }
