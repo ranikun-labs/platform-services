@@ -105,7 +105,7 @@ class IdentityFlywayRestartCharacterizationIntegrationTest {
         }
 
         List<FlywayHistoryRow> historyBeforeRestart = flywayHistoryRows();
-        assertThat(historyBeforeRestart).extracting(FlywayHistoryRow::version).containsExactly("1", "2", "3", "4", "5");
+        assertThat(historyBeforeRestart).extracting(FlywayHistoryRow::version).containsExactly("1", "2", "3", "4", "5", "6");
         assertThat(historyBeforeRestart)
                 .extracting(FlywayHistoryRow::description)
                 .containsExactly(
@@ -113,7 +113,8 @@ class IdentityFlywayRestartCharacterizationIntegrationTest {
                         "refresh session single account",
                         "carelog registration operation",
                         "account status lifecycle",
-                        "dev ai access eligibility");
+                        "dev ai access eligibility",
+                        "shared signup");
         assertThat(historyBeforeRestart).allSatisfy(row -> {
             assertThat(row.checksum()).as("Flyway should record each accepted migration checksum").isNotNull();
             assertThat(row.success()).isTrue();

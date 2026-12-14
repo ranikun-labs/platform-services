@@ -248,7 +248,10 @@ class GatewayRoutingHttpIntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = [
         "/api/v1/internal",
-        "/api/v1/internal/identity/claims/9f8c1f5a-8a1a-4f9f-b9e3-2cc1d3b1a123"
+        "/api/v1/internal/identity/claims/9f8c1f5a-8a1a-4f9f-b9e3-2cc1d3b1a123",
+        "/api/v1/internal/shared-signup/reservations",
+        "/api/v1/internal/shared-signup/reissue",
+        "/api/v1/internal/shared-signup/state"
     ])
     fun `public internal namespace is forbidden before routing without authentication`(path: String) {
         webTestClient.get()
@@ -265,7 +268,10 @@ class GatewayRoutingHttpIntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = [
         "/api/v1/internal",
-        "/api/v1/internal/identity/claims/9f8c1f5a-8a1a-4f9f-b9e3-2cc1d3b1a123"
+        "/api/v1/internal/identity/claims/9f8c1f5a-8a1a-4f9f-b9e3-2cc1d3b1a123",
+        "/api/v1/internal/shared-signup/reservations",
+        "/api/v1/internal/shared-signup/reissue",
+        "/api/v1/internal/shared-signup/state"
     ])
     fun `public internal namespace is forbidden before routing with a valid bearer token`(path: String) {
         webTestClient.get()
@@ -273,6 +279,37 @@ class GatewayRoutingHttpIntegrationTest {
             .header("Authorization", "Bearer ${validToken()}")
             .header("X-Service-Id", "platform-identity")
             .header("X-Service-Secret", "spoofed-service-secret")
+            .exchange()
+            .expectStatus().isForbidden
+
+        assertThat(authInvocations).hasValue(0)
+        assertThat(carelogInvocations).hasValue(0)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = [
+        "/api/v1/internal/shared-signup/reservations",
+        "/api/v1/internal/shared-signup/reissue",
+        "/api/v1/internal/shared-signup/state"
+    ])
+    fun `public shared signup internal POST is forbidden with or without a bearer token and spoofed service headers`(path: String) {
+        // RPL-464: the Beta to Identity endpoints are internal only. No public route may reach them.
+        webTestClient.post()
+            .uri(path)
+            .header("X-Service-Id", "platform-beta")
+            .header("X-Service-Secret", "spoofed-service-secret")
+            .header("Content-Type", "application/json")
+            .bodyValue("{}")
+            .exchange()
+            .expectStatus().isForbidden
+
+        webTestClient.post()
+            .uri(path)
+            .header("Authorization", "Bearer ${validToken()}")
+            .header("X-Service-Id", "platform-beta")
+            .header("X-Service-Secret", "spoofed-service-secret")
+            .header("Content-Type", "application/json")
+            .bodyValue("{}")
             .exchange()
             .expectStatus().isForbidden
 

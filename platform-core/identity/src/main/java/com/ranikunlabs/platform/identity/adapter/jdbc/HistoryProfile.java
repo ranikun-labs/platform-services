@@ -106,6 +106,7 @@ public record HistoryProfile(
         migrations.add(MigrationExpectation.fromScriptName("V3__carelog_registration_operation.sql", 1006919839));
         migrations.add(MigrationExpectation.fromScriptName("V4__account_status_lifecycle.sql", -388694971));
         migrations.add(MigrationExpectation.fromScriptName("V5__dev_ai_access_eligibility.sql", 855838378));
+        migrations.add(MigrationExpectation.fromScriptName("V6__shared_signup.sql", 2019566057));
         return List.copyOf(migrations);
     }
 

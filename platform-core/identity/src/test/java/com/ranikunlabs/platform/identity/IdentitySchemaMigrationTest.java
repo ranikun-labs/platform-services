@@ -38,7 +38,8 @@ class IdentitySchemaMigrationTest {
             "external_identities",
             "refresh_token",
             "product_clients",
-            "carelog_registration_operation"
+            "carelog_registration_operation",
+            "shared_signup"
     );
     private static PostgreSQLContainer<?> postgres;
 
@@ -70,7 +71,7 @@ class IdentitySchemaMigrationTest {
         var result = flyway().migrate();
 
         assertThat(result.success).isTrue();
-        assertThat(result.migrationsExecuted).isEqualTo(5);
+        assertThat(result.migrationsExecuted).isEqualTo(6);
         assertThat(flyway().migrate().migrationsExecuted).isZero();
 
         try (Connection connection = connection()) {
@@ -146,8 +147,8 @@ class IdentitySchemaMigrationTest {
         Map<String, Integer> checksumsBefore = migrationChecksums();
 
         Flyway currentConfiguration = flyway();
-        // V3, V4, V5 are applied after the previous target V2.
-        assertThat(currentConfiguration.migrate().migrationsExecuted).isEqualTo(3);
+        // V3, V4, V5, V6 are applied after the previous target V2.
+        assertThat(currentConfiguration.migrate().migrationsExecuted).isEqualTo(4);
         currentConfiguration.validate();
 
         try (Connection connection = connection();
