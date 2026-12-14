@@ -16,7 +16,7 @@ public final class IdentityDatabaseSchema {
             "product_clients"
     );
     public static final List<String> TABLES = java.util.stream.Stream.concat(
-            LEGACY_TABLES.stream(), java.util.stream.Stream.of("carelog_registration_operation")).toList();
+            LEGACY_TABLES.stream(), java.util.stream.Stream.of("carelog_registration_operation", "shared_signup")).toList();
 
     /** The bounded version/description signature used to detect legacy public Identity state. */
     public static boolean isLegacyIdentityHistorySignature(String version, String description) {

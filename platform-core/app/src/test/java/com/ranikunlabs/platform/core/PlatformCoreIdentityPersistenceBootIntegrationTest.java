@@ -140,7 +140,8 @@ class PlatformCoreIdentityPersistenceBootIntegrationTest {
             "external_identities",
             "refresh_token",
             "product_clients",
-            "carelog_registration_operation"
+            "carelog_registration_operation",
+            "shared_signup"
     );
     private static final Pattern AUTHORIZATION_URL_PATTERN =
             Pattern.compile("\\\"authorizationUrl\\\"\\s*:\\s*\\\"([^\\\"]+)\\\"");
