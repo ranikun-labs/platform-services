@@ -18,7 +18,13 @@ import java.time.OffsetDateTime;
 import java.util.Optional;
 import java.util.UUID;
 
-/** Maps refresh-session storage to the framework-neutral token-session port. */
+/**
+ * Maps refresh-session storage to the framework-neutral token-session port.
+ *
+ * <p>Precondition for {@link #replaceForAccount}: the surrounding transaction must not have modified the account
+ * entity before the call. The lock step refreshes that entity from the database, which would discard such pending
+ * changes. Do not modify a {@code PlatformAccountEntity} earlier in the same transaction (94-04, D94-m02).
+ */
 @Component
 @Transactional
 public class TokenSessionJpaAdapter implements TokenSessionPort {
@@ -44,6 +50,7 @@ public class TokenSessionJpaAdapter implements TokenSessionPort {
         PlatformAccountEntity account = platformAccountRepository.findByIdForSessionReplacement(accountId)
                 .orElseThrow(IdentityAccountNotFoundException::new);
         // A query does not refresh an entity this transaction already manages, so the status could be stale here.
+        // Precondition: the transaction must not have modified this account entity before this call (see class Javadoc).
         // Re-read the row under the same lock to get the committed value (fix for 94-04).
         entityManager.refresh(account, LockModeType.PESSIMISTIC_WRITE);
         if (account.getStatus() != AccountStatus.ACTIVE) {
