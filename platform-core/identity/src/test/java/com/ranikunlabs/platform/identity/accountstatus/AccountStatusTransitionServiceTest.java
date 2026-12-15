@@ -176,6 +176,29 @@ class AccountStatusTransitionServiceTest {
     }
 
     @Test
+    void unblockRerunRestoresMirrorWhenAuroraIsAlreadyActiveAfterFailedRestore() {
+        // Two-step release failed after Aurora committed ACTIVE v8 while the mirror stayed SUSPENDED v7 (T50).
+        ledger.rows.put(account, new Row(AccountStatus.ACTIVE, 8));
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.SUSPENDED, 7, NOW + SKEW, NOW + SKEW));
+
+        assertThat(service.unblock(account)).isEqualTo(UnblockResult.COMPLETED);
+        assertThat(ledger.rows.get(account).status).isEqualTo(AccountStatus.ACTIVE);
+        assertThat(ledger.rows.get(account).version).isEqualTo(8);
+        assertThat(mirror.items.get(account).status()).isEqualTo(AccountStatus.ACTIVE);
+        assertThat(mirror.items.get(account).version()).isEqualTo(8);
+    }
+
+    @Test
+    void unblockRerunRefusesToRestoreWhenMirrorIsAheadOfAurora() {
+        ledger.rows.put(account, new Row(AccountStatus.ACTIVE, 8));
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.SUSPENDED, 9, NOW + SKEW, NOW + SKEW));
+
+        assertThatThrownBy(() -> service.unblock(account)).isInstanceOf(IllegalAccountStatusTransitionException.class);
+        assertThat(mirror.items.get(account).status()).isEqualTo(AccountStatus.SUSPENDED);
+        assertThat(mirror.items.get(account).version()).isEqualTo(9);
+    }
+
+    @Test
     void unblockRejectsActiveAndWithdrawnSources() {
         assertThatThrownBy(() -> service.unblock(account)).isInstanceOf(IllegalAccountStatusTransitionException.class);
         ledger.rows.put(account, new Row(AccountStatus.WITHDRAWN, 3));

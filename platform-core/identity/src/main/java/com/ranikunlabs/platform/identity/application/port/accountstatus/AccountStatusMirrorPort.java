@@ -28,7 +28,7 @@ public interface AccountStatusMirrorPort {
      * status is {@code SUSPENDED} and the stored version is at most {@code expectedVersion}. Markers
      * are never touched.
      */
-    boolean activateIfSuspendedAtOrBefore(UUID accountId, long expectedVersion);
+    boolean activateIfSuspended(UUID accountId, long readVersion, long nextVersion);
 
     /**
      * Dev AI eligibility write (contract §3.10 I2). Only {@code devAiAccess} and {@code version} change,

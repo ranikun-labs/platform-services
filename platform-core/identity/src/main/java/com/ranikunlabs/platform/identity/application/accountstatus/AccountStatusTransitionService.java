@@ -81,13 +81,19 @@ public class AccountStatusTransitionService {
      */
     public UnblockResult unblock(UUID accountId) {
         Objects.requireNonNull(accountId);
-        long expectedVersion = ledger.withLockedAccount(accountId, locked -> {
+        long newVersion = ledger.withLockedAccount(accountId, locked -> {
+            if (locked.status() == AccountStatus.ACTIVE) {
+                // T50 recovery: an earlier release committed Aurora ACTIVE but failed its mirror step. Only the
+                // mirror is restored, at Aurora's version, and only when it is still SUSPENDED at or before it.
+                requireRecoverableMirror(accountId, locked.version());
+                return locked.version();
+            }
             requireTransition(locked, AccountStatus.ACTIVE);
-            long newVersion = locked.version() + 1;
-            locked.recordTransition(AccountStatus.ACTIVE, newVersion);
-            return newVersion;
+            long next = locked.version() + 1;
+            locked.recordTransition(AccountStatus.ACTIVE, next);
+            return next;
         });
-        return restoreMirror(accountId, expectedVersion)
+        return restoreMirror(accountId, newVersion)
                 ? UnblockResult.COMPLETED
                 : UnblockResult.AURORA_COMMITTED_MIRROR_NOT_RESTORED;
     }
@@ -137,11 +143,26 @@ public class AccountStatusTransitionService {
         throw new AccountStatusMirrorConflictException(MAX_CONDITION_ATTEMPTS);
     }
 
-    private boolean restoreMirror(UUID accountId, long expectedVersion) {
+    private void requireRecoverableMirror(UUID accountId, long auroraVersion) {
+        Optional<AccountStatusMirror> stored = mirror.read(accountId);
+        if (stored.isEmpty()
+                || stored.get().status() != AccountStatus.SUSPENDED
+                || stored.get().version() > auroraVersion) {
+            throw new IllegalAccountStatusTransitionException(AccountStatus.ACTIVE, AccountStatus.ACTIVE);
+        }
+    }
+
+    private boolean restoreMirror(UUID accountId, long nextVersion) {
         for (int attempt = 1; attempt <= MAX_CONDITION_ATTEMPTS; attempt++) {
             try {
-                // A false result means the condition did not hold. Do not retry; reconciliation decides.
-                return mirror.activateIfSuspendedAtOrBefore(accountId, expectedVersion);
+                Optional<AccountStatusMirror> stored = mirror.read(accountId);
+                if (stored.isEmpty()
+                        || stored.get().status() != AccountStatus.SUSPENDED
+                        || stored.get().version() > nextVersion) {
+                    return false;
+                }
+                // Exact version condition (I2 readV). A false result means the condition did not hold. Do not retry.
+                return mirror.activateIfSuspended(accountId, stored.get().version(), nextVersion);
             } catch (AccountStatusStoreException storageFailure) {
                 if (attempt == MAX_CONDITION_ATTEMPTS) {
                     return false;

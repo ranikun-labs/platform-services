@@ -135,18 +135,19 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
     }
 
     @Override
-    public boolean activateIfSuspendedAtOrBefore(UUID accountId, long expectedVersion) {
+    public boolean activateIfSuspended(UUID accountId, long readVersion, long nextVersion) {
         try {
             dynamo.updateItem(UpdateItemRequest.builder()
                     .tableName(tableName)
                     .key(Map.of(KEY, s(accountId)))
-                    .updateExpression("SET #s = :active, #v = :expV, #u = :now")
-                    .conditionExpression("#s = :suspended AND #v <= :expV")
+                    .updateExpression("SET #s = :active, #v = :nextV, #u = :now")
+                    .conditionExpression("#s = :suspended AND #v = :readV")
                     .expressionAttributeNames(Map.of("#s", STATUS, "#v", VERSION, "#u", UPDATED_AT))
                     .expressionAttributeValues(Map.of(
                             ":active", AttributeValue.builder().s(AccountStatus.ACTIVE.name()).build(),
                             ":suspended", AttributeValue.builder().s(AccountStatus.SUSPENDED.name()).build(),
-                            ":expV", n(expectedVersion),
+                            ":readV", n(readVersion),
+                            ":nextV", n(nextVersion),
                             ":now", n(clock.instant().getEpochSecond())))
                     .build());
             return true;
