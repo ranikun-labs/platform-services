@@ -231,7 +231,8 @@ class AccountStatusTransitionServiceTest {
         first.join();
         second.join();
 
-        // Every successful Aurora transition increments the version exactly once.
-        assertThat(ledger.rows.get(account).version).isEqualTo(successes.get());
+        // Every successful Aurora transition increments the version exactly once. A T50 recovery unblock returns
+        // success without an Aurora transition (the version is not bumped), so the count is an upper bound.
+        assertThat(ledger.rows.get(account).version).isLessThanOrEqualTo(successes.get());
     }
 }

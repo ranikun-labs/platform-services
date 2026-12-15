@@ -54,7 +54,9 @@ public class AccountStatusReconciler {
          */
         ALERT_DEV_AI_OPEN_DIRECTION,
         /** The account does not exist in Aurora. Nothing was written. */
-        NOT_FOUND_IN_AURORA
+        NOT_FOUND_IN_AURORA,
+        /** Aurora is INACTIVE (sign-up pending) and no mirror row exists. Nothing was written (contract O-6 (a)). */
+        SKIPPED_INACTIVE_WITHOUT_MIRROR
     }
 
     public Outcome reconcile(UUID accountId) {
@@ -100,7 +102,16 @@ public class AccountStatusReconciler {
         boolean mirrorAllows = stored.isPresent() && AccountStatusRules.allowsAuthentication(stored.get().status());
 
         if (!AccountStatusRules.allowsAuthentication(aurora)) {
-            // A blocked mirror counts as in sync only when its status matches Aurora (INACTIVE vs SUSPENDED)
+            if (aurora == AccountStatus.INACTIVE) {
+                // O-6 (a): a missing row is never created for INACTIVE. O-6 (b): an existing row is always rewritten
+                // at I1 newV, without the in-sync shortcut below.
+                if (stored.isEmpty()) {
+                    return Outcome.SKIPPED_INACTIVE_WITHOUT_MIRROR;
+                }
+                transitions.writeBlockToMirror(accountId, aurora, auroraVersion, true);
+                return Outcome.REPAIRED_BLOCK;
+            }
+            // A blocked mirror counts as in sync only when its status matches Aurora (SUSPENDED or WITHDRAWN)
             // and both markers are present. Otherwise the block is rewritten. Markers are never lowered.
             if (stored.isPresent() && !mirrorAllows && stored.get().status() == aurora
                     && stored.get().revokedAfter() != null && stored.get().mcpRevokedAfter() != null) {

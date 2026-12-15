@@ -124,13 +124,11 @@ public class AccountStatusTransitionService {
                 continue;
             }
             AccountStatusMirror stored = current.get();
-            long newVersion = advance
+            // When the mirror is ahead of Aurora, the write still happens at max(Aurora, mirror) + 1 (I1 newV).
+            // Refusing it would leave a grant-capable ACTIVE mirror in place (block direction must converge).
+            long newVersion = advance || stored.version() > auroraVersion
                     ? Math.max(auroraVersion, stored.version()) + 1
                     : auroraVersion;
-            if (!advance && stored.version() > auroraVersion) {
-                // The mirror is ahead of Aurora. Lowering its version is unsafe, so do not write.
-                throw new AccountStatusMirrorConflictException(attempt);
-            }
             AccountStatusMirror next = new AccountStatusMirror(
                     targetStatus,
                     newVersion,

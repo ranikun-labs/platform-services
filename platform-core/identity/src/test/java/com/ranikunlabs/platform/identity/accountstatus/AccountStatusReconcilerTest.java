@@ -135,6 +135,35 @@ class AccountStatusReconcilerTest {
     }
 
     @Test
+    void inactiveAuroraWithoutMirrorCreatesNoBlockedRow() {
+        ledger.rows.put(account, new Row(AccountStatus.INACTIVE, 4));
+
+        assertThat(reconciler.reconcile(account)).isEqualTo(Outcome.SKIPPED_INACTIVE_WITHOUT_MIRROR);
+        assertThat(mirror.items).doesNotContainKey(account);
+        assertThat(mirror.writes).isEmpty();
+    }
+
+    @Test
+    void inactiveAuroraWithMatchingBlockedMirrorIsStillRewrittenAtNewVersion() {
+        ledger.rows.put(account, new Row(AccountStatus.INACTIVE, 4));
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.INACTIVE, 4, NOW, NOW));
+
+        assertThat(reconciler.reconcile(account)).isEqualTo(Outcome.REPAIRED_BLOCK);
+        assertThat(mirror.items.get(account).version()).isEqualTo(5);
+    }
+
+    @Test
+    void blockedAuroraWithAheadActiveMirrorConvergesToBlockInsteadOfThrowing() {
+        ledger.rows.put(account, new Row(AccountStatus.SUSPENDED, 5));
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 7, null, null));
+
+        assertThat(reconciler.reconcile(account)).isEqualTo(Outcome.REPAIRED_BLOCK);
+        assertThat(mirror.items.get(account).status()).isEqualTo(AccountStatus.SUSPENDED);
+        assertThat(mirror.items.get(account).version()).isEqualTo(8);
+        assertThat(mirror.items.get(account).revokedAfter()).isEqualTo(NOW + 30);
+    }
+
+    @Test
     void missingAuroraAccountWritesNothing() {
         assertThat(reconciler.reconcile(account)).isEqualTo(Outcome.NOT_FOUND_IN_AURORA);
         assertThat(mirror.writes).isEmpty();
