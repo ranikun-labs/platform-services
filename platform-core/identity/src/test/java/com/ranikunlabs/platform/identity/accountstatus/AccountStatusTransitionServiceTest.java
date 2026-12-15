@@ -156,14 +156,16 @@ class AccountStatusTransitionServiceTest {
     }
 
     @Test
-    void unblockReportsAuroraCommittedWhenMirrorVersionIsAheadAndDoesNotOverwrite() {
+    void unblockRestoresMirrorAtMaxOfAuroraAndMirrorPlusOneWhenMirrorIsAhead() {
+        // Contract §3.5 / §3.10 I1: the normal release writes max(Aurora version, mirror version) + 1 and
+        // reuses the version read under the Aurora lock (no re-read before the conditional write).
         service.block(account);
         mirror.items.put(account, new AccountStatusMirror(AccountStatus.SUSPENDED, 9, NOW + SKEW, NOW + SKEW));
 
-        assertThat(service.unblock(account)).isEqualTo(UnblockResult.AURORA_COMMITTED_MIRROR_NOT_RESTORED);
+        assertThat(service.unblock(account)).isEqualTo(UnblockResult.COMPLETED);
         assertThat(ledger.rows.get(account).status).isEqualTo(AccountStatus.ACTIVE);
-        assertThat(mirror.items.get(account).status()).isEqualTo(AccountStatus.SUSPENDED);
-        assertThat(mirror.items.get(account).version()).isEqualTo(9);
+        assertThat(mirror.items.get(account).status()).isEqualTo(AccountStatus.ACTIVE);
+        assertThat(mirror.items.get(account).version()).isEqualTo(10);
     }
 
     @Test
