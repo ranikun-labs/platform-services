@@ -16,6 +16,7 @@ public record HandoffRecord(
         long expiresAt,
         long ttl,
         long consentedAt,
-        String clientId
+        String clientId,
+        String purpose
 ) {
 }

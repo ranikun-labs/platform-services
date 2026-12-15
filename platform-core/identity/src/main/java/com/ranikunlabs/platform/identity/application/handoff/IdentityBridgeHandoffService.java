@@ -34,6 +34,9 @@ public class IdentityBridgeHandoffService {
     /** Maximum handoff lifetime (contract §10.3). */
     static final long HANDOFF_LIFETIME_SECONDS = 60L;
 
+    /** Server-side constant stored as the record purpose (contract §17.2.b). Never taken from the request. */
+    static final String PURPOSE_LOGIN_BRIDGE = "login_bridge";
+
     /** 32 random bytes (256 bits). The contract requires at least 128 bits. */
     private static final int NONCE_BYTES = 32;
     private static final Pattern BINDING_HASH = Pattern.compile("^[0-9a-f]{64}$");
@@ -65,11 +68,19 @@ public class IdentityBridgeHandoffService {
      * @param clientId     the product client that starts the authorization (validated, not stored here)
      * @param bindingHash  lowercase hex SHA-256 computed by the OAuth Lambda. Core does not compute it (M-9).
      * @param consented    explicit consent from the Identity consent step
+     * @param consentedAt  the instant consent was first confirmed. A retry for the same consent passes the same
+     *                     value, and it is stored unchanged (§17.2.b, DEC-131)
      * @throws HandoffFailureException with a fixed reason for refusals
      * @throws com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException
      *         when the mirror cannot be read. This is fail-closed and is not a refusal reason.
      */
-    public HandoffGrant createHandoff(UUID accountId, String clientId, String bindingHash, boolean consented) {
+    public HandoffGrant createHandoff(
+            UUID accountId,
+            String clientId,
+            String bindingHash,
+            boolean consented,
+            long consentedAt
+    ) {
         Objects.requireNonNull(accountId);
         if (!consented) {
             throw new HandoffFailureException(Reason.CONSENT_MISSING);
@@ -99,10 +110,10 @@ public class IdentityBridgeHandoffService {
                 createdAt,
                 expiresAt,
                 createdAt + HANDOFF_LIFETIME_SECONDS + clockSkewSeconds,
-                // Core verified the consent submission (session, interaction, CSRF) at this moment.
-                // #98 미발효 계약 의존: §17.2.b consentedAt semantics.
-                createdAt,
-                clientId);
+                // consentedAt is the instant Core first confirmed consent (DEC-131). A retry passes the same value.
+                consentedAt,
+                clientId,
+                PURPOSE_LOGIN_BRIDGE);
         if (!handoffStore.putIfAbsent(record)) {
             throw new HandoffFailureException(Reason.NONCE_COLLISION);
         }

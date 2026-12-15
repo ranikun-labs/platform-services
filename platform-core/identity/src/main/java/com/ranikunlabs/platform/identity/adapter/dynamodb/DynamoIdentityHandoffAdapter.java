@@ -37,7 +37,8 @@ public class DynamoIdentityHandoffAdapter implements IdentityHandoffStorePort {
                 "ttl", n(record.ttl()),
                 // #98 미발효 계약 의존: §17.2.b attribute names and formats.
                 "consentedAt", n(record.consentedAt()),
-                "clientId", s(record.clientId()));
+                "clientId", s(record.clientId()),
+                "purpose", s(record.purpose()));
         try {
             dynamo.putItem(PutItemRequest.builder()
                     .tableName(tableName)
