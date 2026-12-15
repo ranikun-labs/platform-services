@@ -74,12 +74,12 @@ class DynamoAccountStatusMirrorAdapterTest {
     }
 
     @Test
-    void activateOnlyFromSuspendedAtOrBeforeExpectedVersionAndNeverTouchesMarkers() {
-        assertThat(adapter.activateIfSuspendedAtOrBefore(account, 3)).isTrue();
+    void activateOnlyFromSuspendedAtExactReadVersionAndNeverTouchesMarkers() {
+        assertThat(adapter.activateIfSuspended(account, 2, 3)).isTrue();
 
         var captor = forClass(UpdateItemRequest.class);
         verify(dynamo).updateItem(captor.capture());
-        assertThat(captor.getValue().conditionExpression()).isEqualTo("#s = :suspended AND #v <= :expV");
+        assertThat(captor.getValue().conditionExpression()).isEqualTo("#s = :suspended AND #v = :readV");
         assertThat(captor.getValue().updateExpression()).doesNotContain("revokedAfter").doesNotContain("mcpRevokedAfter");
     }
 
@@ -95,7 +95,7 @@ class DynamoAccountStatusMirrorAdapterTest {
 
         doThrow(SdkException.builder().message("timeout").build())
                 .when(dynamo).updateItem(any(UpdateItemRequest.class));
-        assertThatThrownBy(() -> adapter.activateIfSuspendedAtOrBefore(account, 1))
+        assertThatThrownBy(() -> adapter.activateIfSuspended(account, 1, 2))
                 .isInstanceOf(AccountStatusStoreException.class);
     }
 }

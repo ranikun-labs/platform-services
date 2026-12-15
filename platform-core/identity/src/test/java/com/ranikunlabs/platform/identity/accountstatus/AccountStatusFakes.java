@@ -167,15 +167,15 @@ final class AccountStatusFakes {
         }
 
         @Override
-        public synchronized boolean activateIfSuspendedAtOrBefore(UUID accountId, long expectedVersion) {
+        public synchronized boolean activateIfSuspended(UUID accountId, long readVersion, long nextVersion) {
             writes.add("activate");
             checkWrite();
             AccountStatusMirror stored = items.get(accountId);
-            if (stored == null || stored.status() != AccountStatus.SUSPENDED || stored.version() > expectedVersion) {
+            if (stored == null || stored.status() != AccountStatus.SUSPENDED || stored.version() != readVersion) {
                 return false;
             }
             items.put(accountId, new AccountStatusMirror(
-                    AccountStatus.ACTIVE, expectedVersion, stored.revokedAfter(), stored.mcpRevokedAfter(), stored.devAiAccess()));
+                    AccountStatus.ACTIVE, nextVersion, stored.revokedAfter(), stored.mcpRevokedAfter(), stored.devAiAccess()));
             return true;
         }
 
