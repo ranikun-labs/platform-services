@@ -16,6 +16,7 @@ data class GatewayConfig(
     @field:Valid val oauthRateLimit: OAuthRateLimitConfig = OAuthRateLimitConfig(),
     val carelogRegistrationEnabled: Boolean = false,
     val carelogRegistrationAllowedOrigins: List<String> = emptyList(),
+    val devAiCorsAllowedOrigin: String = "",
     @field:Valid val financeReference: FinanceReferenceJwtConfig = FinanceReferenceJwtConfig()
 )
 
