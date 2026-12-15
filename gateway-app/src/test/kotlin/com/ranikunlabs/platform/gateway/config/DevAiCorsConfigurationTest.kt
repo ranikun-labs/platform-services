@@ -77,4 +77,25 @@ class DevAiCorsConfigurationTest {
             assertThatThrownBy { filter(bad) }.isInstanceOf(IllegalArgumentException::class.java)
         }
     }
+
+    @Test
+    fun `rejects http origin unless host is loopback`() {
+        listOf("http://devai.ranikunlabs.com", "http://10.0.0.5:8080", "http://example.localhost.evil").forEach { bad ->
+            assertThatThrownBy { filter(bad) }.isInstanceOf(IllegalArgumentException::class.java)
+        }
+    }
+
+    @Test
+    fun `rejects explicit https port 443`() {
+        assertThatThrownBy { filter("https://devai.ranikunlabs.com:443") }
+            .isInstanceOf(IllegalArgumentException::class.java)
+    }
+
+    @Test
+    fun `allows http origin on loopback hosts`() {
+        listOf("http://localhost:3000", "http://127.0.0.1:5173", "http://[::1]:5173").forEach { ok ->
+            val headers = preflight(login, ok, filter(ok)).response.headers
+            assertThat(headers.getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN)).isEqualTo(ok)
+        }
+    }
 }
