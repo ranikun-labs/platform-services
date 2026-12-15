@@ -34,7 +34,9 @@
 
 ## 4. 감사 기록
 
-- 형식: `dev_ai_audit operation=<GRANT|REVOKE|RECONCILE_REVOKE> accountId=<uuid> outcome=<결과>`.
+- 형식: `dev_ai_audit operationId=<uuid> operation=<GRANT|REVOKE|RECONCILE_REVOKE> accountRef=<32자 hex> outcome=<결과>`.
+- 원본 accountId는 로그에 남지 않는다. `accountRef`는 계정 UUID(소문자 정규형)의 SHA-256 앞 32자다. 키 없는 해시라서 후보 UUID를 가진 쪽은 같은 값을 계산해 대조할 수 있다(알려진 한계).
+- `operationId`는 호출마다 새로 만든 UUID다. 한 번의 부여·회수 호출을 로그 줄 단위로 추적할 때 쓴다.
 - 로그에는 nonce, bindSecret, 토큰을 남기지 않는다.
 - 감사 기록은 운영 로그 경보와 함께 본다. 실패 결과(`FAILED`, `REFUSED`, `ALERT_*`)는 1건씩 확인한다.
 
