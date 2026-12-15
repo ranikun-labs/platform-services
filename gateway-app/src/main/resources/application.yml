@@ -97,6 +97,8 @@ server:
 platform:
   gateway:
     carelog-registration-enabled: ${PLATFORM_GATEWAY_CARELOG_REGISTRATION_ENABLED:false}
+    # Dev AI browser origin (exact, single). Empty = CORS disabled.
+    dev-ai-cors-allowed-origin: ${PLATFORM_GATEWAY_DEV_AI_CORS_ALLOWED_ORIGIN:}
     # DEV only: answer 503 + product marker when a product route cannot connect (RouteUpstreamUnavailableFilter).
     upstream-unavailable-marker-enabled: ${PLATFORM_GATEWAY_UPSTREAM_UNAVAILABLE_MARKER_ENABLED:false}
     redis-host: ${PLATFORM_GATEWAY_REDIS_HOST}
