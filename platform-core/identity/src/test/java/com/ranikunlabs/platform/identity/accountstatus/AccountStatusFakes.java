@@ -139,9 +139,10 @@ final class AccountStatusFakes {
                     || !same(stored.mcpRevokedAfter(), expected.mcpRevokedAfter())) {
                 return false;
             }
-            // DynamoDB SET leaves attributes it does not name (devAiAccess) untouched.
+            // DynamoDB SET leaves attributes it does not name (devAiAccess) untouched unless the writer sets it.
+            String devAi = next.devAiAccess() != null ? next.devAiAccess() : stored.devAiAccess();
             items.put(accountId, new AccountStatusMirror(
-                    next.status(), next.version(), next.revokedAfter(), next.mcpRevokedAfter(), stored.devAiAccess()));
+                    next.status(), next.version(), next.revokedAfter(), next.mcpRevokedAfter(), devAi));
             return true;
         }
 

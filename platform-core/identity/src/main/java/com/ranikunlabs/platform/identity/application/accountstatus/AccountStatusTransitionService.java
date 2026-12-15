@@ -123,13 +123,19 @@ public class AccountStatusTransitionService {
      *                Aurora version is written as is.
      */
     long writeBlockToMirror(UUID accountId, AccountStatus targetStatus, long auroraVersion, boolean advance) {
+        return writeBlockToMirror(accountId, targetStatus, auroraVersion, advance, null);
+    }
+
+    /** devAiAccess null leaves the Dev AI copy unchanged (only the O-6 INACTIVE rewrite passes REVOKED). */
+    long writeBlockToMirror(
+            UUID accountId, AccountStatus targetStatus, long auroraVersion, boolean advance, String devAiAccess) {
         for (int attempt = 1; attempt <= MAX_CONDITION_ATTEMPTS; attempt++) {
             // Target is recomputed on every attempt so that a retry never lowers a marker.
             long target = nowEpochSeconds() + clockSkewSeconds;
             Optional<AccountStatusMirror> current = mirror.read(accountId);
             if (current.isEmpty()) {
                 long newVersion = advance ? auroraVersion + 1 : auroraVersion;
-                AccountStatusMirror next = new AccountStatusMirror(targetStatus, newVersion, target, target);
+                AccountStatusMirror next = new AccountStatusMirror(targetStatus, newVersion, target, target, devAiAccess);
                 if (mirror.createIfAbsent(accountId, next)) {
                     return newVersion;
                 }
@@ -145,7 +151,8 @@ public class AccountStatusTransitionService {
                     targetStatus,
                     newVersion,
                     Math.max(orZero(stored.revokedAfter()), target),
-                    Math.max(orZero(stored.mcpRevokedAfter()), target));
+                    Math.max(orZero(stored.mcpRevokedAfter()), target),
+                    devAiAccess);
             if (mirror.replaceIfUnchanged(accountId, stored, next)) {
                 return newVersion;
             }

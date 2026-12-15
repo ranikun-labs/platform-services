@@ -108,7 +108,7 @@ public class AccountStatusReconciler {
                 if (stored.isEmpty()) {
                     return Outcome.SKIPPED_INACTIVE_WITHOUT_MIRROR;
                 }
-                transitions.writeBlockToMirror(accountId, aurora, auroraVersion, true);
+                transitions.writeBlockToMirror(accountId, aurora, auroraVersion, true, "REVOKED");
                 return Outcome.REPAIRED_BLOCK;
             }
             // A blocked mirror counts as in sync only when its status matches Aurora (SUSPENDED or WITHDRAWN)
