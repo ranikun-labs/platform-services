@@ -209,18 +209,19 @@ class AccountStatusTransitionServiceTest {
 
     @Test
     void concurrentBlocksAndUnblocksAreSerializedPerAccount() throws InterruptedException {
-        AtomicInteger successes = new AtomicInteger();
+        AtomicInteger blockSuccesses = new AtomicInteger();
+        AtomicInteger unblockReturns = new AtomicInteger();
         Runnable blockThenUnblock = () -> {
             for (int i = 0; i < 20; i++) {
                 try {
                     service.block(account);
-                    successes.incrementAndGet();
+                    blockSuccesses.incrementAndGet();
                 } catch (IllegalAccountStatusTransitionException ignored) {
                     // already blocked by the other thread
                 }
                 try {
                     service.unblock(account);
-                    successes.incrementAndGet();
+                    unblockReturns.incrementAndGet();
                 } catch (IllegalAccountStatusTransitionException ignored) {
                     // already active by the other thread
                 }
@@ -233,8 +234,13 @@ class AccountStatusTransitionServiceTest {
         first.join();
         second.join();
 
-        // Every successful Aurora transition increments the version exactly once. A T50 recovery unblock returns
-        // success without an Aurora transition (the version is not bumped), so the count is an upper bound.
-        assertThat(ledger.rows.get(account).version).isLessThanOrEqualTo(successes.get());
+        // Every normal Aurora transition (a block or a normal unblock) calls recordTransition once and bumps the
+        // version by one. A T50 recovery unblock returns without recordTransition. The split is exact:
+        int normalTransitions = ledger.transitions.get();
+        assertThat(ledger.rows.get(account).version).isEqualTo(normalTransitions);
+        int normalUnblocks = normalTransitions - blockSuccesses.get();
+        int recoveryUnblocks = unblockReturns.get() - normalUnblocks;
+        assertThat(normalUnblocks).isGreaterThanOrEqualTo(0);
+        assertThat(recoveryUnblocks).isGreaterThanOrEqualTo(0);
     }
 }

@@ -46,6 +46,8 @@ final class AccountStatusFakes {
     static final class FakeLedger implements AccountStatusLedgerPort {
         final Map<UUID, Row> rows = new HashMap<>();
         boolean failCommitOnce;
+        /** Counts Aurora transitions (recordTransition calls). A T50 recovery never calls it. */
+        final java.util.concurrent.atomic.AtomicInteger transitions = new java.util.concurrent.atomic.AtomicInteger();
 
         @Override
         public synchronized <T> T withLockedAccount(UUID accountId, Function<LockedAccountStatus, T> work) {
@@ -67,6 +69,7 @@ final class AccountStatusFakes {
 
                 @Override
                 public void recordTransition(AccountStatus nextStatus, long nextVersion) {
+                    transitions.incrementAndGet();
                     working.status = nextStatus;
                     working.version = nextVersion;
                 }
