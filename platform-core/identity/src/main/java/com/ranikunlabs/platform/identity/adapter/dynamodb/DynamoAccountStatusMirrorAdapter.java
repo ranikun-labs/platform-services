@@ -116,12 +116,19 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
 
         String condition = "#v = :readV AND " + markerCondition("#ra", ":readRA", expected.revokedAfter(), values)
                 + " AND " + markerCondition("#mra", ":readMRA", expected.mcpRevokedAfter(), values);
+        String update = "SET #s = :status, #v = :newV, #ra = :newRA, #mra = :newMRA, #u = :now";
+        if (next.devAiAccess() != null) {
+            // Written in the same single conditional UpdateItem only when the writer sets it (O-6 (c): REVOKED).
+            names.put("#d", DEV_AI_ACCESS);
+            values.put(":newD", AttributeValue.builder().s(next.devAiAccess()).build());
+            update += ", #d = :newD";
+        }
 
         try {
             dynamo.updateItem(UpdateItemRequest.builder()
                     .tableName(tableName)
                     .key(Map.of(KEY, s(accountId)))
-                    .updateExpression("SET #s = :status, #v = :newV, #ra = :newRA, #mra = :newMRA, #u = :now")
+                    .updateExpression(update)
                     .conditionExpression(condition)
                     .expressionAttributeNames(names)
                     .expressionAttributeValues(values)
