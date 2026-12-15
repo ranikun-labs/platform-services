@@ -42,6 +42,27 @@ class DevAiCorsHttpIntegrationTest {
     }
 
     @Test
+    fun `actual post to login from dev ai origin carries exact allow-origin header`() {
+        client.post().uri("http://localhost/api/v1/auth/login")
+            .header(HttpHeaders.ORIGIN, "https://devai.ranikunlabs.com")
+            .header(HttpHeaders.CONTENT_TYPE, "application/json")
+            .bodyValue("{}")
+            .exchange()
+            .expectHeader().valueEquals(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, "https://devai.ranikunlabs.com")
+            .expectHeader().doesNotExist(HttpHeaders.ACCESS_CONTROL_ALLOW_CREDENTIALS)
+    }
+
+    @Test
+    fun `actual post to login from other origin is forbidden`() {
+        client.post().uri("http://localhost/api/v1/auth/login")
+            .header(HttpHeaders.ORIGIN, "https://other.example")
+            .header(HttpHeaders.CONTENT_TYPE, "application/json")
+            .bodyValue("{}")
+            .exchange()
+            .expectStatus().isForbidden
+    }
+
+    @Test
     fun `carelog registration cors is unchanged`() {
         client.options().uri("http://localhost/api/v1/auth/carelog/registration")
             .header(HttpHeaders.ORIGIN, "https://carelog.example")

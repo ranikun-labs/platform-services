@@ -39,13 +39,25 @@ class DevAiCorsConfiguration {
 
     private fun isExactOrigin(value: String): Boolean {
         val uri = try { URI.create(value) } catch (_: IllegalArgumentException) { return false }
+        val host = uri.host
         return value == value.trim() && !value.contains('*') &&
-            uri.scheme in setOf("http", "https") && !uri.host.isNullOrBlank() &&
+            !host.isNullOrBlank() && isAllowedScheme(uri.scheme, host) &&
             uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null &&
-            uri.rawPath.isNullOrEmpty() && uri.port in -1..65535
+            uri.rawPath.isNullOrEmpty() && uri.port != HTTPS_DEFAULT_PORT
+    }
+
+    // https만 허용한다. http는 로컬 개발용 loopback 호스트에서만 허용한다.
+    // 명시적 :443은 거부한다. 브라우저는 Origin 헤더에서 기본 포트를 생략하므로(https://host)
+    // :443이 붙은 설정값은 문자열 비교에서 영원히 일치하지 않아 조용히 CORS가 막힌다. 기동 시 실패로 드러낸다.
+    private fun isAllowedScheme(scheme: String?, host: String): Boolean = when (scheme) {
+        "https" -> true
+        "http" -> host in LOOPBACK_HOSTS
+        else -> false
     }
 
     private companion object {
         val ALLOWED_PATHS = setOf("/api/v1/auth/login", "/api/v1/auth/dev-ai/disconnect/handoff")
+        val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "[::1]")
+        const val HTTPS_DEFAULT_PORT = 443
     }
 }
