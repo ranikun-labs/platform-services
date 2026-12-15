@@ -9,6 +9,8 @@ import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsExce
 import com.ranikunlabs.platform.identity.core.AccountStatus;
 import com.ranikunlabs.platform.identity.application.port.RefreshSession;
 import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -23,13 +25,16 @@ public class TokenSessionJpaAdapter implements TokenSessionPort {
 
     private final RefreshTokenJpaRepository repository;
     private final PlatformAccountJpaRepository platformAccountRepository;
+    private final EntityManager entityManager;
 
     public TokenSessionJpaAdapter(
             RefreshTokenJpaRepository repository,
-            PlatformAccountJpaRepository platformAccountRepository
+            PlatformAccountJpaRepository platformAccountRepository,
+            EntityManager entityManager
     ) {
         this.repository = repository;
         this.platformAccountRepository = platformAccountRepository;
+        this.entityManager = entityManager;
     }
 
     @Override
@@ -38,6 +43,9 @@ public class TokenSessionJpaAdapter implements TokenSessionPort {
         // its ACTIVE check before a block committed cannot store a session after the block (94-04).
         PlatformAccountEntity account = platformAccountRepository.findByIdForSessionReplacement(accountId)
                 .orElseThrow(IdentityAccountNotFoundException::new);
+        // A query does not refresh an entity this transaction already manages, so the status could be stale here.
+        // Re-read the row under the same lock to get the committed value (fix for 94-04).
+        entityManager.refresh(account, LockModeType.PESSIMISTIC_WRITE);
         if (account.getStatus() != AccountStatus.ACTIVE) {
             // Same refusal the credential check uses, so the response does not depend on the path.
             throw new InvalidCredentialsException();

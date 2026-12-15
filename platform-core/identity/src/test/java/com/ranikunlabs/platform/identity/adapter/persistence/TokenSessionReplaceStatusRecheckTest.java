@@ -27,7 +27,8 @@ class TokenSessionReplaceStatusRecheckTest {
     private final UUID accountId = UUID.randomUUID();
     private final RefreshTokenJpaRepository refreshTokens = mock(RefreshTokenJpaRepository.class);
     private final PlatformAccountJpaRepository accounts = mock(PlatformAccountJpaRepository.class);
-    private final TokenSessionJpaAdapter adapter = new TokenSessionJpaAdapter(refreshTokens, accounts);
+    private final TokenSessionJpaAdapter adapter =
+            new TokenSessionJpaAdapter(refreshTokens, accounts, mock(jakarta.persistence.EntityManager.class));
     private final OffsetDateTime expiry = OffsetDateTime.parse("2030-01-01T00:00:00Z");
 
     @Test
