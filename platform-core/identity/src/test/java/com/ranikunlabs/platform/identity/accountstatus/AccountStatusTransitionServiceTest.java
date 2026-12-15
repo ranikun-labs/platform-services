@@ -201,6 +201,46 @@ class AccountStatusTransitionServiceTest {
     }
 
     @Test
+    void unblockRerunRestoresSuspendedMirrorWhenAuroraActiveT50() {
+        service.block(account);
+        mirror.failWrite = true;
+        assertThat(service.unblock(account)).isEqualTo(UnblockResult.AURORA_COMMITTED_MIRROR_NOT_RESTORED);
+        mirror.failWrite = false;
+        AccountStatusMirror before = mirror.items.get(account);
+
+        assertThat(service.unblock(account)).isEqualTo(UnblockResult.COMPLETED);
+        AccountStatusMirror after = mirror.items.get(account);
+        assertThat(ledger.rows.get(account).version).isEqualTo(2);
+        assertThat(after.status()).isEqualTo(AccountStatus.ACTIVE);
+        assertThat(after.version()).isEqualTo(2);
+        assertThat(after.revokedAfter()).isEqualTo(before.revokedAfter());
+        assertThat(after.mcpRevokedAfter()).isEqualTo(before.mcpRevokedAfter());
+        assertThat(after.devAiAccess()).isEqualTo(before.devAiAccess());
+    }
+
+    @Test
+    void unblockRerunDoesNotWriteWhenConditionsDoNotHoldT50() {
+        // Aurora ACTIVE v2 in every case below.
+        ledger.rows.put(account, new Row(AccountStatus.ACTIVE, 2));
+
+        // mirror already ACTIVE
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 2, NOW, NOW));
+        assertThatThrownBy(() -> service.unblock(account)).isInstanceOf(IllegalAccountStatusTransitionException.class);
+        // mirror SUSPENDED but ahead of Aurora
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.SUSPENDED, 3, NOW, NOW));
+        assertThatThrownBy(() -> service.unblock(account)).isInstanceOf(IllegalAccountStatusTransitionException.class);
+        // mirror INACTIVE
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.INACTIVE, 1, NOW, NOW));
+        assertThatThrownBy(() -> service.unblock(account)).isInstanceOf(IllegalAccountStatusTransitionException.class);
+        // mirror missing
+        mirror.items.remove(account);
+        assertThatThrownBy(() -> service.unblock(account)).isInstanceOf(IllegalAccountStatusTransitionException.class);
+
+        assertThat(mirror.writes).isEmpty();
+        assertThat(ledger.rows.get(account).version).isEqualTo(2);
+    }
+
+    @Test
     void unblockRejectsActiveAndWithdrawnSources() {
         assertThatThrownBy(() -> service.unblock(account)).isInstanceOf(IllegalAccountStatusTransitionException.class);
         ledger.rows.put(account, new Row(AccountStatus.WITHDRAWN, 3));

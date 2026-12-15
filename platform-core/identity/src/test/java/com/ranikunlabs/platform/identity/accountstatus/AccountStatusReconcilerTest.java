@@ -50,6 +50,15 @@ class AccountStatusReconcilerTest {
     }
 
     @Test
+    void inactiveAuroraWithMissingMirrorWritesNothingO6() {
+        ledger.rows.put(account, new Row(AccountStatus.INACTIVE, 4));
+
+        assertThat(reconciler.reconcile(account)).isEqualTo(Outcome.SKIPPED_INACTIVE_WITHOUT_MIRROR);
+        assertThat(mirror.items).doesNotContainKey(account);
+        assertThat(mirror.writes).isEmpty();
+    }
+
+    @Test
     void inactiveAuroraWithActiveMirrorBecomesBlockedAndDevAiRevoked() {
         ledger.rows.put(account, new Row(AccountStatus.INACTIVE, 4));
         mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 4, null, null, "GRANTED"));
