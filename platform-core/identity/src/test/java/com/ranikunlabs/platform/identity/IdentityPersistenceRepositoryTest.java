@@ -8,6 +8,9 @@ import com.ranikunlabs.platform.identity.application.registration.CarelogRegistr
 import com.ranikunlabs.platform.identity.application.registration.CarelogRegistrationCoordinator.EnrollmentUnavailableException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
+import com.ranikunlabs.platform.identity.core.AccountStatus;
 import com.ranikunlabs.platform.identity.adapter.persistence.ExternalIdentityLookupJpaAdapter;
 import com.ranikunlabs.platform.identity.adapter.persistence.PasswordCredentialUpdateJpaAdapter;
 import com.ranikunlabs.platform.identity.adapter.persistence.ProductClientReaderJpaAdapter;
@@ -693,6 +696,37 @@ class IdentityPersistenceRepositoryTest {
             executor.shutdownNow();
             executor.awaitTermination(30, TimeUnit.SECONDS);
         }
+    }
+
+    /**
+     * Transaction A loads the account as a managed ACTIVE entity. Transaction B blocks it and commits. A then stores a
+     * session. The status must be re-read from the database under the lock, not taken from A's stale managed copy.
+     */
+    @Test
+    void sessionStoreAfterAnOverlappingBlockCommitRefusesInsteadOfStoringASession() {
+        PlatformAccountEntity account = platformAccountRepository.saveAndFlush(
+                PlatformAccountEntity.create("overlap-block@example.com"));
+        TransactionTemplate transactionA = new TransactionTemplate(
+                applicationContext.getBean(PlatformTransactionManager.class));
+        JdbcTemplate plainJdbc = new JdbcTemplate(dataSource);
+
+        transactionA.execute(status -> {
+            PlatformAccountEntity loaded = platformAccountRepository.findById(account.getId()).orElseThrow();
+            assertThat(loaded.getStatus()).isEqualTo(AccountStatus.ACTIVE);
+
+            // Transaction B: a separate connection blocks the account and commits while A is still open.
+            plainJdbc.update(
+                    "UPDATE " + IdentityDatabaseSchema.NAME + ".platform_accounts SET status = 'SUSPENDED' WHERE id = ?",
+                    account.getId());
+
+            assertThatThrownBy(() -> tokenSession.replaceForAccount(
+                    account.getId(), "overlap-late-token", OffsetDateTime.now().plusDays(1)))
+                    .isInstanceOf(InvalidCredentialsException.class);
+            status.setRollbackOnly();
+            return null;
+        });
+
+        assertThat(refreshTokenRepository.findByAccountId(account.getId())).isEmpty();
     }
 
     @Test
