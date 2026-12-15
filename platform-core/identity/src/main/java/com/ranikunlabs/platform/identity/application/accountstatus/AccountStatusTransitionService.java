@@ -134,6 +134,10 @@ public class AccountStatusTransitionService {
             long target = nowEpochSeconds() + clockSkewSeconds;
             Optional<AccountStatusMirror> current = mirror.read(accountId);
             if (current.isEmpty()) {
+                if (targetStatus == AccountStatus.INACTIVE) {
+                    // O-6: never create a mirror row for an INACTIVE source. A missing row already denies access.
+                    return auroraVersion;
+                }
                 long newVersion = advance ? auroraVersion + 1 : auroraVersion;
                 AccountStatusMirror next = new AccountStatusMirror(targetStatus, newVersion, target, target, devAiAccess);
                 if (mirror.createIfAbsent(accountId, next)) {
