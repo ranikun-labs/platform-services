@@ -1,9 +1,12 @@
 package com.ranikunlabs.platform.identity.adapter.persistence;
 
+import com.ranikunlabs.platform.identity.adapter.persistence.entity.PlatformAccountEntity;
 import com.ranikunlabs.platform.identity.adapter.persistence.entity.RefreshTokenEntity;
 import com.ranikunlabs.platform.identity.adapter.persistence.repository.PlatformAccountJpaRepository;
 import com.ranikunlabs.platform.identity.adapter.persistence.repository.RefreshTokenJpaRepository;
 import com.ranikunlabs.platform.identity.application.port.IdentityAccountNotFoundException;
+import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
+import com.ranikunlabs.platform.identity.core.AccountStatus;
 import com.ranikunlabs.platform.identity.application.port.RefreshSession;
 import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
 import org.springframework.stereotype.Component;
@@ -31,8 +34,14 @@ public class TokenSessionJpaAdapter implements TokenSessionPort {
 
     @Override
     public void replaceForAccount(UUID accountId, String newToken, OffsetDateTime expiresAt) {
-        platformAccountRepository.findByIdForSessionReplacement(accountId)
+        // The same row lock the status transition takes. The status is re-read under it, so a login that passed
+        // its ACTIVE check before a block committed cannot store a session after the block (94-04).
+        PlatformAccountEntity account = platformAccountRepository.findByIdForSessionReplacement(accountId)
                 .orElseThrow(IdentityAccountNotFoundException::new);
+        if (account.getStatus() != AccountStatus.ACTIVE) {
+            // Same refusal the credential check uses, so the response does not depend on the path.
+            throw new InvalidCredentialsException();
+        }
 
         repository.findByAccountId(accountId)
                 .ifPresentOrElse(
