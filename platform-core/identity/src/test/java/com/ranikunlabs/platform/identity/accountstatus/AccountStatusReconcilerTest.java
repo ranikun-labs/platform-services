@@ -153,6 +153,16 @@ class AccountStatusReconcilerTest {
     }
 
     @Test
+    void inactiveAuroraWithExistingMirrorAlsoRecordsDevAiRevoked() {
+        // O-6 (c) / contract §3.6: the rewrite of an existing INACTIVE row sets devAiAccess to REVOKED as well.
+        ledger.rows.put(account, new Row(AccountStatus.INACTIVE, 4));
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 4, null, null));
+
+        assertThat(reconciler.reconcile(account)).isEqualTo(Outcome.REPAIRED_BLOCK);
+        assertThat(mirror.items.get(account).devAiAccess()).isEqualTo("REVOKED");
+    }
+
+    @Test
     void blockedAuroraWithAheadActiveMirrorConvergesToBlockInsteadOfThrowing() {
         ledger.rows.put(account, new Row(AccountStatus.SUSPENDED, 5));
         mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 7, null, null));
