@@ -310,6 +310,61 @@ class DevAiGrantCommandTest {
                 .isEqualTo("arn:aws:sts::123456789012:assumed-role/dev-ai-operator/another-session");
     }
 
+    /** SSM stores the operator role as an IAM role ARN (RPL-447), not as an sts assumed-role ARN. */
+    private static final String IAM_ROLE_ARN = "arn:aws:iam::123456789012:role/dev-ai-operator";
+    private static final String IAM_PATH_ROLE_ARN = "arn:aws:iam::123456789012:role/platform/dev-ai-operator";
+
+    @Test
+    void assumedRoleSessionMatchesIamRoleArnWithoutPath() {
+        // FAILS on the current code: the caller is sts assumed-role, the SSM value is iam role.
+        setUp();
+        parameters.values.put(TrustedDevTarget.PATH_OPERATOR_ROLE_ARN, IAM_ROLE_ARN);
+
+        assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_OK);
+        assertThat(executor.calls).isEqualTo(1);
+        assertThat(executor.lastOperator).isEqualTo(SESSION_ARN);
+    }
+
+    @Test
+    void assumedRoleSessionMatchesIamRoleArnWithPath() {
+        // FAILS on the current code. The role path in SSM is ignored and only the RoleName is compared.
+        setUp();
+        parameters.values.put(TrustedDevTarget.PATH_OPERATOR_ROLE_ARN, IAM_PATH_ROLE_ARN);
+
+        assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_OK);
+        assertThat(executor.calls).isEqualTo(1);
+    }
+
+    @Test
+    void callerThatIsNotTheOperatorRoleIsDeniedForEveryForgeryShape() {
+        setUp();
+        parameters.values.put(TrustedDevTarget.PATH_OPERATOR_ROLE_ARN, IAM_ROLE_ARN);
+        String[] refused = {
+                // another role
+                "arn:aws:sts::123456789012:assumed-role/other-role/owner-session",
+                // session name forges the role: the real role name is "Other"
+                "arn:aws:sts::123456789012:assumed-role/Other/dev-ai-operator",
+                // role name that only starts with the operator role name
+                "arn:aws:sts::123456789012:assumed-role/dev-ai-operator-x/s",
+                // session contains a slash, so it is not a valid session name
+                "arn:aws:sts::123456789012:assumed-role/dev-ai-operator/owner-session/dev-ai-operator",
+                "arn:aws:sts::123456789012:assumed-role/dev-ai-operator/a/b",
+                // empty session name
+                "arn:aws:sts::123456789012:assumed-role/dev-ai-operator/",
+                // IAM user with the same name
+                "arn:aws:iam::123456789012:user/dev-ai-operator",
+                // federated user
+                "arn:aws:sts::123456789012:federated-user/dev-ai-operator",
+                // other account in the caller ARN (STS account is still the DEV account)
+                "arn:aws:sts::999999999999:assumed-role/dev-ai-operator/owner-session",
+        };
+        for (String arn : refused) {
+            caller = new FakeCaller(arn, DEV_ACCOUNT);
+            assertThat(command().run(GRANT_ARGS, allowedEnv())).as(arn).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
+        }
+        assertThat(executor.calls).isZero();
+    }
+
     @Test
     void roleLevelKeepsNonAssumedRoleArnsUnchanged() {
         assertThat(DevAiGrantCommand.roleLevel(SESSION_ARN)).isEqualTo(ROLE_ARN);
