@@ -50,6 +50,10 @@ platform:
   identity:
     auth:
       enabled: ${PLATFORM_IDENTITY_AUTH_ENABLED:false}
+    # Dev AI consent confirm (contract §10.2 G2). The route is OFF unless consent-confirm.enabled=true.
+    # fe-origin must equal the consent screen's exact origin (DEV_AI_FE_ORIGIN). Empty refuses every request.
+    dev-ai:
+      fe-origin: ${DEV_AI_FE_ORIGIN:}
     # Finance reference (DEV fixture) opt-ins. All default off; signup is DEV-only and must stay false elsewhere.
     # selected-account-ids and jwt.* are env-only (PLATFORM_IDENTITY_FINANCE_REFERENCE_SELECTED_ACCOUNT_IDS,
     # PLATFORM_IDENTITY_FINANCE_REFERENCE_JWT_*); they are bound only when the feature is enabled.
