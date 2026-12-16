@@ -161,7 +161,9 @@ class DevAiConsentTokenControllerTest {
         mvc.perform(authenticated(BODY)).andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.error").value("unavailable"));
 
-        when(mirror.read(account)).thenReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null, "GRANTED")));
+        // doReturn, not when(...): the mirror is still stubbed to throw, so calling it inside when(...) would throw here.
+        doReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null, "GRANTED")))
+                .when(mirror).read(account);
         when(issuer.issue(any(), any(), any())).thenThrow(new ConsentConfirmTokenStoreUnavailableException("down", null));
         mvc.perform(authenticated(BODY)).andExpect(status().isServiceUnavailable())
                 .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("consentToken"))));
