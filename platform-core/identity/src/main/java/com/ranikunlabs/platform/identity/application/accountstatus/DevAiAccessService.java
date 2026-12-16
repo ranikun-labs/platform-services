@@ -32,8 +32,10 @@ public class DevAiAccessService {
     public static final String REVOKED = "REVOKED";
 
     public enum GrantResult {
-        /** Both Aurora and the mirror are {@code GRANTED}. */
+        /** Both Aurora and the mirror are {@code GRANTED}, written by this call. */
         COMPLETED,
+        /** Both sides already {@code GRANTED}. Nothing was written and the version did not move (contract §3.10 I3). */
+        NO_OP,
         /** Premise failed (not ACTIVE, no mirror row, or an unfinished revoke is in the mirror). Nothing was written. */
         REFUSED,
         /** Aurora is {@code GRANTED}, but the phase-2 mirror write did not hold. Alert only, no retry. */
@@ -82,31 +84,47 @@ public class DevAiAccessService {
     }
 
     /** Result of phase 1, returned out of the lock. */
-    private record Pending(boolean refused, AccountStatusMirror snapshot, long newVersion) {
+    private record Pending(boolean refused, boolean noOp, AccountStatusMirror snapshot, long newVersion) {
+
+        static Pending refusal() {
+            return new Pending(true, false, null, 0L);
+        }
+
+        static Pending alreadyGranted() {
+            return new Pending(false, true, null, 0L);
+        }
     }
 
     public GrantResult grant(UUID accountId) {
         Objects.requireNonNull(accountId);
         Pending pending = ledger.withLockedAccount(accountId, locked -> {
             if (locked.status() != AccountStatus.ACTIVE) {
-                return new Pending(true, null, 0L);
+                return Pending.refusal();
             }
             Optional<AccountStatusMirror> stored = mirror.read(accountId);
             if (stored.isEmpty() || stored.get().status() != AccountStatus.ACTIVE) {
-                return new Pending(true, null, 0L);
+                return Pending.refusal();
             }
             AccountStatusMirror snapshot = stored.get();
+            if (GRANTED.equals(locked.devAiAccess()) && snapshot.devAiGranted()) {
+                // I3: both sides already hold the target value. No write, no version change.
+                return Pending.alreadyGranted();
+            }
             if (REVOKED.equals(snapshot.devAiAccess()) && snapshot.version() > locked.version()) {
                 // Unfinished revoke (contract §3.10 I4). A grant must not reverse it (DEC-127).
-                return new Pending(true, null, 0L);
+                return Pending.refusal();
             }
             long newVersion = Math.max(locked.version(), snapshot.version()) + 1;
             locked.recordDevAiAccess(GRANTED, newVersion);
-            return new Pending(false, snapshot, newVersion);
+            return new Pending(false, false, snapshot, newVersion);
         });
         if (pending.refused()) {
             audit("GRANT", accountId, GrantResult.REFUSED.name());
             return GrantResult.REFUSED;
+        }
+        if (pending.noOp()) {
+            audit("GRANT", accountId, GrantResult.NO_OP.name());
+            return GrantResult.NO_OP;
         }
         // Phase 2, outside the lock. Not retried: a failed condition is left to reconciliation (I0, I2).
         boolean written = mirror.replaceDevAiIfUnchanged(
