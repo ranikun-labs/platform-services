@@ -40,7 +40,8 @@ CLI는 아래 순서로 판정한다. 판정 규칙의 정본은 서비스(`DevA
    - 구현 상태(M01, ce02122): `DevAiAccessService.grant`는 락 아래에서 양쪽 `GRANTED`를 먼저 판정해 `NO_OP`를 돌려준다. 쓰기와 version 증가가 없다.
 5. 한쪽만 `GRANTED`면 정상 흐름이다.
    - Aurora만 `GRANTED`이면 부여를 다시 실행해 사본을 닫는다(부여 2단계, I0·I2).
-   - 사본만 `GRANTED`(Aurora는 아님)이면 부여 실행은 Aurora를 `GRANTED`로 쓰고 사본을 다시 써서 `COMPLETED`로 끝난다. 코드 기준이며, 설계 초안의 "부여로 뒤집지 않는다"를 고쳤다. 재조정기는 이 방향을 자동 회수(`RECONCILE_REVOKE`)한다. 부여를 재조정 회수보다 먼저 실행하면 사본의 `GRANTED`가 명시 운영자 결정으로 유지된다. 그래서 부여 전에 재조정 결과와 감사 기록을 함께 확인한다. 테스트 `mirrorOnlyGrantedIsClosedByAGrantRerunWithBothSidesWritten`이 이 동작을 고정한다.
+   - 사본만 `GRANTED`이면 막는 방향이므로 부여가 아니라 재조정·회수 경로로 간다. 부여로 뒤집지 않는다.
+   - 구현(RPL-447 수정): `REFUSED`에 해당하며, 구분 값은 `REFUSED_MIRROR_ONLY_GRANTED`다. 쓰기 0건이고 감사 기록을 남기며 CLI 종료 코드는 0이 아니다. 테스트 `mirrorOnlyGrantedIsRefusedWithoutAnyWriteAndAudited`가 이 동작을 고정한다.
    - 부분 실패: 1단계(Aurora) 저장소 예외는 던지고 `FAILED`로 감사한다. 2단계(사본) 저장소 예외는 `ALERT_MIRROR_NOT_GRANTED`로 돌려주며 `COMPLETED`로 보고하지 않는다(테스트 `phaseTwoStorageFailureIsAlertAndNeverCompleted`).
 6. 미완료 회수가 있으면 `REFUSED`다. 사본 `REVOKED`이고 사본 version이 Aurora보다 크거나, 같은 계정에 회수 경보가 열려 있으면 부여하지 않는다. 같은 회수 API를 다시 실행해 종결한다(DEC-127).
 
