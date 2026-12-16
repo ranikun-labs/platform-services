@@ -22,7 +22,8 @@ import java.time.Clock;
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 @EnableWebSecurity
 @Import({AuthController.class, OAuthHttpResponseMapper.class, IdentityHttpExceptionHandler.class,
-        CarelogRegistrationHttpConfiguration.class, DisconnectHandoffController.class})
+        CarelogRegistrationHttpConfiguration.class, DisconnectHandoffController.class,
+        DevAiConsentConfirmController.class})
 public class IdentityHttpConfiguration {
 
     private static final String AUTH_BASE_PATH = "/api/v1/auth";
