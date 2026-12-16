@@ -1,12 +1,13 @@
 # Dev AI 이용 자격 운영자 Runbook (O-18, DEC-136)
 
-상태: 초안. 실행 주체와 호출 경로는 아직 정해지지 않았다(아래 "미결").
+상태: 부여 CLI 구현(RPL-447, PR #100). 실행 주체 허용 목록과 DEV 대상 값은 CLI 코드에 고정되어 있고, 값이 placeholder로 남아 있으면 모든 실행을 거부한다. 실제 값은 배포 전 리뷰된 PR로 채운다. 회수 경로와 운영자 인가 계약은 아직 미결이다(아래 "미결").
 정본: `harness-foundation-docs` `docs/contracts/backend-service-foundation/platform-v2-auth-contract.md` §3.10, §3.6.
 
 ## 1. 범위
 
 - 운영자 HTTP API는 만들지 않는다. 이 runbook은 승인된 절차로 Core 메서드를 호출할 때의 순서와 확인 항목만 정한다.
-- 대상 메서드: `DevAiAccessService.grant(accountId)`, `DevAiAccessService.revoke(accountId)`.
+- 부여 대상 메서드: `DevAiAccessService.grant(accountId)`. 운영자 CLI `grant --account-id`로만 호출한다.
+- 회수 대상 메서드 `DevAiAccessService.revoke(accountId)`는 CLI가 아직 없다. 이 runbook의 회수 절차는 호출 경로가 정해질 때까지 쓰지 않는다(§6 미결).
 - 모든 호출은 감사 기록(`identity.dev-ai-audit` 로거, §4)을 남긴다.
 - 기능은 기본 OFF다. 판정은 사본의 `devAiAccess`가 정확히 `GRANTED`일 때만 허용한다.
 
@@ -33,14 +34,15 @@
 - 필수 설정 변수(이름만 기록):
   - `PLATFORM_ENVIRONMENT`: 정확히 `dev`. 다른 값·미설정은 모두 거부한다.
   - `PLATFORM_IDENTITY_ACCOUNT_STATUS_ENABLED`: 정확히 `true`. 아니면 거부한다.
-  - `DEV_AI_GRANT_OPERATOR_ARNS`: 허용된 실행 주체 ARN 목록(쉼표 구분). 비어 있거나 형식이 틀리면 거부한다.
+  - 실행 주체 허용 목록과 DEV 대상(AWS 계정 ID, Aurora 호스트·DB, DynamoDB 리전·테이블)은 환경변수가 아니라 CLI 코드(`TrustedDevTarget`)에 고정한다. 환경변수로 늘리거나 바꿀 수 없다. 값이 placeholder로 남아 있으면 모든 실행을 거부한다. 실제 값은 배포 전 리뷰된 PR로 채우며 추측해서 넣지 않는다.
+  - 아래 설정 값(Aurora URL, DynamoDB 리전·테이블)은 고정된 DEV 대상과 같아야 한다. 다르면 연결 전에 거부한다(종료 코드 3).
   - `PLATFORM_IDENTITY_REDIS_HOST`, `PLATFORM_IDENTITY_REDIS_PORT`, `PLATFORM_IDENTITY_REDIS_KEY_PREFIX`
   - `PLATFORM_IDENTITY_REDIS_USERNAME`, `PLATFORM_IDENTITY_REDIS_PASSWORD`: ACL을 쓰는 환경에서만. 값은 비밀 저장소에서 주입하고 기록하지 않는다.
   - `PLATFORM_IDENTITY_REDIS_CLUSTER_NODES`: 클러스터 구성일 때만.
   - `PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION`, `PLATFORM_IDENTITY_ACCOUNT_STATUS_ACCOUNT_STATUS_TABLE`, `PLATFORM_IDENTITY_ACCOUNT_STATUS_HANDOFF_TABLE`, `PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS`: 기동 검증에 필요한 사본(DynamoDB) 설정이다. 키 이름은 `IdentityAccountStatusProperties`의 `platform.identity.account-status.*`에서 Spring 관계형 바인딩으로 바뀐 것이다. 실제 기동 시 필요 여부는 UNKNOWN(시험 미실행).
   - Aurora 접속 설정(`platform.identity.datasource.url`, `username`, `password`에 대응하는 환경 변수): 이름은 Spring 관계형 바인딩 규칙을 따른다. 운영 세션 기준 실제 목록은 UNKNOWN이다.
 - 사본 접속: 실행 주체 역할이 사본 테이블에 쓸 권한을 가져야 한다. 권한은 이 문서 밖에서 정한다(§6).
-- 종료 코드: `0`은 `COMPLETED` 또는 `NO_OP`일 때만이다. `1`은 `REFUSED`·`REFUSED_MIRROR_ONLY_GRANTED`·`ALERT_*`·실행 예외다. `2`는 인자 오류, `3`은 거부(주체·설정·환경·기능 OFF)다. `1` 이상이면 GRANTED로 보고하지 않는다.
+- 종료 코드: `0`은 `COMPLETED` 또는 `NO_OP`일 때만이다. `1`은 `REFUSED`·`REFUSED_MIRROR_ONLY_GRANTED`·`ALERT_*`·실행 예외다. `2`는 인자 오류, `3`은 거부(주체·계정·설정·환경·기능 OFF·대상 불일치, 감사 결과 `DENIED_*`)다. `1` 이상이면 GRANTED로 보고하지 않는다.
 
 ## 3. 회수 (revoke)
 
@@ -52,7 +54,7 @@
 
 ## 4. 감사 기록
 
-- 형식: `dev_ai_audit operationId=<uuid> operation=<GRANT|REVOKE|RECONCILE_REVOKE> accountRef=<32자 hex> outcome=<결과>`.
+- 형식: `dev_ai_audit operationId=<uuid> operation=<GRANT|REVOKE|RECONCILE_REVOKE> accountRef=<32자 hex> outcome=<결과> operator=<검증된 AWS 주체 ARN 또는 ->`.
 - 원본 accountId는 로그에 남지 않는다. `accountRef`는 계정 UUID(소문자 정규형)의 SHA-256 앞 32자다. 키 없는 해시라서 후보 UUID를 가진 쪽은 같은 값을 계산해 대조할 수 있다(알려진 한계).
 - `operationId`는 호출마다 새로 만든 UUID다. 한 번의 부여·회수 호출을 로그 줄 단위로 추적할 때 쓴다.
 - 로그에는 nonce, bindSecret, 토큰을 남기지 않는다.
@@ -65,6 +67,6 @@
 
 ## 6. 미결 (Owner 결정 필요)
 
-- 호출 경로: 부여는 운영자 전용 CLI `grant --account-id <uuid>`(모듈 `dev-ai-grant-cli`, PR #100)로만 실행한다. 서비스 이미지에는 들어가지 않는다. 실행 주체는 AWS STS로 확인하고 허용 목록(`DEV_AI_GRANT_OPERATOR_ARNS`)과 대조한다. 실행 환경은 `dev`만 허용한다. 회수 경로는 아직 CLI가 없다. UNKNOWN.
+- 호출 경로: 부여는 운영자 전용 CLI `grant --account-id <uuid>`(모듈 `dev-ai-grant-cli`, PR #100)로만 실행한다. 서비스 이미지에는 들어가지 않는다. 실행 주체는 AWS STS로 확인하고 CLI 코드에 고정된 허용 목록과 대조한다. STS 계정과 Aurora·DynamoDB 대상도 고정된 DEV 값과 대조한다. 실행 환경 표시는 `dev`만 허용한다. 회수 경로는 아직 CLI가 없다. UNKNOWN.
 - 운영자 인증·인가 계약은 없다(H.3). 호출 권한은 이 runbook 밖에서 정해야 한다.
 - 감사 로그의 보존 기간과 저장 위치(현재는 Core 로그 한 곳)는 미정이다.

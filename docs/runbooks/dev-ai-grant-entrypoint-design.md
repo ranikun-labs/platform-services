@@ -8,7 +8,7 @@
 
 - 해결할 문제: `DevAiAccessService.grant(accountId)`(Core, #94)는 있지만 부르는 곳이 없다. 운영자가 기존 Owner 계정에 Dev AI 이용 자격(`GRANTED`)을 줄 방법이 지금은 없다.
 - 추천: (b) 서비스 이미지와 분리된 별도 CLI 모듈. 운영자만 실행하며, 실행 권한을 서비스 배포 권한과 섞지 않는다.
-- 이번 산출물: 이 설계 문서 1개. 자동 부여, DB 직접 수정, 공개 HTTP 운영자 API, 인증 우회는 만들지 않는다.
+- 이번 산출물: 설계 문서와 운영자 CLI 모듈(`dev-ai-grant-cli`, RPL-447 수정 커밋). 자동 부여, DB 직접 수정, 공개 HTTP 운영자 API, 인증 우회는 만들지 않는다. 회수 CLI와 실제 DEV 값 채우기는 이번 범위 밖이다.
 - 현재 실제 상태: 서비스 빈 `DevAiAccessService`는 `platform.identity.account-status.enabled=true`일 때만 생긴다(기본 OFF). 기본 설정에서 부여는 호출할 수 없다.
 
 ## 2. 진입 방식 비교
@@ -50,7 +50,7 @@ CLI는 아래 순서로 판정한다. 판정 규칙의 정본은 서비스(`DevA
 현재 `Slf4jDevAiAuditAdapter`가 남기는 줄: `dev_ai_audit operationId=<uuid> operation=<GRANT|REVOKE|...> accountRef=<32자 hex> outcome=<결과>`.
 
 - 누가: 줄 끝에 `operator=<검증된 AWS 주체 ARN>`을 추가했다(구현됨). 주체가 없는 호출(서비스의 회수·재조정)은 `operator=-`다. 기존 필드 순서는 바꾸지 않았다. CLI는 STS로 확인한 ARN만 기록하고, 형식이 맞지 않는 값은 부여 전에 거부한다.
-- 거부 기록: CLI가 주체·설정·환경·기능 플래그를 이유로 막으면 `outcome=DENIED_PRINCIPAL`, `DENIED_CONFIG`, `DENIED_ENVIRONMENT`, `DENIED_FEATURE_OFF` 중 하나를 남긴다.
+- 거부 기록: CLI가 주체·설정·환경·기능 플래그를 이유로 막으면 `outcome=DENIED_PRINCIPAL`, `DENIED_CONFIG`, `DENIED_TARGET`, `DENIED_ENVIRONMENT`, `DENIED_FEATURE_OFF` 중 하나를 남긴다. `DENIED_TARGET`은 STS 계정 또는 Aurora·DynamoDB 대상이 고정된 DEV 값과 다를 때다.
 - 언제: 로그 타임스탬프.
 - 어떤 계정: `accountRef`(계정 UUID 소문자 정규형의 SHA-256 앞 32자). 키가 없는 해시라서 후보 UUID를 가진 쪽은 대조할 수 있다. 알려진 한계이며, 이를 막으려고 비밀값을 새로 만들지 않는다.
 - 원본 accountId: 로그와 표준 출력 어디에도 쓰지 않는다. 실행 인자는 셸 히스토리에 남을 수 있으므로 운영 세션에서 히스토리를 끄고 실행한다. accountId는 비밀값은 아니지만 식별자이므로 공유 채널에 붙이지 않는다.
@@ -73,11 +73,11 @@ CLI는 아래 순서로 판정한다. 판정 규칙의 정본은 서비스(`DevA
 
 ## 7. 실패 테스트 목록 (구현 PR에서 작성)
 
-이번 PR은 문서만 바꾼다. 아래 테스트는 설계 목록이며 실행하지 않는다(NOT_RUN).
+아래 목록은 설계 시험 목록이다. "현재 코드" 열은 RPL-447 수정 후 구현 기준이며, 실제 실행 결과는 PR #100 본문에 적는다.
 
 | ID | 테스트 | 기대 결과 | 현재 코드 |
 |---|---|---|---|
-| T-1 | UUID 형식이 아닌 인자 | 실행 안 함, 종료 코드 2 | 없음(CLI 미구현) |
+| T-1 | UUID 형식이 아닌 인자 | 실행 안 함, 종료 코드 2 | 구현됨(`DevAiGrantCommandTest.invalidArgumentsExitWithUsageCodeAndNeverCallAnything`) |
 | T-2 | Aurora 행 없음·`SUSPENDED`·`INACTIVE` | `REFUSED`, Aurora·사본 쓰기 0건 | 서비스가 `REFUSED` 처리(락 안 검사) |
 | T-3 | 사본 행 없음 | `REFUSED`, DynamoDB 쓰기 0건 | 서비스가 `REFUSED` 처리 |
 | T-4 | 양쪽 이미 `GRANTED` | `NO_OP`, version 불변, 쓰기 0건 | 구현됨(M01, 테스트 통과) |
@@ -106,4 +106,5 @@ CLI는 아래 순서로 판정한다. 판정 규칙의 정본은 서비스(`DevA
 - `accountRef`는 키 없는 해시라서 후보 UUID로 대조할 수 있다.
 - 부여 2단계가 실패하면 Aurora는 `GRANTED`, 사본은 아님 상태가 남는다. 재조정 경보와 운영자 재실행에 의존한다.
 - 배포 상태와 PROD 설정은 확인하지 못했다. UNKNOWN.
-- 근거로 읽은 코드: `DevAiAccessService.java`(grant에 no-op 없음, `GrantResult`에 `NO_OP` 없음), `IdentityAccountStatusConfiguration.java`(기능 OFF일 때 빈 없음), `Slf4jDevAiAuditAdapter.java`(줄 형식과 `accountRef`). 이 문서는 실제 실행이나 테스트로 검증하지 않았다.
+- 근거로 읽은 코드: `DevAiAccessService.java`, `IdentityAccountStatusConfiguration.java`(기능 OFF일 때 빈 없음), `Slf4jDevAiAuditAdapter.java`(줄 형식과 `accountRef`). 이 문서를 처음 쓸 때는 `NO_OP`가 없었고, 지금은 있다(ce02122).
+- 실행과 테스트 검증 결과는 이 문서가 아니라 PR #100 본문에 적는다. 이 문서에는 검증 결과를 쓰지 않는다.
