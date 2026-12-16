@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.application.handoff;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailureException;
+import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenPort;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailureException.Reason;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffGrant;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffRecord;
@@ -45,6 +46,7 @@ public class IdentityBridgeHandoffService {
 
     private final AccountStatusMirrorPort accountStatus;
     private final IdentityHandoffStorePort handoffStore;
+    private final ConsentConfirmTokenPort consentTokens;
     private final Clock clock;
     private final long clockSkewSeconds;
     private final SecureRandom random;
@@ -73,11 +75,29 @@ public class IdentityBridgeHandoffService {
             SecureRandom random,
             boolean disconnectEnabled
     ) {
+        this(accountStatus, handoffStore, ConsentConfirmTokenPort.DENY_ALL, clock, clockSkewSeconds, random,
+                disconnectEnabled);
+    }
+
+    /**
+     * @param consentTokens verifies the G4 consent confirmation token. Production uses {@link ConsentConfirmTokenPort#DENY_ALL}
+     *                      until the G4 issuance path is defined, so no login handoff is created.
+     */
+    public IdentityBridgeHandoffService(
+            AccountStatusMirrorPort accountStatus,
+            IdentityHandoffStorePort handoffStore,
+            ConsentConfirmTokenPort consentTokens,
+            Clock clock,
+            long clockSkewSeconds,
+            SecureRandom random,
+            boolean disconnectEnabled
+    ) {
         if (clockSkewSeconds < 0) {
             throw new IllegalArgumentException("clockSkewSeconds must not be negative");
         }
         this.accountStatus = Objects.requireNonNull(accountStatus);
         this.handoffStore = Objects.requireNonNull(handoffStore);
+        this.consentTokens = Objects.requireNonNull(consentTokens);
         this.clock = Objects.requireNonNull(clock);
         this.clockSkewSeconds = clockSkewSeconds;
         this.random = Objects.requireNonNull(random);
@@ -85,11 +105,17 @@ public class IdentityBridgeHandoffService {
     }
 
     /**
-     * @param clientId     the product client that starts the authorization (validated, not stored here)
-     * @param bindingHash  lowercase hex SHA-256 computed by the OAuth Lambda. Core does not compute it (M-9).
-     * @param consented    explicit consent from the Identity consent step
-     * @param consentedAt  the instant consent was first confirmed. A retry for the same consent passes the same
-     *                     value, and it is stored unchanged (§17.2.b, DEC-131)
+     * Confirms consent and creates the one-time login bridge handoff (contract §10.2 G1, G2, G4).
+     *
+     * <p>Order: format checks, mirror read (ACTIVE and Dev AI GRANTED), consent token consume, then one
+     * conditional PutItem. {@code consentedAt} is this Core's own server clock; the client never supplies it.
+     * {@code consentedAt} is the consent marker, so no separate consent flag is written. The raw nonce is
+     * returned once and never stored or logged.
+     *
+     * @param accountId    the account authenticated by the Bearer token (never read from the request body)
+     * @param interactionUid the OAuth interaction the browser started; stored for the OAuth-side check only
+     * @param bindingHash  lowercase hex SHA-256 computed by the OAuth Lambda. Core checks only the format (M-9).
+     * @param consentToken the one-time G4 confirmation token from the consent screen
      * @throws HandoffFailureException with a fixed reason for refusals
      * @throws com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException
      *         when the mirror cannot be read. This is fail-closed and is not a refusal reason.
@@ -97,19 +123,22 @@ public class IdentityBridgeHandoffService {
     public HandoffGrant createHandoff(
             UUID accountId,
             String clientId,
+            String interactionUid,
             String bindingHash,
-            boolean consented,
-            long consentedAt
+            String consentToken
     ) {
         Objects.requireNonNull(accountId);
-        if (!consented) {
-            throw new HandoffFailureException(Reason.CONSENT_MISSING);
-        }
         if (clientId == null || clientId.isBlank()) {
             throw new HandoffFailureException(Reason.INVALID_CLIENT);
         }
+        if (interactionUid == null || !OPAQUE_TOKEN.matcher(interactionUid).matches()) {
+            throw new HandoffFailureException(Reason.INVALID_INTERACTION);
+        }
         if (bindingHash == null || !BINDING_HASH.matcher(bindingHash).matches()) {
             throw new HandoffFailureException(Reason.INVALID_BINDING);
+        }
+        if (consentToken == null || consentToken.isEmpty()) {
+            throw new HandoffFailureException(Reason.CONSENT_TOKEN_INVALID);
         }
         Optional<AccountStatusMirror> stored = accountStatus.read(accountId);
         if (stored.isEmpty() || stored.get().status() != AccountStatus.ACTIVE) {
@@ -119,20 +148,26 @@ public class IdentityBridgeHandoffService {
         if (!stored.get().devAiGranted()) {
             throw new HandoffFailureException(Reason.DEV_AI_NOT_GRANTED);
         }
+        switch (consentTokens.consume(new ConsentConfirmTokenPort.Claim(consentToken, accountId, clientId, interactionUid))) {
+            case CONSUMED -> { }
+            case EXPIRED -> throw new HandoffFailureException(Reason.CONSENT_TOKEN_EXPIRED);
+            case INVALID -> throw new HandoffFailureException(Reason.CONSENT_TOKEN_INVALID);
+        }
 
         String nonce = newNonce();
-        long createdAt = clock.instant().getEpochSecond();
-        long expiresAt = createdAt + HANDOFF_LIFETIME_SECONDS;
+        // One server clock reading t serves as consentedAt, createdAt, and the start of the 60-second lifetime.
+        long t = clock.instant().getEpochSecond();
+        long expiresAt = t + HANDOFF_LIFETIME_SECONDS;
         HandoffRecord record = HandoffRecord.loginBridge(
                 sha256Hex(nonce),
                 accountId,
                 bindingHash,
-                createdAt,
+                t,
                 expiresAt,
-                createdAt + HANDOFF_LIFETIME_SECONDS + clockSkewSeconds,
-                // consentedAt is the instant Core first confirmed consent (DEC-131). A retry passes the same value.
-                consentedAt,
-                clientId);
+                t + HANDOFF_LIFETIME_SECONDS + clockSkewSeconds,
+                t,
+                clientId,
+                interactionUid);
         if (!handoffStore.putIfAbsent(record)) {
             throw new HandoffFailureException(Reason.NONCE_COLLISION);
         }

@@ -4,7 +4,10 @@ package com.ranikunlabs.platform.identity.application.port.handoff;
 public class HandoffFailureException extends RuntimeException {
 
     public enum Reason {
-        CONSENT_MISSING,
+        /** The consent confirmation token is absent, mismatched, bound elsewhere, or already used (contract G4). */
+        CONSENT_TOKEN_INVALID,
+        /** The consent confirmation token is past its 300-second lifetime (contract G4). */
+        CONSENT_TOKEN_EXPIRED,
         INVALID_BINDING,
         INVALID_CLIENT,
         ACCOUNT_NOT_ACTIVE,

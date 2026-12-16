@@ -29,7 +29,7 @@ class DynamoIdentityHandoffAdapterTest {
     @Test
     void handoffPutIsConditionalOnNonceHashAndHasNoReadOrConsume() {
         DynamoIdentityHandoffAdapter handoff = new DynamoIdentityHandoffAdapter(dynamo, "test-handoff");
-        HandoffRecord record = HandoffRecord.loginBridge("a".repeat(64), account, "b".repeat(64), 1L, 61L, 91L, 1L, "client-42");
+        HandoffRecord record = HandoffRecord.loginBridge("a".repeat(64), account, "b".repeat(64), 1L, 61L, 91L, 1L, "client-42", "interaction-uid-0001");
 
         assertThat(handoff.putIfAbsent(record)).isTrue();
 
@@ -40,7 +40,9 @@ class DynamoIdentityHandoffAdapterTest {
         assertThat(captor.getValue().item()).containsEntry("consentedAt", AttributeValue.builder().n("1").build());
         assertThat(captor.getValue().item()).containsEntry("clientId", AttributeValue.builder().s("client-42").build());
         assertThat(captor.getValue().item()).containsEntry("purpose", AttributeValue.builder().s("login_bridge").build());
-        assertThat(captor.getValue().item()).doesNotContainKeys("disconnectKey", "interactionUid");
+        // login_bridge stores the OAuth interaction for the OAuth-side check, and never a disconnectKey.
+        assertThat(captor.getValue().item()).containsEntry("interactionUid", AttributeValue.builder().s("interaction-uid-0001").build());
+        assertThat(captor.getValue().item()).doesNotContainKey("disconnectKey");
         verify(dynamo, never()).getItem(any(GetItemRequest.class));
         verify(dynamo, never()).updateItem(any(UpdateItemRequest.class));
     }
@@ -51,7 +53,7 @@ class DynamoIdentityHandoffAdapterTest {
         doThrow(ConditionalCheckFailedException.builder().message("exists").build())
                 .when(dynamo).putItem(any(PutItemRequest.class));
 
-        assertThat(handoff.putIfAbsent(HandoffRecord.loginBridge("c".repeat(64), account, "b".repeat(64), 1L, 61L, 91L, 1L, "client-42"))).isFalse();
+        assertThat(handoff.putIfAbsent(HandoffRecord.loginBridge("c".repeat(64), account, "b".repeat(64), 1L, 61L, 91L, 1L, "client-42", null))).isFalse();
     }
 
     @Test
