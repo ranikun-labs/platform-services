@@ -20,9 +20,27 @@
 |---|---|---|
 | `COMPLETED` | Aurora와 사본이 모두 `GRANTED` | 없음 |
 | `REFUSED` | 전제 불충족(Aurora 비활성, 사본 행 없음, 미완료 회수) | 원인을 확인한다. 미완료 회수면 §3로 회수를 먼저 종결한다. 부여를 반복 호출하지 않는다 |
+| `REFUSED_MIRROR_ONLY_GRANTED` | 사본만 `GRANTED`이고 Aurora는 아님(상태 불일치). 쓰기 0건 | 부여를 재실행하지 않는다. 같은 계정의 사본·Aurora 상태를 대조하고 재조정 결과를 확인한 뒤 Owner에게 보고한다 |
 | `ALERT_MIRROR_NOT_GRANTED` | Aurora는 `GRANTED`, 사본 쓰기 조건 실패 | 경보로 기록한다. 같은 `grant`를 1회 재실행하거나 재조정을 기다린다. 두 번 이상 실패하면 중단하고 보고한다 |
 
 부여 전 확인: 같은 계정에 미해결 회수 경보가 있으면 부여를 쓰지 않는다. 회수 API를 다시 실행해 종결한다(DEC-127).
+
+### 2-1. CLI 실행 전제 (`dev-ai-grant-cli`)
+
+부여는 운영자 CLI `grant --account-id <UUID>`로만 실행한다. 값은 이 문서에 적지 않는다. 설정은 실행 세션에 주입한다.
+
+- 실행 전 확인: 실행 세션의 셸 히스토리를 끄고, accountId를 공유 채널에 붙이지 않는다.
+- 필수 설정 변수(이름만 기록):
+  - `PLATFORM_ENVIRONMENT`: 정확히 `dev`. 다른 값·미설정은 모두 거부한다.
+  - `PLATFORM_IDENTITY_ACCOUNT_STATUS_ENABLED`: 정확히 `true`. 아니면 거부한다.
+  - `DEV_AI_GRANT_OPERATOR_ARNS`: 허용된 실행 주체 ARN 목록(쉼표 구분). 비어 있거나 형식이 틀리면 거부한다.
+  - `PLATFORM_IDENTITY_REDIS_HOST`, `PLATFORM_IDENTITY_REDIS_PORT`, `PLATFORM_IDENTITY_REDIS_KEY_PREFIX`
+  - `PLATFORM_IDENTITY_REDIS_USERNAME`, `PLATFORM_IDENTITY_REDIS_PASSWORD`: ACL을 쓰는 환경에서만. 값은 비밀 저장소에서 주입하고 기록하지 않는다.
+  - `PLATFORM_IDENTITY_REDIS_CLUSTER_NODES`: 클러스터 구성일 때만.
+  - `PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION`, `PLATFORM_IDENTITY_ACCOUNT_STATUS_ACCOUNT_STATUS_TABLE`, `PLATFORM_IDENTITY_ACCOUNT_STATUS_HANDOFF_TABLE`, `PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS`: 기동 검증에 필요한 사본(DynamoDB) 설정이다. 키 이름은 `IdentityAccountStatusProperties`의 `platform.identity.account-status.*`에서 Spring 관계형 바인딩으로 바뀐 것이다. 실제 기동 시 필요 여부는 UNKNOWN(시험 미실행).
+  - Aurora 접속 설정(`platform.identity.datasource.url`, `username`, `password`에 대응하는 환경 변수): 이름은 Spring 관계형 바인딩 규칙을 따른다. 운영 세션 기준 실제 목록은 UNKNOWN이다.
+- 사본 접속: 실행 주체 역할이 사본 테이블에 쓸 권한을 가져야 한다. 권한은 이 문서 밖에서 정한다(§6).
+- 종료 코드: `0`은 `COMPLETED` 또는 `NO_OP`일 때만이다. `1`은 `REFUSED`·`REFUSED_MIRROR_ONLY_GRANTED`·`ALERT_*`·실행 예외다. `2`는 인자 오류, `3`은 거부(주체·설정·환경·기능 OFF)다. `1` 이상이면 GRANTED로 보고하지 않는다.
 
 ## 3. 회수 (revoke)
 
