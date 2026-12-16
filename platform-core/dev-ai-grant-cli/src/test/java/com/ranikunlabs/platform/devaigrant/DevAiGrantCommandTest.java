@@ -172,6 +172,17 @@ class DevAiGrantCommandTest {
     }
 
     @Test
+    void mirrorOnlyGrantedRefusalExitsNonZeroAndIsNeverReportedAsGranted() {
+        // RPL-447: a mirror/Aurora state mismatch must end with a non-zero exit code and no GRANTED report.
+        setUp();
+        executor.result = GrantResult.REFUSED_MIRROR_ONLY_GRANTED;
+
+        assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_NOT_GRANTED);
+        assertThat(out.toString(StandardCharsets.UTF_8)).contains("REFUSED_MIRROR_ONLY_GRANTED").doesNotContain("COMPLETED");
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains("GRANTED로 보고하지 않습니다");
+    }
+
+    @Test
     void executorFailureExitsNonZeroAndPrintsNoAccountId() {
         setUp();
         executor.failure = new IllegalStateException("aurora down for " + ACCOUNT);

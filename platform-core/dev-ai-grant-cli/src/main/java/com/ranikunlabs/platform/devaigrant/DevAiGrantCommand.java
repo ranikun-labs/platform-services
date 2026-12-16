@@ -122,7 +122,13 @@ public final class DevAiGrantCommand {
         out.println("결과: " + result.name());
         boolean granted = result == GrantResult.COMPLETED || result == GrantResult.NO_OP;
         if (!granted) {
-            err.println("GRANTED로 보고하지 않습니다. 재조정 경보를 확인하고 같은 명령을 1회 재실행하세요.");
+            err.println("GRANTED로 보고하지 않습니다.");
+            if (result == GrantResult.REFUSED_MIRROR_ONLY_GRANTED) {
+                // Re-running cannot help here: the same mismatch is refused again. Only the mismatch review resolves it.
+                err.println("사본만 GRANTED인 상태 불일치라 쓰기 없이 거부했습니다. 같은 명령을 재실행하지 말고 재조정 경보를 확인하세요.");
+            } else {
+                err.println("재조정 경보를 확인하고 같은 명령을 1회 재실행하세요.");
+            }
         }
         return granted ? EXIT_OK : EXIT_NOT_GRANTED;
     }
