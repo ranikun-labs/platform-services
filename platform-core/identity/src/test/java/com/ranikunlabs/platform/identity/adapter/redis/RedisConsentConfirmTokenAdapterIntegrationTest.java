@@ -39,6 +39,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class RedisConsentConfirmTokenAdapterIntegrationTest {
 
+    private static final String BEARER = "2".repeat(64);
+
     private static final GenericContainer<?> VALKEY =
             new GenericContainer<>(DockerImageName.parse(
                     "valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11"))
@@ -79,12 +81,12 @@ class RedisConsentConfirmTokenAdapterIntegrationTest {
     }
 
     private static Claim claim(String token, UUID account, String client, String interaction) {
-        return new Claim(token, account, client, interaction);
+        return new Claim(token, account, client, interaction, BEARER);
     }
 
     @Test
     void issuedTokenIsStoredOnlyAsAHashWithThe300SecondTtl() {
-        String token = adapter.issue(account, "client-42", "interaction-uid-0001");
+        String token = adapter.issue(account, "client-42", "interaction-uid-0001", BEARER);
 
         assertThat(token).hasSize(43).matches("^[A-Za-z0-9_-]+$");
         assertThat(redisTemplate.hasKey("devai:consent:" + sha256Hex(token))).isTrue();
@@ -102,7 +104,7 @@ class RedisConsentConfirmTokenAdapterIntegrationTest {
 
     @Test
     void matchingBindingConsumesOnceAndAReplayIsInvalid() {
-        String token = adapter.issue(account, "client-42", "interaction-uid-0001");
+        String token = adapter.issue(account, "client-42", "interaction-uid-0001", BEARER);
 
         assertThat(adapter.consume(claim(token, account, "client-42", "interaction-uid-0001")))
                 .isEqualTo(Outcome.CONSUMED);
@@ -112,19 +114,19 @@ class RedisConsentConfirmTokenAdapterIntegrationTest {
 
     @Test
     void aMismatchedBindingIsInvalidAndBurnsTheToken() {
-        String interactionToken = adapter.issue(account, "client-42", "interaction-uid-0001");
+        String interactionToken = adapter.issue(account, "client-42", "interaction-uid-0001", BEARER);
         assertThat(adapter.consume(claim(interactionToken, account, "client-42", "interaction-uid-9999")))
                 .isEqualTo(Outcome.INVALID);
         assertThat(adapter.consume(claim(interactionToken, account, "client-42", "interaction-uid-0001")))
                 .isEqualTo(Outcome.INVALID);
 
-        String clientToken = adapter.issue(account, "client-42", "interaction-uid-0001");
+        String clientToken = adapter.issue(account, "client-42", "interaction-uid-0001", BEARER);
         assertThat(adapter.consume(claim(clientToken, account, "client-99", "interaction-uid-0001")))
                 .isEqualTo(Outcome.INVALID);
         assertThat(adapter.consume(claim(clientToken, account, "client-42", "interaction-uid-0001")))
                 .isEqualTo(Outcome.INVALID);
 
-        String sessionToken = adapter.issue(account, "client-42", "interaction-uid-0001");
+        String sessionToken = adapter.issue(account, "client-42", "interaction-uid-0001", BEARER);
         assertThat(adapter.consume(claim(sessionToken, UUID.randomUUID(), "client-42", "interaction-uid-0001")))
                 .isEqualTo(Outcome.INVALID);
         assertThat(adapter.consume(claim(sessionToken, account, "client-42", "interaction-uid-0001")))
@@ -141,7 +143,7 @@ class RedisConsentConfirmTokenAdapterIntegrationTest {
     void anExpiredTokenIsInvalidBecauseItsKeyIsGone() throws InterruptedException {
         RedisConsentConfirmTokenAdapter shortLived =
                 new RedisConsentConfirmTokenAdapter(redisTemplate, new SecureRandom(), Duration.ofSeconds(1));
-        String token = shortLived.issue(account, "client-42", "interaction-uid-0001");
+        String token = shortLived.issue(account, "client-42", "interaction-uid-0001", BEARER);
 
         Thread.sleep(1_500L);
 
@@ -151,7 +153,7 @@ class RedisConsentConfirmTokenAdapterIntegrationTest {
 
     @Test
     void concurrentConsumesOfOneTokenLetExactlyOneSucceed() throws Exception {
-        String token = adapter.issue(account, "client-42", "interaction-uid-0001");
+        String token = adapter.issue(account, "client-42", "interaction-uid-0001", BEARER);
         int contenders = 16;
         ExecutorService pool = Executors.newFixedThreadPool(contenders);
         CountDownLatch start = new CountDownLatch(1);
@@ -197,7 +199,7 @@ class RedisConsentConfirmTokenAdapterIntegrationTest {
             RedisConsentConfirmTokenAdapter dead =
                     new RedisConsentConfirmTokenAdapter(deadTemplate, new SecureRandom(), Duration.ofSeconds(300));
 
-            assertThatThrownBy(() -> dead.issue(account, "client-42", "interaction-uid-0001"))
+            assertThatThrownBy(() -> dead.issue(account, "client-42", "interaction-uid-0001", BEARER))
                     .isInstanceOf(ConsentConfirmTokenStoreUnavailableException.class);
             assertThatThrownBy(() -> dead.consume(claim("any-token", account, "client-42", "interaction-uid-0001")))
                     .isInstanceOf(ConsentConfirmTokenStoreUnavailableException.class);
