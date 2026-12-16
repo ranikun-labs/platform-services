@@ -58,6 +58,7 @@ class DevAiCorsConfiguration {
     private companion object {
         val ALLOWED_PATHS = setOf(
             "/api/v1/auth/login",
+            "/api/v1/auth/dev-ai/consent/token",
             "/api/v1/auth/dev-ai/consent/confirm",
             "/api/v1/auth/dev-ai/disconnect/handoff",
         )
