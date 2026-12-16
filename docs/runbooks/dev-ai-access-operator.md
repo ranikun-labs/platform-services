@@ -37,11 +37,22 @@
   - 실행 주체 허용 역할과 DEV 대상(AWS 계정 ID, Aurora 호스트·DB, DynamoDB 리전·테이블)은 환경 변수가 아니라 SSM Parameter Store에서 읽는다. 경로는 `/dev/platform/devai-grant/` 아래 7개이며 CLI 코드(`TrustedDevTarget`)에 고정되어 있다. 모두 `String`이고 복호화 없이 읽는다. 읽기 실패·누락·빈 값은 `DENIED_CONFIG`(종료 코드 3)로 거부하며, STS 호출과 부여는 하지 않는다.
   - SSM 리전은 `ap-northeast-2`로 코드에 고정한다. 엔드포인트나 리전을 재지정하는 환경 변수(`AWS_ENDPOINT_URL*`, `AWS_REGION`, `AWS_DEFAULT_REGION`)와 시스템 프로퍼티(`aws.*endpoint*`, `aws.region`)가 있으면 SSM 클라이언트를 만들기 전에 거부한다. 셸에 `AWS_REGION`이 설정된 운영자는 실행 전에 그 값을 해제해야 한다.
   - 아래 설정 값(Aurora URL, DynamoDB 리전·테이블)은 SSM에서 읽은 DEV 대상과 같아야 한다. 다르면 연결 전에 거부한다(종료 코드 3).
+  - 실행 주체 대조 규칙: SSM `operator-role-arn`(IAM role ARN, path는 무시하고 RoleName만 본다)과 caller의 STS assumed-role 세션 ARN은 partition·계정·RoleName이 모두 같을 때만 허용한다. 세션 이름에 `/`는 들어갈 수 없다.
   - `PLATFORM_IDENTITY_REDIS_HOST`, `PLATFORM_IDENTITY_REDIS_PORT`, `PLATFORM_IDENTITY_REDIS_KEY_PREFIX`
   - `PLATFORM_IDENTITY_REDIS_USERNAME`, `PLATFORM_IDENTITY_REDIS_PASSWORD`: ACL을 쓰는 환경에서만. 값은 비밀 저장소에서 주입하고 기록하지 않는다.
   - `PLATFORM_IDENTITY_REDIS_CLUSTER_NODES`: 클러스터 구성일 때만.
   - `PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION`, `PLATFORM_IDENTITY_ACCOUNT_STATUS_ACCOUNT_STATUS_TABLE`, `PLATFORM_IDENTITY_ACCOUNT_STATUS_HANDOFF_TABLE`, `PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS`: 기동 검증에 필요한 사본(DynamoDB) 설정이다. 키 이름은 `IdentityAccountStatusProperties`의 `platform.identity.account-status.*`에서 Spring 관계형 바인딩으로 바뀐 것이다. 실제 기동 시 필요 여부는 UNKNOWN(시험 미실행).
   - Aurora 접속 설정(`platform.identity.datasource.url`, `username`, `password`에 대응하는 환경 변수): 이름은 Spring 관계형 바인딩 규칙을 따른다. 운영 세션 기준 실제 목록은 UNKNOWN이다.
+    - 비밀번호 전달 방식: 비밀번호는 기존 Secrets Manager의 지정 secret 하나에서 읽는다. secret 이름은 Infra가 정한 이름 규칙(DEV 전용)을 따르며 실제 이름은 이 문서에 적지 않는다.
+    - CLI 전용 역할은 그 secret에 대한 `GetSecretValue` 권한만 가진다.
+    - 절차 예시(서브셸 안에서):
+      - `set +o history`로 셸 이력을 끈다.
+      - 비밀번호는 `export`하지 않는 지역 변수에 담는다.
+      - 그 변수를 `VAR=... java -jar ...`처럼 CLI 프로세스에만 넘긴다.
+      - 실행이 끝나면 `unset`한다.
+    - 금지: 비밀번호를 명령행 인자로 넘기지 않는다. 로그, 임시 파일, Git에도 남기지 않는다.
+    - 금지: DB 관리자 계정과 PROD secret은 쓰지 않는다.
+    - 범위 밖: IAM DB 인증 전환은 이번 범위가 아니다.
 - 사본 접속: 실행 주체 역할이 사본 테이블에 쓸 권한을 가져야 한다. 권한은 이 문서 밖에서 정한다(§6).
 - 종료 코드: `0`은 `COMPLETED` 또는 `NO_OP`일 때만이다. `1`은 `REFUSED`·`REFUSED_MIRROR_ONLY_GRANTED`·`ALERT_*`·실행 예외다. `2`는 인자 오류, `3`은 거부(주체·계정·설정·환경·기능 OFF·대상 불일치, 감사 결과 `DENIED_*`)다. `1` 이상이면 GRANTED로 보고하지 않는다.
 
