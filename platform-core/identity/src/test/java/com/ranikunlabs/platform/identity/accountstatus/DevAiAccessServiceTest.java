@@ -197,6 +197,19 @@ class DevAiAccessServiceTest {
     }
 
     @Test
+    void grantWhenBothSidesAlreadyGrantedIsNoOpAndKeepsVersion() {
+        // Contract §3.10 I3: same target on both sides writes nothing and keeps version.
+        assertThat(devAi.grant(account)).isEqualTo(GrantResult.COMPLETED);
+        mirror.writes.clear();
+
+        // Compared by name so this test compiles before GrantResult.NO_OP exists.
+        assertThat(devAi.grant(account).name()).isEqualTo("NO_OP");
+        assertThat(ledger.rows.get(account).version).isEqualTo(6);
+        assertThat(mirror.items.get(account).version()).isEqualTo(6);
+        assertThat(mirror.writes).isEmpty();
+    }
+
+    @Test
     void blockAndUnblockDoNotTouchDevAiAccess() {
         devAi.grant(account);
 
