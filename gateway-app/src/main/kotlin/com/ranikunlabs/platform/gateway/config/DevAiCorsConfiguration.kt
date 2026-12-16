@@ -56,7 +56,11 @@ class DevAiCorsConfiguration {
     }
 
     private companion object {
-        val ALLOWED_PATHS = setOf("/api/v1/auth/login", "/api/v1/auth/dev-ai/disconnect/handoff")
+        val ALLOWED_PATHS = setOf(
+            "/api/v1/auth/login",
+            "/api/v1/auth/dev-ai/consent/confirm",
+            "/api/v1/auth/dev-ai/disconnect/handoff",
+        )
         val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "[::1]")
         const val HTTPS_DEFAULT_PORT = 443
     }
