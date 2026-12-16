@@ -34,6 +34,7 @@
 CLI는 아래 순서로 판정한다. 판정 규칙의 정본은 서비스(`DevAiAccessService`)에 한 곳만 둔다. CLI는 형식 검증만 중복으로 한다.
 
 1. 인자 검증(CLI 전용): `accountId`는 UUID 형식 1개만 받는다. 형식이 다르면 실행하지 않고 종료 코드 2를 준다.
+1-1. 신뢰 값 읽기(RPL-447, 인자 검증 직후 · STS 호출 전): SSM Parameter Store의 고정 경로 7개(`/dev/platform/devai-grant/` 아래)를 `String`으로 읽는다. 엔드포인트·리전 재지정이 있으면 클라이언트를 만들기 전에 거부한다. 읽기 실패·누락·빈 값은 `DENIED_CONFIG`로 끝내고 STS 호출과 부여를 하지 않는다. 경로는 코드에 고정되어 환경 변수로 바꿀 수 없다.
 2. Aurora 계정 상태: `ACTIVE`여야 한다. 락 아래에서 서비스가 다시 확인한다. CLI의 사전 조회는 빠른 거절일 뿐이다.
 3. 사본 정합(계약 §3.10 전제): 사본 `accountStatus`가 정확히 `ACTIVE`여야 한다. 사본 행이 없거나 `INACTIVE`·`SUSPENDED`면 `REFUSED`다.
 4. 이미 양쪽 `GRANTED`면 no-op이다(계약 I3). 쓰기도 version 증가도 없이 성공을 돌려준다.
@@ -50,7 +51,7 @@ CLI는 아래 순서로 판정한다. 판정 규칙의 정본은 서비스(`DevA
 현재 `Slf4jDevAiAuditAdapter`가 남기는 줄: `dev_ai_audit operationId=<uuid> operation=<GRANT|REVOKE|...> accountRef=<32자 hex> outcome=<결과>`.
 
 - 누가: 줄 끝에 `operator=<검증된 AWS 주체 ARN>`을 추가했다(구현됨). 주체가 없는 호출(서비스의 회수·재조정)은 `operator=-`다. 기존 필드 순서는 바꾸지 않았다. CLI는 STS로 확인한 ARN만 기록하고, 형식이 맞지 않는 값은 부여 전에 거부한다.
-- 거부 기록: CLI가 주체·설정·환경·기능 플래그를 이유로 막으면 `outcome=DENIED_PRINCIPAL`, `DENIED_CONFIG`, `DENIED_TARGET`, `DENIED_ENVIRONMENT`, `DENIED_FEATURE_OFF` 중 하나를 남긴다. `DENIED_TARGET`은 STS 계정 또는 Aurora·DynamoDB 대상이 고정된 DEV 값과 다를 때다.
+- 거부 기록: CLI가 주체·설정·환경·기능 플래그를 이유로 막으면 `outcome=DENIED_PRINCIPAL`, `DENIED_CONFIG`, `DENIED_TARGET`, `DENIED_ENVIRONMENT`, `DENIED_FEATURE_OFF` 중 하나를 남긴다. `DENIED_TARGET`은 STS 계정 또는 Aurora·DynamoDB 대상이 SSM에서 읽은 DEV 값과 다를 때다. `DENIED_CONFIG`는 SSM 값을 읽지 못하거나 누락·빈 값이거나 엔드포인트·리전 재지정이 있을 때다.
 - 언제: 로그 타임스탬프.
 - 어떤 계정: `accountRef`(계정 UUID 소문자 정규형의 SHA-256 앞 32자). 키가 없는 해시라서 후보 UUID를 가진 쪽은 대조할 수 있다. 알려진 한계이며, 이를 막으려고 비밀값을 새로 만들지 않는다.
 - 원본 accountId: 로그와 표준 출력 어디에도 쓰지 않는다. 실행 인자는 셸 히스토리에 남을 수 있으므로 운영 세션에서 히스토리를 끄고 실행한다. accountId는 비밀값은 아니지만 식별자이므로 공유 채널에 붙이지 않는다.
@@ -92,6 +93,10 @@ CLI는 아래 순서로 판정한다. 판정 규칙의 정본은 서비스(`DevA
 | T-13 | 회수 2단계 실패 | 예외, Aurora 미변경, 성공 반환 없음 | 서비스 경로 있음 |
 | T-14 | 같은 계정 부여 병렬 2회 | Aurora version 1회만 증가. 나머지는 no-op 또는 `REFUSED` | 잠금 경로 있음(검증 필요) |
 | T-15 | 서비스 이미지 구성 검사 | 서비스 artifact에 CLI main class 없음 | 부분: 루트 `verifyModuleBoundaries`가 app이 CLI 모듈을 구성하지 않고 bootJar가 없음을 검사한다. artifact 내용 검사는 NOT_RUN |
+| T-16 | SSM 조회 실패·누락·빈 값(7개 각각) | `DENIED_CONFIG`, STS·부여 호출 0회 | 구현됨(`DevAiGrantCommandTest`) |
+| T-17 | SSM 값이 `String`이 아님 | 거부(`DENIED_CONFIG`) | 구현됨(`SsmTrustedParameterSourceTest`) |
+| T-18 | SSM 엔드포인트·리전 재지정(환경 변수, 시스템 프로퍼티) | 클라이언트 생성 전 거부, 생성 0회 | 구현됨(`SsmTrustedParameterSourceTest`) |
+| T-19 | 같은 이름의 환경 변수·시스템 프로퍼티로 신뢰 값 주입 | 무시. SSM 값만 사용 | 구현됨(`SsmTrustedParameterSourceTest`) |
 
 ## 8. Owner 결정 필요
 
