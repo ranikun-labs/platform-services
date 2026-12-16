@@ -27,7 +27,7 @@ class DevAiGrantCommandTest {
     /** The env variable that the old code read. It must have no effect now. */
     private static final String ENV_OPERATOR_ARNS = "DEV_AI_GRANT_OPERATOR_ARNS";
 
-    /** A complete test target. The real built-in target is still a placeholder, see the test below. */
+    /** The target that the SSM values below describe. Used to check what the executor receives. */
     static final TrustedDevTarget TARGET = new TrustedDevTarget(
             DEV_ACCOUNT,
             Set.of(ROLE_ARN),
@@ -37,22 +37,29 @@ class DevAiGrantCommandTest {
             "dev-account-status",
             "dev-handoff");
 
+    /** The seven SSM parameter values, keyed by the fixed path constants (RPL-447). */
+    static final Map<String, String> SSM_VALUES = Map.of(
+            TrustedDevTarget.PATH_ACCOUNT_ID, DEV_ACCOUNT,
+            TrustedDevTarget.PATH_OPERATOR_ROLE_ARN, ROLE_ARN,
+            TrustedDevTarget.PATH_REGION, TARGET.region(),
+            TrustedDevTarget.PATH_AURORA_HOST, TARGET.auroraHost(),
+            TrustedDevTarget.PATH_AURORA_DATABASE, TARGET.auroraDatabase(),
+            TrustedDevTarget.PATH_ACCOUNT_STATUS_TABLE, TARGET.accountStatusTable(),
+            TrustedDevTarget.PATH_HANDOFF_TABLE, TARGET.handoffTable());
+
     private static final String[] GRANT_ARGS = {"grant", "--account-id", ACCOUNT};
 
     private FakeCaller caller;
     private FakeExecutor executor;
     private FakeAudit audit;
+    private FakeParameters parameters;
     private ByteArrayOutputStream out;
     private ByteArrayOutputStream err;
 
     private DevAiGrantCommand command() {
-        return command(TARGET);
-    }
-
-    private DevAiGrantCommand command(TrustedDevTarget target) {
         out = new ByteArrayOutputStream();
         err = new ByteArrayOutputStream();
-        return new DevAiGrantCommand(caller, executor, audit, target,
+        return new DevAiGrantCommand(caller, executor, audit, parameters,
                 new PrintStream(out, true, StandardCharsets.UTF_8),
                 new PrintStream(err, true, StandardCharsets.UTF_8));
     }
@@ -61,6 +68,7 @@ class DevAiGrantCommandTest {
         caller = new FakeCaller(SESSION_ARN, DEV_ACCOUNT);
         executor = new FakeExecutor(GrantResult.COMPLETED);
         audit = new FakeAudit();
+        parameters = new FakeParameters(new HashMap<>(SSM_VALUES));
     }
 
     private static Map<String, String> allowedEnv() {
@@ -140,26 +148,56 @@ class DevAiGrantCommandTest {
     }
 
     @Test
-    void unfilledBuiltInTargetFailsClosedForEveryCaller() {
-        // The built-in DEV values are placeholders until a reviewed PR fills them. Every run is refused until then.
+    void ssmReadFailureDeniesAsConfigBeforeAnyStsCallOrGrant() {
+        // Step 1 of the fixed start order: the seven SSM values are read first. A failure stops the run.
         setUp();
-        caller = new FakeCaller(SESSION_ARN, "PLACEHOLDER_DEV_ACCOUNT_ID");
+        parameters.failure = new IllegalStateException("ssm unavailable");
 
-        assertThat(command(TrustedDevTarget.BUILT_IN).run(GRANT_ARGS, allowedEnv()))
-                .isEqualTo(DevAiGrantCommand.EXIT_DENIED);
+        assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
+        assertThat(caller.calls).isZero();
         assertThat(executor.calls).isZero();
-        assertThat(audit.records).containsExactly("DENIED_CONFIG|" + SESSION_ARN);
+        assertThat(audit.records).containsExactly("DENIED_CONFIG|-");
     }
 
     @Test
-    void emptyOperatorRoleListDeniesEvenForAnOtherwiseValidPrincipal() {
-        setUp();
-        TrustedDevTarget noRoles = new TrustedDevTarget(DEV_ACCOUNT, Set.of(), TARGET.region(), TARGET.auroraHost(),
-                TARGET.auroraDatabase(), TARGET.accountStatusTable(), TARGET.handoffTable());
+    void missingOrBlankSsmValueDeniesAsConfigForEveryPath() {
+        for (String path : TrustedDevTarget.PATHS) {
+            for (String variant : new String[] {"missing", "blank"}) {
+                setUp();
+                if ("missing".equals(variant)) {
+                    parameters.values.remove(path);
+                } else {
+                    parameters.values.put(path, "   ");
+                }
 
-        assertThat(command(noRoles).run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
+                assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
+                assertThat(caller.calls).as(path + " " + variant).isZero();
+                assertThat(executor.calls).as(path + " " + variant).isZero();
+                assertThat(audit.records).as(path + " " + variant).containsExactly("DENIED_CONFIG|-");
+            }
+        }
+    }
+
+    @Test
+    void invalidOperatorRoleValueDeniesAsConfigBeforeAnyGrant() {
+        setUp();
+        parameters.values.put(TrustedDevTarget.PATH_OPERATOR_ROLE_ARN, "not-an-arn");
+
+        assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
         assertThat(executor.calls).isZero();
-        assertThat(audit.records).containsExactly("DENIED_CONFIG|" + SESSION_ARN);
+        assertThat(audit.records).containsExactly("DENIED_CONFIG|-");
+    }
+
+    @Test
+    void ssmValuesAreReadOnlyFromTheFixedPathsAndNeverFromEnv() {
+        setUp();
+        Map<String, String> env = allowedEnv();
+        env.put(TrustedDevTarget.PATH_ACCOUNT_ID, "999999999999");
+        env.put(TrustedDevTarget.PATH_OPERATOR_ROLE_ARN, OTHER_ARN);
+
+        assertThat(command().run(GRANT_ARGS, env)).isEqualTo(DevAiGrantCommand.EXIT_OK);
+        assertThat(parameters.requested).containsExactlyElementsOf(TrustedDevTarget.PATHS);
+        assertThat(executor.lastTarget).isEqualTo(TARGET);
     }
 
     @Test
@@ -331,6 +369,30 @@ class DevAiGrantCommandTest {
                 throw failure;
             }
             return result;
+        }
+    }
+
+    /** Stands in for SSM Parameter Store. A missing key throws, like a failed GetParameter. */
+    static final class FakeParameters implements TrustedParameterSource {
+        final Map<String, String> values;
+        final List<String> requested = new ArrayList<>();
+        RuntimeException failure;
+
+        FakeParameters(Map<String, String> values) {
+            this.values = values;
+        }
+
+        @Override
+        public String read(String path) {
+            requested.add(path);
+            if (failure != null) {
+                throw failure;
+            }
+            String value = values.get(path);
+            if (value == null) {
+                throw new IllegalStateException("parameter not found: " + path);
+            }
+            return value;
         }
     }
 

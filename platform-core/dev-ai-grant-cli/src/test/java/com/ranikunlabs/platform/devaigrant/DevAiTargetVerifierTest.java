@@ -142,9 +142,15 @@ class DevAiTargetVerifierTest {
     }
 
     @Test
-    void builtInTargetStaysFailClosedUntilItIsFilled() {
-        // The built-in values are placeholders. A complete target must be a deliberate, reviewed change.
-        org.assertj.core.api.Assertions.assertThat(TrustedDevTarget.BUILT_IN.isComplete()).isFalse();
-        org.assertj.core.api.Assertions.assertThat(TARGET.isComplete()).isTrue();
+    void targetPathsAreFixedInCodeUnderTheDevAiGrantPrefix() {
+        // The seven parameter paths are compile-time constants. No environment value can move them (RPL-447).
+        org.assertj.core.api.Assertions.assertThat(TrustedDevTarget.PATHS).containsExactly(
+                "/dev/platform/devai-grant/aws-account-id",
+                "/dev/platform/devai-grant/operator-role-arn",
+                "/dev/platform/devai-grant/region",
+                "/dev/platform/devai-grant/aurora-host",
+                "/dev/platform/devai-grant/aurora-database",
+                "/dev/platform/devai-grant/account-status-table",
+                "/dev/platform/devai-grant/handoff-table");
     }
 }
