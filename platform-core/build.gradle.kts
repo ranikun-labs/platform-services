@@ -31,7 +31,10 @@ val verifyModuleBoundaries by tasks.registering {
 
     doLast {
         val appProject = project(":app")
-        val featureProjects = subprojects.filter { it != appProject }
+        // Operator-only tools are separate executables. They are not composed by app, have no bootJar, and are
+        // checked below with their own rules. Only the allowlisted paths are exempt from the feature checks.
+        val operatorToolPaths = setOf(":dev-ai-grant-cli")
+        val featureProjects = subprojects.filter { it != appProject && it.path !in operatorToolPaths }
         val featureProjectPaths = featureProjects.map { it.path }.toSet()
         val appProjectDependencies = appProject.declarableProjectDependencies()
                 .values
@@ -50,6 +53,15 @@ val verifyModuleBoundaries by tasks.registering {
         check(appProjectDependencies == featureProjectPaths) {
             "Platform Core app must compose every feature module; expected $featureProjectPaths, found $appProjectDependencies."
         }
+        operatorToolPaths.forEach { toolPath ->
+            val tool = project(toolPath)
+            check(!appProjectDependencies.contains(toolPath)) {
+                "Platform Core app must not compose operator tool $toolPath; it would enter the service artifact."
+            }
+            check(!tool.plugins.hasPlugin("org.springframework.boot") && tool.tasks.findByName("bootJar") == null) {
+                "$toolPath must not apply the Spring Boot plugin or expose a bootJar."
+            }
+        }
         featureProjects.forEach { featureProject ->
             val featureDependencies = featureProject.declarableProjectDependencies()
 
@@ -63,9 +75,12 @@ val verifyModuleBoundaries by tasks.registering {
                 "${featureProject.path} must not depend on another Platform Core project; found $featureDependencies."
             }
         }
-        check(platformCoreMainClasses.map { it.relativeTo(rootDir).invariantSeparatorsPath } ==
-                listOf("app/src/main/java/com/ranikunlabs/platform/core/PlatformCoreApplication.java")) {
-            "Platform Core must have exactly one executable main in app; found $platformCoreMainClasses."
+        check(platformCoreMainClasses.map { it.relativeTo(rootDir).invariantSeparatorsPath }.toSet() ==
+                setOf(
+                    "app/src/main/java/com/ranikunlabs/platform/core/PlatformCoreApplication.java",
+                    "dev-ai-grant-cli/src/main/java/com/ranikunlabs/platform/devaigrant/DevAiGrantCli.java"
+                )) {
+            "Platform Core must have exactly one service main in app and one operator CLI main; found $platformCoreMainClasses."
         }
     }
 }

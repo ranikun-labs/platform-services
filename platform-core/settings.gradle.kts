@@ -12,4 +12,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "platform-core"
-include(":app", ":identity", ":shared-ai", ":shared-audit")
+include(":app", ":identity", ":shared-ai", ":shared-audit", ":dev-ai-grant-cli")
