@@ -1,0 +1,82 @@
+package com.ranikunlabs.platform.devaigrant;
+
+import java.util.Set;
+import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Checks that the Aurora and DynamoDB settings the process is about to use point at the trusted DEV target. This
+ * is the check that stops a run whose {@code PLATFORM_ENVIRONMENT=dev} label is true only on paper.
+ *
+ * <p>It is a pure function of the effective property values, so it can run before the Spring context connects to
+ * anything. The values are compared exactly. The Aurora URL must be a single-host PostgreSQL URL, and its only
+ * allowed query keys are TLS options. Any other key, such as {@code host} or {@code user}, could move the connection,
+ * so it is refused. Error messages name the field and never print the configured value.
+ */
+final class DevAiTargetVerifier {
+
+    static final String KEY_DATASOURCE_URL = "platform.identity.datasource.url";
+    static final String KEY_REGION = "platform.identity.account-status.region";
+    static final String KEY_ACCOUNT_STATUS_TABLE = "platform.identity.account-status.account-status-table";
+    static final String KEY_HANDOFF_TABLE = "platform.identity.account-status.handoff-table";
+    static final String KEY_ENDPOINT_OVERRIDE = "platform.identity.account-status.endpoint-override";
+
+    private static final Pattern POSTGRES_URL = Pattern.compile(
+            "jdbc:postgresql://([A-Za-z0-9.-]+)(?::(\\d{1,5}))?/([A-Za-z0-9_-]+)(?:\\?([A-Za-z0-9_=&./%-]*))?");
+    private static final Set<String> ALLOWED_QUERY_KEYS = Set.of("sslmode", "sslrootcert");
+
+    private DevAiTargetVerifier() {
+    }
+
+    /**
+     * @param properties the effective value of a property (for example {@code Environment::getProperty})
+     * @throws TargetMismatchException when a value differs from the trusted DEV target
+     */
+    static void verify(TrustedDevTarget target, Function<String, String> properties) {
+        verifyAurora(target, properties.apply(KEY_DATASOURCE_URL));
+        verifyDynamo(target, properties);
+    }
+
+    private static void verifyAurora(TrustedDevTarget target, String url) {
+        if (url == null || url.isBlank()) {
+            throw new TargetMismatchException("Aurora 접속 URL(" + KEY_DATASOURCE_URL + ")이 없어 거부합니다.");
+        }
+        Matcher matcher = POSTGRES_URL.matcher(url.trim());
+        if (!matcher.matches()) {
+            throw new TargetMismatchException(
+                    "Aurora 접속 URL 형식이 허용 형식(단일 호스트 jdbc:postgresql)과 달라 거부합니다.");
+        }
+        if (!target.auroraHost().equalsIgnoreCase(matcher.group(1))) {
+            throw new TargetMismatchException("Aurora 호스트가 DEV 대상과 다르다고 확인되어 거부합니다.");
+        }
+        if (!target.auroraDatabase().equals(matcher.group(3))) {
+            throw new TargetMismatchException("Aurora 데이터베이스 이름이 DEV 대상과 다르다고 확인되어 거부합니다.");
+        }
+        String query = matcher.group(4);
+        if (query != null && !query.isEmpty()) {
+            for (String pair : query.split("&", -1)) {
+                String key = pair.split("=", 2)[0];
+                if (!ALLOWED_QUERY_KEYS.contains(key)) {
+                    throw new TargetMismatchException("Aurora 접속 URL의 옵션이 허용 목록에 없어 거부합니다.");
+                }
+            }
+        }
+    }
+
+    private static void verifyDynamo(TrustedDevTarget target, Function<String, String> properties) {
+        String endpointOverride = properties.apply(KEY_ENDPOINT_OVERRIDE);
+        if (endpointOverride != null && !endpointOverride.isBlank()) {
+            throw new TargetMismatchException("DynamoDB 엔드포인트 재지정이 설정되어 거부합니다.");
+        }
+        if (!target.region().equals(properties.apply(KEY_REGION))) {
+            throw new TargetMismatchException("DynamoDB 리전이 DEV 대상과 다르다고 확인되어 거부합니다.");
+        }
+        if (!target.accountStatusTable().equals(properties.apply(KEY_ACCOUNT_STATUS_TABLE))) {
+            throw new TargetMismatchException("사본 테이블 이름이 DEV 대상과 다르다고 확인되어 거부합니다.");
+        }
+        if (!target.handoffTable().equals(properties.apply(KEY_HANDOFF_TABLE))) {
+            throw new TargetMismatchException("핸드오프 테이블 이름이 DEV 대상과 다르다고 확인되어 거부합니다.");
+        }
+    }
+}
