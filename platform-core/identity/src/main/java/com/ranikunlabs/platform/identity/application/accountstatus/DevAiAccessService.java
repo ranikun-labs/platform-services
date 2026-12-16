@@ -8,10 +8,13 @@ import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountS
 import com.ranikunlabs.platform.identity.application.port.accountstatus.LockedAccountStatus;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
 
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+
 import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Grants and revokes Dev AI eligibility (contract §3.10, O-18). This is the only writer of
@@ -30,6 +33,9 @@ public class DevAiAccessService {
 
     public static final String GRANTED = "GRANTED";
     public static final String REVOKED = "REVOKED";
+
+    private static final Pattern OPERATOR_ARN = Pattern.compile(
+            "arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:[0-9]{12}:[A-Za-z0-9_+=,.@/:-]{1,512}");
 
     public enum GrantResult {
         /** Both Aurora and the mirror are {@code GRANTED}, written by this call. */
@@ -76,11 +82,24 @@ public class DevAiAccessService {
 
     /** Audit record for a reconciler revoke. Called by the reconciler after its commit succeeds. */
     public void auditReconcileRevoke(UUID accountId) {
-        audit.record("RECONCILE_REVOKE", accountId, "COMPLETED");
+        audit.record("RECONCILE_REVOKE", accountId, "COMPLETED", null);
     }
 
     private void audit(String operation, UUID accountId, String outcome) {
-        audit.record(operation, accountId, outcome);
+        audit.record(operation, accountId, outcome, null);
+    }
+
+    private void audit(String operation, UUID accountId, String outcome, String operator) {
+        audit.record(operation, accountId, outcome, operator);
+    }
+
+    /**
+     * Operator principal check for the grant audit line. Accepts an AWS ARN made of safe characters only, so that a
+     * value copied into the log cannot inject line breaks or fields. The check is only a format check. The caller is
+     * responsible for verifying the principal (for example with STS GetCallerIdentity) and for an allowlist.
+     */
+    public static boolean isValidOperator(String operator) {
+        return operator != null && OPERATOR_ARN.matcher(operator).matches();
     }
 
     /** Result of phase 1, returned out of the lock. */
@@ -95,9 +114,51 @@ public class DevAiAccessService {
         }
     }
 
-    public GrantResult grant(UUID accountId) {
+    /**
+     * Grants Dev AI eligibility on behalf of a verified operator. The operator is validated before any read or
+     * write, so an invalid operator cannot produce an unaudited change.
+     *
+     * <p>{@code COMPLETED} and {@code NO_OP} are the only results that mean both sides are {@code GRANTED}.
+     * {@code ALERT_MIRROR_NOT_GRANTED} means Aurora is {@code GRANTED} but the mirror is not confirmed. Storage
+     * failures in phase 1 are thrown and audited as {@code FAILED}. Storage failures in phase 2 are reported as
+     * the alert, never as {@code COMPLETED}.
+     */
+    public GrantResult grant(UUID accountId, String operator) {
         Objects.requireNonNull(accountId);
-        Pending pending = ledger.withLockedAccount(accountId, locked -> {
+        if (!isValidOperator(operator)) {
+            throw new IllegalArgumentException("operator must be a verified principal ARN");
+        }
+        Pending pending;
+        try {
+            pending = grantInLedger(accountId);
+        } catch (RuntimeException failure) {
+            audit("GRANT", accountId, "FAILED", operator);
+            throw failure;
+        }
+        if (pending.refused()) {
+            audit("GRANT", accountId, GrantResult.REFUSED.name(), operator);
+            return GrantResult.REFUSED;
+        }
+        if (pending.noOp()) {
+            audit("GRANT", accountId, GrantResult.NO_OP.name(), operator);
+            return GrantResult.NO_OP;
+        }
+        // Phase 2, outside the lock. Not retried: a failed condition or a storage failure is left to
+        // reconciliation and reported as an alert. Aurora stays GRANTED; the result never says COMPLETED here.
+        boolean written;
+        try {
+            written = mirror.replaceDevAiIfUnchanged(
+                    accountId, pending.snapshot(), GRANTED, pending.newVersion(), null);
+        } catch (AccountStatusStoreException storageFailure) {
+            written = false;
+        }
+        GrantResult result = written ? GrantResult.COMPLETED : GrantResult.ALERT_MIRROR_NOT_GRANTED;
+        audit("GRANT", accountId, result.name(), operator);
+        return result;
+    }
+
+    private Pending grantInLedger(UUID accountId) {
+        return ledger.withLockedAccount(accountId, locked -> {
             if (locked.status() != AccountStatus.ACTIVE) {
                 return Pending.refusal();
             }
@@ -118,20 +179,6 @@ public class DevAiAccessService {
             locked.recordDevAiAccess(GRANTED, newVersion);
             return new Pending(false, false, snapshot, newVersion);
         });
-        if (pending.refused()) {
-            audit("GRANT", accountId, GrantResult.REFUSED.name());
-            return GrantResult.REFUSED;
-        }
-        if (pending.noOp()) {
-            audit("GRANT", accountId, GrantResult.NO_OP.name());
-            return GrantResult.NO_OP;
-        }
-        // Phase 2, outside the lock. Not retried: a failed condition is left to reconciliation (I0, I2).
-        boolean written = mirror.replaceDevAiIfUnchanged(
-                accountId, pending.snapshot(), GRANTED, pending.newVersion(), null);
-        GrantResult result = written ? GrantResult.COMPLETED : GrantResult.ALERT_MIRROR_NOT_GRANTED;
-        audit("GRANT", accountId, result.name());
-        return result;
     }
 
     /**
