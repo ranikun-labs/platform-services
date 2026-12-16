@@ -11,7 +11,7 @@ public interface DevAiAuditPort {
 
     /**
      * @param operation one of GRANT, REVOKE, RECONCILE_REVOKE
-     * @param outcome   the result name (for example COMPLETED, REFUSED, ALERT_MIRROR_NOT_GRANTED, FAILED,
+     * @param outcome   the result name (for example COMPLETED, REFUSED, REFUSED_MIRROR_ONLY_GRANTED, ALERT_MIRROR_NOT_GRANTED, FAILED,
      *                  DENIED_PRINCIPAL)
      * @param operator  the verified operator principal (an AWS ARN), or {@code null} when the call has no
      *                  operator (service-side revoke and reconciliation)

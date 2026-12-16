@@ -102,30 +102,29 @@ class DevAiAccessServiceTest {
     }
 
     @Test
-    void mirrorOnlyGrantedIsClosedByAGrantRerunWithBothSidesWritten() {
-        // Mirror GRANTED v5, Aurora not granted. This is a mismatch, not a NO_OP. An explicit operator grant
-        // writes both sides and reports COMPLETED, which is the behavior the runbook describes in §3-5.
-        ledger.rows.get(account).devAiAccess = null;
-        mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
-
-        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.COMPLETED);
-        assertThat(ledger.rows.get(account).devAiAccess).isEqualTo("GRANTED");
-        assertThat(ledger.rows.get(account).version).isEqualTo(6);
-        assertThat(mirror.items.get(account).version()).isEqualTo(6);
-    }
-
-    @Test
     void mirrorOnlyGrantedIsRefusedWithoutAnyWriteAndAudited() {
-        // RPL-447 reproduction. Mirror GRANTED v5, Aurora not GRANTED. This is a state mismatch, so it must not be
-        // reported as a normal grant. Expected: REFUSED_MIRROR_ONLY_GRANTED, zero writes, one audit record.
+        // RPL-447. Mirror GRANTED v5, Aurora not GRANTED. This is a state mismatch, so it must not be reported as
+        // a normal grant. Expected: REFUSED_MIRROR_ONLY_GRANTED, zero writes, one audit record.
         ledger.rows.get(account).devAiAccess = null;
         mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
 
-        assertThat(devAi.grant(account, OPERATOR).name()).isEqualTo("REFUSED_MIRROR_ONLY_GRANTED");
+        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.REFUSED_MIRROR_ONLY_GRANTED);
         assertThat(ledger.rows.get(account).devAiAccess).isNull();
         assertThat(ledger.rows.get(account).version).isEqualTo(5);
         assertThat(mirror.writes).isEmpty();
         assertThat(audit.records).containsExactly("GRANT:REFUSED_MIRROR_ONLY_GRANTED");
+    }
+
+    @Test
+    void auroraOnlyGrantedIsClosedByAGrantRerunAsNormalFlow() {
+        // T-5: Aurora GRANTED, mirror not granted. This is the normal two-phase grant and must still complete.
+        ledger.rows.get(account).devAiAccess = "GRANTED";
+        ledger.rows.get(account).version = 6;
+
+        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.COMPLETED);
+        assertThat(mirror.items.get(account).devAiGranted()).isTrue();
+        assertThat(mirror.items.get(account).version()).isEqualTo(7);
+        assertThat(ledger.rows.get(account).version).isEqualTo(7);
     }
 
     @BeforeEach
