@@ -61,6 +61,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class DevAiConsentTokenControllerTest {
 
     private static final String TOKEN = "dummy-access-token";
+
+    private static String sha256Hex(String value) throws Exception {
+        return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
     private static final String ORIGIN = "https://devai.example";
     private static final String ISSUED = "i".repeat(43);
     private static final String BODY = "{\"clientId\":\"client-42\",\"interactionUid\":\"interaction-uid-0001\"}";
@@ -80,7 +85,7 @@ class DevAiConsentTokenControllerTest {
         when(tokenProvider.validateAccessToken(TOKEN)).thenReturn(true);
         when(tokenProvider.getAccountIdFromToken(TOKEN)).thenReturn(account);
         when(mirror.read(account)).thenReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null, "GRANTED")));
-        when(issuer.issue(any(), any(), any())).thenReturn(ISSUED);
+        when(issuer.issue(any(), any(), any(), any())).thenReturn(ISSUED);
         mvc = MockMvcBuilders.webAppContextSetup(context)
                 .addFilter(new DelegatingFilterProxy("springSecurityFilterChain", context)).build();
     }
@@ -120,7 +125,7 @@ class DevAiConsentTokenControllerTest {
                 .andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(header().string("Referrer-Policy", "no-referrer"));
 
-        verify(issuer).issue(eq(account), eq("client-42"), eq("interaction-uid-0001"));
+        verify(issuer).issue(eq(account), eq("client-42"), eq("interaction-uid-0001"), eq(sha256Hex(TOKEN)));
     }
 
     @Test
@@ -165,7 +170,7 @@ class DevAiConsentTokenControllerTest {
         // doReturn, not when(...): the mirror is still stubbed to throw, so calling it inside when(...) would throw here.
         doReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null, "GRANTED")))
                 .when(mirror).read(account);
-        when(issuer.issue(any(), any(), any())).thenThrow(new ConsentConfirmTokenStoreUnavailableException("down", null));
+        when(issuer.issue(any(), any(), any(), any())).thenThrow(new ConsentConfirmTokenStoreUnavailableException("down", null));
         mvc.perform(authenticated(BODY)).andExpect(status().isServiceUnavailable())
                 .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("consentToken"))));
     }

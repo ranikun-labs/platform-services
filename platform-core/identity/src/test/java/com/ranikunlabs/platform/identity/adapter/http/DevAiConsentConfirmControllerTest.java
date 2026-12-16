@@ -176,6 +176,24 @@ class DevAiConsentConfirmControllerTest {
     }
 
     @Test
+    void nonceCollisionAfterTheTokenIsConsumedIsGeneralFailureNotAClientRetryCode() throws Exception {
+        when(store.putIfAbsent(any())).thenReturn(false);
+        mvc.perform(authenticated(BODY))
+                .andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.error").value("GENERAL_FAILURE"));
+        verify(tokens).consume(any());
+    }
+
+    @Test
+    void handoffStorageFailureAfterTheTokenIsConsumedIsGeneralFailure() throws Exception {
+        when(store.putIfAbsent(any())).thenThrow(new AccountStatusStoreException("down", null));
+        mvc.perform(authenticated(BODY))
+                .andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.error").value("GENERAL_FAILURE"));
+        verify(tokens).consume(any());
+    }
+
+    @Test
     void inactiveOrNotGrantedAccountIsForbiddenAndStorageFailureIsUnavailable() throws Exception {
         when(mirror.read(account)).thenReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null, "REVOKED")));
         mvc.perform(authenticated(BODY)).andExpect(status().isForbidden())
