@@ -1,7 +1,5 @@
 package com.ranikunlabs.platform.devaigrant;
 
-import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessService;
-
 import java.util.List;
 import java.util.Set;
 
@@ -63,7 +61,7 @@ public record TrustedDevTarget(
         String auroraDatabase = read(source, PATH_AURORA_DATABASE);
         String accountStatusTable = read(source, PATH_ACCOUNT_STATUS_TABLE);
         String handoffTable = read(source, PATH_HANDOFF_TABLE);
-        if (!DevAiAccessService.isValidOperator(operatorRoleArn)) {
+        if (OperatorRoleArn.ofIamRole(operatorRoleArn).isEmpty()) {
             throw new ParameterUnavailableException(
                     "SSM 값(" + PATH_OPERATOR_ROLE_ARN + ")의 형식이 운영자 역할 ARN이 아니라서 거부합니다.");
         }

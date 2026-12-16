@@ -49,7 +49,6 @@ public final class DevAiGrantCommand {
     private static final String OPERATION = "GRANT";
     private static final Pattern UUID_TEXT = Pattern.compile(
             "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
-    private static final String ASSUMED_ROLE_MARKER = ":assumed-role/";
 
     private final CallerIdentityPort caller;
     private final GrantExecutor executor;
@@ -105,7 +104,7 @@ public final class DevAiGrantCommand {
             return deny(accountId, "DENIED_PRINCIPAL", null, "실행 주체 ARN 형식이 올바르지 않아 거부합니다.");
         }
 
-        if (!target.operatorRoleArns().contains(roleLevel(verifiedOperator))) {
+        if (!OperatorRoleArn.matchesAnyTrustedRole(verifiedOperator, target.operatorRoleArns())) {
             return deny(accountId, "DENIED_PRINCIPAL", verifiedOperator,
                     "허용 목록에 없는 실행 주체라서 거부합니다.");
         }
@@ -165,19 +164,4 @@ public final class DevAiGrantCommand {
         return Optional.of(UUID.fromString(text));
     }
 
-    /**
-     * Assumed-role sessions have a different session name on each login. The allowlist matches the role, and the
-     * audit line keeps the full verified ARN. For any other ARN the value is returned unchanged.
-     */
-    static String roleLevel(String arn) {
-        int marker = arn.indexOf(ASSUMED_ROLE_MARKER);
-        if (marker < 0) {
-            return arn;
-        }
-        int lastSlash = arn.lastIndexOf('/');
-        if (lastSlash <= marker + ASSUMED_ROLE_MARKER.length() - 1) {
-            return arn;
-        }
-        return arn.substring(0, lastSlash);
-    }
 }
