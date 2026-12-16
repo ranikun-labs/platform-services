@@ -31,9 +31,11 @@ dependencies {
     implementation(project(":identity"))
     implementation("org.springframework.boot:spring-boot-starter")
     implementation("org.springframework.boot:spring-boot-starter-data-jpa")
-    // Principal check through AWS STS GetCallerIdentity. Version comes from the same BOM as the identity module.
+    // Principal check through AWS STS GetCallerIdentity, and trusted DEV target values from SSM Parameter Store (RPL-447).
+    // Versions come from the same BOM as the identity module.
     implementation(platform("software.amazon.awssdk:bom:2.60.3"))
     implementation("software.amazon.awssdk:sts")
+    implementation("software.amazon.awssdk:ssm")
 
     runtimeOnly("org.postgresql:postgresql")
 
