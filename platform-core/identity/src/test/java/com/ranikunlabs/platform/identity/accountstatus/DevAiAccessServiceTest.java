@@ -114,6 +114,20 @@ class DevAiAccessServiceTest {
         assertThat(mirror.items.get(account).version()).isEqualTo(6);
     }
 
+    @Test
+    void mirrorOnlyGrantedIsRefusedWithoutAnyWriteAndAudited() {
+        // RPL-447 reproduction. Mirror GRANTED v5, Aurora not GRANTED. This is a state mismatch, so it must not be
+        // reported as a normal grant. Expected: REFUSED_MIRROR_ONLY_GRANTED, zero writes, one audit record.
+        ledger.rows.get(account).devAiAccess = null;
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+
+        assertThat(devAi.grant(account, OPERATOR).name()).isEqualTo("REFUSED_MIRROR_ONLY_GRANTED");
+        assertThat(ledger.rows.get(account).devAiAccess).isNull();
+        assertThat(ledger.rows.get(account).version).isEqualTo(5);
+        assertThat(mirror.writes).isEmpty();
+        assertThat(audit.records).containsExactly("GRANT:REFUSED_MIRROR_ONLY_GRANTED");
+    }
+
     @BeforeEach
     void setUp() {
         ledger = new FakeLedger();
