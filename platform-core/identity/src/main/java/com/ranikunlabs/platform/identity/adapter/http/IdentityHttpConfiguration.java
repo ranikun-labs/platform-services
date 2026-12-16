@@ -23,7 +23,7 @@ import java.time.Clock;
 @EnableWebSecurity
 @Import({AuthController.class, OAuthHttpResponseMapper.class, IdentityHttpExceptionHandler.class,
         CarelogRegistrationHttpConfiguration.class, DisconnectHandoffController.class,
-        DevAiConsentConfirmController.class})
+        DevAiConsentConfirmController.class, DevAiConsentTokenController.class})
 public class IdentityHttpConfiguration {
 
     private static final String AUTH_BASE_PATH = "/api/v1/auth";

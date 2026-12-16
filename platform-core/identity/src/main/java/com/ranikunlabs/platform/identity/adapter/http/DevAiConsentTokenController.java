@@ -1,0 +1,159 @@
+package com.ranikunlabs.platform.identity.adapter.http;
+
+import com.ranikunlabs.platform.identity.application.handoff.IdentityBridgeHandoffService;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenStoreUnavailableException;
+import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailureException;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.regex.Pattern;
+
+/**
+ * Issues the one-time G4 consent confirmation token for the consent screen (contract §10.2 G4, RPL-447).
+ * The consent confirm route ({@link DevAiConsentConfirmController}) later consumes it, exactly once.
+ *
+ * <p>Mounted only when {@code platform.identity.dev-ai.consent-confirm.enabled=true}, the same flag as the confirm
+ * route. Otherwise the route does not exist. The account comes from the Bearer token, never from the body. The
+ * body must have exactly {@code clientId} and {@code interactionUid}. The Origin header must equal
+ * {@code platform.identity.dev-ai.fe-origin} exactly. The token is returned once with {@code no-store}.
+ */
+@RestController
+@ConditionalOnProperty(name = "platform.identity.dev-ai.consent-confirm.enabled", havingValue = "true")
+final class DevAiConsentTokenController {
+
+    static final String PATH = "/api/v1/auth/dev-ai/consent/token";
+
+    private static final Set<String> REQUEST_FIELDS = Set.of("clientId", "interactionUid");
+    private static final Pattern CLIENT_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
+    private static final Pattern OPAQUE = Pattern.compile("^[\\x21-\\x7e]{1,128}$");
+
+    private final IdentityBridgeHandoffService handoffService;
+    private final String feOrigin;
+
+    DevAiConsentTokenController(
+            IdentityBridgeHandoffService handoffService,
+            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin
+    ) {
+        this.handoffService = Objects.requireNonNull(handoffService);
+        this.feOrigin = feOrigin == null ? "" : feOrigin;
+    }
+
+    @PostMapping(PATH)
+    ResponseEntity<Object> issue(
+            Authentication authentication,
+            @RequestHeader(value = HttpHeaders.ORIGIN, required = false) String origin,
+            @RequestBody Map<String, Object> body
+    ) {
+        UUID accountId;
+        try {
+            accountId = UUID.fromString(authentication.getName());
+        } catch (IllegalArgumentException unusableSubject) {
+            return error(HttpStatus.UNAUTHORIZED, "unauthorized");
+        }
+        if (!originMatches(origin)) {
+            return error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
+        }
+        Request request = Request.from(body);
+        String consentToken = handoffService.issueConsentToken(accountId, request.clientId(), request.interactionUid());
+        return response(HttpStatus.OK,
+                new TokenResponse(consentToken, IdentityBridgeHandoffService.CONSENT_TOKEN_LIFETIME_SECONDS));
+    }
+
+    /** Exact, non-empty match only. A blank or wildcard configured origin matches nothing. */
+    private boolean originMatches(String origin) {
+        return !feOrigin.isEmpty() && !feOrigin.contains("*") && feOrigin.equals(origin);
+    }
+
+    @ExceptionHandler(HandoffFailureException.class)
+    ResponseEntity<Object> refused(HandoffFailureException refused) {
+        return switch (refused.reason()) {
+            case ACCOUNT_NOT_ACTIVE, DEV_AI_NOT_GRANTED -> error(HttpStatus.FORBIDDEN, "DEV_AI_NOT_GRANTED");
+            case INVALID_CLIENT, INVALID_INTERACTION -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
+            default -> error(HttpStatus.SERVICE_UNAVAILABLE, "unavailable");
+        };
+    }
+
+    @ExceptionHandler(AccountStatusStoreException.class)
+    ResponseEntity<Object> unavailable(AccountStatusStoreException ignored) {
+        return error(HttpStatus.SERVICE_UNAVAILABLE, "unavailable");
+    }
+
+    /** Token store (Identity Redis) down: no token is handed out. Fail-closed (RPL-447). */
+    @ExceptionHandler(ConsentConfirmTokenStoreUnavailableException.class)
+    ResponseEntity<Object> tokenStoreUnavailable(ConsentConfirmTokenStoreUnavailableException ignored) {
+        return error(HttpStatus.SERVICE_UNAVAILABLE, "unavailable");
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    ResponseEntity<Object> malformed(HttpMessageNotReadableException ignored) {
+        return error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
+    }
+
+    private static ResponseEntity<Object> response(HttpStatus status, Object body) {
+        return ResponseEntity.status(status).cacheControl(CacheControl.noStore())
+                .header(HttpHeaders.PRAGMA, "no-cache").header("Referrer-Policy", "no-referrer").body(body);
+    }
+
+    private static ResponseEntity<Object> error(HttpStatus status, String code) {
+        return response(status, new ErrorResponse(code));
+    }
+
+    /**
+     * Parsed request. Unknown fields, missing fields, and malformed values are refused as {@code INVALID_REQUEST}
+     * before any service call. The values are never echoed.
+     */
+    record Request(String clientId, String interactionUid) {
+
+        static Request from(Map<String, Object> body) {
+            if (body == null || !REQUEST_FIELDS.equals(body.keySet())) {
+                throw new HandoffFailureException(HandoffFailureException.Reason.INVALID_CLIENT);
+            }
+            String clientId = string(body, "clientId");
+            String interactionUid = string(body, "interactionUid");
+            if (clientId == null || !CLIENT_ID.matcher(clientId).matches()) {
+                throw new HandoffFailureException(HandoffFailureException.Reason.INVALID_CLIENT);
+            }
+            if (interactionUid == null || !OPAQUE.matcher(interactionUid).matches()) {
+                throw new HandoffFailureException(HandoffFailureException.Reason.INVALID_INTERACTION);
+            }
+            return new Request(clientId, interactionUid);
+        }
+
+        private static String string(Map<String, Object> body, String key) {
+            Object value = body.get(key);
+            return value instanceof String s ? s : null;
+        }
+
+        @Override
+        public String toString() {
+            return "Request[redacted]";
+        }
+    }
+
+    /** The consent token is a one-time secret. It is never logged and is masked in {@code toString}. */
+    record TokenResponse(String consentToken, long expiresIn) {
+        @Override
+        public String toString() {
+            return "TokenResponse[consentToken=<redacted>, expiresIn=" + expiresIn + "]";
+        }
+    }
+
+    record ErrorResponse(String error) {
+    }
+}

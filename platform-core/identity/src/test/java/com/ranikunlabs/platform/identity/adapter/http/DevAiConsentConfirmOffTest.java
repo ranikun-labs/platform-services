@@ -56,6 +56,17 @@ class DevAiConsentConfirmOffTest {
                 .andExpect(status().isNotFound());
     }
 
+    @Test
+    void featureOffMeansNoConsentTokenRouteAndNoBean() throws Exception {
+        assertThat(context.getBeansOfType(DevAiConsentTokenController.class)).isEmpty();
+        mvc.perform(post(DevAiConsentTokenController.PATH).contentType(MediaType.APPLICATION_JSON).content("{}")
+                        .header(HttpHeaders.ORIGIN, "https://devai.example"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(post(DevAiConsentTokenController.PATH).contentType(MediaType.APPLICATION_JSON).content("{}")
+                        .header("Authorization", "Bearer dummy-access-token"))
+                .andExpect(status().isNotFound());
+    }
+
     @Configuration(proxyBeanMethods = false)
     @EnableWebMvc
     @Import(IdentityHttpConfiguration.class)

@@ -5,12 +5,14 @@ import com.ranikunlabs.platform.identity.adapter.persistence.IdentityAccountRegi
 import com.ranikunlabs.platform.identity.adapter.persistence.PasswordCredentialUpdateJpaAdapter;
 import com.ranikunlabs.platform.identity.adapter.productclaims.CarelogProductClaimsClientConfiguration;
 import com.ranikunlabs.platform.identity.adapter.redis.IdentityRedisConfiguration;
+import com.ranikunlabs.platform.identity.adapter.redis.RedisConsentConfirmTokenAdapter;
 import com.ranikunlabs.platform.identity.adapter.redis.RedisTokenBlacklistAdapter;
 import com.ranikunlabs.platform.identity.adapter.security.IdentityCredentialAdapter;
 import com.ranikunlabs.platform.identity.adapter.token.IdentityJwtProperties;
 import com.ranikunlabs.platform.identity.adapter.token.JwtTokenProvider;
 import com.ranikunlabs.platform.identity.application.AuthServiceImpl;
 import com.ranikunlabs.platform.identity.application.AuthTokenIssuanceService;
+import com.ranikunlabs.platform.identity.application.handoff.IdentityBridgeHandoffService;
 import com.ranikunlabs.platform.identity.application.port.CRMIdentityProjectionPort;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -19,8 +21,11 @@ import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.data.redis.core.StringRedisTemplate;
 
+import java.security.SecureRandom;
 import java.time.Clock;
+import java.time.Duration;
 
 /**
  * Optional runtime composition for the extracted authentication slice.
@@ -49,6 +54,16 @@ import java.time.Clock;
         IdentityHttpConfiguration.class
 })
 public class IdentityAuthConfiguration {
+
+    /**
+     * G4 consent confirmation token store on the same Identity Redis (RPL-447). Inert until a consent request reaches
+     * it, so it makes no Redis call at startup and none while the consent-confirm flag is OFF.
+     */
+    @Bean
+    RedisConsentConfirmTokenAdapter redisConsentConfirmTokenAdapter(StringRedisTemplate redisTemplate) {
+        return new RedisConsentConfirmTokenAdapter(redisTemplate, new SecureRandom(),
+                Duration.ofSeconds(IdentityBridgeHandoffService.CONSENT_TOKEN_LIFETIME_SECONDS));
+    }
 
     @Bean
     @ConditionalOnMissingBean(Clock.class)

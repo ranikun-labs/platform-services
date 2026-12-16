@@ -6,9 +6,10 @@ import java.util.UUID;
 /**
  * Verifies and consumes the one-time consent confirmation token (contract §10.2 G4, RPL-447).
  *
- * <p>The token is issued when the Identity consent screen is shown. That issuance path and its storage are not
- * defined by the contract yet, so no production adapter is wired here. The default {@link #DENY_ALL} refuses every
- * token, so the confirm route can never produce a handoff until a real adapter is added (fail-closed).
+ * <p>The token is issued by {@link ConsentConfirmTokenIssuePort} when the consent screen is shown. Consumption is
+ * atomic: a token is returned as {@link Outcome#CONSUMED} at most once, even under concurrent requests. A store
+ * failure is reported as {@link ConsentConfirmTokenStoreUnavailableException} and never as a successful consume.
+ * The default {@link #DENY_ALL} refuses every token (fail-closed) when no adapter is wired.
  */
 public interface ConsentConfirmTokenPort {
 
@@ -21,9 +22,12 @@ public interface ConsentConfirmTokenPort {
         EXPIRED
     }
 
-    /** Refuses every token. The production default until the G4 issuance path is defined by the contract. */
+    /** Refuses every token. The default when no store adapter is wired (fail-closed). */
     ConsentConfirmTokenPort DENY_ALL = claim -> Outcome.INVALID;
 
+    /**
+     * @throws ConsentConfirmTokenStoreUnavailableException when the store cannot be read; nothing is consumed as a result
+     */
     Outcome consume(Claim claim);
 
     /** The values the token must be bound to. {@code rawToken} is a secret and is masked in {@code toString}. */
