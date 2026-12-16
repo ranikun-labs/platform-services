@@ -132,6 +132,15 @@ class DevAiTargetVerifierTest {
     }
 
     @Test
+    void dynamoEndpointPinnedToTheOfficialUriIsAccepted() {
+        // A blank or missing pin is refused too. An empty override would let the profile endpoint_url decide.
+        Map<String, String> values = matching();
+        values.put(DevAiTargetVerifier.KEY_ENDPOINT_OVERRIDE, "https://dynamodb.ap-northeast-2.amazonaws.com");
+
+        assertThatCode(() -> verify(values)).doesNotThrowAnyException();
+    }
+
+    @Test
     void mismatchMessagesNeverPrintTheConfiguredValue() {
         Map<String, String> values = matching();
         values.put(DevAiTargetVerifier.KEY_REGION, "secret-region-value");
