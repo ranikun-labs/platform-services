@@ -25,10 +25,7 @@ public final class SpringGrantExecutor implements GrantExecutor {
                 .web(WebApplicationType.NONE)
                 .bannerMode(org.springframework.boot.Banner.Mode.OFF)
                 .listeners(new TargetVerificationListener(target))
-                .properties(
-                        "platform.identity.account-status.enabled=true",
-                        "platform.identity.runtime-only=true",
-                        "spring.flyway.enabled=false")
+                .properties(trustedProperties())
                 .run()) {
             return context.getBean(DevAiAccessService.class).grant(accountId, operator);
         } catch (RuntimeException failure) {
@@ -42,6 +39,20 @@ public final class SpringGrantExecutor implements GrantExecutor {
             }
             throw failure;
         }
+    }
+
+    /**
+     * The settings this CLI always passes to the context. The DynamoDB endpoint is pinned here, in the CLI only. The
+     * identity module builds its client from the override, so the shared config file endpoint_url is not used
+     * (PS100-R3-M01). The target check refuses any other value, including an empty one, so an env var cannot unpin it.
+     */
+    static String[] trustedProperties() {
+        return new String[] {
+                "platform.identity.account-status.enabled=true",
+                "platform.identity.runtime-only=true",
+                "spring.flyway.enabled=false",
+                "platform.identity.account-status.endpoint-override=" + TrustedAwsEndpoints.DYNAMODB,
+        };
     }
 
     /** Runs right after the environment is prepared and before any bean, connection, or write exists. */

@@ -46,13 +46,26 @@ public final class DevAiGrantCli {
         System.exit(exitCode);
     }
 
-    /** Builds the STS client. Package-private so that the endpoint tests can call the same factory as the CLI. */
+    /**
+     * Builds the STS client with the official regional endpoint set on the builder, so a shared-config endpoint_url
+     * cannot redirect it. The region changes from the global endpoint to the regional one. GetCallerIdentity is
+     * not region-specific, so the caller identity check is unchanged.
+     */
     static StsClient newStsClient() {
-        return StsClient.builder().region(Region.AWS_GLOBAL).build();
+        return StsClient.builder()
+                .region(TrustedAwsEndpoints.REGION)
+                .endpointOverride(TrustedAwsEndpoints.STS)
+                .build();
     }
 
-    /** Builds the SSM client for the given region. Package-private so that the endpoint tests can call it. */
+    /** Builds the SSM client with the official endpoint set on the builder. Only the fixed region is accepted. */
     static SsmClient newSsmClient(Region region) {
-        return SsmClient.builder().region(region).build();
+        if (!TrustedAwsEndpoints.REGION.equals(region)) {
+            throw new IllegalArgumentException("SSM 리전은 고정 리전만 허용합니다.");
+        }
+        return SsmClient.builder()
+                .region(region)
+                .endpointOverride(TrustedAwsEndpoints.SSM)
+                .build();
     }
 }

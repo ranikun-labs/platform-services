@@ -65,9 +65,11 @@ final class DevAiTargetVerifier {
     }
 
     private static void verifyDynamo(TrustedDevTarget target, Function<String, String> properties) {
+        // Exact match only. A missing or blank value would let the identity module skip the override and use the
+        // shared config file endpoint_url, so the pinned official URI is the only accepted value (PS100-R3-M01).
         String endpointOverride = properties.apply(KEY_ENDPOINT_OVERRIDE);
-        if (endpointOverride != null && !endpointOverride.isBlank()) {
-            throw new TargetMismatchException("DynamoDB 엔드포인트 재지정이 설정되어 거부합니다.");
+        if (!TrustedAwsEndpoints.DYNAMODB.toString().equals(endpointOverride)) {
+            throw new TargetMismatchException("DynamoDB 엔드포인트가 고정 값과 다르다고 확인되어 거부합니다.");
         }
         if (!target.region().equals(properties.apply(KEY_REGION))) {
             throw new TargetMismatchException("DynamoDB 리전이 DEV 대상과 다르다고 확인되어 거부합니다.");
