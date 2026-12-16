@@ -94,17 +94,17 @@ class TrustedAwsEndpointTest {
 
     @Test
     void dynamoDbClientBuiltByIdentityConfigUsesTheOfficialEndpointWhenTheCliRunsIt() {
-        // Same identity properties the CLI sets, without the endpoint pin. The pin is added in the fix commit.
+        // The identity module builds the client. The CLI passes the same properties that SpringGrantExecutor passes.
         new ApplicationContextRunner()
                 .withUserConfiguration(IdentityAccountStatusConfiguration.class)
                 .withBean(AccountStatusLedgerPort.class, () -> mock(AccountStatusLedgerPort.class))
                 .withBean(TokenSessionPort.class, () -> mock(TokenSessionPort.class))
                 .withPropertyValues(
-                        "platform.identity.account-status.enabled=true",
                         "platform.identity.account-status.region=ap-northeast-2",
                         "platform.identity.account-status.account-status-table=dev-account-status",
                         "platform.identity.account-status.handoff-table=dev-handoff",
                         "platform.identity.account-status.clock-skew-seconds=30")
+                .withPropertyValues(SpringGrantExecutor.trustedProperties())
                 .run(context -> {
                     DynamoDbClient client = context.getBean(DynamoDbClient.class);
                     assertThat(client.serviceClientConfiguration().endpointOverride()).contains(DYNAMODB_OFFICIAL);

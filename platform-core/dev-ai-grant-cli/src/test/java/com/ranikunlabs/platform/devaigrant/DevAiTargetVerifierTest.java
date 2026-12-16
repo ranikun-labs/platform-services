@@ -33,6 +33,7 @@ class DevAiTargetVerifierTest {
         values.put(DevAiTargetVerifier.KEY_REGION, "ap-northeast-2");
         values.put(DevAiTargetVerifier.KEY_ACCOUNT_STATUS_TABLE, "dev-account-status");
         values.put(DevAiTargetVerifier.KEY_HANDOFF_TABLE, "dev-handoff");
+        values.put(DevAiTargetVerifier.KEY_ENDPOINT_OVERRIDE, "https://dynamodb.ap-northeast-2.amazonaws.com");
         return values;
     }
 
@@ -138,6 +139,18 @@ class DevAiTargetVerifierTest {
         values.put(DevAiTargetVerifier.KEY_ENDPOINT_OVERRIDE, "https://dynamodb.ap-northeast-2.amazonaws.com");
 
         assertThatCode(() -> verify(values)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void blankOrMissingDynamoEndpointPinIsRefused() {
+        // A blank or missing pin would make the identity module skip the override and use the profile endpoint.
+        Map<String, String> blank = matching();
+        blank.put(DevAiTargetVerifier.KEY_ENDPOINT_OVERRIDE, "");
+        assertThatThrownBy(() -> verify(blank)).isInstanceOf(TargetMismatchException.class);
+
+        Map<String, String> missing = matching();
+        missing.remove(DevAiTargetVerifier.KEY_ENDPOINT_OVERRIDE);
+        assertThatThrownBy(() -> verify(missing)).isInstanceOf(TargetMismatchException.class);
     }
 
     @Test
