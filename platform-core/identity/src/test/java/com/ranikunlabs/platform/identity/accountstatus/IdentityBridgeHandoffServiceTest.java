@@ -250,6 +250,8 @@ class IdentityBridgeHandoffServiceTest {
     @Test
     void handoffStorageFailureSurfacesAsStoreFailure() {
         doThrow(new AccountStatusStoreException("write failed", null)).when(store).putIfAbsent(any());
-        assertThatThrownBy(this::confirm).isInstanceOf(AccountStatusStoreException.class);
+        // The token was consumed before the write, so a write failure is a server failure (RPL-447 F5), not a 503.
+        assertThat(refusedReason(this::confirm)).isEqualTo(Reason.HANDOFF_STORE_FAILED);
+        verify(tokens).consume(any());
     }
 }

@@ -59,6 +59,7 @@ final class DevAiConsentConfirmController {
     ResponseEntity<Object> confirm(
             Authentication authentication,
             @RequestHeader(value = HttpHeaders.ORIGIN, required = false) String origin,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
             @RequestBody Map<String, Object> body
     ) {
         UUID accountId;
@@ -67,12 +68,16 @@ final class DevAiConsentConfirmController {
         } catch (IllegalArgumentException unusableSubject) {
             return error(HttpStatus.UNAUTHORIZED, "unauthorized");
         }
+        String bearerSha256 = BearerTokenBinding.sha256HexOf(authorization);
+        if (bearerSha256 == null) {
+            return error(HttpStatus.UNAUTHORIZED, "unauthorized");
+        }
         if (!originMatches(origin)) {
             return error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
         }
         Request request = Request.from(body);
         HandoffGrant grant = handoffService.createHandoff(accountId, request.clientId(), request.interactionUid(),
-                request.bindingHash(), request.consentToken());
+                request.bindingHash(), request.consentToken(), bearerSha256);
         return response(HttpStatus.OK, new ConfirmResponse(grant.nonce(), grant.expiresAt()));
     }
 
@@ -87,7 +92,8 @@ final class DevAiConsentConfirmController {
             case ACCOUNT_NOT_ACTIVE, DEV_AI_NOT_GRANTED -> error(HttpStatus.FORBIDDEN, "DEV_AI_NOT_GRANTED");
             case CONSENT_TOKEN_INVALID -> error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
             case CONSENT_TOKEN_EXPIRED -> error(HttpStatus.GONE, "EXPIRED");
-            case NONCE_COLLISION -> error(HttpStatus.SERVICE_UNAVAILABLE, "unavailable");
+            // After the token is consumed, a failure is a server error. A 503 would invite a retry that gets 403 (RPL-447 F5).
+            case NONCE_COLLISION, HANDOFF_STORE_FAILED -> error(HttpStatus.INTERNAL_SERVER_ERROR, "GENERAL_FAILURE");
             case INVALID_CLIENT, INVALID_BINDING, INVALID_INTERACTION, INVALID_DISCONNECT_KEY, DISCONNECT_DISABLED ->
                     error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
         };

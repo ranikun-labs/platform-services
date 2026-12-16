@@ -19,7 +19,9 @@ public class HandoffFailureException extends RuntimeException {
         /** disconnectKey is absent or malformed (contract §10.2 (h)). */
         INVALID_DISCONNECT_KEY,
         /** interactionUid is absent or malformed (contract §10.2.b step 2). */
-        INVALID_INTERACTION
+        INVALID_INTERACTION,
+        /** The handoff could not be stored after the consent token was consumed (RPL-447 F5). Not retryable by a 503. */
+        HANDOFF_STORE_FAILED
     }
 
     private final Reason reason;

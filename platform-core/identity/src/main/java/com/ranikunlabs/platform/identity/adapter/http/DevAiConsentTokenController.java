@@ -58,6 +58,7 @@ final class DevAiConsentTokenController {
     ResponseEntity<Object> issue(
             Authentication authentication,
             @RequestHeader(value = HttpHeaders.ORIGIN, required = false) String origin,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
             @RequestBody Map<String, Object> body
     ) {
         UUID accountId;
@@ -66,11 +67,15 @@ final class DevAiConsentTokenController {
         } catch (IllegalArgumentException unusableSubject) {
             return error(HttpStatus.UNAUTHORIZED, "unauthorized");
         }
+        String bearerSha256 = BearerTokenBinding.sha256HexOf(authorization);
+        if (bearerSha256 == null) {
+            return error(HttpStatus.UNAUTHORIZED, "unauthorized");
+        }
         if (!originMatches(origin)) {
             return error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
         }
         Request request = Request.from(body);
-        String consentToken = handoffService.issueConsentToken(accountId, request.clientId(), request.interactionUid());
+        String consentToken = handoffService.issueConsentToken(accountId, request.clientId(), request.interactionUid(), bearerSha256);
         return response(HttpStatus.OK,
                 new TokenResponse(consentToken, IdentityBridgeHandoffService.CONSENT_TOKEN_LIFETIME_SECONDS));
     }
