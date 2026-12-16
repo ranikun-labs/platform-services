@@ -30,9 +30,9 @@ public final class DevAiGrantCli {
         }
         // STS is a read-only identity check. It is called only through CallerIdentityPort.
         int exitCode;
-        try (StsClient sts = StsClient.builder().region(Region.AWS_GLOBAL).build();
+        try (StsClient sts = newStsClient();
              SsmTrustedParameterSource parameters = new SsmTrustedParameterSource(
-                     env, systemProperties, region -> SsmClient.builder().region(region).build())) {
+                     env, systemProperties, DevAiGrantCli::newSsmClient)) {
             DevAiGrantCommand command = new DevAiGrantCommand(
                     new StsCallerIdentityAdapter(sts),
                     new SpringGrantExecutor(),
@@ -44,5 +44,15 @@ public final class DevAiGrantCli {
         }
         // Exit only after the STS and SSM clients are closed. System.exit would skip a finally block.
         System.exit(exitCode);
+    }
+
+    /** Builds the STS client. Package-private so that the endpoint tests can call the same factory as the CLI. */
+    static StsClient newStsClient() {
+        return StsClient.builder().region(Region.AWS_GLOBAL).build();
+    }
+
+    /** Builds the SSM client for the given region. Package-private so that the endpoint tests can call it. */
+    static SsmClient newSsmClient(Region region) {
+        return SsmClient.builder().region(region).build();
     }
 }
