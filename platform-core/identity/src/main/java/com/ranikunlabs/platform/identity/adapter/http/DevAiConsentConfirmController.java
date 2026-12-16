@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.identity.adapter.http;
 
 import com.ranikunlabs.platform.identity.application.handoff.IdentityBridgeHandoffService;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenStoreUnavailableException;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailureException;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffGrant;
 import org.springframework.beans.factory.annotation.Value;
@@ -94,6 +95,12 @@ final class DevAiConsentConfirmController {
 
     @ExceptionHandler(AccountStatusStoreException.class)
     ResponseEntity<Object> unavailable(AccountStatusStoreException ignored) {
+        return error(HttpStatus.SERVICE_UNAVAILABLE, "unavailable");
+    }
+
+    /** Token store (Identity Redis) down: nothing was consumed or written. Fail-closed (RPL-447). */
+    @ExceptionHandler(ConsentConfirmTokenStoreUnavailableException.class)
+    ResponseEntity<Object> tokenStoreUnavailable(ConsentConfirmTokenStoreUnavailableException ignored) {
         return error(HttpStatus.SERVICE_UNAVAILABLE, "unavailable");
     }
 

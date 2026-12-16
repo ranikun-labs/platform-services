@@ -10,6 +10,9 @@ import com.ranikunlabs.platform.identity.application.handoff.IdentityBridgeHando
 import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusLedgerPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
+import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenIssuePort;
+import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenPort;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -86,12 +89,17 @@ public class IdentityAccountStatusConfiguration {
             AccountStatusMirrorPort mirror,
             DynamoDbClient client,
             IdentityAccountStatusProperties properties,
-            Environment environment
+            Environment environment,
+            // Present when the Identity Redis composition is on. When absent, both ports fail closed (DENY_ALL).
+            ObjectProvider<ConsentConfirmTokenPort> consentTokens,
+            ObjectProvider<ConsentConfirmTokenIssuePort> consentIssuer
     ) {
         properties.requireCompleteWhenEnabled();
         return new IdentityBridgeHandoffService(
                 mirror,
                 new DynamoIdentityHandoffAdapter(client, properties.handoffTable()),
+                consentTokens.getIfAvailable(() -> ConsentConfirmTokenPort.DENY_ALL),
+                consentIssuer.getIfAvailable(() -> ConsentConfirmTokenIssuePort.DENY_ALL),
                 Clock.systemUTC(),
                 properties.clockSkewSeconds(),
                 new SecureRandom(),

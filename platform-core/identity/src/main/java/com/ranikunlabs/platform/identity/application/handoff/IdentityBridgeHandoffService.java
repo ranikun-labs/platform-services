@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.application.handoff;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailureException;
+import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenIssuePort;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenPort;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailureException.Reason;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffGrant;
@@ -35,6 +36,9 @@ public class IdentityBridgeHandoffService {
     /** Maximum handoff lifetime (contract §10.3). */
     static final long HANDOFF_LIFETIME_SECONDS = 60L;
 
+    /** Lifetime of the G4 consent confirmation token (contract §10.2 G4). Single source for the store TTL and the response. */
+    public static final long CONSENT_TOKEN_LIFETIME_SECONDS = 300L;
+
     /** Server-side constant stored as the record purpose (contract §17.2.b). Never taken from the request. */
     static final String PURPOSE_LOGIN_BRIDGE = "login_bridge";
 
@@ -47,6 +51,7 @@ public class IdentityBridgeHandoffService {
     private final AccountStatusMirrorPort accountStatus;
     private final IdentityHandoffStorePort handoffStore;
     private final ConsentConfirmTokenPort consentTokens;
+    private final ConsentConfirmTokenIssuePort consentIssuer;
     private final Clock clock;
     private final long clockSkewSeconds;
     private final SecureRandom random;
@@ -92,12 +97,31 @@ public class IdentityBridgeHandoffService {
             SecureRandom random,
             boolean disconnectEnabled
     ) {
+        this(accountStatus, handoffStore, consentTokens, ConsentConfirmTokenIssuePort.DENY_ALL, clock,
+                clockSkewSeconds, random, disconnectEnabled);
+    }
+
+    /**
+     * @param consentIssuer issues the G4 consent confirmation token for the consent screen. Without an adapter the
+     *                      default refuses, so issuance fails closed.
+     */
+    public IdentityBridgeHandoffService(
+            AccountStatusMirrorPort accountStatus,
+            IdentityHandoffStorePort handoffStore,
+            ConsentConfirmTokenPort consentTokens,
+            ConsentConfirmTokenIssuePort consentIssuer,
+            Clock clock,
+            long clockSkewSeconds,
+            SecureRandom random,
+            boolean disconnectEnabled
+    ) {
         if (clockSkewSeconds < 0) {
             throw new IllegalArgumentException("clockSkewSeconds must not be negative");
         }
         this.accountStatus = Objects.requireNonNull(accountStatus);
         this.handoffStore = Objects.requireNonNull(handoffStore);
         this.consentTokens = Objects.requireNonNull(consentTokens);
+        this.consentIssuer = Objects.requireNonNull(consentIssuer);
         this.clock = Objects.requireNonNull(clock);
         this.clockSkewSeconds = clockSkewSeconds;
         this.random = Objects.requireNonNull(random);
@@ -172,6 +196,37 @@ public class IdentityBridgeHandoffService {
             throw new HandoffFailureException(Reason.NONCE_COLLISION);
         }
         return new HandoffGrant(nonce, expiresAt);
+    }
+
+    /**
+     * Issues the one-time G4 consent confirmation token for the consent screen (contract §10.2 G4, RPL-447).
+     *
+     * <p>Order: format checks, mirror read (ACTIVE and Dev AI GRANTED), then the store issues the token bound to
+     * the account, interaction, and client. The raw token is returned once and never stored or logged.
+     *
+     * @param accountId      the account authenticated by the Bearer token (never read from the request body)
+     * @param clientId       the OAuth client the consent is for
+     * @param interactionUid the OAuth interaction the browser started
+     * @throws HandoffFailureException                     with a fixed reason for refusals
+     * @throws com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenStoreUnavailableException
+     *         when the token store is down. Fail-closed, no token.
+     */
+    public String issueConsentToken(UUID accountId, String clientId, String interactionUid) {
+        Objects.requireNonNull(accountId);
+        if (clientId == null || clientId.isBlank()) {
+            throw new HandoffFailureException(Reason.INVALID_CLIENT);
+        }
+        if (interactionUid == null || !OPAQUE_TOKEN.matcher(interactionUid).matches()) {
+            throw new HandoffFailureException(Reason.INVALID_INTERACTION);
+        }
+        Optional<AccountStatusMirror> stored = accountStatus.read(accountId);
+        if (stored.isEmpty() || stored.get().status() != AccountStatus.ACTIVE) {
+            throw new HandoffFailureException(Reason.ACCOUNT_NOT_ACTIVE);
+        }
+        if (!stored.get().devAiGranted()) {
+            throw new HandoffFailureException(Reason.DEV_AI_NOT_GRANTED);
+        }
+        return consentIssuer.issue(accountId, clientId, interactionUid);
     }
 
     /**
