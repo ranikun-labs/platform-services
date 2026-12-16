@@ -114,6 +114,19 @@ class DevAiGrantCommandTest {
     }
 
     @Test
+    void envAllowlistCannotAddAnOperatorArn() {
+        // RPL-447 PS100-R2-M01: the operator allowlist is fixed in code. An env value must not widen it.
+        setUp();
+        caller = new FakeCaller(OTHER_ARN);
+        Map<String, String> env = allowedEnv();
+        env.put(DevAiGrantCommand.ENV_OPERATOR_ARNS, ROLE_ARN + "," + OTHER_ARN);
+
+        assertThat(command().run(GRANT_ARGS, env)).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
+        assertThat(executor.calls).isZero();
+        assertThat(audit.records).containsExactly("DENIED_PRINCIPAL|" + OTHER_ARN);
+    }
+
+    @Test
     void prodAndUnknownEnvironmentsAreDenied() {
         setUp();
         for (String environment : new String[] {"prod", "production", "PROD", "staging", ""}) {
