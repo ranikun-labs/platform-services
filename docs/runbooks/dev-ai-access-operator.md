@@ -1,6 +1,6 @@
 # Dev AI 이용 자격 운영자 Runbook (O-18, DEC-136)
 
-상태: 부여 CLI 구현(RPL-447, PR #100). 실행 주체 허용 목록과 DEV 대상 값은 CLI 코드에 고정되어 있고, 값이 placeholder로 남아 있으면 모든 실행을 거부한다. 실제 값은 배포 전 리뷰된 PR로 채운다. 회수 경로와 운영자 인가 계약은 아직 미결이다(아래 "미결").
+상태: 부여 CLI 구현(RPL-447, PR #100). 실행 주체 허용 역할과 DEV 대상 값은 SSM Parameter Store의 고정 경로 7개에서 읽는다. 경로는 CLI 코드에 고정되어 있고 환경 변수로 바꿀 수 없다. 값을 읽지 못하거나 없거나 비어 있으면 모든 실행을 거부한다. 값의 소유와 쓰기는 운영 세션의 Terraform이 맡는다. 회수 경로와 운영자 인가 계약은 아직 미결이다(아래 "미결").
 정본: `harness-foundation-docs` `docs/contracts/backend-service-foundation/platform-v2-auth-contract.md` §3.10, §3.6.
 
 ## 1. 범위
@@ -34,8 +34,9 @@
 - 필수 설정 변수(이름만 기록):
   - `PLATFORM_ENVIRONMENT`: 정확히 `dev`. 다른 값·미설정은 모두 거부한다.
   - `PLATFORM_IDENTITY_ACCOUNT_STATUS_ENABLED`: 정확히 `true`. 아니면 거부한다.
-  - 실행 주체 허용 목록과 DEV 대상(AWS 계정 ID, Aurora 호스트·DB, DynamoDB 리전·테이블)은 환경변수가 아니라 CLI 코드(`TrustedDevTarget`)에 고정한다. 환경변수로 늘리거나 바꿀 수 없다. 값이 placeholder로 남아 있으면 모든 실행을 거부한다. 실제 값은 배포 전 리뷰된 PR로 채우며 추측해서 넣지 않는다.
-  - 아래 설정 값(Aurora URL, DynamoDB 리전·테이블)은 고정된 DEV 대상과 같아야 한다. 다르면 연결 전에 거부한다(종료 코드 3).
+  - 실행 주체 허용 역할과 DEV 대상(AWS 계정 ID, Aurora 호스트·DB, DynamoDB 리전·테이블)은 환경 변수가 아니라 SSM Parameter Store에서 읽는다. 경로는 `/dev/platform/devai-grant/` 아래 7개이며 CLI 코드(`TrustedDevTarget`)에 고정되어 있다. 모두 `String`이고 복호화 없이 읽는다. 읽기 실패·누락·빈 값은 `DENIED_CONFIG`(종료 코드 3)로 거부하며, STS 호출과 부여는 하지 않는다.
+  - SSM 리전은 `ap-northeast-2`로 코드에 고정한다. 엔드포인트나 리전을 재지정하는 환경 변수(`AWS_ENDPOINT_URL*`, `AWS_REGION`, `AWS_DEFAULT_REGION`)와 시스템 프로퍼티(`aws.*endpoint*`, `aws.region`)가 있으면 SSM 클라이언트를 만들기 전에 거부한다. 셸에 `AWS_REGION`이 설정된 운영자는 실행 전에 그 값을 해제해야 한다.
+  - 아래 설정 값(Aurora URL, DynamoDB 리전·테이블)은 SSM에서 읽은 DEV 대상과 같아야 한다. 다르면 연결 전에 거부한다(종료 코드 3).
   - `PLATFORM_IDENTITY_REDIS_HOST`, `PLATFORM_IDENTITY_REDIS_PORT`, `PLATFORM_IDENTITY_REDIS_KEY_PREFIX`
   - `PLATFORM_IDENTITY_REDIS_USERNAME`, `PLATFORM_IDENTITY_REDIS_PASSWORD`: ACL을 쓰는 환경에서만. 값은 비밀 저장소에서 주입하고 기록하지 않는다.
   - `PLATFORM_IDENTITY_REDIS_CLUSTER_NODES`: 클러스터 구성일 때만.
@@ -67,6 +68,6 @@
 
 ## 6. 미결 (Owner 결정 필요)
 
-- 호출 경로: 부여는 운영자 전용 CLI `grant --account-id <uuid>`(모듈 `dev-ai-grant-cli`, PR #100)로만 실행한다. 서비스 이미지에는 들어가지 않는다. 실행 주체는 AWS STS로 확인하고 CLI 코드에 고정된 허용 목록과 대조한다. STS 계정과 Aurora·DynamoDB 대상도 고정된 DEV 값과 대조한다. 실행 환경 표시는 `dev`만 허용한다. 회수 경로는 아직 CLI가 없다. UNKNOWN.
+- 호출 경로: 부여는 운영자 전용 CLI `grant --account-id <uuid>`(모듈 `dev-ai-grant-cli`, PR #100)로만 실행한다. 서비스 이미지에는 들어가지 않는다. 시작 시 SSM Parameter Store의 고정 경로 7개를 먼저 읽는다. 실행 주체는 AWS STS로 확인하고 SSM에서 읽은 운영자 역할과 대조한다. STS 계정과 Aurora·DynamoDB 대상도 SSM 값과 대조한다. 실행 환경 표시는 `dev`만 허용한다. 회수 경로는 아직 CLI가 없다. UNKNOWN.
 - 운영자 인증·인가 계약은 없다(H.3). 호출 권한은 이 runbook 밖에서 정해야 한다.
 - 감사 로그의 보존 기간과 저장 위치(현재는 Core 로그 한 곳)는 미정이다.
