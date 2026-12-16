@@ -53,13 +53,14 @@ public class RedisConsentConfirmTokenAdapter implements ConsentConfirmTokenIssue
     }
 
     @Override
-    public String issue(UUID accountId, String clientId, String interactionUid) {
+    public String issue(UUID accountId, String clientId, String interactionUid, String bearerSha256) {
         byte[] raw = new byte[TOKEN_BYTES];
         random.nextBytes(raw);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
         Boolean stored;
         try {
-            stored = redisTemplate.opsForValue().setIfAbsent(key(token), fingerprint(accountId, clientId, interactionUid), ttl);
+            stored = redisTemplate.opsForValue().setIfAbsent(
+                    key(token), fingerprint(accountId, bearerSha256, interactionUid, clientId), ttl);
         } catch (DataAccessException storeFailure) {
             throw unavailable(storeFailure);
         }
@@ -81,7 +82,7 @@ public class RedisConsentConfirmTokenAdapter implements ConsentConfirmTokenIssue
         if (stored == null) {
             return Outcome.INVALID;
         }
-        String expected = fingerprint(claim.accountId(), claim.clientId(), claim.interactionUid());
+        String expected = fingerprint(claim.accountId(), claim.bearerSha256(), claim.interactionUid(), claim.clientId());
         boolean bound = MessageDigest.isEqual(
                 stored.getBytes(StandardCharsets.UTF_8), expected.getBytes(StandardCharsets.UTF_8));
         return bound ? Outcome.CONSUMED : Outcome.INVALID;
@@ -91,10 +92,16 @@ public class RedisConsentConfirmTokenAdapter implements ConsentConfirmTokenIssue
         return KEY_PREFIX + sha256Hex(rawToken);
     }
 
-    /** Binds the token to the session value (the account id, see the PR), the interaction, and the client. */
-    private static String fingerprint(UUID accountId, String clientId, String interactionUid) {
-        // Newline separators are safe: clientId and interactionUid are validated to exclude whitespace before this point.
-        return sha256Hex(accountId + "\n" + clientId + "\n" + interactionUid);
+    /**
+     * Binds the token to the account, the Bearer access token (only its SHA-256 hex, RPL-447), the interaction, and the
+     * client. Newline separators are safe: the hex hash has no whitespace, and clientId and interactionUid are validated
+     * to exclude whitespace before this point.
+     *
+     * <p>Consequence: a Bearer refresh changes the hash, so a token issued under the old Bearer is refused (fail-closed).
+     * The user must reopen the consent screen to get a new token.
+     */
+    private static String fingerprint(UUID accountId, String bearerSha256, String interactionUid, String clientId) {
+        return sha256Hex(accountId + "\n" + bearerSha256 + "\n" + interactionUid + "\n" + clientId);
     }
 
     private static ConsentConfirmTokenStoreUnavailableException unavailable(Throwable cause) {

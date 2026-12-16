@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.identity.application.handoff;
 
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailureException;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenIssuePort;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenPort;
@@ -45,6 +46,8 @@ public class IdentityBridgeHandoffService {
     /** 32 random bytes (256 bits). The contract requires at least 128 bits. */
     private static final int NONCE_BYTES = 32;
     private static final Pattern BINDING_HASH = Pattern.compile("^[0-9a-f]{64}$");
+    /** Lowercase hex SHA-256 of the Bearer access token (RPL-447). The raw Bearer never reaches this service. */
+    private static final Pattern BEARER_SHA256 = Pattern.compile("^[0-9a-f]{64}$");
     /** Opaque caller-made token: printable ASCII without spaces, bounded. The exact format is not fixed by the contract. */
     private static final Pattern OPAQUE_TOKEN = Pattern.compile("^[\\x21-\\x7e]{1,128}$");
 
@@ -140,6 +143,7 @@ public class IdentityBridgeHandoffService {
      * @param interactionUid the OAuth interaction the browser started; stored for the OAuth-side check only
      * @param bindingHash  lowercase hex SHA-256 computed by the OAuth Lambda. Core checks only the format (M-9).
      * @param consentToken the one-time G4 confirmation token from the consent screen
+     * @param bearerSha256 lowercase hex SHA-256 of the presented Bearer access token (RPL-447)
      * @throws HandoffFailureException with a fixed reason for refusals
      * @throws com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException
      *         when the mirror cannot be read. This is fail-closed and is not a refusal reason.
@@ -149,7 +153,8 @@ public class IdentityBridgeHandoffService {
             String clientId,
             String interactionUid,
             String bindingHash,
-            String consentToken
+            String consentToken,
+            String bearerSha256
     ) {
         Objects.requireNonNull(accountId);
         if (clientId == null || clientId.isBlank()) {
@@ -164,6 +169,7 @@ public class IdentityBridgeHandoffService {
         if (consentToken == null || consentToken.isEmpty()) {
             throw new HandoffFailureException(Reason.CONSENT_TOKEN_INVALID);
         }
+        requireBearerSha256(bearerSha256);
         Optional<AccountStatusMirror> stored = accountStatus.read(accountId);
         if (stored.isEmpty() || stored.get().status() != AccountStatus.ACTIVE) {
             throw new HandoffFailureException(Reason.ACCOUNT_NOT_ACTIVE);
@@ -172,7 +178,7 @@ public class IdentityBridgeHandoffService {
         if (!stored.get().devAiGranted()) {
             throw new HandoffFailureException(Reason.DEV_AI_NOT_GRANTED);
         }
-        switch (consentTokens.consume(new ConsentConfirmTokenPort.Claim(consentToken, accountId, clientId, interactionUid))) {
+        switch (consentTokens.consume(new ConsentConfirmTokenPort.Claim(consentToken, accountId, clientId, interactionUid, bearerSha256))) {
             case CONSUMED -> { }
             case EXPIRED -> throw new HandoffFailureException(Reason.CONSENT_TOKEN_EXPIRED);
             case INVALID -> throw new HandoffFailureException(Reason.CONSENT_TOKEN_INVALID);
@@ -192,7 +198,14 @@ public class IdentityBridgeHandoffService {
                 t,
                 clientId,
                 interactionUid);
-        if (!handoffStore.putIfAbsent(record)) {
+        boolean written;
+        try {
+            written = handoffStore.putIfAbsent(record);
+        } catch (AccountStatusStoreException storageFailure) {
+            // The token is already consumed here, so this is a server failure, not a retryable 503 (RPL-447 F5).
+            throw new HandoffFailureException(Reason.HANDOFF_STORE_FAILED);
+        }
+        if (!written) {
             throw new HandoffFailureException(Reason.NONCE_COLLISION);
         }
         return new HandoffGrant(nonce, expiresAt);
@@ -211,8 +224,9 @@ public class IdentityBridgeHandoffService {
      * @throws com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenStoreUnavailableException
      *         when the token store is down. Fail-closed, no token.
      */
-    public String issueConsentToken(UUID accountId, String clientId, String interactionUid) {
+    public String issueConsentToken(UUID accountId, String clientId, String interactionUid, String bearerSha256) {
         Objects.requireNonNull(accountId);
+        requireBearerSha256(bearerSha256);
         if (clientId == null || clientId.isBlank()) {
             throw new HandoffFailureException(Reason.INVALID_CLIENT);
         }
@@ -226,7 +240,7 @@ public class IdentityBridgeHandoffService {
         if (!stored.get().devAiGranted()) {
             throw new HandoffFailureException(Reason.DEV_AI_NOT_GRANTED);
         }
-        return consentIssuer.issue(accountId, clientId, interactionUid);
+        return consentIssuer.issue(accountId, clientId, interactionUid, bearerSha256);
     }
 
     /**
@@ -280,6 +294,13 @@ public class IdentityBridgeHandoffService {
             throw new HandoffFailureException(Reason.NONCE_COLLISION);
         }
         return new HandoffGrant(nonce, expiresAt);
+    }
+
+    /** Refuses a missing or malformed Bearer hash before any store is touched (fail-closed, RPL-447). */
+    private static void requireBearerSha256(String bearerSha256) {
+        if (bearerSha256 == null || !BEARER_SHA256.matcher(bearerSha256).matches()) {
+            throw new IllegalArgumentException("bearerSha256 must be lowercase hex SHA-256");
+        }
     }
 
     private String newNonce() {

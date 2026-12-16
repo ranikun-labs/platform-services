@@ -30,14 +30,19 @@ public interface ConsentConfirmTokenPort {
      */
     Outcome consume(Claim claim);
 
-    /** The values the token must be bound to. {@code rawToken} is a secret and is masked in {@code toString}. */
-    record Claim(String rawToken, UUID accountId, String clientId, String interactionUid) {
+    /**
+     * The values the token must be bound to. {@code rawToken} is a secret and is masked in {@code toString}.
+     * {@code bearerSha256} is the SHA-256 hex of the Bearer access token presented with this request (RPL-447).
+     * A refreshed access token has a different hash, so a token issued before the refresh is refused.
+     */
+    record Claim(String rawToken, UUID accountId, String clientId, String interactionUid, String bearerSha256) {
 
         public Claim {
             Objects.requireNonNull(rawToken, "rawToken");
             Objects.requireNonNull(accountId, "accountId");
             Objects.requireNonNull(clientId, "clientId");
             Objects.requireNonNull(interactionUid, "interactionUid");
+            Objects.requireNonNull(bearerSha256, "bearerSha256");
         }
 
         @Override
