@@ -41,6 +41,9 @@ public class DynamoIdentityHandoffAdapter implements IdentityHandoffStorePort {
         item.put("purpose", s(record.purpose()));
         if (HandoffRecord.PURPOSE_LOGIN_BRIDGE.equals(record.purpose())) {
             item.put("consentedAt", n(record.consentedAt()));
+            if (record.interactionUid() != null) {
+                item.put("interactionUid", s(record.interactionUid()));
+            }
         } else {
             // disconnect never carries consentedAt: a disconnect does not create consent (§10.2.b).
             item.put("disconnectKey", s(record.disconnectKey()));

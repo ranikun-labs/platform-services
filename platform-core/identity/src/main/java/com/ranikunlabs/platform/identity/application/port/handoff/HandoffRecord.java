@@ -36,8 +36,9 @@ public record HandoffRecord(
         Objects.requireNonNull(purpose, "purpose");
         switch (purpose) {
             case PURPOSE_LOGIN_BRIDGE -> {
-                if (disconnectKey != null || interactionUid != null) {
-                    throw new IllegalArgumentException("login_bridge carries no disconnect fields");
+                // interactionUid is stored only for the OAuth side to check. Core never uses it for authorization.
+                if (disconnectKey != null) {
+                    throw new IllegalArgumentException("login_bridge carries no disconnectKey");
                 }
             }
             case PURPOSE_DISCONNECT -> {
@@ -49,11 +50,15 @@ public record HandoffRecord(
         }
     }
 
-    /** Existing login bridge handoff. Behavior is unchanged; the record is the same as on dev. */
+    /**
+     * Login bridge handoff (contract §10.2 G1/G2). {@code interactionUid} is the OAuth interaction the browser
+     * started. Core only stores it; the OAuth Lambda checks it at consume time (contract §10.2 콜백 (b)).
+     */
     public static HandoffRecord loginBridge(String nonceHash, UUID accountId, String bindingHash, long createdAt,
-                                            long expiresAt, long ttl, long consentedAt, String clientId) {
+                                            long expiresAt, long ttl, long consentedAt, String clientId,
+                                            String interactionUid) {
         return new HandoffRecord(nonceHash, accountId, bindingHash, createdAt, expiresAt, ttl, consentedAt,
-                clientId, PURPOSE_LOGIN_BRIDGE, null, null);
+                clientId, PURPOSE_LOGIN_BRIDGE, null, interactionUid);
     }
 
     public static HandoffRecord disconnect(String nonceHash, UUID accountId, String bindingHash, long createdAt,
