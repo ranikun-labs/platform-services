@@ -24,18 +24,26 @@ public class Slf4jDevAiAuditAdapter implements DevAiAuditPort {
 
     static final String LOGGER_NAME = "identity.dev-ai-audit";
 
+    static final String NO_OPERATOR = "-";
+
     private static final int ACCOUNT_REF_HEX_LENGTH = 32;
 
     private final Logger log = LoggerFactory.getLogger(LOGGER_NAME);
 
+    /**
+     * The {@code operator} field is appended last so that existing parsers keep their field order. A call without
+     * an operator writes {@code operator=-}. The caller must pass only a verified principal (see
+     * {@code DevAiAccessService.isValidOperator}).
+     */
     @Override
-    public void record(String operation, UUID accountId, String outcome) {
+    public void record(String operation, UUID accountId, String outcome, String operator) {
         Objects.requireNonNull(operation);
         Objects.requireNonNull(accountId);
         Objects.requireNonNull(outcome);
         String operationId = UUID.randomUUID().toString();
-        log.info("dev_ai_audit operationId={} operation={} accountRef={} outcome={}",
-                operationId, operation, accountRef(accountId), outcome);
+        String operatorField = operator == null ? NO_OPERATOR : operator;
+        log.info("dev_ai_audit operationId={} operation={} accountRef={} outcome={} operator={}",
+                operationId, operation, accountRef(accountId), outcome, operatorField);
     }
 
     static String accountRef(UUID accountId) {

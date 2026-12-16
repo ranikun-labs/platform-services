@@ -41,7 +41,7 @@ class Slf4jDevAiAuditAdapterTest {
 
     @Test
     void logLineNeverContainsRawAccountId() {
-        new Slf4jDevAiAuditAdapter().record("GRANT", ACCOUNT_ID, "COMPLETED");
+        new Slf4jDevAiAuditAdapter().record("GRANT", ACCOUNT_ID, "COMPLETED", null);
 
         List<ILoggingEvent> events = logs.list;
         assertThat(events).hasSize(1);
@@ -53,8 +53,20 @@ class Slf4jDevAiAuditAdapterTest {
     }
 
     @Test
+    void logLineAppendsOperatorLastAndDashWhenThereIsNoOperator() {
+        Slf4jDevAiAuditAdapter adapter = new Slf4jDevAiAuditAdapter();
+        adapter.record("GRANT", ACCOUNT_ID, "COMPLETED", "arn:aws:sts::123456789012:assumed-role/op/session");
+        adapter.record("REVOKE", ACCOUNT_ID, "COMPLETED", null);
+
+        List<ILoggingEvent> events = logs.list;
+        assertThat(events.get(0).getFormattedMessage())
+                .endsWith(" outcome=COMPLETED operator=arn:aws:sts::123456789012:assumed-role/op/session");
+        assertThat(events.get(1).getFormattedMessage()).endsWith(" outcome=COMPLETED operator=-");
+    }
+
+    @Test
     void logLineCarriesAccountRefAsTruncatedSha256OfLowercaseCanonicalId() throws Exception {
-        new Slf4jDevAiAuditAdapter().record("GRANT", ACCOUNT_ID, "COMPLETED");
+        new Slf4jDevAiAuditAdapter().record("GRANT", ACCOUNT_ID, "COMPLETED", null);
 
         String line = logs.list.get(0).getFormattedMessage();
         String expectedRef = expectedAccountRef(ACCOUNT_ID.toString());
@@ -66,8 +78,8 @@ class Slf4jDevAiAuditAdapterTest {
     @Test
     void logLineCarriesOperationOutcomeAndFreshOperationIdPerCall() {
         Slf4jDevAiAuditAdapter adapter = new Slf4jDevAiAuditAdapter();
-        adapter.record("REVOKE", ACCOUNT_ID, "FAILED");
-        adapter.record("REVOKE", ACCOUNT_ID, "FAILED");
+        adapter.record("REVOKE", ACCOUNT_ID, "FAILED", null);
+        adapter.record("REVOKE", ACCOUNT_ID, "FAILED", null);
 
         List<ILoggingEvent> events = logs.list;
         assertThat(events).hasSize(2);

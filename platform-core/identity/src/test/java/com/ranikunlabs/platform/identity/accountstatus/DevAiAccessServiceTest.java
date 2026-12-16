@@ -27,6 +27,7 @@ class DevAiAccessServiceTest {
 
     private static final long NOW = 1_800_000_000L;
     private static final long SKEW = 30L;
+    private static final String OPERATOR = "arn:aws:sts::123456789012:assumed-role/dev-ai-operator/owner-session";
 
     private final UUID account = UUID.randomUUID();
     private FakeLedger ledger;
@@ -37,7 +38,7 @@ class DevAiAccessServiceTest {
 
     @Test
     void grantAndRevokeEachWriteOneAuditRecord() {
-        devAi.grant(account);
+        devAi.grant(account, OPERATOR);
         devAi.revoke(account);
 
         assertThat(audit.records).containsExactly("GRANT:COMPLETED", "REVOKE:COMPLETED");
@@ -46,9 +47,9 @@ class DevAiAccessServiceTest {
     @Test
     void refusedGrantIsAuditedAndFailedRevokeIsAuditedAsFailed() {
         ledger.rows.get(account).status = AccountStatus.SUSPENDED;
-        devAi.grant(account);
+        devAi.grant(account, OPERATOR);
         ledger.rows.get(account).status = AccountStatus.ACTIVE;
-        devAi.grant(account);
+        devAi.grant(account, OPERATOR);
         mirror.failWrite = true;
         assertThatThrownBy(() -> devAi.revoke(account)).isInstanceOf(AccountStatusStoreException.class);
 
@@ -58,9 +59,59 @@ class DevAiAccessServiceTest {
     @Test
     void phaseTwoAlertIsAuditedWithItsOutcome() {
         mirror.forcedConflicts = 1;
-        devAi.grant(account);
+        devAi.grant(account, OPERATOR);
 
         assertThat(audit.records).containsExactly("GRANT:ALERT_MIRROR_NOT_GRANTED");
+    }
+
+    @Test
+    void grantRejectsUnverifiedOperatorBeforeAnyWrite() {
+        assertThatThrownBy(() -> devAi.grant(account, "operator; injected\nline"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> devAi.grant(account, null)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(ledger.rows.get(account).devAiAccess).isNull();
+        assertThat(mirror.writes).isEmpty();
+        assertThat(audit.records).isEmpty();
+    }
+
+    @Test
+    void grantAuditsTheVerifiedOperator() {
+        devAi.grant(account, OPERATOR);
+
+        assertThat(audit.operators).containsExactly(OPERATOR);
+    }
+
+    @Test
+    void phaseTwoStorageFailureIsAlertAndNeverCompleted() {
+        mirror.failWrite = true;
+
+        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.ALERT_MIRROR_NOT_GRANTED);
+        assertThat(ledger.rows.get(account).devAiAccess).isEqualTo("GRANTED");
+        assertThat(mirror.items.get(account).devAiGranted()).isFalse();
+        assertThat(audit.records).containsExactly("GRANT:ALERT_MIRROR_NOT_GRANTED");
+    }
+
+    @Test
+    void phaseOneCommitFailureIsThrownAndAuditedAsFailed() {
+        ledger.failCommitOnce = true;
+
+        assertThatThrownBy(() -> devAi.grant(account, OPERATOR)).isInstanceOf(IllegalStateException.class);
+        assertThat(ledger.rows.get(account).devAiAccess).isNull();
+        assertThat(mirror.writes).isEmpty();
+        assertThat(audit.records).containsExactly("GRANT:FAILED");
+    }
+
+    @Test
+    void mirrorOnlyGrantedIsClosedByAGrantRerunWithBothSidesWritten() {
+        // Mirror GRANTED v5, Aurora not granted. This is a mismatch, not a NO_OP. An explicit operator grant
+        // writes both sides and reports COMPLETED, which is the behavior the runbook describes in §3-5.
+        ledger.rows.get(account).devAiAccess = null;
+        mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+
+        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.COMPLETED);
+        assertThat(ledger.rows.get(account).devAiAccess).isEqualTo("GRANTED");
+        assertThat(ledger.rows.get(account).version).isEqualTo(6);
+        assertThat(mirror.items.get(account).version()).isEqualTo(6);
     }
 
     @BeforeEach
@@ -77,7 +128,7 @@ class DevAiAccessServiceTest {
 
     @Test
     void grantWritesAuroraThenMirrorAndBothReadGranted() {
-        assertThat(devAi.grant(account)).isEqualTo(GrantResult.COMPLETED);
+        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.COMPLETED);
 
         assertThat(ledger.rows.get(account).devAiAccess).isEqualTo("GRANTED");
         assertThat(ledger.rows.get(account).version).isEqualTo(6);
@@ -91,7 +142,7 @@ class DevAiAccessServiceTest {
     void grantIsRefusedWhenAuroraIsNotActive() {
         ledger.rows.get(account).status = AccountStatus.SUSPENDED;
 
-        assertThat(devAi.grant(account)).isEqualTo(GrantResult.REFUSED);
+        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.REFUSED);
         assertThat(ledger.rows.get(account).devAiAccess).isNull();
         assertThat(mirror.items.get(account).devAiAccess()).isNull();
     }
@@ -100,7 +151,7 @@ class DevAiAccessServiceTest {
     void grantIsRefusedWithoutMirrorRow() {
         mirror.items.remove(account);
 
-        assertThat(devAi.grant(account)).isEqualTo(GrantResult.REFUSED);
+        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.REFUSED);
         assertThat(ledger.rows.get(account).devAiAccess).isNull();
     }
 
@@ -111,7 +162,7 @@ class DevAiAccessServiceTest {
         ledger.rows.get(account).devAiAccess = "GRANTED";
         mirror.items.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 7, null, NOW, "REVOKED"));
 
-        assertThat(devAi.grant(account)).isEqualTo(GrantResult.REFUSED);
+        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.REFUSED);
         assertThat(ledger.rows.get(account).devAiAccess).isEqualTo("GRANTED");
         assertThat(mirror.items.get(account).devAiAccess()).isEqualTo("REVOKED");
     }
@@ -120,7 +171,7 @@ class DevAiAccessServiceTest {
     void phaseTwoConflictAlertsWithoutRetryAndLeavesAuroraGranted() {
         mirror.forcedConflicts = 1;
 
-        assertThat(devAi.grant(account)).isEqualTo(GrantResult.ALERT_MIRROR_NOT_GRANTED);
+        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.ALERT_MIRROR_NOT_GRANTED);
         assertThat(ledger.rows.get(account).devAiAccess).isEqualTo("GRANTED");
         assertThat(mirror.items.get(account).devAiGranted()).isFalse();
         assertThat(mirror.writes).containsExactly("devai");
@@ -128,7 +179,7 @@ class DevAiAccessServiceTest {
 
     @Test
     void revokeWritesMirrorFirstAndSetsMarkerThenAurora() {
-        devAi.grant(account);
+        devAi.grant(account, OPERATOR);
 
         assertThat(devAi.revoke(account)).isEqualTo(RevokeResult.COMPLETED);
 
@@ -155,7 +206,7 @@ class DevAiAccessServiceTest {
 
     @Test
     void revokeMirrorFailureThrowsAndDoesNotCommitAurora() {
-        devAi.grant(account);
+        devAi.grant(account, OPERATOR);
         mirror.failWrite = true;
 
         assertThatThrownBy(() -> devAi.revoke(account)).isInstanceOf(AccountStatusStoreException.class);
@@ -187,11 +238,11 @@ class DevAiAccessServiceTest {
 
     @Test
     void regrantAfterRevokeWithoutLoweringMcpMarker() {
-        devAi.grant(account);
+        devAi.grant(account, OPERATOR);
         devAi.revoke(account);
         long markerBefore = mirror.items.get(account).mcpRevokedAfter();
 
-        assertThat(devAi.grant(account)).isEqualTo(GrantResult.COMPLETED);
+        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.COMPLETED);
         assertThat(mirror.items.get(account).devAiGranted()).isTrue();
         assertThat(mirror.items.get(account).mcpRevokedAfter()).isEqualTo(markerBefore);
     }
@@ -199,10 +250,10 @@ class DevAiAccessServiceTest {
     @Test
     void grantWhenBothSidesAlreadyGrantedIsNoOpAndKeepsVersion() {
         // Contract §3.10 I3: same target on both sides writes nothing and keeps version.
-        assertThat(devAi.grant(account)).isEqualTo(GrantResult.COMPLETED);
+        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.COMPLETED);
         mirror.writes.clear();
 
-        assertThat(devAi.grant(account)).isEqualTo(GrantResult.NO_OP);
+        assertThat(devAi.grant(account, OPERATOR)).isEqualTo(GrantResult.NO_OP);
         assertThat(ledger.rows.get(account).version).isEqualTo(6);
         assertThat(mirror.items.get(account).version()).isEqualTo(6);
         assertThat(mirror.writes).isEmpty();
@@ -210,7 +261,7 @@ class DevAiAccessServiceTest {
 
     @Test
     void blockAndUnblockDoNotTouchDevAiAccess() {
-        devAi.grant(account);
+        devAi.grant(account, OPERATOR);
 
         transitions.block(account);
         assertThat(mirror.items.get(account).devAiGranted()).isTrue();

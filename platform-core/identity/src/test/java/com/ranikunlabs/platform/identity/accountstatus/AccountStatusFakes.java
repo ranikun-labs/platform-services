@@ -197,10 +197,12 @@ final class AccountStatusFakes {
     /** Keeps every audit record in order so tests can check what was written. */
     static final class FakeAudit implements com.ranikunlabs.platform.identity.application.port.accountstatus.DevAiAuditPort {
         final java.util.List<String> records = new ArrayList<>();
+        final java.util.List<String> operators = new ArrayList<>();
 
         @Override
-        public void record(String operation, UUID accountId, String outcome) {
+        public void record(String operation, UUID accountId, String outcome, String operator) {
             records.add(operation + ":" + outcome);
+            operators.add(operator);
         }
     }
 
