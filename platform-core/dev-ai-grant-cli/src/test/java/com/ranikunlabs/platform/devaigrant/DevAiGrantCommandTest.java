@@ -21,8 +21,9 @@ class DevAiGrantCommandTest {
 
     private static final String ACCOUNT = "3f2b8c1e-9d4a-4e6f-8a7b-1c2d3e4f5a6b";
     private static final String DEV_ACCOUNT = "123456789012";
-    private static final String ROLE_ARN = "arn:aws:sts::123456789012:assumed-role/dev-ai-operator";
-    private static final String SESSION_ARN = ROLE_ARN + "/owner-session";
+    /** The SSM value is an IAM role ARN (RPL-447). The caller is the assumed-role session of that role. */
+    private static final String ROLE_ARN = "arn:aws:iam::123456789012:role/dev-ai-operator";
+    private static final String SESSION_ARN = "arn:aws:sts::123456789012:assumed-role/dev-ai-operator/owner-session";
     private static final String OTHER_ARN = "arn:aws:sts::123456789012:assumed-role/someone-else/s1";
     /** The env variable that the old code read. It must have no effect now. */
     private static final String ENV_OPERATOR_ARNS = "DEV_AI_GRANT_OPERATOR_ARNS";
@@ -366,11 +367,34 @@ class DevAiGrantCommandTest {
     }
 
     @Test
-    void roleLevelKeepsNonAssumedRoleArnsUnchanged() {
-        assertThat(DevAiGrantCommand.roleLevel(SESSION_ARN)).isEqualTo(ROLE_ARN);
-        assertThat(DevAiGrantCommand.roleLevel("arn:aws:iam::123456789012:user/operator")).isEqualTo(
-                "arn:aws:iam::123456789012:user/operator");
-        assertThat(DevAiGrantCommand.roleLevel(ROLE_ARN)).isEqualTo(ROLE_ARN);
+    void operatorRoleParsesTheIamRoleValueWithOrWithoutPath() {
+        assertThat(OperatorRoleArn.ofIamRole(IAM_ROLE_ARN))
+                .contains(new OperatorRoleArn("aws", "123456789012", "dev-ai-operator"));
+        assertThat(OperatorRoleArn.ofIamRole(IAM_PATH_ROLE_ARN))
+                .contains(new OperatorRoleArn("aws", "123456789012", "dev-ai-operator"));
+        assertThat(OperatorRoleArn.ofIamRole(SESSION_ARN)).isEmpty();
+        assertThat(OperatorRoleArn.ofIamRole("arn:aws:iam::123456789012:role/")).isEmpty();
+        assertThat(OperatorRoleArn.ofIamRole("arn:aws:iam::123456789012:user/dev-ai-operator")).isEmpty();
+    }
+
+    @Test
+    void operatorRoleParsesAssumedRoleSessionWithoutAcceptingSlashInSession() {
+        assertThat(OperatorRoleArn.ofAssumedRoleSession(SESSION_ARN))
+                .contains(new OperatorRoleArn("aws", "123456789012", "dev-ai-operator"));
+        assertThat(OperatorRoleArn.ofAssumedRoleSession(IAM_ROLE_ARN)).isEmpty();
+        assertThat(OperatorRoleArn.ofAssumedRoleSession(
+                "arn:aws:sts::123456789012:assumed-role/dev-ai-operator/a/b")).isEmpty();
+    }
+
+    @Test
+    void ssmValueThatIsAnAssumedRoleArnIsDeniedAsConfig() {
+        // The SSM value must be the IAM role ARN. An sts assumed-role value is a configuration error.
+        setUp();
+        parameters.values.put(TrustedDevTarget.PATH_OPERATOR_ROLE_ARN, SESSION_ARN);
+
+        assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
+        assertThat(executor.calls).isZero();
+        assertThat(audit.records).containsExactly("DENIED_CONFIG|-");
     }
 
     @Test
