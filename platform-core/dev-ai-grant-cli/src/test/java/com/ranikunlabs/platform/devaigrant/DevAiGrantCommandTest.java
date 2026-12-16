@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -19,9 +20,22 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DevAiGrantCommandTest {
 
     private static final String ACCOUNT = "3f2b8c1e-9d4a-4e6f-8a7b-1c2d3e4f5a6b";
+    private static final String DEV_ACCOUNT = "123456789012";
     private static final String ROLE_ARN = "arn:aws:sts::123456789012:assumed-role/dev-ai-operator";
     private static final String SESSION_ARN = ROLE_ARN + "/owner-session";
     private static final String OTHER_ARN = "arn:aws:sts::123456789012:assumed-role/someone-else/s1";
+    /** The env variable that the old code read. It must have no effect now. */
+    private static final String ENV_OPERATOR_ARNS = "DEV_AI_GRANT_OPERATOR_ARNS";
+
+    /** A complete test target. The real built-in target is still a placeholder, see the test below. */
+    static final TrustedDevTarget TARGET = new TrustedDevTarget(
+            DEV_ACCOUNT,
+            Set.of(ROLE_ARN),
+            "ap-northeast-2",
+            "dev-aurora.cluster-test.ap-northeast-2.rds.amazonaws.com",
+            "identity",
+            "dev-account-status",
+            "dev-handoff");
 
     private static final String[] GRANT_ARGS = {"grant", "--account-id", ACCOUNT};
 
@@ -32,15 +46,19 @@ class DevAiGrantCommandTest {
     private ByteArrayOutputStream err;
 
     private DevAiGrantCommand command() {
+        return command(TARGET);
+    }
+
+    private DevAiGrantCommand command(TrustedDevTarget target) {
         out = new ByteArrayOutputStream();
         err = new ByteArrayOutputStream();
-        return new DevAiGrantCommand(caller, executor, audit,
+        return new DevAiGrantCommand(caller, executor, audit, target,
                 new PrintStream(out, true, StandardCharsets.UTF_8),
                 new PrintStream(err, true, StandardCharsets.UTF_8));
     }
 
     private void setUp() {
-        caller = new FakeCaller(SESSION_ARN);
+        caller = new FakeCaller(SESSION_ARN, DEV_ACCOUNT);
         executor = new FakeExecutor(GrantResult.COMPLETED);
         audit = new FakeAudit();
     }
@@ -49,7 +67,6 @@ class DevAiGrantCommandTest {
         Map<String, String> env = new HashMap<>();
         env.put(DevAiGrantCommand.ENV_ENVIRONMENT, "dev");
         env.put(DevAiGrantCommand.ENV_ACCOUNT_STATUS_ENABLED, "true");
-        env.put(DevAiGrantCommand.ENV_OPERATOR_ARNS, ROLE_ARN);
         return env;
     }
 
@@ -82,7 +99,7 @@ class DevAiGrantCommandTest {
     @Test
     void malformedPrincipalIsDeniedBeforeAnyGrant() {
         setUp();
-        caller = new FakeCaller("not an arn\nINJECTED=1");
+        caller = new FakeCaller("not an arn\nINJECTED=1", DEV_ACCOUNT);
 
         assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
         assertThat(executor.calls).isZero();
@@ -92,7 +109,7 @@ class DevAiGrantCommandTest {
     @Test
     void principalOutsideTheAllowlistIsDeniedAndAuditedWithItsVerifiedArn() {
         setUp();
-        caller = new FakeCaller(OTHER_ARN);
+        caller = new FakeCaller(OTHER_ARN, DEV_ACCOUNT);
 
         assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
         assertThat(executor.calls).isZero();
@@ -100,30 +117,49 @@ class DevAiGrantCommandTest {
     }
 
     @Test
-    void missingOrInvalidAllowlistDeniesEvenForAnOtherwiseValidPrincipal() {
-        setUp();
-        Map<String, String> missing = allowedEnv();
-        missing.remove(DevAiGrantCommand.ENV_OPERATOR_ARNS);
-        Map<String, String> invalid = allowedEnv();
-        invalid.put(DevAiGrantCommand.ENV_OPERATOR_ARNS, ROLE_ARN + ",not-an-arn");
-
-        assertThat(command().run(GRANT_ARGS, missing)).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
-        assertThat(command().run(GRANT_ARGS, invalid)).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
-        assertThat(executor.calls).isZero();
-        assertThat(audit.records).containsExactly("DENIED_CONFIG|" + SESSION_ARN, "DENIED_CONFIG|" + SESSION_ARN);
-    }
-
-    @Test
     void envAllowlistCannotAddAnOperatorArn() {
         // RPL-447 PS100-R2-M01: the operator allowlist is fixed in code. An env value must not widen it.
         setUp();
-        caller = new FakeCaller(OTHER_ARN);
+        caller = new FakeCaller(OTHER_ARN, DEV_ACCOUNT);
         Map<String, String> env = allowedEnv();
-        env.put(DevAiGrantCommand.ENV_OPERATOR_ARNS, ROLE_ARN + "," + OTHER_ARN);
+        env.put(ENV_OPERATOR_ARNS, ROLE_ARN + "," + OTHER_ARN);
 
         assertThat(command().run(GRANT_ARGS, env)).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
         assertThat(executor.calls).isZero();
         assertThat(audit.records).containsExactly("DENIED_PRINCIPAL|" + OTHER_ARN);
+    }
+
+    @Test
+    void stsAccountOtherThanTheDevAccountIsDeniedBeforeAnyGrant() {
+        setUp();
+        caller = new FakeCaller(SESSION_ARN, "999999999999");
+
+        assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
+        assertThat(executor.calls).isZero();
+        assertThat(audit.records).containsExactly("DENIED_TARGET|" + SESSION_ARN);
+    }
+
+    @Test
+    void unfilledBuiltInTargetFailsClosedForEveryCaller() {
+        // The built-in DEV values are placeholders until a reviewed PR fills them. Every run is refused until then.
+        setUp();
+        caller = new FakeCaller(SESSION_ARN, "PLACEHOLDER_DEV_ACCOUNT_ID");
+
+        assertThat(command(TrustedDevTarget.BUILT_IN).run(GRANT_ARGS, allowedEnv()))
+                .isEqualTo(DevAiGrantCommand.EXIT_DENIED);
+        assertThat(executor.calls).isZero();
+        assertThat(audit.records).containsExactly("DENIED_CONFIG|" + SESSION_ARN);
+    }
+
+    @Test
+    void emptyOperatorRoleListDeniesEvenForAnOtherwiseValidPrincipal() {
+        setUp();
+        TrustedDevTarget noRoles = new TrustedDevTarget(DEV_ACCOUNT, Set.of(), TARGET.region(), TARGET.auroraHost(),
+                TARGET.auroraDatabase(), TARGET.accountStatusTable(), TARGET.handoffTable());
+
+        assertThat(command(noRoles).run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
+        assertThat(executor.calls).isZero();
+        assertThat(audit.records).containsExactly("DENIED_CONFIG|" + SESSION_ARN);
     }
 
     @Test
@@ -154,12 +190,24 @@ class DevAiGrantCommandTest {
     }
 
     @Test
-    void completedGrantExitsZeroAndPassesTheVerifiedOperator() {
+    void targetMismatchFromTheExecutorIsDeniedAndAuditedWithoutAGrant() {
+        // The executor checks Aurora and DynamoDB before the write. A mismatch maps to DENIED_TARGET, exit 3.
+        setUp();
+        executor.failure = new TargetMismatchException("Aurora 호스트가 DEV 대상과 다르다고 확인되어 거부합니다.");
+
+        assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
+        assertThat(audit.records).containsExactly("DENIED_TARGET|" + SESSION_ARN);
+        assertThat(err.toString(StandardCharsets.UTF_8)).contains("Aurora 호스트");
+    }
+
+    @Test
+    void completedGrantExitsZeroAndPassesTheVerifiedOperatorAndTarget() {
         setUp();
 
         assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_OK);
         assertThat(executor.calls).isEqualTo(1);
         assertThat(executor.lastOperator).isEqualTo(SESSION_ARN);
+        assertThat(executor.lastTarget).isEqualTo(TARGET);
         assertThat(out.toString(StandardCharsets.UTF_8)).contains("결과: COMPLETED");
     }
 
@@ -217,7 +265,7 @@ class DevAiGrantCommandTest {
     @Test
     void assumedRoleSessionMatchesTheRoleAllowlistEntry() {
         setUp();
-        caller = new FakeCaller("arn:aws:sts::123456789012:assumed-role/dev-ai-operator/another-session");
+        caller = new FakeCaller("arn:aws:sts::123456789012:assumed-role/dev-ai-operator/another-session", DEV_ACCOUNT);
 
         assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_OK);
         assertThat(executor.lastOperator)
@@ -244,20 +292,22 @@ class DevAiGrantCommandTest {
     /** Stands in for STS. Counts calls so that a test can show the principal check ran first. */
     static final class FakeCaller implements CallerIdentityPort {
         final String arn;
+        final String account;
         int calls;
         RuntimeException failure;
 
-        FakeCaller(String arn) {
+        FakeCaller(String arn, String account) {
             this.arn = arn;
+            this.account = account;
         }
 
         @Override
-        public String currentPrincipalArn() {
+        public CallerIdentity currentCaller() {
             calls++;
             if (failure != null) {
                 throw failure;
             }
-            return arn;
+            return new CallerIdentity(arn, account);
         }
     }
 
@@ -266,15 +316,17 @@ class DevAiGrantCommandTest {
         RuntimeException failure;
         int calls;
         String lastOperator;
+        TrustedDevTarget lastTarget;
 
         FakeExecutor(GrantResult result) {
             this.result = result;
         }
 
         @Override
-        public GrantResult grant(UUID accountId, String operator) {
+        public GrantResult grant(UUID accountId, String operator, TrustedDevTarget target) {
             calls++;
             lastOperator = operator;
+            lastTarget = target;
             if (failure != null) {
                 throw failure;
             }

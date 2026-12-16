@@ -4,28 +4,60 @@ import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessSe
 import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessService.GrantResult;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.context.event.ApplicationEnvironmentPreparedEvent;
+import org.springframework.context.ApplicationListener;
 import org.springframework.context.ConfigurableApplicationContext;
 
 import java.util.UUID;
 
 /**
  * Starts the minimal context, runs one {@link DevAiAccessService#grant} call, and closes the context. The gate
- * in {@link DevAiGrantCommand} has already passed when this runs. The account-status flag is set here so that the
- * DevAiAccessService bean exists only for this process.
+ * in {@link DevAiGrantCommand} has already passed when this runs.
+ *
+ * <p>The target check runs on the environment before the context is refreshed, so no Aurora or DynamoDB connection is
+ * opened against a non-DEV target. The check reads the same effective environment that the context will use.
  */
 public final class SpringGrantExecutor implements GrantExecutor {
 
     @Override
-    public GrantResult grant(UUID accountId, String operator) {
+    public GrantResult grant(UUID accountId, String operator, TrustedDevTarget target) {
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(DevAiGrantApplication.class)
                 .web(WebApplicationType.NONE)
                 .bannerMode(org.springframework.boot.Banner.Mode.OFF)
+                .listeners(new TargetVerificationListener(target))
                 .properties(
                         "platform.identity.account-status.enabled=true",
                         "platform.identity.runtime-only=true",
                         "spring.flyway.enabled=false")
                 .run()) {
             return context.getBean(DevAiAccessService.class).grant(accountId, operator);
+        } catch (RuntimeException failure) {
+            // Spring may wrap a listener failure. Surface the target mismatch itself so the command can audit it.
+            Throwable cause = failure;
+            while (cause != null) {
+                if (cause instanceof TargetMismatchException mismatch) {
+                    throw mismatch;
+                }
+                cause = cause.getCause();
+            }
+            throw failure;
+        }
+    }
+
+    /** Runs right after the environment is prepared and before any bean, connection, or write exists. */
+    private static final class TargetVerificationListener
+            implements ApplicationListener<ApplicationEnvironmentPreparedEvent> {
+
+        private final TrustedDevTarget target;
+
+        TargetVerificationListener(TrustedDevTarget target) {
+            this.target = target;
+        }
+
+        @Override
+        public void onApplicationEvent(ApplicationEnvironmentPreparedEvent event) {
+            var environment = event.getEnvironment();
+            DevAiTargetVerifier.verify(target, key -> environment.getProperty(key));
         }
     }
 }

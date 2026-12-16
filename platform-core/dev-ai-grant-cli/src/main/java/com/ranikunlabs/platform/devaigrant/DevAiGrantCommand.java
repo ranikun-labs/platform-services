@@ -5,26 +5,25 @@ import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessSe
 import com.ranikunlabs.platform.identity.application.port.accountstatus.DevAiAuditPort;
 
 import java.io.PrintStream;
-import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 /**
  * The whole operator command: {@code grant --account-id <uuid>}. The order is fixed and fail-closed.
  *
  * <ol>
  *   <li>Argument check. Exactly one canonical UUID. No other operation exists.</li>
- *   <li>Principal check. The caller's ARN comes from {@link CallerIdentityPort} and must match the operator
- *       allowlist. A failure or an unknown principal denies the run. Nothing else is read or written.</li>
- *   <li>Environment check. {@code PLATFORM_ENVIRONMENT} must be exactly {@code dev}. Anything else, including
- *       prod, missing values, and unknown names, is denied.</li>
+ *   <li>Principal check. The caller's ARN comes from {@link CallerIdentityPort}. It must match the operator roles
+ *       fixed in {@link TrustedDevTarget}. Environment variables cannot add a role.</li>
+ *   <li>Account check. The STS account must be the trusted DEV account.</li>
+ *   <li>Environment label. {@code PLATFORM_ENVIRONMENT} must be exactly {@code dev}. This is a guard against
+ *       accidental runs only. The real boundary is the target check in {@link SpringGrantExecutor}.</li>
  *   <li>Feature check. {@code PLATFORM_IDENTITY_ACCOUNT_STATUS_ENABLED} must be {@code true}.</li>
- *   <li>Grant. The only write is {@link DevAiAccessService#grant}. Exit 0 only for COMPLETED or NO_OP.</li>
+ *   <li>Grant. The Aurora and DynamoDB targets are checked before the only write, {@link DevAiAccessService#grant}.
+ *       Exit 0 only for COMPLETED or NO_OP.</li>
  * </ol>
  *
  * <p>Each denial after the account id is valid writes one audit line with the outcome {@code DENIED_*}. The
@@ -35,8 +34,7 @@ public final class DevAiGrantCommand {
 
     public static final String ENV_ENVIRONMENT = "PLATFORM_ENVIRONMENT";
     public static final String ENV_ACCOUNT_STATUS_ENABLED = "PLATFORM_IDENTITY_ACCOUNT_STATUS_ENABLED";
-    public static final String ENV_OPERATOR_ARNS = "DEV_AI_GRANT_OPERATOR_ARNS";
-    /** The only environment this CLI runs in. Everything else is refused, including prod (fail-closed). */
+    /** The only environment label this CLI accepts. Everything else is refused, including prod (fail-closed). */
     public static final String ALLOWED_ENVIRONMENT = "dev";
 
     public static final int EXIT_OK = 0;
@@ -54,6 +52,7 @@ public final class DevAiGrantCommand {
     private final CallerIdentityPort caller;
     private final GrantExecutor executor;
     private final DevAiAuditPort audit;
+    private final TrustedDevTarget target;
     private final PrintStream out;
     private final PrintStream err;
 
@@ -61,12 +60,14 @@ public final class DevAiGrantCommand {
             CallerIdentityPort caller,
             GrantExecutor executor,
             DevAiAuditPort audit,
+            TrustedDevTarget target,
             PrintStream out,
             PrintStream err
     ) {
         this.caller = Objects.requireNonNull(caller);
         this.executor = Objects.requireNonNull(executor);
         this.audit = Objects.requireNonNull(audit);
+        this.target = Objects.requireNonNull(target);
         this.out = Objects.requireNonNull(out);
         this.err = Objects.requireNonNull(err);
     }
@@ -80,26 +81,30 @@ public final class DevAiGrantCommand {
         }
         UUID accountId = parsed.get();
 
-        String principal;
+        CallerIdentityPort.CallerIdentity identity;
         try {
-            principal = caller.currentPrincipalArn();
+            identity = caller.currentCaller();
         } catch (RuntimeException failure) {
             return deny(accountId, "DENIED_PRINCIPAL", null,
                     "실행 주체를 확인하지 못해 거부합니다. 인증 상태를 확인하세요.");
         }
-        String verifiedOperator = DevAiAccessService.isValidOperator(principal) ? principal : null;
+        String verifiedOperator = identity == null || !DevAiAccessService.isValidOperator(identity.arn())
+                ? null : identity.arn();
         if (verifiedOperator == null) {
             return deny(accountId, "DENIED_PRINCIPAL", null, "실행 주체 ARN 형식이 올바르지 않아 거부합니다.");
         }
 
-        Optional<Set<String>> allowlist = parseAllowlist(env.get(ENV_OPERATOR_ARNS));
-        if (allowlist.isEmpty()) {
+        if (!target.isComplete()) {
             return deny(accountId, "DENIED_CONFIG", verifiedOperator,
-                    ENV_OPERATOR_ARNS + " 설정이 없거나 형식이 잘못되어 거부합니다.");
+                    "내장 DEV 대상 값이 아직 채워지지 않아 거부합니다. 배포 전 리뷰된 PR로 채워야 합니다.");
         }
-        if (!allowlist.get().contains(roleLevel(verifiedOperator))) {
+        if (!target.operatorRoleArns().contains(roleLevel(verifiedOperator))) {
             return deny(accountId, "DENIED_PRINCIPAL", verifiedOperator,
                     "허용 목록에 없는 실행 주체라서 거부합니다.");
+        }
+        if (!target.accountId().equals(identity.account())) {
+            return deny(accountId, "DENIED_TARGET", verifiedOperator,
+                    "STS 계정이 DEV 대상 계정과 달라서 거부합니다.");
         }
 
         if (!ALLOWED_ENVIRONMENT.equals(env.get(ENV_ENVIRONMENT))) {
@@ -113,7 +118,10 @@ public final class DevAiGrantCommand {
 
         GrantResult result;
         try {
-            result = executor.grant(accountId, verifiedOperator);
+            result = executor.grant(accountId, verifiedOperator, target);
+        } catch (TargetMismatchException mismatch) {
+            // Thrown before any write, when a connection setting is not the trusted DEV target.
+            return deny(accountId, "DENIED_TARGET", verifiedOperator, mismatch.getMessage());
         } catch (RuntimeException failure) {
             // The service already audited FAILED for phase-1 failures. Report only the exception type.
             err.println("실행 실패: " + failure.getClass().getSimpleName() + ". 감사 기록을 확인하세요.");
@@ -148,26 +156,6 @@ public final class DevAiGrantCommand {
             return Optional.empty();
         }
         return Optional.of(UUID.fromString(text));
-    }
-
-    /**
-     * Parses the comma-separated allowlist. Every entry must be a valid ARN. An empty or invalid value returns
-     * empty, which denies the run.
-     */
-    static Optional<Set<String>> parseAllowlist(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return Optional.empty();
-        }
-        String[] entries = raw.split(",", -1);
-        for (String entry : entries) {
-            if (!DevAiAccessService.isValidOperator(entry.trim())) {
-                return Optional.empty();
-            }
-        }
-        return Optional.of(Arrays.stream(entries)
-                .map(String::trim)
-                .map(DevAiGrantCommand::roleLevel)
-                .collect(Collectors.toUnmodifiableSet()));
     }
 
     /**
