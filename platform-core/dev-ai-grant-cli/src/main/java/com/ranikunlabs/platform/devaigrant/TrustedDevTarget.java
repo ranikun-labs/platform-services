@@ -2,16 +2,18 @@ package com.ranikunlabs.platform.devaigrant;
 
 import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessService;
 
+import java.util.List;
 import java.util.Set;
 
 /**
- * The only DEV target this CLI may write to, and the only operator roles it accepts (RPL-447, PS100-R2-M01).
+ * The only DEV target this CLI may write to, and the only operator role it accepts (RPL-447, PS100-R2-M01).
  *
- * <p>The values are compiled into the CLI jar, so a change goes through a reviewed PR. Environment variables cannot
- * add an operator or move the target. The CLI build is the trust anchor and the environment is not.
+ * <p>The values are not in the code and not in the environment. {@link #load} reads them from seven fixed SSM Parameter
+ * Store paths. The paths are constants in this class, so no environment variable, CLI argument, or Spring setting can
+ * move them. A read failure, a missing value, or a blank value refuses the run before the STS call and before any
+ * Spring context exists.
  *
- * <p>{@link #BUILT_IN} keeps {@code PLACEHOLDER} values until a reviewed PR fills in the real DEV identifiers before
- * deployment. While a placeholder is present, every run is refused (fail-closed). Never guess a real value.
+ * <p>Owner: the parameter values are owned by Terraform in the operations session (DEC-085). This CLI only reads them.
  */
 public record TrustedDevTarget(
         String accountId,
@@ -22,37 +24,71 @@ public record TrustedDevTarget(
         String accountStatusTable,
         String handoffTable) {
 
-    static final String PLACEHOLDER = "PLACEHOLDER";
+    /** Every trusted path lives under this prefix. Each value is a plain String, read without decryption. */
+    public static final String PARAMETER_PREFIX = "/dev/platform/devai-grant/";
 
-    /** The production target. Filled in by a reviewed PR before deployment. */
-    public static final TrustedDevTarget BUILT_IN = new TrustedDevTarget(
-            "PLACEHOLDER_DEV_ACCOUNT_ID",
-            Set.of("arn:aws:sts::PLACEHOLDER_DEV_ACCOUNT_ID:assumed-role/PLACEHOLDER_DEV_AI_OPERATOR_ROLE"),
-            "PLACEHOLDER_DEV_REGION",
-            "PLACEHOLDER_DEV_AURORA_HOST",
-            "PLACEHOLDER_DEV_AURORA_DATABASE",
-            "PLACEHOLDER_DEV_ACCOUNT_STATUS_TABLE",
-            "PLACEHOLDER_DEV_HANDOFF_TABLE");
+    public static final String PATH_ACCOUNT_ID = PARAMETER_PREFIX + "aws-account-id";
+    public static final String PATH_OPERATOR_ROLE_ARN = PARAMETER_PREFIX + "operator-role-arn";
+    public static final String PATH_REGION = PARAMETER_PREFIX + "region";
+    public static final String PATH_AURORA_HOST = PARAMETER_PREFIX + "aurora-host";
+    public static final String PATH_AURORA_DATABASE = PARAMETER_PREFIX + "aurora-database";
+    public static final String PATH_ACCOUNT_STATUS_TABLE = PARAMETER_PREFIX + "account-status-table";
+    public static final String PATH_HANDOFF_TABLE = PARAMETER_PREFIX + "handoff-table";
+
+    /** The read order of the seven values. The order is fixed so that the failure message is deterministic. */
+    public static final List<String> PATHS = List.of(
+            PATH_ACCOUNT_ID,
+            PATH_OPERATOR_ROLE_ARN,
+            PATH_REGION,
+            PATH_AURORA_HOST,
+            PATH_AURORA_DATABASE,
+            PATH_ACCOUNT_STATUS_TABLE,
+            PATH_HANDOFF_TABLE);
 
     public TrustedDevTarget {
         operatorRoleArns = Set.copyOf(operatorRoleArns);
     }
 
     /**
-     * @return true only when every identifier is set, none is a placeholder, and every operator entry is a valid ARN.
+     * Reads all seven values. Any failure stops the load and no other call is made.
+     *
+     * @throws ParameterUnavailableException when a value cannot be read, is missing or blank, or the operator role
+     *     value is not a valid operator ARN
      */
-    public boolean isComplete() {
-        return isFilled(accountId)
-                && isFilled(region)
-                && isFilled(auroraHost)
-                && isFilled(auroraDatabase)
-                && isFilled(accountStatusTable)
-                && isFilled(handoffTable)
-                && !operatorRoleArns.isEmpty()
-                && operatorRoleArns.stream().allMatch(arn -> isFilled(arn) && DevAiAccessService.isValidOperator(arn));
+    public static TrustedDevTarget load(TrustedParameterSource source) {
+        String accountId = read(source, PATH_ACCOUNT_ID);
+        String operatorRoleArn = read(source, PATH_OPERATOR_ROLE_ARN);
+        String region = read(source, PATH_REGION);
+        String auroraHost = read(source, PATH_AURORA_HOST);
+        String auroraDatabase = read(source, PATH_AURORA_DATABASE);
+        String accountStatusTable = read(source, PATH_ACCOUNT_STATUS_TABLE);
+        String handoffTable = read(source, PATH_HANDOFF_TABLE);
+        if (!DevAiAccessService.isValidOperator(operatorRoleArn)) {
+            throw new ParameterUnavailableException(
+                    "SSM 값(" + PATH_OPERATOR_ROLE_ARN + ")의 형식이 운영자 역할 ARN이 아니라서 거부합니다.");
+        }
+        return new TrustedDevTarget(
+                accountId,
+                Set.of(operatorRoleArn),
+                region,
+                auroraHost,
+                auroraDatabase,
+                accountStatusTable,
+                handoffTable);
     }
 
-    private static boolean isFilled(String value) {
-        return value != null && !value.isBlank() && !value.contains(PLACEHOLDER);
+    private static String read(TrustedParameterSource source, String path) {
+        String value;
+        try {
+            value = source.read(path);
+        } catch (ParameterUnavailableException refused) {
+            throw refused;
+        } catch (RuntimeException failure) {
+            throw new ParameterUnavailableException("SSM 값(" + path + ")을 읽지 못해 거부합니다.");
+        }
+        if (value == null || value.isBlank()) {
+            throw new ParameterUnavailableException("SSM 값(" + path + ")이 없거나 비어 있어 거부합니다.");
+        }
+        return value;
     }
 }

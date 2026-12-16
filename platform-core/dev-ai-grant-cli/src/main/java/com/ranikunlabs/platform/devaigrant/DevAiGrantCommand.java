@@ -16,9 +16,11 @@ import java.util.regex.Pattern;
  *
  * <ol>
  *   <li>Argument check. Exactly one canonical UUID. No other operation exists.</li>
- *   <li>Principal check. The caller's ARN comes from {@link CallerIdentityPort}. It must match the operator roles
- *       fixed in {@link TrustedDevTarget}. Environment variables cannot add a role.</li>
- *   <li>Account check. The STS account must be the trusted DEV account.</li>
+ *   <li>Trusted values. The seven SSM values are read first. Any read failure, missing value, or blank value is
+ *       {@code DENIED_CONFIG}, and no STS call or grant follows.</li>
+ *   <li>Principal check. The caller's ARN comes from {@link CallerIdentityPort}. It must match the operator role
+ *       read from SSM. Environment variables cannot add a role.</li>
+ *   <li>Account check. The STS account must be the trusted DEV account read from SSM.</li>
  *   <li>Environment label. {@code PLATFORM_ENVIRONMENT} must be exactly {@code dev}. This is a guard against
  *       accidental runs only. The real boundary is the target check in {@link SpringGrantExecutor}.</li>
  *   <li>Feature check. {@code PLATFORM_IDENTITY_ACCOUNT_STATUS_ENABLED} must be {@code true}.</li>
@@ -52,7 +54,7 @@ public final class DevAiGrantCommand {
     private final CallerIdentityPort caller;
     private final GrantExecutor executor;
     private final DevAiAuditPort audit;
-    private final TrustedDevTarget target;
+    private final TrustedParameterSource parameters;
     private final PrintStream out;
     private final PrintStream err;
 
@@ -60,14 +62,14 @@ public final class DevAiGrantCommand {
             CallerIdentityPort caller,
             GrantExecutor executor,
             DevAiAuditPort audit,
-            TrustedDevTarget target,
+            TrustedParameterSource parameters,
             PrintStream out,
             PrintStream err
     ) {
         this.caller = Objects.requireNonNull(caller);
         this.executor = Objects.requireNonNull(executor);
         this.audit = Objects.requireNonNull(audit);
-        this.target = Objects.requireNonNull(target);
+        this.parameters = Objects.requireNonNull(parameters);
         this.out = Objects.requireNonNull(out);
         this.err = Objects.requireNonNull(err);
     }
@@ -80,6 +82,15 @@ public final class DevAiGrantCommand {
             return EXIT_USAGE;
         }
         UUID accountId = parsed.get();
+
+        TrustedDevTarget target;
+        try {
+            target = TrustedDevTarget.load(parameters);
+        } catch (ParameterUnavailableException refused) {
+            return deny(accountId, "DENIED_CONFIG", null, refused.getMessage());
+        } catch (RuntimeException failure) {
+            return deny(accountId, "DENIED_CONFIG", null, "SSM 값을 읽지 못해 거부합니다.");
+        }
 
         CallerIdentityPort.CallerIdentity identity;
         try {
@@ -94,10 +105,6 @@ public final class DevAiGrantCommand {
             return deny(accountId, "DENIED_PRINCIPAL", null, "실행 주체 ARN 형식이 올바르지 않아 거부합니다.");
         }
 
-        if (!target.isComplete()) {
-            return deny(accountId, "DENIED_CONFIG", verifiedOperator,
-                    "내장 DEV 대상 값이 아직 채워지지 않아 거부합니다. 배포 전 리뷰된 PR로 채워야 합니다.");
-        }
         if (!target.operatorRoleArns().contains(roleLevel(verifiedOperator))) {
             return deny(accountId, "DENIED_PRINCIPAL", verifiedOperator,
                     "허용 목록에 없는 실행 주체라서 거부합니다.");
