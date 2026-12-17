@@ -7,11 +7,14 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplicat
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
-import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
+import org.springframework.web.filter.CorsFilter;
 
 import java.util.Set;
 
@@ -38,12 +41,36 @@ public class DevAiAuthHttpConfiguration {
 
     @Bean
     @Order(1)
-    SecurityFilterChain devAiAuthSecurityFilterChain(HttpSecurity http) throws Exception {
+    SecurityFilterChain devAiAuthSecurityFilterChain(HttpSecurity http, DevAiAuthProperties properties) throws Exception {
+        CorsConfigurationSource corsSource = corsSource(properties.allowedOrigins());
         http
-                .securityMatcher(request -> HttpMethod.POST.matches(request.getMethod()) && PATHS.contains(request.getServletPath()))
+                // 6개 경로는 메서드와 무관하게 이 체인이 잡는다(브라우저 preflight OPTIONS가 인증 없이 통과해야 한다).
+                .securityMatcher(PATHS.toArray(String[]::new))
+                // CORS는 인프라(API Gateway)가 아니라 여기서만 둔다. 둘 다 두면 헤더가 중복된다.
+                .cors(cors -> cors.configurationSource(corsSource))
+                .addFilterAfter(new DevAiRequestBodyLimitFilter(), CorsFilter.class)
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(authorize -> authorize.anyRequest().permitAll());
         return http.build();
+    }
+
+    /**
+     * 설정 allowed-origins와 정확히 일치하는 Origin만 허용한다(와일드카드 없음). 쿠키(refresh)를 쓰므로 credentials=true이고,
+     * 메서드는 POST·OPTIONS, 요청 헤더는 Content-Type·Authorization만 허용한다. 응답에는 Vary: Origin이 붙는다.
+     * 승인되지 않은 Origin에는 CORS 헤더를 주지 않는다. gateway-app의 DevAiCorsConfiguration(credentials=false)과는 별개다.
+     */
+    static CorsConfigurationSource corsSource(java.util.List<String> allowedOrigins) {
+        CorsConfiguration cors = new CorsConfiguration();
+        cors.setAllowedOrigins(allowedOrigins.stream().filter(o -> !o.contains("*")).toList());
+        cors.setAllowedMethods(java.util.List.of("POST", "OPTIONS"));
+        cors.setAllowedHeaders(java.util.List.of("Content-Type", "Authorization"));
+        cors.setAllowCredentials(true);
+        cors.setMaxAge(600L);
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        for (String path : PATHS) {
+            source.registerCorsConfiguration(path, cors);
+        }
+        return source;
     }
 }
