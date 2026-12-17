@@ -92,7 +92,7 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
                     .tableName(tableName)
                     .item(item)
                     .conditionExpression("attribute_not_exists(#k)")
-                    .expressionAttributeNames(Map.of("#k", KEY))
+                    .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(Map.of("#k", KEY)))
                     .build());
             return true;
         } catch (ConditionalCheckFailedException conflict) {
@@ -130,8 +130,8 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
                     .key(Map.of(KEY, s(accountId)))
                     .updateExpression(update)
                     .conditionExpression(condition)
-                    .expressionAttributeNames(names)
-                    .expressionAttributeValues(values)
+                    .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(names))
+                    .expressionAttributeValues(DynamoRequestMaps.nullIfEmpty(values))
                     .build());
             return true;
         } catch (ConditionalCheckFailedException conflict) {
@@ -149,13 +149,13 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
                     .key(Map.of(KEY, s(accountId)))
                     .updateExpression("SET #s = :active, #v = :nextV, #u = :now")
                     .conditionExpression("#s = :suspended AND #v = :readV")
-                    .expressionAttributeNames(Map.of("#s", STATUS, "#v", VERSION, "#u", UPDATED_AT))
-                    .expressionAttributeValues(Map.of(
+                    .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(Map.of("#s", STATUS, "#v", VERSION, "#u", UPDATED_AT)))
+                    .expressionAttributeValues(DynamoRequestMaps.nullIfEmpty(Map.of(
                             ":active", AttributeValue.builder().s(AccountStatus.ACTIVE.name()).build(),
                             ":suspended", AttributeValue.builder().s(AccountStatus.SUSPENDED.name()).build(),
                             ":readV", n(readVersion),
                             ":nextV", n(nextVersion),
-                            ":now", n(clock.instant().getEpochSecond())))
+                            ":now", n(clock.instant().getEpochSecond()))))
                     .build());
             return true;
         } catch (ConditionalCheckFailedException mismatch) {
@@ -198,8 +198,8 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
                     .key(Map.of(KEY, s(accountId)))
                     .updateExpression(update)
                     .conditionExpression(condition)
-                    .expressionAttributeNames(names)
-                    .expressionAttributeValues(values)
+                    .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(names))
+                    .expressionAttributeValues(DynamoRequestMaps.nullIfEmpty(values))
                     .build());
             return true;
         } catch (ConditionalCheckFailedException conflict) {

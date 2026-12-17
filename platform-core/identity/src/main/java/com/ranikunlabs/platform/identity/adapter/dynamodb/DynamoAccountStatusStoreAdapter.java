@@ -143,8 +143,8 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
                     .key(Map.of(ACCOUNT_ID, s(accountId.toString())))
                     .updateExpression(update)
                     .conditionExpression(condition)
-                    .expressionAttributeNames(names)
-                    .expressionAttributeValues(values)
+                    .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(names))
+                    .expressionAttributeValues(DynamoRequestMaps.nullIfEmpty(values))
                     .build());
             return WriteResult.COMMITTED;
         } catch (ConditionalCheckFailedException conflict) {
@@ -198,7 +198,7 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
                     .tableName(identityTable)
                     .item(item)
                     .conditionExpression("attribute_not_exists(#pk)")
-                    .expressionAttributeNames(Map.of("#pk", "pk"))
+                    .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(Map.of("#pk", "pk")))
                     .build());
             return;
         } catch (ConditionalCheckFailedException exists) {
@@ -217,8 +217,8 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
                     .key(key)
                     .updateExpression(update)
                     .conditionExpression(condition)
-                    .expressionAttributeNames(names)
-                    .expressionAttributeValues(values)
+                    .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(names))
+                    .expressionAttributeValues(DynamoRequestMaps.nullIfEmpty(values))
                     .build());
         } catch (ConditionalCheckFailedException stillOpen) {
             // 이미 미완료 표식이다. 그대로 둔다.
