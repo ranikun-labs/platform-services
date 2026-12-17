@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.adapter.persistence;
 
 import com.ranikunlabs.platform.identity.IdentityRuntimeProperties;
+import com.ranikunlabs.platform.identity.IdentityStore;
 import com.ranikunlabs.platform.identity.adapter.persistence.entity.PlatformAccountEntity;
 import com.ranikunlabs.platform.identity.adapter.persistence.repository.PlatformAccountJpaRepository;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -11,6 +12,7 @@ import org.springframework.boot.persistence.autoconfigure.EntityScan;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.jdbc.DataSourceBuilder;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.env.Environment;
@@ -26,7 +28,8 @@ import java.util.Optional;
 
 /**
  * Identity's relational persistence composition. The configuration is imported by the sole Platform
- * Core host; it does not create a second application or deployment unit.
+ * Core host; it does not create a second application or deployment unit. It exists only for
+ * {@code platform.identity.store=jpa} (the default), so the DynamoDB store creates no DataSource.
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(
@@ -34,6 +37,7 @@ import java.util.Optional;
         havingValue = "true",
         matchIfMissing = true
 )
+@Conditional(IdentityStore.JpaCondition.class)
 @EnableConfigurationProperties(IdentityRuntimeProperties.class)
 @EntityScan(basePackageClasses = PlatformAccountEntity.class)
 @EnableJpaRepositories(basePackageClasses = PlatformAccountJpaRepository.class)

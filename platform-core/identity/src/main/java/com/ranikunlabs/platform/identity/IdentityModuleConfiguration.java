@@ -9,13 +9,15 @@ import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties(IdentityRuntimeProperties.class)
 @Import({
+        IdentityRuntimePropertiesRegistration.class,
         IdentityPersistenceConfiguration.class,
         IdentityAuthConfiguration.class,
         CarelogRegistrationCompositionConfiguration.class,
         FinanceReferenceIdentityConfiguration.class,
         IdentityAccountStatusConfiguration.class,
+        IdentityAccountStatusJpaLedgerConfiguration.class,
+        IdentityDynamoStoreConfiguration.class,
         SharedSignupConfiguration.class
 })
 public class IdentityModuleConfiguration {
