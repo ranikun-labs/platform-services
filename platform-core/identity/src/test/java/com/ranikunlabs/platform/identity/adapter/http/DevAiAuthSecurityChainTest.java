@@ -44,7 +44,7 @@ class DevAiAuthSecurityChainTest {
         @Bean
         DevAiAuthServices services() {
             return new DevAiAuthServices(mock(DevAiSignupService.class), mock(DevAiEmailVerificationService.class),
-                    mock(DevAiSessionService.class), null);
+                    mock(DevAiSessionService.class), null, null);
         }
     }
 

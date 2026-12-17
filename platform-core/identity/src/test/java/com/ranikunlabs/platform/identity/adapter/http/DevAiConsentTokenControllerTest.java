@@ -56,7 +56,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringJUnitWebConfig(DevAiConsentTokenControllerTest.TestConfiguration.class)
 @TestPropertySource(properties = {
         "platform.identity.dev-ai.consent-confirm.enabled=true",
-        "platform.identity.dev-ai.fe-origin=https://devai.example"
+        "platform.identity.dev-ai.fe-origin=https://devai.example",
+        "platform.identity.dev-ai.consent-clients[0].client-id=client-42",
+        "platform.identity.dev-ai.consent-clients[0].name=Test App",
+        "platform.identity.dev-ai.consent-clients[0].scopes-cap=read write"
 })
 class DevAiConsentTokenControllerTest {
 
@@ -121,7 +124,7 @@ class DevAiConsentTokenControllerTest {
     void validRequestReturnsTheTokenOnceWithNoStoreHeadersAndTheContractLifetime() throws Exception {
         mvc.perform(authenticated(BODY))
                 .andExpect(status().isOk())
-                .andExpect(content().json("{\"consentToken\":\"" + ISSUED + "\",\"expiresIn\":300,\"client\":{\"scopes\":\"read write\"}}", true))
+                .andExpect(content().json("{\"consentToken\":\"" + ISSUED + "\",\"expiresIn\":300,\"client\":{\"name\":\"Test App\",\"scopes\":\"read write\"}}", true))
                 .andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(header().string("Referrer-Policy", "no-referrer"));
 
@@ -206,5 +209,12 @@ class DevAiConsentTokenControllerTest {
         }
         mvc.perform(authenticated(BODY.replace(",\"scope\":\"read write\"", ""))).andExpect(status().isBadRequest());
         verify(issuer, org.mockito.Mockito.never()).issue(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void unregisteredClientOrScopeOverTheCapIsRefusedAsInvalidRequest() throws Exception {
+        mvc.perform(authenticated(BODY.replace("\"client-42\"", "\"other-client\""))).andExpect(status().isBadRequest());
+        // cap은 "read write"다. 그 밖의 토큰이 하나라도 있으면 상한 초과다.
+        mvc.perform(authenticated(BODY.replace("\"scope\":\"read write\"", "\"scope\":\"admin read\""))).andExpect(status().isBadRequest());
     }
 }

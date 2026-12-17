@@ -47,11 +47,14 @@ final class DevAiConsentConfirmController {
 
     private final IdentityBridgeHandoffService handoffService;
     private final String feOrigin;
+    private final DevAiConsentClients clients;
 
     DevAiConsentConfirmController(
             IdentityBridgeHandoffService handoffService,
-            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin
+            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin,
+            org.springframework.core.env.Environment environment
     ) {
+        this.clients = new DevAiConsentClients(environment);
         this.handoffService = Objects.requireNonNull(handoffService);
         this.feOrigin = feOrigin == null ? "" : feOrigin;
     }
@@ -69,7 +72,7 @@ final class DevAiConsentConfirmController {
         } catch (IllegalArgumentException unusableSubject) {
             return error(HttpStatus.UNAUTHORIZED, "unauthorized");
         }
-        String bearerSha256 = BearerTokenBinding.sha256HexOf(authorization);
+        String bearerSha256 = BearerTokenBinding.bindingFor(authentication, authorization);
         if (bearerSha256 == null) {
             return error(HttpStatus.UNAUTHORIZED, "unauthorized");
         }
@@ -77,6 +80,8 @@ final class DevAiConsentConfirmController {
             return error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
         }
         Request request = Request.from(body);
+        // G5: 확정 때도 clientId를 표에서 다시 확인하고 scope 상한을 다시 본다(실패하면 400).
+        clients.require(request.clientId(), request.scope());
         HandoffGrant grant = handoffService.createHandoff(accountId, request.clientId(), request.interactionUid(),
                 request.bindingHash(), request.consentToken(), bearerSha256,
                 request.scope());

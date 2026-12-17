@@ -46,11 +46,14 @@ final class DevAiConsentTokenController {
 
     private final IdentityBridgeHandoffService handoffService;
     private final String feOrigin;
+    private final DevAiConsentClients clients;
 
     DevAiConsentTokenController(
             IdentityBridgeHandoffService handoffService,
-            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin
+            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin,
+            org.springframework.core.env.Environment environment
     ) {
+        this.clients = new DevAiConsentClients(environment);
         this.handoffService = Objects.requireNonNull(handoffService);
         this.feOrigin = feOrigin == null ? "" : feOrigin;
     }
@@ -68,7 +71,7 @@ final class DevAiConsentTokenController {
         } catch (IllegalArgumentException unusableSubject) {
             return error(HttpStatus.UNAUTHORIZED, "unauthorized");
         }
-        String bearerSha256 = BearerTokenBinding.sha256HexOf(authorization);
+        String bearerSha256 = BearerTokenBinding.bindingFor(authentication, authorization);
         if (bearerSha256 == null) {
             return error(HttpStatus.UNAUTHORIZED, "unauthorized");
         }
@@ -76,11 +79,13 @@ final class DevAiConsentTokenController {
             return error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
         }
         Request request = Request.from(body);
+        // G5: 미등록 clientId·상한 초과 scope는 400(목록이 비어 있으면 모두 400).
+        DevAiConsentClients.Client client = clients.require(request.clientId(), request.scope());
         String consentToken = handoffService.issueConsentToken(accountId, request.clientId(), request.interactionUid(), bearerSha256,
                 request.scope());
         return response(HttpStatus.OK,
                 new TokenResponse(consentToken, IdentityBridgeHandoffService.CONSENT_TOKEN_LIFETIME_SECONDS,
-                        new ClientView(request.scope())));
+                        new ClientView(client.name(), request.scope())));
     }
 
     /** Exact, non-empty match only. A blank or wildcard configured origin matches nothing. */
@@ -168,10 +173,9 @@ final class DevAiConsentTokenController {
     }
 
     /**
-     * G4 response {@code client}. Only {@code scopes} (the normalized interaction scope) is returned. The contract's
-     * {@code client.name} comes from a fixed client table whose values are not decided (UNKNOWN), so it is not invented here.
+     * G4 response {@code client}: the app name from the configured G5 client table and the normalized request scope.
      */
-    record ClientView(String scopes) {
+    record ClientView(String name, String scopes) {
     }
 
     record ErrorResponse(String error) {

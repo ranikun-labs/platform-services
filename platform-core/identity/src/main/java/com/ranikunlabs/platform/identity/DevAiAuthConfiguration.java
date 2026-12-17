@@ -58,7 +58,8 @@ public class DevAiAuthConfiguration {
             DevAiSignupService signup,
             DevAiEmailVerificationService verification,
             DevAiSessionService session,
-            DevVerificationMailbox devMailbox) {
+            DevVerificationMailbox devMailbox,
+            com.ranikunlabs.platform.identity.application.port.devai.SigningKeyProvider signingKeys) {
     }
 
     @Bean
@@ -116,6 +117,6 @@ public class DevAiAuthConfiguration {
                 new DynamoCredentialAdapter(dynamo, identity, passwordEncoder), entitlement,
                 new DynamoRefreshTokenAdapter(dynamo, identity, statusTable, clock, CONFLICT_RETRY_DELAY_MILLIS),
                 new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock), clock);
-        return new DevAiAuthServices(signup, verification, session, mailbox);
+        return new DevAiAuthServices(signup, verification, session, mailbox, signingKeys);
     }
 }

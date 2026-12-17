@@ -20,6 +20,18 @@ final class BearerTokenBinding {
     }
 
     /**
+     * The value the consent token is bound to. A Dev AI JWT authenticated by {@link DevAiConsentBearerFilter} binds to its
+     * {@code jti} (DEC-155: a refresh changes the jti, so an old consent token is refused). Only a hash of the jti leaves
+     * this class. Any other authentication (the Redis/JPA path, whose tokens carry no jti) keeps the Bearer-hash binding.
+     */
+    static String bindingFor(org.springframework.security.core.Authentication authentication, String authorization) {
+        if (authentication instanceof DevAiConsentBearerFilter.DevAiConsentAuthentication devAi) {
+            return sha256Hex("devai-jti:" + devAi.jti());
+        }
+        return sha256HexOf(authorization);
+    }
+
+    /**
      * @param authorization the raw Authorization header value
      * @return lowercase hex SHA-256 of the Bearer token, or {@code null} when the header is absent or not a Bearer
      */
@@ -31,9 +43,13 @@ final class BearerTokenBinding {
         if (token.isEmpty()) {
             return null;
         }
+        return sha256Hex(token);
+    }
+
+    private static String sha256Hex(String value) {
         try {
             return HexFormat.of().formatHex(
-                    MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.UTF_8)));
+                    MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 is required by the JDK", impossible);
         }

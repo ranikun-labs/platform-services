@@ -63,7 +63,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringJUnitWebConfig(DevAiConsentTokenFlowIntegrationTest.TestConfiguration.class)
 @TestPropertySource(properties = {
         "platform.identity.dev-ai.consent-confirm.enabled=true",
-        "platform.identity.dev-ai.fe-origin=https://devai.example"
+        "platform.identity.dev-ai.fe-origin=https://devai.example",
+        "platform.identity.dev-ai.consent-clients[0].client-id=client-42",
+        "platform.identity.dev-ai.consent-clients[0].name=Test App",
+        "platform.identity.dev-ai.consent-clients[0].scopes-cap=read write"
 })
 class DevAiConsentTokenFlowIntegrationTest {
 
