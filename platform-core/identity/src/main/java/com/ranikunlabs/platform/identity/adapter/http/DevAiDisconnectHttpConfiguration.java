@@ -3,7 +3,6 @@ package com.ranikunlabs.platform.identity.adapter.http;
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration;
 import com.ranikunlabs.platform.identity.DevAiAuthProperties;
 import com.ranikunlabs.platform.identity.adapter.devai.DevAiAccessTokenVerifier;
-import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRevokePendingAdapter;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.AllNestedConditions;
@@ -21,7 +20,6 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.web.filter.CorsFilter;
-import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 
 import java.time.Clock;
 import java.util.Set;
@@ -35,8 +33,8 @@ import java.util.Set;
  * {@code platform.identity.disconnect.enabled=true}, 그리고 {@code platform.identity.auth.enabled}가 켜져 있지 않음.
  * auth.enabled=true이면 제품 스택이 같은 경로를 이미 맡으므로 이 설정은 아무것도 등록하지 않는다(중복 매핑·제품 동작 변경 없음).
  *
- * <p>인증은 동의 경로와 같다: CORS(허용 Origin 정확 일치), Dev AI JWT 검증과 계정 ACTIVE·GRANTED·회수 표식 재확인
- * ({@link DevAiConsentBearerFilter}, 저장소 장애는 503), 나머지는 인증 필요. 계정은 토큰 sub에서만 얻는다.
+ * <p>인증은 동의 경로와 같은 JWT 검증을 쓰되 계정은 ACTIVE만 요구한다(저장소 장애는 503). 자격이 REVOKED이거나 회수 표식이 열린 계정도
+ * 연결을 끊을 수 있어야 하므로 GRANTED·회수 표식은 보지 않는다. 계정은 토큰 sub에서만 얻는다.
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
@@ -65,10 +63,9 @@ public class DevAiDisconnectHttpConfiguration {
     @Order(3)
     SecurityFilterChain devAiDisconnectSecurityFilterChain(
             HttpSecurity http, DevAiAuthProperties properties, DevAiAuthConfiguration.DevAiAuthServices services,
-            ObjectProvider<Clock> clockProvider, AccountStatusMirrorPort accountStatus, DynamoDbClient dynamo) throws Exception {
+            ObjectProvider<Clock> clockProvider, AccountStatusMirrorPort accountStatus) throws Exception {
         var verifier = new DevAiAccessTokenVerifier(services.signingKeys(), properties.issuer(), properties.audience(),
-                clockProvider.getIfAvailable(Clock::systemUTC));
-        var revokePending = new DynamoRevokePendingAdapter(dynamo, properties.identityTable());
+                clockProvider.getIfAvailable(Clock::systemUTC), properties.tokenClockSkewSeconds());
         http
                 .securityMatcher(PATHS.toArray(String[]::new))
                 .cors(cors -> cors.configurationSource(DevAiAuthHttpConfiguration.corsSource(properties.allowedOrigins(), PATHS, false)))
@@ -80,7 +77,7 @@ public class DevAiDisconnectHttpConfiguration {
                         .anyRequest().authenticated())
                 .exceptionHandling(exception -> exception.authenticationEntryPoint(
                         (request, response, failure) -> response.setStatus(HttpStatus.UNAUTHORIZED.value())))
-                .addFilterBefore(new DevAiConsentBearerFilter(verifier, accountStatus, revokePending),
+                .addFilterBefore(DevAiConsentBearerFilter.activeAccountOnly(verifier, accountStatus),
                         UsernamePasswordAuthenticationFilter.class);
         return http.build();
     }

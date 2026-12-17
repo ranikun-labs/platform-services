@@ -64,7 +64,7 @@ public class DevAiConsentHttpConfiguration {
     DevAiAccessTokenVerifier devAiConsentTokenVerifier(
             DevAiAuthProperties properties, DevAiAuthConfiguration.DevAiAuthServices services, ObjectProvider<Clock> clockProvider) {
         return new DevAiAccessTokenVerifier(services.signingKeys(), properties.issuer(), properties.audience(),
-                clockProvider.getIfAvailable(Clock::systemUTC));
+                clockProvider.getIfAvailable(Clock::systemUTC), properties.tokenClockSkewSeconds());
     }
 
     @Bean

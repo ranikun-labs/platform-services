@@ -23,6 +23,19 @@ public final class DevVerificationMailbox implements VerificationCodeSender {
         counts.computeIfAbsent(normalizedEmail, k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
     }
 
+    private final Map<String, java.util.concurrent.atomic.AtomicInteger> notices = new ConcurrentHashMap<>();
+
+    @Override
+    public void notifyRegistrationNotCreated(String normalizedEmail) {
+        notices.computeIfAbsent(normalizedEmail, k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+    }
+
+    /** "가입이 만들어지지 않았다" 안내를 받은 횟수. DEV 시험 전용이다. */
+    public int noticeCount(String normalizedEmail) {
+        var count = notices.get(normalizedEmail);
+        return count == null ? 0 : count.get();
+    }
+
     /** 지금까지 보낸 메일 수. DEV 시험 전용(동시 재발급이 메일 한 통만 보내는지 확인한다). */
     public int sentCount(String normalizedEmail) {
         var count = counts.get(normalizedEmail);

@@ -136,14 +136,26 @@ class DevAiAuthControllerTest {
     }
 
     @Test
-    void verificationRequestAlwaysLooksAcceptedAndSignupConflictHidesWhichFieldCollided() throws Exception {
+    void verificationRequestAlwaysLooksAcceptedAndSignupConflictLooksLikeANewSignup() throws Exception {
         when(verification.request("who.dev")).thenReturn(DevAiEmailVerificationService.RequestResult.ACCEPTED);
         mvc.perform(post(DevAiAuthController.VERIFY_REQUEST).contentType(MediaType.APPLICATION_JSON).content("{\"loginId\":\"who.dev\"}"))
                 .andExpect(status().isAccepted()).andExpect(jsonPath("$.status").value("accepted"));
         when(signup.signup(any(), any(), any())).thenReturn(new DevAiSignupService.Conflict());
         mvc.perform(post(DevAiAuthController.SIGNUP).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"loginId\":\"a.dev\",\"email\":\"a@example.com\",\"password\":\"correct-horse\"}"))
-                .andExpect(status().isConflict()).andExpect(jsonPath("$.error").value("CONFLICT"));
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.status").value("verification_required"))
+                .andExpect(jsonPath("$.error").doesNotExist());
+        // 새 가입과 응답이 한 글자도 다르지 않다(상태 코드·본문 모두).
+        when(signup.signup(any(), any(), any())).thenReturn(new DevAiSignupService.Created(java.util.UUID.randomUUID()));
+        var createdResponse = mvc.perform(post(DevAiAuthController.SIGNUP).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"loginId\":\"a.dev\",\"email\":\"a@example.com\",\"password\":\"correct-horse\"}"))
+                .andReturn().getResponse();
+        when(signup.signup(any(), any(), any())).thenReturn(new DevAiSignupService.Conflict());
+        var conflictResponse = mvc.perform(post(DevAiAuthController.SIGNUP).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"loginId\":\"a.dev\",\"email\":\"a@example.com\",\"password\":\"correct-horse\"}"))
+                .andReturn().getResponse();
+        org.assertj.core.api.Assertions.assertThat(conflictResponse.getStatus()).isEqualTo(createdResponse.getStatus());
+        org.assertj.core.api.Assertions.assertThat(conflictResponse.getContentAsString()).isEqualTo(createdResponse.getContentAsString());
     }
 
     @Test

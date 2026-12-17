@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.application.devai;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.NewPasswordAccount;
 import com.ranikunlabs.platform.identity.application.port.devai.PasswordHashPort;
+import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeSender;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
 import com.ranikunlabs.platform.identity.core.DevAiLoginId;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
@@ -15,7 +16,8 @@ import java.util.UUID;
  * Dev AI 가입(계약 §3.10 가입 원자성). 입력 경계에서 로그인 ID·이메일을 정규화하고, 한 Transact로 유일성 잠금과 계정을 쓴다.
  * 가입 직후 계정은 INACTIVE이고 devAiAccess는 쓰지 않는다. 저장소 장애는 AccountStatusStoreException으로 전파된다(503).
  *
- * <p>중복 응답은 어느 필드가 겹쳤는지 구분하지 않는다. 계정 존재 노출 정책이 UNKNOWN(Owner 확인)이라 보수적으로 합친다.
+ * <p>중복(이메일·로그인 ID)은 {@link Conflict}로 돌려주지만, HTTP 응답은 새 가입({@link Created})과 같은 모양으로 만든다(Owner 결정:
+ * 가입 응답으로 계정 존재를 알리지 않는다). 겹쳤다는 사실은 그 이메일 주소로 가는 안내 메일로만 전달한다.
  */
 public class DevAiSignupService {
 
@@ -38,10 +40,12 @@ public class DevAiSignupService {
 
     private final AccountRegistrationPort registration;
     private final PasswordHashPort passwordHash;
+    private final VerificationCodeSender notifier;
 
-    public DevAiSignupService(AccountRegistrationPort registration, PasswordHashPort passwordHash) {
+    public DevAiSignupService(AccountRegistrationPort registration, PasswordHashPort passwordHash, VerificationCodeSender notifier) {
         this.registration = Objects.requireNonNull(registration);
         this.passwordHash = Objects.requireNonNull(passwordHash);
+        this.notifier = Objects.requireNonNull(notifier);
     }
 
     public Result signup(String loginId, String email, String password) {
@@ -55,9 +59,18 @@ public class DevAiSignupService {
                 accountId, normalizedEmail.get(), normalizedLogin.get(), passwordHash.hash(password)));
         return switch (result) {
             case AccountRegistrationPort.Registered registered -> new Created(registered.accountId());
-            case AccountRegistrationPort.DuplicateEmail ignored -> new Conflict();
-            case AccountRegistrationPort.DuplicateLoginId ignored -> new Conflict();
+            case AccountRegistrationPort.DuplicateEmail ignored -> notCreated(normalizedEmail.get());
+            case AccountRegistrationPort.DuplicateLoginId ignored -> notCreated(normalizedEmail.get());
         };
+    }
+
+    private Result notCreated(String email) {
+        try {
+            notifier.notifyRegistrationNotCreated(email);
+        } catch (RuntimeException ignored) {
+            // 안내는 최선 노력이다. 실패해도 응답은 새 가입과 같다.
+        }
+        return new Conflict();
     }
 
     private static boolean passwordAcceptable(String password) {

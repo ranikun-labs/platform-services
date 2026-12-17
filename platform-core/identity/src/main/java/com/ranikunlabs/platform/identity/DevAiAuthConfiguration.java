@@ -109,14 +109,15 @@ public class DevAiAuthConfiguration {
 
         var registration = new DynamoAccountRegistrationAdapter(dynamo, identity, statusTable, clock,
                 Duration.ofSeconds(properties.pendingWindowSeconds()), CONFLICT_RETRY_DELAY_MILLIS, hmac);
-        var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder));
+        var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder), sender);
 
         var verification = new DevAiEmailVerificationService(
                 new DynamoDevAiAccountDirectory(dynamo, identity, hmac), statusStore,
                 new DynamoEmailVerificationAdapter(dynamo, identity, statusTable, clock, hmac),
                 hmac, sender, entitlement, clock,
                 new DevAiEmailVerificationService.Settings(
-                        properties.codeTtlSeconds(), properties.maxAttempts(), properties.resendCooldownSeconds()));
+                        properties.codeTtlSeconds(), properties.maxAttempts(), properties.resendCooldownSeconds(),
+                        properties.attemptLockoutSeconds()));
 
         var session = new DevAiSessionService(
                 new DynamoCredentialAdapter(dynamo, identity, passwordEncoder), entitlement,

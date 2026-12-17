@@ -46,8 +46,18 @@ public final class DevAiAccessTokenVerifier {
     private final String issuer;
     private final String audience;
     private final Clock clock;
+    private final long clockSkewSeconds;
 
     public DevAiAccessTokenVerifier(SigningKeyProvider keys, String issuer, String audience, Clock clock) {
+        this(keys, issuer, audience, clock, MAX_CLOCK_SKEW_SECONDS);
+    }
+
+    /** @param clockSkewSeconds 0 이상 {@link #MAX_CLOCK_SKEW_SECONDS} 이하(설정으로 줄일 수만 있다) */
+    public DevAiAccessTokenVerifier(SigningKeyProvider keys, String issuer, String audience, Clock clock, long clockSkewSeconds) {
+        if (clockSkewSeconds < 0 || clockSkewSeconds > MAX_CLOCK_SKEW_SECONDS) {
+            throw new IllegalArgumentException("clock skew must be between 0 and " + MAX_CLOCK_SKEW_SECONDS);
+        }
+        this.clockSkewSeconds = clockSkewSeconds;
         this.keys = Objects.requireNonNull(keys);
         if (issuer == null || issuer.isBlank() || audience == null || audience.isBlank()) {
             throw new IllegalArgumentException("issuer and audience are required");
@@ -76,7 +86,7 @@ public final class DevAiAccessTokenVerifier {
             Jws<Claims> jws = Jwts.parser()
                     .verifyWith(key)
                     .clock(() -> Date.from(clock.instant()))
-                    .clockSkewSeconds(MAX_CLOCK_SKEW_SECONDS)
+                    .clockSkewSeconds(clockSkewSeconds)
                     .requireIssuer(issuer)
                     .requireAudience(audience)
                     .build()
