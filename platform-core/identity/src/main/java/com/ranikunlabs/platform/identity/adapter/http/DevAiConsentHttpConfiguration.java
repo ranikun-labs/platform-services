@@ -42,6 +42,24 @@ public class DevAiConsentHttpConfiguration {
 
     private static final Set<String> PATHS = Set.of(DevAiConsentTokenController.PATH, DevAiConsentConfirmController.PATH);
 
+    /**
+     * auth.enabled(Redis·JPA 제품 Bearer)와 함께 켜면 동의 경로의 인증 방식이 바뀐다(제품 Bearer는 401, client 표가 비면 400). 두 기능을
+     * 함께 쓰는 것을 허용할지는 Owner 결정이 없으므로 기동 단계에서 거부한다(fail-closed).
+     */
+    @Bean
+    DevAiConsentExclusivity devAiConsentExclusivity(org.springframework.core.env.Environment environment) {
+        if (environment.getProperty("platform.identity.auth.enabled", Boolean.class, false)) {
+            throw new IllegalStateException("platform.identity.dev-ai.consent-confirm.enabled with platform.identity.dev-ai-auth.enabled "
+                    + "cannot be combined with platform.identity.auth.enabled=true (the consent routes would change authentication); "
+                    + "turn one side off");
+        }
+        return new DevAiConsentExclusivity();
+    }
+
+    /** 동의 경로가 제품 Bearer 체인과 겹치지 않음을 확인했다는 표지 Bean. */
+    record DevAiConsentExclusivity() {
+    }
+
     @Bean
     DevAiAccessTokenVerifier devAiConsentTokenVerifier(
             DevAiAuthProperties properties, DevAiAuthConfiguration.DevAiAuthServices services, ObjectProvider<Clock> clockProvider) {
