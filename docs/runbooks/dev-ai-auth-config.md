@@ -31,6 +31,18 @@ or ARN, and the value is fetched on first use (SnapStart must not freeze it).
 | `PLATFORM_IDENTITY_DEVAIAUTH_MAXATTEMPTS` | yes | Cumulative attempt cap per account (reserved atomically, not reset by reissue) |
 | `PLATFORM_IDENTITY_DEVAIAUTH_RESENDCOOLDOWNSECONDS` | yes (1 or more) | Minimum seconds between code reissues. 0 is refused at startup |
 
+Consent confirmation (G4 issue and G2 confirm) on store=dynamodb, off by default. Both switches must be on:
+
+| Name | Required | Purpose |
+|---|---|---|
+| `PLATFORM_IDENTITY_DEVAI_CONSENTCONFIRM_ENABLED` | no (default off) | Registers the two consent routes, the Dev AI JWT verification chain, and CORS for them |
+| `PLATFORM_IDENTITY_DEVAI_FEORIGIN` | yes when on | The one FE origin the consent routes accept (exact match, no wildcard) |
+| `PLATFORM_IDENTITY_DEVAI_CONSENTCLIENTS_0_CLIENTID`, `_NAME`, `_SCOPESCAP` (and `_1_...`) | yes when on | G5 client table. Empty by default, so every request gets 400. `SCOPESCAP` must be a canonical scope string. Values are Owner-decided (UNKNOWN); none are in code |
+
+The consent token is bound to the access token `jti` (DEC-155). The consent routes need the account-status settings below.
+
+Secret values are fetched from AWS Secrets Manager on first use (`SecretString` as UTF-8, or `SecretBinary`). Nothing is read at startup or snapshot time.
+
 The account status settings from `identity-lambda-runner.md` (`PLATFORM_IDENTITY_ACCOUNT_STATUS_*`) are also required.
 
 ## IAM (what the Dev AI code calls)
