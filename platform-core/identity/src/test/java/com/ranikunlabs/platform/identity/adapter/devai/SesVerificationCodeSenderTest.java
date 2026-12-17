@@ -20,7 +20,7 @@ class SesVerificationCodeSenderTest {
     @Test
     void sendsOneMessageFromTheConfiguredAddressWithTheCodeOnlyInTheBody() throws Exception {
         SesV2Client client = mock(SesV2Client.class);
-        new SesVerificationCodeSender(client, "noreply@dev.example.test").send("user@example.com", "123456", 600);
+        new SesVerificationCodeSender(() -> client, "noreply@dev.example.test").send("user@example.com", "123456", 600);
 
         ArgumentCaptor<SendEmailRequest> captor = ArgumentCaptor.forClass(SendEmailRequest.class);
         verify(client).sendEmail(captor.capture());
@@ -36,7 +36,7 @@ class SesVerificationCodeSenderTest {
         SesV2Client client = mock(SesV2Client.class);
         when(client.sendEmail(any(SendEmailRequest.class)))
                 .thenThrow(AwsServiceException.builder().message("rejected user@example.com 123456").build());
-        assertThatThrownBy(() -> new SesVerificationCodeSender(client, "noreply@dev.example.test")
+        assertThatThrownBy(() -> new SesVerificationCodeSender(() -> client, "noreply@dev.example.test")
                 .send("user@example.com", "123456", 600))
                 .isInstanceOf(SendFailedException.class)
                 .hasMessageNotContaining("123456")
@@ -45,7 +45,25 @@ class SesVerificationCodeSenderTest {
 
     @Test
     void blankFromAddressIsRefused() {
-        assertThatThrownBy(() -> new SesVerificationCodeSender(mock(SesV2Client.class), " "))
+        assertThatThrownBy(() -> new SesVerificationCodeSender(() -> mock(SesV2Client.class), " "))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void theClientIsCreatedOnFirstSendAndAFactoryFailureIsASendFailure() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger created = new java.util.concurrent.atomic.AtomicInteger();
+        SesV2Client client = mock(SesV2Client.class);
+        SesVerificationCodeSender sender = new SesVerificationCodeSender(() -> {
+            created.incrementAndGet();
+            return client;
+        }, "noreply@dev.example.test");
+        assertThat(created).hasValue(0);
+        sender.send("user@example.com", "123456", 600);
+        assertThat(created).hasValue(1);
+
+        SesVerificationCodeSender broken = new SesVerificationCodeSender(() -> {
+            throw new IllegalStateException("no region");
+        }, "noreply@dev.example.test");
+        assertThatThrownBy(() -> broken.send("user@example.com", "123456", 600)).isInstanceOf(SendFailedException.class);
     }
 }

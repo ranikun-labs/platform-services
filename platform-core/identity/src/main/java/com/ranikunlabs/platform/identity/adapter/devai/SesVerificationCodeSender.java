@@ -3,7 +3,6 @@ package com.ranikunlabs.platform.identity.adapter.devai;
 import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeSender;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.sesv2.SesV2Client;
 import software.amazon.awssdk.services.sesv2.model.Body;
 import software.amazon.awssdk.services.sesv2.model.Content;
@@ -13,6 +12,7 @@ import software.amazon.awssdk.services.sesv2.model.Message;
 import software.amazon.awssdk.services.sesv2.model.SendEmailRequest;
 
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * SES(SesV2Client) 인증 코드 발송. {@code sender=ses}로 명시했을 때만 연결된다(기본은 꺼짐).
@@ -25,11 +25,13 @@ public final class SesVerificationCodeSender implements VerificationCodeSender {
     private static final Logger LOG = LoggerFactory.getLogger(SesVerificationCodeSender.class);
     private static final String SUBJECT = "Dev AI verification code";
 
-    private final SesV2Client client;
+    private final Supplier<SesV2Client> clientFactory;
+    private volatile SesV2Client client;
     private final String fromAddress;
 
-    public SesVerificationCodeSender(SesV2Client client, String fromAddress) {
-        this.client = Objects.requireNonNull(client);
+    /** 클라이언트는 첫 발송 때 만든다(SnapStart init 단계에서 만들거나 지역·자격증명을 읽지 않는다). */
+    public SesVerificationCodeSender(Supplier<SesV2Client> clientFactory, String fromAddress) {
+        this.clientFactory = Objects.requireNonNull(clientFactory);
         if (fromAddress == null || fromAddress.isBlank()) {
             throw new IllegalArgumentException("from address is required");
         }
@@ -49,11 +51,25 @@ public final class SesVerificationCodeSender implements VerificationCodeSender {
                         .build()).build())
                 .build();
         try {
-            client.sendEmail(request);
-        } catch (SdkException failure) {
+            client().sendEmail(request);
+        } catch (RuntimeException failure) {
+            // 클라이언트 생성 실패까지 포함해 모든 런타임 실패를 같은 SendFailedException으로 바꾼다(기존 계정에서만 500이 나는 차이를 없앤다).
             // SDK 예외 메시지에 수신 주소가 들어갈 수 있어 종류만 남긴다.
             LOG.warn("SES send failed ({})", failure.getClass().getSimpleName());
             throw new SendFailedException("mail send failed");
         }
+    }
+
+    private SesV2Client client() {
+        SesV2Client value = client;
+        if (value == null) {
+            synchronized (this) {
+                value = client;
+                if (value == null) {
+                    client = value = clientFactory.get();
+                }
+            }
+        }
+        return value;
     }
 }
