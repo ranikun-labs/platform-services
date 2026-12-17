@@ -5,6 +5,7 @@ import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountS
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.Audit;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.GrantMode;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.ResolveOutcome;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.WriteResult;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
 import org.junit.jupiter.api.Test;
@@ -19,6 +20,7 @@ import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
+import software.amazon.awssdk.services.dynamodb.model.TransactionConflictException;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsResponse;
 import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
@@ -218,12 +220,42 @@ class DynamoAccountStatusStoreAdapterTest {
     }
 
     @Test
-    void resolveIgnoresAlreadyResolvedRow() {
-        doThrow(ConditionalCheckFailedException.builder().message("done").build())
-                .when(dynamo).updateItem(any(UpdateItemRequest.class));
+    void resolveIsOneTransactionThatChecksRevokedAndObservedVersionFirst() {
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenReturn(TransactWriteItemsResponse.builder().build());
 
-        adapter.resolveRevokePending(account);
-        verify(dynamo).updateItem(any(UpdateItemRequest.class));
+        assertThat(adapter.resolveRevokePending(account, 6)).isEqualTo(ResolveOutcome.RESOLVED);
+
+        ArgumentCaptor<TransactWriteItemsRequest> captor = ArgumentCaptor.forClass(TransactWriteItemsRequest.class);
+        verify(dynamo).transactWriteItems(captor.capture());
+        List<TransactWriteItem> items = captor.getValue().transactItems();
+        var check = items.get(0).conditionCheck();
+        assertThat(check.tableName()).isEqualTo("acct-status");
+        assertThat(check.conditionExpression()).isEqualTo("#d = :revoked AND #v = :obsV");
+        assertThat(check.expressionAttributeValues()).containsEntry(":obsV", n(6));
+        var update = items.get(1).update();
+        assertThat(update.tableName()).isEqualTo("identity");
+        assertThat(update.key().get("pk").s()).isEqualTo("REVOKE_PENDING#" + account);
+        assertThat(update.updateExpression()).isEqualTo("SET #res = :now");
+        assertThat(update.conditionExpression()).isEqualTo("attribute_exists(#pk) AND attribute_not_exists(#res)");
+    }
+
+    @Test
+    void resolveReportsKeptOpenWhenAccountMovedOnAndAlreadyClosedWhenRowIsDone() {
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenThrow(canceled("ConditionalCheckFailed", "None"))
+                .thenThrow(canceled("None", "ConditionalCheckFailed"));
+
+        assertThat(adapter.resolveRevokePending(account, 5)).isEqualTo(ResolveOutcome.KEPT_OPEN);
+        assertThat(adapter.resolveRevokePending(account, 5)).isEqualTo(ResolveOutcome.ALREADY_CLOSED);
+    }
+
+    @Test
+    void resolveConflictLeavesMarkOpen() {
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenThrow(TransactionConflictException.builder().message("busy").build());
+
+        assertThat(adapter.resolveRevokePending(account, 5)).isEqualTo(ResolveOutcome.KEPT_OPEN);
     }
 
     private static AttributeValue s(String value) {

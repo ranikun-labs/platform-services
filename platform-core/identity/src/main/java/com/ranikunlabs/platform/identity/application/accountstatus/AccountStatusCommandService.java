@@ -108,13 +108,15 @@ public class AccountStatusCommandService {
                 }
                 AccountStatusMirror stored = read.get();
                 if (REVOKED.equals(stored.devAiAccess())) {
-                    store.resolveRevokePending(accountId);
+                    // 읽은 버전(stored.version)에서만 닫는다. 그 사이 재부여·다른 회수가 있었으면 표식을 남긴다.
+                    closePendingOrKeepOpen(accountId, stored.version());
                     return RevokeResult.NOOP;
                 }
                 long newMcpRevokedAfter = Math.max(orZero(stored.mcpRevokedAfter()), target());
                 WriteResult result = store.revokeDevAi(accountId, stored, stored.version() + 1, newMcpRevokedAfter);
                 if (result == WriteResult.COMMITTED) {
-                    store.resolveRevokePending(accountId);
+                    // 회수 자체는 성공이다. 표식 종결이 막히면 결과는 REVOKED로 두고 표식은 남긴다(안전 방향).
+                    closePendingOrKeepOpen(accountId, stored.version() + 1);
                     return RevokeResult.REVOKED;
                 }
             }
@@ -164,6 +166,22 @@ public class AccountStatusCommandService {
         }
         return store.grantDevAi(accountId, stored.version(), stored.version() + 1, GrantMode.OPERATOR_REGRANT)
                 == WriteResult.COMMITTED;
+    }
+
+    /**
+     * 관찰한 버전에서만 표식을 닫는다. 닫지 못하면(계정이 바뀌었거나 저장소 장애) 표식을 남긴다.
+     * 이 함수는 회수 결과(REVOKED·NOOP)를 바꾸지 않는다. 판정은 회수 쓰기 자체로 끝난다.
+     */
+    private void closePendingOrKeepOpen(UUID accountId, long observedVersion) {
+        try {
+            if (store.resolveRevokePending(accountId, observedVersion)
+                    == AccountStatusStorePort.ResolveOutcome.KEPT_OPEN) {
+                log.warn("dev AI revoke pending kept open: account changed after the observed version");
+            }
+        } catch (AccountStatusStoreException resolveFailure) {
+            log.error("dev AI revoke pending resolve failed; pending is kept open");
+            markPendingOrAlarm(accountId);
+        }
     }
 
     private void markPendingOrAlarm(UUID accountId) {

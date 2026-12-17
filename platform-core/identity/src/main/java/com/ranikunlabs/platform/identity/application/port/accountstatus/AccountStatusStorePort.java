@@ -60,6 +60,16 @@ public interface AccountStatusStorePort {
     /** 미완료 회수 표식을 남긴다. 이미 있으면 그대로 둔다. 종결된 표식이면 다시 연다. 쓰기 실패는 예외다. */
     void markRevokePending(UUID accountId);
 
-    /** 회수가 끝났을 때 표식을 종결한다. 조건 실패는 무시한다(이미 종결됨). */
-    void resolveRevokePending(UUID accountId);
+    /** 종결 결과. KEPT_OPEN은 계정이 그 사이 바뀌어 표식을 닫지 않았다는 뜻이다(안전 방향). */
+    enum ResolveOutcome {
+        RESOLVED,
+        ALREADY_CLOSED,
+        KEPT_OPEN
+    }
+
+    /**
+     * 회수 표식을 종결한다. 계정 항목이 여전히 {@code devAiAccess = REVOKED}이고 {@code version = observedVersion}일
+     * 때만 닫는다(한 Transact). 오래된 읽기로 다른 회수의 미완료 표식을 닫지 않게 하려는 조건이다.
+     */
+    ResolveOutcome resolveRevokePending(UUID accountId, long observedVersion);
 }

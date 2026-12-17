@@ -231,6 +231,61 @@ class AccountStatusCommandServiceTest {
         }
     }
 
+    /**
+     * MAJOR-1 재현(NOOP 경로): R1이 REVOKED v5를 읽고 멈춘다 → 운영자 재부여 GRANTED v6 → 회수 R3가 v6에서
+     * 쓰기 장애로 표식을 연다 → R1이 재개해 표식을 닫으려 한다. 표식은 열린 채여야 한다.
+     * 수정 전에는 R1의 오래된 읽기가 R3의 표식을 닫아 이 시험이 FAIL했다.
+     */
+    @Test
+    void staleNoopRevokeCannotCloseAnotherRevokesPendingMark() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "REVOKED"));
+        AccountStatusCommandService service = service(store);
+        store.afterNextRead = () -> {
+            // R1이 스냅샷을 잡은 뒤에 끼어드는 순서
+            assertThat(service(store).regrantDevAi(account)).isTrue();
+            store.failNextRevokeWrite = true;
+            assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.FAILED);
+        };
+
+        assertThat(service.revokeDevAi(account)).isEqualTo(RevokeResult.NOOP);
+
+        assertThat(store.row(account).devAiAccess()).isEqualTo("GRANTED");
+        assertThat(store.pendingOpen(account)).isTrue();
+    }
+
+    /**
+     * MAJOR-1 재현(COMMITTED 경로): R1이 v5→REVOKED v6을 커밋한 뒤 표식을 닫기 전에, 재부여와 실패한 회수 R3가
+     * 끼어든다. R1의 종결은 관찰한 v6과 맞지 않으므로 표식은 열린 채여야 하고, R1 결과는 여전히 REVOKED다.
+     */
+    @Test
+    void committedRevokeCannotCloseMarkAfterInterleavedRegrantAndFailedRevoke() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        AccountStatusCommandService service = service(store);
+        store.beforeNextResolve = () -> {
+            assertThat(service(store).regrantDevAi(account)).isTrue();
+            store.failNextRevokeWrite = true;
+            assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.FAILED);
+        };
+
+        assertThat(service.revokeDevAi(account)).isEqualTo(RevokeResult.REVOKED);
+
+        assertThat(store.row(account).devAiAccess()).isEqualTo("GRANTED");
+        assertThat(store.pendingOpen(account)).isTrue();
+    }
+
+    /** 정상 순서에서는 같은 버전이므로 표식이 닫힌다(회귀 방지). */
+    @Test
+    void uninterruptedRevokeClosesItsOwnMark() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        store.markPendingOpen(account);
+
+        assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.REVOKED);
+        assertThat(store.pendingOpen(account)).isFalse();
+    }
+
     @Test
     void regrantOnlyFromRevokedAndActiveAndKeepsMarkers() {
         FakeStore store = new FakeStore();
@@ -288,6 +343,7 @@ class AccountStatusCommandServiceTest {
         boolean failReads;
         Runnable beforeNextWrite;
         Runnable afterNextRead;
+        Runnable beforeNextResolve;
 
         synchronized void put(UUID id, AccountStatusMirror row) {
             rows.put(id, row);
@@ -386,10 +442,22 @@ class AccountStatusCommandServiceTest {
         }
 
         @Override
-        public synchronized void resolveRevokePending(UUID accountId) {
-            if (pending.containsKey(accountId)) {
-                pending.put(accountId, false);
+        public synchronized ResolveOutcome resolveRevokePending(UUID accountId, long observedVersion) {
+            if (beforeNextResolve != null) {
+                Runnable hook = beforeNextResolve;
+                beforeNextResolve = null;
+                hook.run();
             }
+            AccountStatusMirror current = rows.get(accountId);
+            // 계정 조건(REVOKED, 관찰 버전)을 먼저 본다. 맞지 않으면 표식을 닫지 않는다.
+            if (current == null || !"REVOKED".equals(current.devAiAccess()) || current.version() != observedVersion) {
+                return ResolveOutcome.KEPT_OPEN;
+            }
+            if (!pending.containsKey(accountId) || !pending.get(accountId)) {
+                return ResolveOutcome.ALREADY_CLOSED;
+            }
+            pending.put(accountId, false);
+            return ResolveOutcome.RESOLVED;
         }
 
         private void beforeWrite() {

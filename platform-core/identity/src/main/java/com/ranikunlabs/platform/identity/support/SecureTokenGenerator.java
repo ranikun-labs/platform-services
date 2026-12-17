@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.support;
 
 import java.nio.ByteBuffer;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.UUID;
@@ -17,7 +18,22 @@ public final class SecureTokenGenerator {
 
     private static final int URL_TOKEN_BYTES = 32;
 
+    /**
+     * 알고리즘을 명시한다. 기본값 선택은 JVM·OS마다 달라질 수 있다. NativePRNGNonBlocking은 호출마다 OS 난수원을
+     * 읽는다. 없으면 기본값으로 대체하지 않고 실패한다(fail-closed).
+     */
+    static final String ALGORITHM = "NativePRNGNonBlocking";
+
     private SecureTokenGenerator() {
+    }
+
+    /** 호출마다 새 인스턴스를 만든다. 정적 필드에 두지 않는다(SnapStart 복원 뒤 재사용 방지). */
+    static SecureRandom newRandom() {
+        try {
+            return SecureRandom.getInstance(ALGORITHM);
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException(ALGORITHM + " SecureRandom is unavailable; refusing to fall back", unavailable);
+        }
     }
 
     public static byte[] bytes(int length) {
@@ -25,7 +41,7 @@ public final class SecureTokenGenerator {
             throw new IllegalArgumentException("length must be positive");
         }
         byte[] out = new byte[length];
-        new SecureRandom().nextBytes(out);
+        newRandom().nextBytes(out);
         return out;
     }
 
