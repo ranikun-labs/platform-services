@@ -82,9 +82,8 @@ public record DevAiAuthProperties(
         positive(pendingWindowSeconds, "pending-window-seconds");
         positive(codeTtlSeconds, "code-ttl-seconds");
         positive(maxAttempts == null ? null : maxAttempts.longValue(), "max-attempts");
-        if (resendCooldownSeconds == null || resendCooldownSeconds < 0) {
-            throw new IllegalStateException("platform.identity.dev-ai-auth.resend-cooldown-seconds is required (0 or more)");
-        }
+        // 0 은 재발급 제한을 없애 시도 상한 우회의 한 축이 되므로 허용하지 않는다.
+        positive(resendCooldownSeconds, "resend-cooldown-seconds");
     }
 
     private static void text(String value, String name) {

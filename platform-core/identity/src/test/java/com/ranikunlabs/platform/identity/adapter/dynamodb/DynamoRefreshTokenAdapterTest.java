@@ -118,6 +118,9 @@ class DynamoRefreshTokenAdapterTest {
         RotationResult.Rotated rotated = (RotationResult.Rotated) result;
         assertThat(rotated.accountId()).isEqualTo(account);
         assertThat(rotated.familyId()).isEqualTo(familyId);
+        // 절대 만료는 Family에 기록된 값 그대로이고 회전으로 늘지 않는다(이전 단언을 되돌린다).
+        assertThat(rotated.absoluteExpiresAt())
+                .isEqualTo(Long.parseLong(db.item(IDENTITY, familyKey(account, familyId)).get("absoluteExpiresAt").n()));
         assertThat(db.item(IDENTITY, rtKey(r1))).containsKey("consumedAt");
         assertThat(db.item(IDENTITY, rtKey(r2))).containsKey("familyId");
         assertThat(db.item(IDENTITY, familyKey(account, familyId))).doesNotContainKey("revokedAt");

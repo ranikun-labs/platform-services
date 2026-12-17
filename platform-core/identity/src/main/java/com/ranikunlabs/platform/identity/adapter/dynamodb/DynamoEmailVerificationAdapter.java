@@ -63,23 +63,33 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
     }
 
     @Override
-    public void issue(UUID accountId, String codeHash, long issuedAt, long expiresAt) {
+    public boolean issue(UUID accountId, String codeHash, long issuedAt, long expiresAt, int carriedAttempts) {
+        Map<String, String> names = Map.of("#pk", "pk", "#a", "attempts");
+        Map<String, AttributeValue> values = Map.of(":carried", n(carriedAttempts));
+        String condition = "attribute_not_exists(#pk) OR #a = :carried";
+        DynamoTransactions.requireMatchingPlaceholders(names, values, condition, condition);
         try {
             dynamo.putItem(PutItemRequest.builder().tableName(identityTable).item(Map.of(
-                    "pk", s("ACCT#" + accountId), "sk", s(CODE_SK),
-                    "codeHash", s(codeHash), "issuedAt", n(issuedAt), "expiresAt", n(expiresAt),
-                    "attempts", n(0), "ttl", n(expiresAt + 86_400))).build());
+                            "pk", s("ACCT#" + accountId), "sk", s(CODE_SK),
+                            "codeHash", s(codeHash), "issuedAt", n(issuedAt), "expiresAt", n(expiresAt),
+                            "attempts", n(carriedAttempts), "ttl", n(expiresAt + 86_400)))
+                    .conditionExpression(condition)
+                    .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(names))
+                    .expressionAttributeValues(DynamoRequestMaps.nullIfEmpty(values)).build());
+            return true;
+        } catch (ConditionalCheckFailedException raced) {
+            return false;
         } catch (SdkException failure) {
             throw new AccountStatusStoreException("email code write failed", failure);
         }
     }
 
     @Override
-    public void recordFailedAttempt(UUID accountId, int observedAttempts) {
-        Map<String, String> names = Map.of("#a", "attempts", "#pk", "pk");
-        Map<String, AttributeValue> values = Map.of(":next", n(observedAttempts + 1L), ":cur", n(observedAttempts));
-        String update = "SET #a = :next";
-        String condition = "attribute_exists(#pk) AND #a = :cur";
+    public boolean reserveAttempt(UUID accountId, int maxAttempts, long now) {
+        Map<String, String> names = Map.of("#a", "attempts", "#pk", "pk", "#c", "consumedAt", "#exp", "expiresAt");
+        Map<String, AttributeValue> values = Map.of(":one", n(1), ":max", n(maxAttempts), ":now", n(now));
+        String update = "SET #a = #a + :one";
+        String condition = "attribute_exists(#pk) AND attribute_not_exists(#c) AND #a < :max AND #exp > :now";
         DynamoTransactions.requireMatchingPlaceholders(names, values, update, condition);
         try {
             dynamo.updateItem(UpdateItemRequest.builder().tableName(identityTable)
@@ -87,8 +97,9 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
                     .updateExpression(update).conditionExpression(condition)
                     .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(names))
                     .expressionAttributeValues(DynamoRequestMaps.nullIfEmpty(values)).build());
-        } catch (ConditionalCheckFailedException raced) {
-            // 다른 요청이 먼저 올렸다. confirm 조건이 상한을 다시 확인한다.
+            return true;
+        } catch (ConditionalCheckFailedException refused) {
+            return false;
         } catch (SdkException failure) {
             throw new AccountStatusStoreException("email code attempt write failed", failure);
         }
@@ -115,7 +126,7 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
         List<TransactWriteItem> items = List.of(
                 DynamoTransactions.update(identityTable, Map.of("pk", s("ACCT#" + acct), "sk", s(CODE_SK)),
                         "SET #c = :now",
-                        "attribute_exists(#pk) AND attribute_not_exists(#c) AND #h = :hash AND #exp > :now AND #att < :max",
+                        "attribute_exists(#pk) AND attribute_not_exists(#c) AND #h = :hash AND #exp > :now AND #att <= :max",
                         Map.of("#pk", "pk", "#c", "consumedAt", "#h", "codeHash", "#exp", "expiresAt", "#att", "attempts"),
                         Map.of(":now", n(now), ":hash", s(codeHash), ":max", n(maxAttempts))),
                 // devAiAccess는 쓰지 않는다(조건 f). 자격 부여는 별도 쓰기다.

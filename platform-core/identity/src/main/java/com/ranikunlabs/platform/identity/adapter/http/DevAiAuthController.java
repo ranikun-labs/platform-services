@@ -76,7 +76,6 @@ public class DevAiAuthController {
             // 계정이 없거나 이미 인증됐거나 쿨다운 중이어도 같은 응답이다.
             case ACCEPTED -> response(HttpStatus.ACCEPTED, Map.of("status", "accepted"));
             case INVALID_INPUT -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
-            case SEND_FAILED -> error(HttpStatus.SERVICE_UNAVAILABLE, "temporarily_unavailable");
         };
     }
 

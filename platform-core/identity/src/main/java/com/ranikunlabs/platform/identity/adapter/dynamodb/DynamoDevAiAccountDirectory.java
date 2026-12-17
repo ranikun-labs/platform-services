@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.devai.DevAiAccountDirectory;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
@@ -17,8 +18,10 @@ public class DynamoDevAiAccountDirectory implements DevAiAccountDirectory {
 
     private final DynamoDbClient dynamo;
     private final String identityTable;
+    private final EmailIndexKeyer emailKeyer;
 
-    public DynamoDevAiAccountDirectory(DynamoDbClient dynamo, String identityTable) {
+    public DynamoDevAiAccountDirectory(DynamoDbClient dynamo, String identityTable, EmailIndexKeyer emailKeyer) {
+        this.emailKeyer = Objects.requireNonNull(emailKeyer);
         this.dynamo = Objects.requireNonNull(dynamo);
         this.identityTable = Objects.requireNonNull(identityTable);
     }
@@ -41,6 +44,17 @@ public class DynamoDevAiAccountDirectory implements DevAiAccountDirectory {
         Map<String, AttributeValue> item = get("ACCT#" + accountId, "PROFILE");
         AttributeValue email = item.get("primaryEmail");
         return email == null || email.s() == null ? Optional.empty() : Optional.of(email.s());
+    }
+
+    @Override
+    public boolean ownsEmailLock(UUID accountId) {
+        Optional<String> email = primaryEmail(accountId);
+        if (email.isEmpty()) {
+            return false;
+        }
+        Map<String, AttributeValue> lock = get("EMAIL#" + emailKeyer.indexKey(email.get()), "OWNER");
+        AttributeValue owner = lock.get("accountId");
+        return owner != null && accountId.toString().equals(owner.s());
     }
 
     private Map<String, AttributeValue> get(String pk, String sk) {

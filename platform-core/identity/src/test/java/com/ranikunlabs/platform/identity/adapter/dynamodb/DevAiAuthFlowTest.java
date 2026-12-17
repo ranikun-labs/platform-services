@@ -64,7 +64,8 @@ class DevAiAuthFlowTest {
             "platform.identity.dev-ai-auth.pending-window-seconds=86400",
             "platform.identity.dev-ai-auth.code-ttl-seconds=600",
             "platform.identity.dev-ai-auth.max-attempts=3",
-            "platform.identity.dev-ai-auth.resend-cooldown-seconds=0"
+            "platform.identity.dev-ai-auth.resend-cooldown-seconds=1",
+            "spring.profiles.active=test"
     };
 
     /** 시험 하나가 쓰는 환경. */
@@ -373,6 +374,112 @@ class DevAiAuthFlowTest {
 
     // ---- 기동 조건 ---------------------------------------------------------------
 
+    // ---- 검수 지적 반영: 시도 상한·재발급·잠금 인수·프로필 가드 ----------------------------
+
+    @Test
+    void concurrentWrongConfirmsNeverExceedTheAttemptCapAndTheRightCodeStaysRejected() {
+        Env env = new Env();
+        env.with(services -> {
+            services.signup().signup("ken.dev", "ken@example.com", "correct-horse");
+            services.verification().request("ken.dev");
+            String right = services.devMailbox().peek("ken@example.com").orElseThrow();
+            String wrong = right.equals("000000") ? "000001" : "000000";
+            int threads = 16;
+            var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+            var start = new java.util.concurrent.CountDownLatch(1);
+            var futures = new java.util.ArrayList<java.util.concurrent.Future<ConfirmOutcome>>();
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    return services.verification().confirm("ken.dev", wrong);
+                }));
+            }
+            start.countDown();
+            for (var f : futures) {
+                assertThat(f.get()).isEqualTo(ConfirmOutcome.REJECTED);
+            }
+            pool.shutdown();
+            UUID account = env.accountOf("ken.dev");
+            var row = env.db.item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("EMAILCODE")));
+            // 상한(3)을 넘겨 올라가지 않고, 상한까지는 정확히 예약됐다.
+            assertThat(row.get("attempts").n()).isEqualTo("3");
+            assertThat(services.verification().confirm("ken.dev", right)).isEqualTo(ConfirmOutcome.REJECTED);
+        });
+    }
+
+    @Test
+    void reissueDoesNotResetTheAccumulatedAttempts() {
+        Env env = new Env();
+        env.with(services -> {
+            services.signup().signup("lia.dev", "lia@example.com", "correct-horse");
+            services.verification().request("lia.dev");
+            String first = services.devMailbox().peek("lia@example.com").orElseThrow();
+            String wrong = first.equals("000000") ? "000001" : "000000";
+            services.verification().confirm("lia.dev", wrong);
+            services.verification().confirm("lia.dev", wrong);
+            env.clock.now = env.clock.now.plusSeconds(5);
+            assertThat(services.verification().request("lia.dev")).isEqualTo(RequestResult.ACCEPTED);
+            UUID account = env.accountOf("lia.dev");
+            var row = env.db.item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("EMAILCODE")));
+            assertThat(row.get("attempts").n()).as("재발급 뒤에도 누적 2").isEqualTo("2");
+            String second = services.devMailbox().peek("lia@example.com").orElseThrow();
+            String wrong2 = second.equals("000000") ? "000001" : "000000";
+            services.verification().confirm("lia.dev", wrong2);
+            assertThat(services.verification().confirm("lia.dev", second)).isEqualTo(ConfirmOutcome.REJECTED);
+            env.clock.now = env.clock.now.plusSeconds(5);
+            assertThat(services.verification().request("lia.dev")).isEqualTo(RequestResult.ACCEPTED);
+            assertThat(env.db.item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("EMAILCODE"))).get("attempts").n()).isEqualTo("3");
+        });
+    }
+
+    @Test
+    void cooldownOfZeroIsRefusedAtStartup() {
+        Env env = new Env();
+        env.runner("platform.identity.dev-ai-auth.resend-cooldown-seconds=0").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("resend-cooldown-seconds");
+        });
+    }
+
+    @Test
+    void staleOldPendingAccountGetsNoMailAfterAnotherAccountTookTheEmailLock() {
+        Env env = new Env();
+        env.with(services -> {
+            assertThat(services.signup().signup("max.dev", "same@example.com", "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            env.clock.now = env.clock.now.plusSeconds(86_400 + 5);
+            assertThat(services.signup().signup("max.two", "same@example.com", "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(services.verification().request("max.dev")).isEqualTo(RequestResult.ACCEPTED);
+            assertThat(services.devMailbox().peek("same@example.com")).isEmpty();
+            assertThat(services.verification().request("max.two")).isEqualTo(RequestResult.ACCEPTED);
+            String code = services.devMailbox().peek("same@example.com").orElseThrow();
+            assertThat(services.verification().confirm("max.dev", code)).isEqualTo(ConfirmOutcome.REJECTED);
+            assertThat(services.verification().confirm("max.two", code)).isEqualTo(ConfirmOutcome.CONFIRMED);
+        });
+    }
+
+    @Test
+    void devMailboxRequiresEveryActiveProfileToBeDevLocalOrTestAndRejectsProdLikeNames() {
+        Env env = new Env();
+        for (String bad : new String[] {"preprod", "prod-eu", "staging", "live"}) {
+            env.runner().withInitializer(c -> c.getEnvironment().setActiveProfiles("test", bad)).run(context -> {
+                assertThat(context).as(bad).hasFailed();
+                assertThat(context.getStartupFailure()).hasStackTraceContaining("dev, local, or test");
+            });
+        }
+        env.runner().withInitializer(c -> c.getEnvironment().setActiveProfiles("local", "dev"))
+                .run(context -> assertThat(context).hasNotFailed());
+    }
+
+    @Test
+    void signingKeyAndEmailKeyWithTheSameValueFailOnFirstUse() {
+        byte[] same = SecureTokenGenerator.bytes(48);
+        var signing = LazySecretKeyProvider.forSigning("sig", id -> same.clone());
+        var email = LazySecretKeyProvider.forEmailIndex("mail", "k1", id -> same.clone());
+        LazySecretKeyProvider.requireDistinct(signing, email);
+        org.assertj.core.api.Assertions.assertThatThrownBy(signing::signingKey).isInstanceOf(IllegalStateException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(email::hmacKey).isInstanceOf(IllegalStateException.class);
+    }
+
     @Test
     void devOnlyMailboxRefusesToStartInProdEnvironmentOrProdProfile() {
         Env env = new Env();
@@ -382,7 +489,7 @@ class DevAiAuthFlowTest {
         });
         env.runner().withInitializer(c -> c.getEnvironment().addActiveProfile("prod")).run(context -> {
             assertThat(context).hasFailed();
-            assertThat(context.getStartupFailure()).hasStackTraceContaining("production profile");
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("dev, local, or test");
         });
     }
 

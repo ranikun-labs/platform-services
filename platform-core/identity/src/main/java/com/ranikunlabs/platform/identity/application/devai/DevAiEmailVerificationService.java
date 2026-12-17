@@ -12,6 +12,9 @@ import com.ranikunlabs.platform.identity.core.AccountStatus;
 import com.ranikunlabs.platform.identity.core.DevAiLoginId;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Clock;
@@ -27,16 +30,18 @@ import java.util.regex.Pattern;
  */
 public class DevAiEmailVerificationService {
 
+    private static final Logger LOG = LoggerFactory.getLogger(DevAiEmailVerificationService.class);
+
     public static final int CODE_DIGITS = 6;
     private static final Pattern CODE = Pattern.compile("[0-9]{" + CODE_DIGITS + "}");
 
-    public enum RequestResult { ACCEPTED, INVALID_INPUT, SEND_FAILED }
+    public enum RequestResult { ACCEPTED, INVALID_INPUT }
 
     public enum ConfirmOutcome { CONFIRMED, REJECTED, INVALID_INPUT }
 
     public record Settings(long codeTtlSeconds, int maxAttempts, long resendCooldownSeconds) {
         public Settings {
-            if (codeTtlSeconds < 1 || maxAttempts < 1 || resendCooldownSeconds < 0) {
+            if (codeTtlSeconds < 1 || maxAttempts < 1 || resendCooldownSeconds < 1) {
                 throw new IllegalArgumentException("verification settings must be positive");
             }
         }
@@ -84,16 +89,26 @@ public class DevAiEmailVerificationService {
         if (existing.isPresent() && now < existing.get().issuedAt() + settings.resendCooldownSeconds()) {
             return RequestResult.ACCEPTED;
         }
-        Optional<String> email = directory.primaryEmail(id);
+        // 이메일 잠금을 다른 계정이 인수했으면 이 옛 계정에는 메일을 보내지 않는다(응답은 같다).
+        Optional<String> email = directory.ownsEmailLock(id) ? directory.primaryEmail(id) : Optional.empty();
         if (email.isEmpty()) {
             return RequestResult.ACCEPTED;
         }
+        int carried = existing.map(PendingCode::attempts).orElse(0);
+        if (carried >= settings.maxAttempts()) {
+            // 누적 시도 상한에 닿은 계정은 재발급으로 상한을 되돌리지 않는다. 응답은 같다.
+            return RequestResult.ACCEPTED;
+        }
         String code = newCode();
-        store.issue(id, hasher.hash(id, code), now, now + settings.codeTtlSeconds());
+        if (!store.issue(id, hasher.hash(id, code), now, now + settings.codeTtlSeconds(), carried)) {
+            return RequestResult.ACCEPTED;
+        }
         try {
             sender.send(email.get(), code, settings.codeTtlSeconds());
         } catch (VerificationCodeSender.SendFailedException failure) {
-            return RequestResult.SEND_FAILED;
+            // 발송 실패도 202로 통일한다(계정 존재 여부가 응답 코드로 드러나지 않게). 실패는 내부 로그에만 남기고 이메일은 싣지 않는다.
+            LOG.warn("verification code delivery failed (accountId={})", id);
+            return RequestResult.ACCEPTED;
         }
         return RequestResult.ACCEPTED;
     }
@@ -113,9 +128,12 @@ public class DevAiEmailVerificationService {
         if (pending == null || now >= pending.expiresAt() || pending.attempts() >= settings.maxAttempts()) {
             return ConfirmOutcome.REJECTED;
         }
+        // 비교 전에 시도를 원자적으로 예약한다. 동시 요청이 같은 attempts를 읽어도 상한 이상은 통과하지 못한다.
+        if (!store.reserveAttempt(id, settings.maxAttempts(), now)) {
+            return ConfirmOutcome.REJECTED;
+        }
         String presented = hasher.hash(id, code);
         if (!MessageDigest.isEqual(presented.getBytes(StandardCharsets.UTF_8), pending.codeHash().getBytes(StandardCharsets.UTF_8))) {
-            store.recordFailedAttempt(id, pending.attempts());
             return ConfirmOutcome.REJECTED;
         }
         if (store.confirm(id, presented, settings.maxAttempts()) != ConfirmResult.CONFIRMED) {
