@@ -1,0 +1,167 @@
+package com.ranikunlabs.platform.identity.application.devai;
+
+import com.ranikunlabs.platform.identity.application.port.CredentialPort;
+import com.ranikunlabs.platform.identity.application.port.AuthenticatedIdentity;
+import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.devai.DevAiAccessTokenPort;
+import com.ranikunlabs.platform.identity.application.port.devai.FamilyRef;
+import com.ranikunlabs.platform.identity.application.port.devai.IssuedDevAiAccessToken;
+import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort;
+import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.OpenResult;
+import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.RotationResult;
+import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyStoreException;
+import com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial;
+import com.ranikunlabs.platform.identity.application.port.devai.RefreshTokenLifetime;
+import com.ranikunlabs.platform.identity.core.DevAiLoginId;
+import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
+
+import java.time.Clock;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * Dev AI 세션 Use Case: 로그인·갱신·로그아웃. 제품 클레임이나 제품 HTTP 호출은 없다.
+ * 로그인과 갱신은 ACTIVE + GRANTED(+ 미완료 REVOKE_PENDING# 없음)를 요구한다. 판정은 저장소 Transact가 한다.
+ *
+ * <p>로그아웃은 현재 refresh family만 폐기한다. 이미 발급된 Access는 즉시 무효화되지 않고 자기 만료(최대 30분)까지
+ * 유효하다. 전체 기기 로그아웃·계정 차단·자격 회수는 별개 Use Case다.
+ */
+public class DevAiSessionService {
+
+    public sealed interface LoginResult permits LoginSuccess, LoginInvalidInput, LoginUnauthenticated, LoginNotGranted, LoginUnavailable {
+    }
+
+    /** 원문 refresh는 응답 쿠키에만 쓰고 버린다. toString에는 싣지 않는다. */
+    public record LoginSuccess(IssuedDevAiAccessToken access, String refreshToken, long refreshMaxAgeSeconds) implements LoginResult {
+        @Override
+        public String toString() {
+            return "LoginSuccess[redacted]";
+        }
+    }
+
+    public record LoginInvalidInput() implements LoginResult {
+    }
+
+    public record LoginUnauthenticated() implements LoginResult {
+    }
+
+    public record LoginNotGranted() implements LoginResult {
+    }
+
+    public record LoginUnavailable() implements LoginResult {
+    }
+
+    public sealed interface RefreshResult permits RefreshSuccess, RefreshInvalidGrant, RefreshNotGranted, RefreshUnavailable {
+    }
+
+    public record RefreshSuccess(IssuedDevAiAccessToken access, String refreshToken, long refreshMaxAgeSeconds) implements RefreshResult {
+        @Override
+        public String toString() {
+            return "RefreshSuccess[redacted]";
+        }
+    }
+
+    /** 토큰 없음·재사용·만료·폐기·계정 거부를 구분하지 않는다. */
+    public record RefreshInvalidGrant() implements RefreshResult {
+    }
+
+    public record RefreshNotGranted() implements RefreshResult {
+    }
+
+    public record RefreshUnavailable() implements RefreshResult {
+    }
+
+    public enum LogoutResult { CLOSED, UNAVAILABLE }
+
+    private final CredentialPort credentials;
+    private final DevAiEntitlementService entitlement;
+    private final RefreshFamilyPort families;
+    private final DevAiAccessTokenPort accessTokens;
+    private final Clock clock;
+
+    public DevAiSessionService(
+            CredentialPort credentials, DevAiEntitlementService entitlement, RefreshFamilyPort families,
+            DevAiAccessTokenPort accessTokens, Clock clock) {
+        this.credentials = Objects.requireNonNull(credentials);
+        this.entitlement = Objects.requireNonNull(entitlement);
+        this.families = Objects.requireNonNull(families);
+        this.accessTokens = Objects.requireNonNull(accessTokens);
+        this.clock = Objects.requireNonNull(clock);
+    }
+
+    public LoginResult login(String loginId, String password) {
+        Optional<String> normalized = DevAiLoginId.normalize(loginId);
+        if (normalized.isEmpty() || password == null) {
+            return new LoginInvalidInput();
+        }
+        try {
+            AuthenticatedIdentity identity = credentials.authenticate(normalized.get(), password);
+            DevAiEntitlementService.Result entitled = entitlement.ensureGranted(identity.accountId());
+            if (entitled == DevAiEntitlementService.Result.UNAVAILABLE) {
+                return new LoginUnavailable();
+            }
+            if (entitled != DevAiEntitlementService.Result.GRANTED) {
+                return new LoginNotGranted();
+            }
+            accessTokens.ensureReady();
+            String raw = SecureTokenGenerator.urlToken();
+            OpenResult opened = families.open(identity.accountId(), RefreshMaterial.fromRawToken(raw));
+            return switch (opened) {
+                case OpenResult.Opened ok -> new LoginSuccess(
+                        accessTokens.issue(identity.accountId()), raw, maxAge(ok.absoluteExpiresAt()));
+                case OpenResult.AccountDenied ignored -> new LoginNotGranted();
+                case OpenResult.EntitlementDenied ignored -> new LoginNotGranted();
+                case OpenResult.Unavailable ignored -> new LoginUnavailable();
+            };
+        } catch (InvalidCredentialsException invalid) {
+            return new LoginUnauthenticated();
+        } catch (AccountStatusStoreException | RefreshFamilyStoreException | IllegalStateException unavailable) {
+            return new LoginUnavailable();
+        }
+    }
+
+    public RefreshResult refresh(String presentedRefresh) {
+        if (presentedRefresh == null || presentedRefresh.isBlank()) {
+            return new RefreshInvalidGrant();
+        }
+        try {
+            accessTokens.ensureReady();
+            String raw = SecureTokenGenerator.urlToken();
+            RotationResult rotated = families.rotate(RefreshMaterial.fromRawToken(presentedRefresh), RefreshMaterial.fromRawToken(raw));
+            return switch (rotated) {
+                case RotationResult.Rotated ok -> new RefreshSuccess(
+                        accessTokens.issue(ok.accountId()), raw, maxAge(ok.absoluteExpiresAt()));
+                case RotationResult.Reused ignored -> new RefreshInvalidGrant();
+                case RotationResult.Invalid ignored -> new RefreshInvalidGrant();
+                case RotationResult.AccountDenied ignored -> new RefreshInvalidGrant();
+                case RotationResult.EntitlementDenied ignored -> new RefreshNotGranted();
+                case RotationResult.Unavailable ignored -> new RefreshUnavailable();
+            };
+        } catch (AccountStatusStoreException | RefreshFamilyStoreException | IllegalStateException unavailable) {
+            return new RefreshUnavailable();
+        }
+    }
+
+    /** 현재 family만 폐기한다. 알 수 없는 토큰은 이미 닫힌 것으로 보고 CLOSED다(멱등). */
+    public LogoutResult logout(String presentedRefresh) {
+        if (presentedRefresh == null || presentedRefresh.isBlank()) {
+            return LogoutResult.CLOSED;
+        }
+        try {
+            Optional<FamilyRef> family = families.resolveFamily(RefreshMaterial.fromRawToken(presentedRefresh));
+            if (family.isPresent()) {
+                families.revokeFamily(family.get().accountId(), family.get().familyId(), "LOGOUT");
+            }
+            return LogoutResult.CLOSED;
+        } catch (AccountStatusStoreException | RefreshFamilyStoreException unavailable) {
+            return LogoutResult.UNAVAILABLE;
+        }
+    }
+
+    /** 쿠키 Max-Age: 유휴 30일을 넘지 않고 절대 만료를 넘지 않는다. */
+    private long maxAge(long absoluteExpiresAt) {
+        long remaining = absoluteExpiresAt - clock.instant().getEpochSecond();
+        return Math.max(0, Math.min(RefreshTokenLifetime.IDLE.getSeconds(), remaining));
+    }
+}

@@ -1,0 +1,133 @@
+package com.ranikunlabs.platform.identity.application.devai;
+
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort;
+import com.ranikunlabs.platform.identity.application.port.devai.DevAiAccountDirectory;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore.ConfirmResult;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore.PendingCode;
+import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeHasher;
+import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeSender;
+import com.ranikunlabs.platform.identity.core.AccountStatus;
+import com.ranikunlabs.platform.identity.core.DevAiLoginId;
+import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Clock;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.regex.Pattern;
+
+/**
+ * 이메일 인증 요청·확인. 요청은 계정 존재·상태·쿨다운과 무관하게 같은 결과(ACCEPTED)를 돌려 계정 존재를 드러내지 않는다.
+ * 코드 TTL·최대 시도·재전송 간격은 Owner 값이 없어(UNKNOWN) 설정 필수값으로 받는다.
+ * 확인에 성공하면 자격 부여를 요청당 1회 시도하되, 그 결과는 응답에 영향을 주지 않는다(계약 §3.10 보충).
+ */
+public class DevAiEmailVerificationService {
+
+    public static final int CODE_DIGITS = 6;
+    private static final Pattern CODE = Pattern.compile("[0-9]{" + CODE_DIGITS + "}");
+
+    public enum RequestResult { ACCEPTED, INVALID_INPUT, SEND_FAILED }
+
+    public enum ConfirmOutcome { CONFIRMED, REJECTED, INVALID_INPUT }
+
+    public record Settings(long codeTtlSeconds, int maxAttempts, long resendCooldownSeconds) {
+        public Settings {
+            if (codeTtlSeconds < 1 || maxAttempts < 1 || resendCooldownSeconds < 0) {
+                throw new IllegalArgumentException("verification settings must be positive");
+            }
+        }
+    }
+
+    private final DevAiAccountDirectory directory;
+    private final AccountStatusStorePort status;
+    private final EmailVerificationStore store;
+    private final VerificationCodeHasher hasher;
+    private final VerificationCodeSender sender;
+    private final DevAiEntitlementService entitlement;
+    private final Clock clock;
+    private final Settings settings;
+
+    public DevAiEmailVerificationService(
+            DevAiAccountDirectory directory, AccountStatusStorePort status, EmailVerificationStore store,
+            VerificationCodeHasher hasher, VerificationCodeSender sender, DevAiEntitlementService entitlement,
+            Clock clock, Settings settings) {
+        this.directory = Objects.requireNonNull(directory);
+        this.status = Objects.requireNonNull(status);
+        this.store = Objects.requireNonNull(store);
+        this.hasher = Objects.requireNonNull(hasher);
+        this.sender = Objects.requireNonNull(sender);
+        this.entitlement = Objects.requireNonNull(entitlement);
+        this.clock = Objects.requireNonNull(clock);
+        this.settings = Objects.requireNonNull(settings);
+    }
+
+    public RequestResult request(String loginId) {
+        Optional<String> normalized = DevAiLoginId.normalize(loginId);
+        if (normalized.isEmpty()) {
+            return RequestResult.INVALID_INPUT;
+        }
+        Optional<UUID> accountId = directory.accountIdByLoginId(normalized.get());
+        if (accountId.isEmpty()) {
+            return RequestResult.ACCEPTED;
+        }
+        UUID id = accountId.get();
+        AccountStatusMirror stored = status.read(id).orElse(null);
+        if (stored == null || stored.status() != AccountStatus.INACTIVE) {
+            return RequestResult.ACCEPTED;
+        }
+        long now = clock.instant().getEpochSecond();
+        Optional<PendingCode> existing = store.read(id);
+        if (existing.isPresent() && now < existing.get().issuedAt() + settings.resendCooldownSeconds()) {
+            return RequestResult.ACCEPTED;
+        }
+        Optional<String> email = directory.primaryEmail(id);
+        if (email.isEmpty()) {
+            return RequestResult.ACCEPTED;
+        }
+        String code = newCode();
+        store.issue(id, hasher.hash(id, code), now, now + settings.codeTtlSeconds());
+        try {
+            sender.send(email.get(), code, settings.codeTtlSeconds());
+        } catch (VerificationCodeSender.SendFailedException failure) {
+            return RequestResult.SEND_FAILED;
+        }
+        return RequestResult.ACCEPTED;
+    }
+
+    public ConfirmOutcome confirm(String loginId, String code) {
+        Optional<String> normalized = DevAiLoginId.normalize(loginId);
+        if (normalized.isEmpty() || code == null || !CODE.matcher(code).matches()) {
+            return ConfirmOutcome.INVALID_INPUT;
+        }
+        Optional<UUID> accountId = directory.accountIdByLoginId(normalized.get());
+        if (accountId.isEmpty()) {
+            return ConfirmOutcome.REJECTED;
+        }
+        UUID id = accountId.get();
+        PendingCode pending = store.read(id).orElse(null);
+        long now = clock.instant().getEpochSecond();
+        if (pending == null || now >= pending.expiresAt() || pending.attempts() >= settings.maxAttempts()) {
+            return ConfirmOutcome.REJECTED;
+        }
+        String presented = hasher.hash(id, code);
+        if (!MessageDigest.isEqual(presented.getBytes(StandardCharsets.UTF_8), pending.codeHash().getBytes(StandardCharsets.UTF_8))) {
+            store.recordFailedAttempt(id, pending.attempts());
+            return ConfirmOutcome.REJECTED;
+        }
+        if (store.confirm(id, presented, settings.maxAttempts()) != ConfirmResult.CONFIRMED) {
+            return ConfirmOutcome.REJECTED;
+        }
+        // 인증 응답은 부여 결과에 의존하지 않는다. 실패하면 미부여로 남고 로그인 때 복구를 1회 시도한다.
+        entitlement.ensureGranted(id);
+        return ConfirmOutcome.CONFIRMED;
+    }
+
+    private static String newCode() {
+        int value = Math.floorMod(java.nio.ByteBuffer.wrap(SecureTokenGenerator.bytes(4)).getInt(), 1_000_000);
+        return String.format("%0" + CODE_DIGITS + "d", value);
+    }
+}

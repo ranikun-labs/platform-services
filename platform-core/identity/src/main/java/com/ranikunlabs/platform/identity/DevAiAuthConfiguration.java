@@ -1,0 +1,119 @@
+package com.ranikunlabs.platform.identity;
+
+import com.ranikunlabs.platform.identity.adapter.devai.BcryptPasswordHashAdapter;
+import com.ranikunlabs.platform.identity.adapter.devai.DevAiEnvironmentGuard;
+import com.ranikunlabs.platform.identity.adapter.devai.DevAiJwtAccessTokenIssuer;
+import com.ranikunlabs.platform.identity.adapter.devai.DevVerificationMailbox;
+import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
+import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
+import com.ranikunlabs.platform.identity.adapter.devai.SecretsManagerSecretFetcher;
+import com.ranikunlabs.platform.identity.adapter.devai.SesVerificationCodeSender;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountRegistrationAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusStoreAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiAccountDirectory;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailVerificationAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoGrantPendingAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRefreshTokenAdapter;
+import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
+import com.ranikunlabs.platform.identity.application.devai.DevAiEntitlementService;
+import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService;
+import com.ranikunlabs.platform.identity.application.devai.DevAiSignupService;
+import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeSender;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Conditional;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.util.List;
+
+/**
+ * Dev AI 인증 API 조립(RPL-446 Draft). {@code platform.identity.store=dynamodb}이고
+ * {@code platform.identity.dev-ai-auth.enabled=true}일 때만 Bean이 생긴다. 꺼져 있으면 Bean도 엔드포인트도 없다.
+ *
+ * <p>포트 구현(저장소 어댑터)은 Bean으로 노출하지 않고 이 안에서만 조립한다. 다른 조립(슬라이스 배선)과 같은 포트 Bean이
+ * 겹치지 않게 하려는 것이다. 이 계약은 발효 전이라 병합·활성화 금지다(계약 부록 J 머리).
+ *
+ * <p>Secret 조회는 {@link LazySecretKeyProvider.SecretFetcher} Bean이 있으면 그것을, 없으면 Secrets Manager 골격(항상 실패)을
+ * 쓴다. 키 값은 기동 때 읽지 않고 처음 사용할 때 읽는다.
+ */
+@Configuration(proxyBeanMethods = false)
+@Conditional(IdentityStore.DynamoCondition.class)
+@ConditionalOnProperty(prefix = "platform.identity.dev-ai-auth", name = "enabled", havingValue = "true")
+@EnableConfigurationProperties({DevAiAuthProperties.class, IdentityAccountStatusProperties.class})
+public class DevAiAuthConfiguration {
+
+    private static final long CONFLICT_RETRY_DELAY_MILLIS = 40;
+
+    /** 한 번에 만드는 Dev AI 서비스 묶음. devMailbox는 sender=dev일 때만 있다(그 외 null). */
+    public record DevAiAuthServices(
+            DevAiSignupService signup,
+            DevAiEmailVerificationService verification,
+            DevAiSessionService session,
+            DevVerificationMailbox devMailbox) {
+    }
+
+    @Bean
+    DevAiAuthServices devAiAuthServices(
+            DevAiAuthProperties properties,
+            IdentityAccountStatusProperties accountStatus,
+            DynamoDbClient dynamo,
+            PasswordEncoder passwordEncoder,
+            Environment environment,
+            ObjectProvider<Clock> clockProvider,
+            ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider
+    ) {
+        properties.requireCompleteWhenEnabled();
+        accountStatus.requireCompleteWhenEnabled();
+        Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);
+        String identity = properties.identityTable();
+        String statusTable = accountStatus.accountStatusTable();
+
+        // 키 값은 여기서 읽지 않는다. 처음 사용할 때 가져온다(SnapStart init 단계 고정 방지).
+        LazySecretKeyProvider.SecretFetcher secrets = fetcherProvider.getIfAvailable(SecretsManagerSecretFetcher::new);
+        var signingKeys = LazySecretKeyProvider.forSigning(properties.signingSecretId(), secrets);
+        var emailKeys = LazySecretKeyProvider.forEmailIndex(properties.emailKeySecretId(), properties.emailKeyId(), secrets);
+        var hmac = new HmacEmailIndexKeyer(emailKeys);
+
+        var statusStore = new DynamoAccountStatusStoreAdapter(dynamo, statusTable, identity, clock);
+        var pending = new DynamoGrantPendingAdapter(dynamo, identity, clock);
+        var entitlement = new DevAiEntitlementService(statusStore, pending);
+
+        DevVerificationMailbox mailbox = null;
+        VerificationCodeSender sender;
+        if ("dev".equals(properties.sender())) {
+            DevAiEnvironmentGuard.requireDevOnly(properties.environment(), List.of(environment.getActiveProfiles()));
+            mailbox = new DevVerificationMailbox();
+            sender = mailbox;
+        } else {
+            // 골격이다. 실제 SES 클라이언트가 연결되기 전에는 발송이 실패한다(fail-closed).
+            sender = new SesVerificationCodeSender((from, to, subject, body) -> {
+                throw new UnsupportedOperationException("SES client is not bound in this Draft");
+            }, properties.sesFromAddress());
+        }
+
+        var registration = new DynamoAccountRegistrationAdapter(dynamo, identity, statusTable, clock,
+                Duration.ofSeconds(properties.pendingWindowSeconds()), CONFLICT_RETRY_DELAY_MILLIS, hmac);
+        var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder));
+
+        var verification = new DevAiEmailVerificationService(
+                new DynamoDevAiAccountDirectory(dynamo, identity), statusStore,
+                new DynamoEmailVerificationAdapter(dynamo, identity, statusTable, clock, hmac),
+                hmac, sender, entitlement, clock,
+                new DevAiEmailVerificationService.Settings(
+                        properties.codeTtlSeconds(), properties.maxAttempts(), properties.resendCooldownSeconds()));
+
+        var session = new DevAiSessionService(
+                new DynamoCredentialAdapter(dynamo, identity, passwordEncoder), entitlement,
+                new DynamoRefreshTokenAdapter(dynamo, identity, statusTable, clock, CONFLICT_RETRY_DELAY_MILLIS),
+                new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock), clock);
+        return new DevAiAuthServices(signup, verification, session, mailbox);
+    }
+}
