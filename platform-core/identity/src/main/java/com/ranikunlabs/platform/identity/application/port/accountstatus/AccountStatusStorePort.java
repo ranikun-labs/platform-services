@@ -19,7 +19,9 @@ public interface AccountStatusStorePort {
 
     enum WriteResult {
         COMMITTED,
-        CONDITION_FAILED
+        CONDITION_FAILED,
+        /** 부여 Transact에서 회수 표식(REVOKE_PENDING#)이 미완료라서 막힌 경우. 계정 조건 실패와 구분한다. */
+        PENDING_OPEN
     }
 
     /** 자동 부여는 devAiAccess가 비어 있을 때만, 운영자 재부여는 REVOKED일 때만 허용한다. */

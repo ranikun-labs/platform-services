@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.accountstatus;
 
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService;
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.RegrantResult;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.RevokeResult;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorConflictException;
@@ -243,7 +244,7 @@ class AccountStatusCommandServiceTest {
         AccountStatusCommandService service = service(store);
         store.afterNextRead = () -> {
             // R1이 스냅샷을 잡은 뒤에 끼어드는 순서
-            assertThat(service(store).regrantDevAi(account)).isTrue();
+            assertThat(service(store).regrantDevAi(account)).isEqualTo(RegrantResult.REGRANTED);
             store.failNextRevokeWrite = true;
             assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.FAILED);
         };
@@ -264,7 +265,7 @@ class AccountStatusCommandServiceTest {
         store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
         AccountStatusCommandService service = service(store);
         store.beforeNextResolve = () -> {
-            assertThat(service(store).regrantDevAi(account)).isTrue();
+            assertThat(service(store).regrantDevAi(account)).isEqualTo(RegrantResult.REGRANTED);
             store.failNextRevokeWrite = true;
             assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.FAILED);
         };
@@ -272,6 +273,66 @@ class AccountStatusCommandServiceTest {
         assertThat(service.revokeDevAi(account)).isEqualTo(RevokeResult.REVOKED);
 
         assertThat(store.row(account).devAiAccess()).isEqualTo("GRANTED");
+        assertThat(store.pendingOpen(account)).isTrue();
+    }
+
+    /**
+     * MINOR-6: 종결이 KEPT_OPEN으로 남은 뒤 운영자 재부여는 "미완료 회수 표식" 이유로 거부되어야 한다.
+     * 회수 R1은 v6을 커밋하고, 종결 직전에 버전만 v7로 올라간다(상태는 여전히 REVOKED).
+     */
+    @Test
+    void regrantReportsOpenRevokeMarkWhenItWasLeftBehindByAKeptOpenResolve() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        // 앞선 회수가 실패해 표식이 열려 있었던 상태다.
+        store.markPendingOpen(account);
+        store.beforeNextResolve = () -> store.bumpVersionWithoutStatusChange(account);
+
+        assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.REVOKED);
+        assertThat(store.pendingOpen(account)).isTrue();
+
+        assertThat(service(store).regrantDevAi(account)).isEqualTo(RegrantResult.PENDING_REVOKE_OPEN);
+        assertThat(store.row(account).devAiAccess()).isEqualTo("REVOKED");
+
+        // 운영 절차: 회수를 다시 실행하면 NOOP 경로에서 표식이 닫히고, 그 뒤 재부여가 된다.
+        assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.NOOP);
+        assertThat(service(store).regrantDevAi(account)).isEqualTo(RegrantResult.REGRANTED);
+    }
+
+    /** NIT: 종결 단계 저장소 예외(COMMITTED 경로). 표식은 다시 열리고 결과는 REVOKED로 유지된다. */
+    @Test
+    void resolveStorageFailureAfterCommittedRevokeReopensMarkAndKeepsRevoked() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        store.failNextResolve = true;
+
+        assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.REVOKED);
+        assertThat(store.row(account).devAiAccess()).isEqualTo("REVOKED");
+        assertThat(store.pendingOpen(account)).isTrue();
+    }
+
+    /** NIT: 종결 단계 예외와 표식 재개 예외가 겹쳐도 결과는 REVOKED다. 표식 상태는 알 수 없으므로 경보로 남긴다. */
+    @Test
+    void resolveAndMarkBothFailingStillReportsRevokedAsTheCommitDid() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        store.failNextResolve = true;
+        store.failNextMark = true;
+
+        assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.REVOKED);
+        assertThat(store.row(account).devAiAccess()).isEqualTo("REVOKED");
+        assertThat(store.pendingOpen(account)).isFalse();
+    }
+
+    /** NIT: NOOP 경로에서 종결이 실패하면 결과는 NOOP이고, 이미 열린 표식은 그대로 남는다. */
+    @Test
+    void noopResolveStorageFailureKeepsNoopAndTheOpenMark() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "REVOKED"));
+        store.markPendingOpen(account);
+        store.failNextResolve = true;
+
+        assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.NOOP);
         assertThat(store.pendingOpen(account)).isTrue();
     }
 
@@ -291,7 +352,7 @@ class AccountStatusCommandServiceTest {
         FakeStore store = new FakeStore();
         store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 6, null, FAR_FUTURE, "REVOKED"));
 
-        assertThat(service(store).regrantDevAi(account)).isTrue();
+        assertThat(service(store).regrantDevAi(account)).isEqualTo(RegrantResult.REGRANTED);
         AccountStatusMirror after = store.row(account);
         assertThat(after.devAiAccess()).isEqualTo("GRANTED");
         assertThat(after.mcpRevokedAfter()).isEqualTo(FAR_FUTURE);
@@ -302,11 +363,11 @@ class AccountStatusCommandServiceTest {
     void regrantIsDeniedWhenNotRevokedOrWhilePending() {
         FakeStore store = new FakeStore();
         store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 6, null, null, "GRANTED"));
-        assertThat(service(store).regrantDevAi(account)).isFalse();
+        assertThat(service(store).regrantDevAi(account)).isEqualTo(RegrantResult.NOT_ELIGIBLE);
 
         store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 6, null, null, "REVOKED"));
         store.markPendingOpen(account);
-        assertThat(service(store).regrantDevAi(account)).isFalse();
+        assertThat(service(store).regrantDevAi(account)).isEqualTo(RegrantResult.PENDING_REVOKE_OPEN);
         assertThat(store.row(account).devAiAccess()).isEqualTo("REVOKED");
     }
 
@@ -344,6 +405,8 @@ class AccountStatusCommandServiceTest {
         Runnable beforeNextWrite;
         Runnable afterNextRead;
         Runnable beforeNextResolve;
+        boolean failNextResolve;
+        boolean failNextMark;
 
         synchronized void put(UUID id, AccountStatusMirror row) {
             rows.put(id, row);
@@ -418,10 +481,8 @@ class AccountStatusCommandServiceTest {
         public synchronized WriteResult grantDevAi(UUID accountId, long readVersion, long newVersion, GrantMode mode) {
             beforeWrite();
             writes++;
-            if (pendingOpen(accountId)) {
-                return WriteResult.CONDITION_FAILED;
-            }
             AccountStatusMirror current = rows.get(accountId);
+            // DynamoDB와 같은 순서: 계정 조건(0번)이 먼저, 그다음 표식 확인(1번)이다.
             if (current == null || current.version() != readVersion || current.status() != AccountStatus.ACTIVE) {
                 return WriteResult.CONDITION_FAILED;
             }
@@ -431,6 +492,9 @@ class AccountStatusCommandServiceTest {
             if (!modeOk) {
                 return WriteResult.CONDITION_FAILED;
             }
+            if (pendingOpen(accountId)) {
+                return WriteResult.PENDING_OPEN;
+            }
             rows.put(accountId, new AccountStatusMirror(current.status(), newVersion, current.revokedAfter(),
                     current.mcpRevokedAfter(), "GRANTED"));
             return WriteResult.COMMITTED;
@@ -438,11 +502,19 @@ class AccountStatusCommandServiceTest {
 
         @Override
         public synchronized void markRevokePending(UUID accountId) {
+            if (failNextMark) {
+                failNextMark = false;
+                throw new AccountStatusStoreException("injected mark failure", null);
+            }
             pending.put(accountId, true);
         }
 
         @Override
         public synchronized ResolveOutcome resolveRevokePending(UUID accountId, long observedVersion) {
+            if (failNextResolve) {
+                failNextResolve = false;
+                throw new AccountStatusStoreException("injected resolve failure", null);
+            }
             if (beforeNextResolve != null) {
                 Runnable hook = beforeNextResolve;
                 beforeNextResolve = null;
