@@ -14,6 +14,20 @@ base {
     archivesName.set("platform-core-app")
 }
 
+// Lambda entry point lives in its own source set so the Lambda-only libraries (aws-serverless container,
+// spring-cloud-function serverless-web) never enter main, bootJar, or the container runtime classpath.
+val lambda: SourceSet by sourceSets.creating {
+    compileClasspath += sourceSets.main.get().output + configurations.runtimeClasspath.get()
+    runtimeClasspath += output + compileClasspath
+}
+
+val lambdaImplementation: Configuration by configurations.getting {
+    extendsFrom(configurations.implementation.get())
+}
+val lambdaRuntimeOnly: Configuration by configurations.getting {
+    extendsFrom(configurations.runtimeOnly.get())
+}
+
 dependencies {
     implementation(project(":identity"))
     implementation(project(":shared-ai"))
@@ -35,6 +49,45 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
+val lambdaTest: SourceSet by sourceSets.creating {
+    compileClasspath += lambda.output + lambda.runtimeClasspath
+    runtimeClasspath += output + compileClasspath
+}
+val lambdaTestImplementation: Configuration by configurations.getting {
+    extendsFrom(configurations.testImplementation.get(), lambdaImplementation)
+}
+val lambdaTestRuntimeOnly: Configuration by configurations.getting {
+    extendsFrom(configurations.testRuntimeOnly.get(), lambdaRuntimeOnly)
+}
+
+dependencies {
+    // springboot4 container 3.0.6 is built against Spring Boot 4.0.8; this repo uses 4.1.1 (see docs/runbooks).
+    lambdaImplementation("com.amazonaws.serverless:aws-serverless-java-container-springboot4:3.0.6")
+    lambdaImplementation("com.amazonaws:aws-lambda-java-core:1.4.1")
+}
+
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+}
+
+val lambdaTestTask by tasks.registering(Test::class) {
+    group = "verification"
+    description = "Starts the Lambda handler with the lambda profile (isolated from the container test classpath)."
+    testClassesDirs = lambdaTest.output.classesDirs
+    classpath = lambdaTest.runtimeClasspath
+    useJUnitPlatform()
+}
+tasks.named("test") { dependsOn(lambdaTestTask) }
+
+// Deployment artifact for AWS Lambda (java21): classes at the zip root and dependency jars under lib/.
+// Handler: com.ranikunlabs.platform.core.lambda.StreamLambdaHandler::handleRequest
+val lambdaZip by tasks.registering(Zip::class) {
+    group = "build"
+    description = "Builds the AWS Lambda deployment zip (not used by bootJar or the container image)."
+    archiveBaseName.set("platform-core-app-lambda")
+    from(sourceSets.main.get().output)
+    from(lambda.output)
+    into("lib") {
+        from(lambda.runtimeClasspath - sourceSets.main.get().output - lambda.output)
+    }
 }
