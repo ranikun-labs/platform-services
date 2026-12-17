@@ -1,0 +1,402 @@
+package com.ranikunlabs.platform.identity.adapter.dynamodb;
+
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort;
+import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyStoreException;
+import com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial;
+import com.ranikunlabs.platform.identity.application.port.devai.RefreshTokenLifetime;
+import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
+import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
+
+import java.time.Clock;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+
+/**
+ * {@link RefreshFamilyPort}의 DynamoDB 구현(계약 §4.1~§4.5, Owner D7).
+ *
+ * <p>키 공간(identity 테이블): refresh 토큰 행은 {@code pk = "RT#" + SHA-256(원문)}, {@code sk = "TOKEN"}이고,
+ * family 행은 {@code pk = "ACCT#" + accountId}, {@code sk = "RFAM#" + familyId}다. 원문은 저장하지 않는다.
+ * MCP refresh(OAuth Lambda)의 키 공간은 따로 있고 이 코드는 건드리지 않는다.
+ *
+ * <p>MCP 전용 예외인 RevokedChain·revokeRequested는 이 어댑터에 적용하지 않는다. 회수 판정은 계정 마커
+ * (revokedAfter, mcpRevokedAfter, devAiAccess)와 family 폐기 기록만 쓴다. 시험에서 이 점을 확인한다.
+ *
+ * <p>판정 규칙.
+ * <ul>
+ *   <li>회전은 TransactWriteItems 1회다. 옛 토큰 소비 조건, 새 토큰 Put, family 조건, 계정 상태 조건, 회수 표식 조건을
+ *       한 트랜잭션에 넣는다. 실패 원인은 CancellationReasons 인덱스로만 판정한다.</li>
+ *   <li>소비 조건 실패(재사용)와 제시 시점에 이미 소비된 토큰은 family를 폐기한다. 동시 요청의 패자도 같은 경로를 탄다.</li>
+ *   <li>만료는 저장된 시각과 주입된 Clock으로만 판정한다. TTL 속성은 정리용이고 판정에 쓰지 않는다.</li>
+ *   <li>SDK 실패·타임아웃은 503({@link RotationResult.Unavailable})이고 폐기하지 않는다. 응답을 잃은 커밋은 다음 제시 때
+ *       재사용으로 드러나 family가 폐기된다(grace 없음).</li>
+ *   <li>행이 없거나 schemaVersion이 이 코드보다 크거나 값을 해석할 수 없으면 fail-closed다.</li>
+ * </ul>
+ *
+ * <p>충돌 재시도: {@code TransactionConflict}는 같은 요청(같은 ClientRequestToken)을 다시 보내기 전에 옛 토큰을
+ * ConsistentRead로 다시 읽는다. 최대 3회 재조회하고, 그 뒤에도 충돌이면 503이다.
+ */
+public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
+
+    static final String PK = "pk";
+    static final String SK = "sk";
+    static final String RT_PREFIX = "RT#";
+    static final String TOKEN_SK = "TOKEN";
+    static final String ACCOUNT_PREFIX = "ACCT#";
+    static final String FAMILY_PREFIX = "RFAM#";
+    static final String PENDING_PREFIX = "REVOKE_PENDING#";
+    static final String PENDING_SK = "REVOKE";
+
+    static final String ACCOUNT_ID = "accountId";
+    static final String FAMILY_ID = "familyId";
+    static final String ISSUED_AT = "issuedAt";
+    static final String EXPIRES_AT = "expiresAt";
+    static final String FAMILY_CREATED_AT = "familyCreatedAt";
+    static final String CREATED_AT = "createdAt";
+    static final String ABSOLUTE_EXPIRES_AT = "absoluteExpiresAt";
+    static final String REVOKED_AT = "revokedAt";
+    static final String REVOKE_REASON = "revokeReason";
+    static final String CONSUMED_AT = "consumedAt";
+    static final String REPLACED_BY = "replacedBy";
+    static final String SCHEMA_VERSION = "schemaVersion";
+    static final String TTL = "ttl";
+
+    /** 계약 T28의 재조회 상한과 같다. 재조회 뒤에도 충돌이면 503이다. */
+    static final int MAX_CONFLICT_REREADS = DynamoTransactions.MAX_CONFLICT_ATTEMPTS;
+
+    private final DynamoDbClient dynamo;
+    private final String identityTable;
+    private final String accountStatusTable;
+    private final Clock clock;
+    private final DynamoTransactions transactions;
+    private final long retryDelayMillis;
+
+    /**
+     * @param retryDelayMillis 충돌 재조회 사이 간격. 운영은 40ms다. 시험만 0을 쓴다.
+     */
+    public DynamoRefreshTokenAdapter(
+            DynamoDbClient dynamo, String identityTable, String accountStatusTable, Clock clock, long retryDelayMillis) {
+        if (retryDelayMillis < 0) {
+            throw new IllegalArgumentException("retryDelayMillis must not be negative");
+        }
+        this.dynamo = Objects.requireNonNull(dynamo);
+        this.identityTable = Objects.requireNonNull(identityTable);
+        this.accountStatusTable = Objects.requireNonNull(accountStatusTable);
+        this.clock = Objects.requireNonNull(clock);
+        this.transactions = new DynamoTransactions(dynamo, 0);
+        this.retryDelayMillis = retryDelayMillis;
+    }
+
+    @Override
+    public OpenResult open(UUID accountId, RefreshMaterial initial) {
+        Objects.requireNonNull(accountId);
+        Objects.requireNonNull(initial);
+        try {
+            long now = nowSeconds();
+            long absolute = now + RefreshTokenLifetime.ABSOLUTE.getSeconds();
+            String familyId = SecureTokenGenerator.uuidV4().toString();
+            Map<String, AttributeValue> family = Map.of(
+                    PK, s(ACCOUNT_PREFIX + accountId), SK, s(FAMILY_PREFIX + familyId),
+                    CREATED_AT, n(now), ABSOLUTE_EXPIRES_AT, n(absolute), SCHEMA_VERSION, n(RefreshTokenLifetime.SCHEMA_VERSION));
+            List<TransactWriteItem> items = List.of(
+                    DynamoTransactions.put(identityTable, family, NOT_EXISTS_PK, NAMES_PK, Map.of()),
+                    DynamoTransactions.put(identityTable,
+                            tokenItem(initial, accountId, familyId, now, now, absolute),
+                            NOT_EXISTS_PK, NAMES_PK, Map.of()),
+                    accountStatusCheck(accountId, now),
+                    pendingCheck(accountId));
+
+            String requestToken = SecureTokenGenerator.uuidV4().toString();
+            DynamoTransactions.Outcome outcome = null;
+            for (int attempt = 1; attempt <= MAX_CONFLICT_REREADS + 1; attempt++) {
+                outcome = transactions.execute(items, requestToken);
+                if (!(outcome instanceof DynamoTransactions.Conflict)) {
+                    break;
+                }
+                pause();
+            }
+            return switch (outcome) {
+                case DynamoTransactions.Committed ignored -> new OpenResult.Opened(familyId);
+                case DynamoTransactions.ConditionFailed failed -> switch (failed.index()) {
+                    case 2 -> new OpenResult.AccountDenied();
+                    case 3 -> new OpenResult.EntitlementDenied();
+                    // 0·1: 무작위 키 충돌이다. 보안 사고가 아니므로 503이다.
+                    default -> new OpenResult.Unavailable();
+                };
+                case DynamoTransactions.Conflict ignored -> new OpenResult.Unavailable();
+            };
+        } catch (AccountStatusStoreException | RefreshFamilyStoreException failure) {
+            return new OpenResult.Unavailable();
+        }
+    }
+
+    @Override
+    public RotationResult rotate(RefreshMaterial presented, RefreshMaterial next) {
+        Objects.requireNonNull(presented);
+        Objects.requireNonNull(next);
+        try {
+            Map<String, AttributeValue> token = readToken(presented.tokenHash());
+            if (token == null) {
+                return new RotationResult.Invalid();
+            }
+            requireKnownSchema(token);
+            UUID accountId = uuid(token, ACCOUNT_ID);
+            String familyId = str(token, FAMILY_ID);
+            Map<String, AttributeValue> family = readFamily(accountId, familyId);
+            if (family == null) {
+                // 토큰 행은 있는데 family가 없다. 정합성 이상이므로 거부한다(경보 연결은 후속).
+                return new RotationResult.Invalid();
+            }
+            requireKnownSchema(family);
+            if (token.containsKey(CONSUMED_AT)) {
+                return reuse(accountId, familyId);
+            }
+
+            long now = nowSeconds();
+            long familyCreatedAt = num(family, CREATED_AT);
+            long absolute = num(family, ABSOLUTE_EXPIRES_AT);
+            if (family.containsKey(REVOKED_AT) || now >= absolute || now >= num(token, EXPIRES_AT)) {
+                return new RotationResult.Invalid();
+            }
+
+            List<TransactWriteItem> items = List.of(
+                    // [0] 옛 토큰 소비: 미소비일 때만.
+                    DynamoTransactions.update(identityTable,
+                            Map.of(PK, s(RT_PREFIX + presented.tokenHash()), SK, s(TOKEN_SK)),
+                            "SET #c = :now, #rb = :next",
+                            "attribute_exists(#pk) AND attribute_not_exists(#c)",
+                            Map.of("#pk", PK, "#c", CONSUMED_AT, "#rb", REPLACED_BY),
+                            Map.of(":now", n(now), ":next", s(next.tokenHash()))),
+                    // [1] 새 토큰: 무작위 키이므로 충돌은 503이다.
+                    DynamoTransactions.put(identityTable,
+                            tokenItem(next, accountId, familyId, now, familyCreatedAt, absolute),
+                            NOT_EXISTS_PK, NAMES_PK, Map.of()),
+                    // [2] family가 아직 폐기되지 않았고 절대 만료 전이다.
+                    DynamoTransactions.check(identityTable,
+                            Map.of(PK, s(ACCOUNT_PREFIX + accountId), SK, s(FAMILY_PREFIX + familyId)),
+                            "attribute_exists(#pk) AND attribute_not_exists(#ra) AND #abs > :now",
+                            Map.of("#pk", PK, "#ra", REVOKED_AT, "#abs", ABSOLUTE_EXPIRES_AT),
+                            Map.of(":now", n(now))),
+                    // [3] 계정 상태와 회수 마커. 마커는 family 생성 시각보다 과거여야 한다(D6 마커 방식, Query 없음).
+                    accountStatusCheck(accountId, familyCreatedAt),
+                    // [4] 회수 표식이 미완료면 거부한다.
+                    pendingCheck(accountId));
+
+            return toRotationResult(rotateTransact(items, presented.tokenHash()), accountId, familyId);
+        } catch (AccountStatusStoreException | RefreshFamilyStoreException failure) {
+            return new RotationResult.Unavailable();
+        }
+    }
+
+    @Override
+    public void revokeFamily(UUID accountId, String familyId, String reason) {
+        Objects.requireNonNull(accountId);
+        Objects.requireNonNull(familyId);
+        Objects.requireNonNull(reason);
+        try {
+            dynamo.updateItem(UpdateItemRequest.builder()
+                    .tableName(identityTable)
+                    .key(Map.of(PK, s(ACCOUNT_PREFIX + accountId), SK, s(FAMILY_PREFIX + familyId)))
+                    .updateExpression("SET #ra = :now, #rr = :reason")
+                    .conditionExpression("attribute_exists(#pk) AND attribute_not_exists(#ra)")
+                    .expressionAttributeNames(Map.of("#pk", PK, "#ra", REVOKED_AT, "#rr", REVOKE_REASON))
+                    .expressionAttributeValues(Map.of(":now", n(nowSeconds()), ":reason", s(reason)))
+                    .build());
+        } catch (ConditionalCheckFailedException alreadyRevoked) {
+            // 이미 폐기됐다(또는 행이 없다). 폐기 상태라는 목표는 이미 충족됐다.
+        } catch (SdkException failure) {
+            throw new RefreshFamilyStoreException("family revoke failed", failure);
+        }
+    }
+
+    /** 재사용 탐지 경로. family를 폐기하고 성공해야만 Reused다. 폐기가 실패하면 503이다. */
+    private RotationResult reuse(UUID accountId, String familyId) {
+        try {
+            revokeFamily(accountId, familyId, "REUSE");
+            return new RotationResult.Reused(familyId);
+        } catch (RefreshFamilyStoreException failure) {
+            return new RotationResult.Unavailable();
+        }
+    }
+
+    /** 회수 경로에서 쓰는 폐기. 계정 마커가 이미 거부하므로 폐기 실패는 응답을 바꾸지 않는다. */
+    private void bestEffortRevoke(UUID accountId, String familyId, String reason) {
+        try {
+            revokeFamily(accountId, familyId, reason);
+        } catch (RefreshFamilyStoreException ignored) {
+            // 폐기가 실패해도 응답은 거부(401)다. 같은 family를 다음 판정에서 다시 거부한다.
+        }
+    }
+
+    private DynamoTransactions.Outcome rotateTransact(List<TransactWriteItem> items, String presentedHash) {
+        String requestToken = SecureTokenGenerator.uuidV4().toString();
+        DynamoTransactions.Outcome outcome = transactions.execute(items, requestToken);
+        for (int reread = 1; outcome instanceof DynamoTransactions.Conflict && reread <= MAX_CONFLICT_REREADS; reread++) {
+            pause();
+            Map<String, AttributeValue> token = readToken(presentedHash);
+            if (token == null) {
+                throw new RefreshFamilyStoreException("token row vanished during a transaction conflict");
+            }
+            if (token.containsKey(CONSUMED_AT)) {
+                // 다른 요청이 먼저 소비했다. 소비 조건 실패(인덱스 0)와 같은 재사용 경로다.
+                return new DynamoTransactions.ConditionFailed(0);
+            }
+            outcome = transactions.execute(items, requestToken);
+        }
+        return outcome;
+    }
+
+    private RotationResult toRotationResult(DynamoTransactions.Outcome outcome, UUID accountId, String familyId) {
+        return switch (outcome) {
+            case DynamoTransactions.Committed ignored -> new RotationResult.Rotated(accountId, familyId);
+            case DynamoTransactions.Conflict ignored -> new RotationResult.Unavailable();
+            case DynamoTransactions.ConditionFailed failed -> switch (failed.index()) {
+                case 0 -> reuse(accountId, familyId);
+                case 1 -> new RotationResult.Unavailable();
+                case 2 -> {
+                    bestEffortRevoke(accountId, familyId, "FAMILY_STATE");
+                    yield new RotationResult.Invalid();
+                }
+                case 3 -> {
+                    bestEffortRevoke(accountId, familyId, "ACCOUNT_DENIED");
+                    yield new RotationResult.AccountDenied();
+                }
+                case 4 -> new RotationResult.EntitlementDenied();
+                default -> new RotationResult.Unavailable();
+            };
+        };
+    }
+
+    private Map<String, AttributeValue> readToken(String tokenHash) {
+        return getItem(Map.of(PK, s(RT_PREFIX + tokenHash), SK, s(TOKEN_SK)));
+    }
+
+    private Map<String, AttributeValue> readFamily(UUID accountId, String familyId) {
+        return getItem(Map.of(PK, s(ACCOUNT_PREFIX + accountId), SK, s(FAMILY_PREFIX + familyId)));
+    }
+
+    private Map<String, AttributeValue> getItem(Map<String, AttributeValue> key) {
+        Map<String, AttributeValue> item;
+        try {
+            item = dynamo.getItem(GetItemRequest.builder()
+                    .tableName(identityTable)
+                    .key(key)
+                    .consistentRead(true)
+                    .build()).item();
+        } catch (SdkException failure) {
+            throw new RefreshFamilyStoreException("refresh read failed", failure);
+        }
+        return item == null || item.isEmpty() ? null : item;
+    }
+
+    private Map<String, AttributeValue> tokenItem(
+            RefreshMaterial material, UUID accountId, String familyId,
+            long issuedAt, long familyCreatedAt, long absolute) {
+        return Map.of(
+                PK, s(RT_PREFIX + material.tokenHash()),
+                SK, s(TOKEN_SK),
+                FAMILY_ID, s(familyId),
+                ACCOUNT_ID, s(accountId.toString()),
+                ISSUED_AT, n(issuedAt),
+                EXPIRES_AT, n(issuedAt + RefreshTokenLifetime.IDLE.getSeconds()),
+                FAMILY_CREATED_AT, n(familyCreatedAt),
+                SCHEMA_VERSION, n(RefreshTokenLifetime.SCHEMA_VERSION),
+                // TTL은 정리용이다. 절대 만료 시각으로만 둔다. 판정에는 쓰지 않는다.
+                TTL, n(absolute));
+    }
+
+    /**
+     * 계정 상태 조건: ACTIVE, devAiAccess=GRANTED, 두 회수 마커가 family 생성 시각보다 과거(또는 없음)다.
+     * 마커와 family 시각 비교는 엄격 부등호라 같은 초의 차단은 거부한다.
+     */
+    private TransactWriteItem accountStatusCheck(UUID accountId, long familyCreatedAt) {
+        return DynamoTransactions.check(accountStatusTable,
+                Map.of(ACCOUNT_ID, s(accountId.toString())),
+                "#s = :active AND #d = :granted"
+                        + " AND (attribute_not_exists(#rv) OR #rv < :fc)"
+                        + " AND (attribute_not_exists(#mrv) OR #mrv < :fc)",
+                Map.of("#s", "accountStatus", "#d", "devAiAccess",
+                        "#rv", "revokedAfter", "#mrv", "mcpRevokedAfter"),
+                Map.of(":active", s("ACTIVE"), ":granted", s("GRANTED"), ":fc", n(familyCreatedAt)));
+    }
+
+    /** 미완료 회수 표식이 없어야 한다(종결된 표식은 허용). */
+    private TransactWriteItem pendingCheck(UUID accountId) {
+        return DynamoTransactions.check(identityTable,
+                Map.of(PK, s(PENDING_PREFIX + accountId), SK, s(PENDING_SK)),
+                "attribute_not_exists(#pk) OR attribute_exists(#res)",
+                Map.of("#pk", PK, "#res", "resolvedAt"),
+                Map.of());
+    }
+
+    private void requireKnownSchema(Map<String, AttributeValue> item) {
+        long version = num(item, SCHEMA_VERSION);
+        if (version < 1 || version > RefreshTokenLifetime.SCHEMA_VERSION) {
+            // 이 코드가 해석할 수 없는 행이다. 판정하지 않고 거부(503)한다.
+            throw new RefreshFamilyStoreException("unsupported refresh row schemaVersion");
+        }
+    }
+
+    private void pause() {
+        if (retryDelayMillis == 0) {
+            return;
+        }
+        try {
+            Thread.sleep(retryDelayMillis);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new RefreshFamilyStoreException("interrupted while re-reading after a conflict", interrupted);
+        }
+    }
+
+    private long nowSeconds() {
+        return clock.instant().getEpochSecond();
+    }
+
+    private static String str(Map<String, AttributeValue> item, String name) {
+        AttributeValue value = item.get(name);
+        if (value == null || value.s() == null) {
+            throw new RefreshFamilyStoreException("refresh row attribute is missing: " + name);
+        }
+        return value.s();
+    }
+
+    private static UUID uuid(Map<String, AttributeValue> item, String name) {
+        try {
+            return UUID.fromString(str(item, name));
+        } catch (IllegalArgumentException malformed) {
+            throw new RefreshFamilyStoreException("refresh row account id is malformed", malformed);
+        }
+    }
+
+    private static long num(Map<String, AttributeValue> item, String name) {
+        AttributeValue value = item.get(name);
+        if (value == null || value.n() == null) {
+            throw new RefreshFamilyStoreException("refresh row attribute is missing: " + name);
+        }
+        try {
+            return Long.parseLong(value.n());
+        } catch (NumberFormatException malformed) {
+            throw new RefreshFamilyStoreException("refresh row attribute is not a number: " + name, malformed);
+        }
+    }
+
+    private static AttributeValue s(String value) {
+        return AttributeValue.builder().s(value).build();
+    }
+
+    private static AttributeValue n(long value) {
+        return AttributeValue.builder().n(Long.toString(value)).build();
+    }
+
+    private static final String NOT_EXISTS_PK = "attribute_not_exists(#pk)";
+    private static final Map<String, String> NAMES_PK = Map.of("#pk", PK);
+}
