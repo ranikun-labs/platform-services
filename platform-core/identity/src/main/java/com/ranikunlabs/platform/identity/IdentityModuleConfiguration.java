@@ -16,7 +16,6 @@ import org.springframework.security.crypto.password.PasswordEncoder;
         CarelogRegistrationCompositionConfiguration.class,
         FinanceReferenceIdentityConfiguration.class,
         IdentityAccountStatusConfiguration.class,
-        IdentityAccountStatusJpaLedgerConfiguration.class,
         IdentityDynamoStoreConfiguration.class,
         SharedSignupConfiguration.class
 })
