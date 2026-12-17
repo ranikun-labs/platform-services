@@ -404,7 +404,9 @@ final class InMemoryDynamoDb implements DynamoDbClient {
         private AttributeValue operand() {
             skipSpaces();
             if (peek() == '#') {
-                return item == null ? null : item.get(name(token()));
+                // 항목이 없어도 토큰은 소비해야 한다(소비하지 않으면 뒤 연산자 해석이 어긋난다).
+                String attribute = name(token());
+                return item == null ? null : item.get(attribute);
             }
             if (peek() == ':') {
                 return value(token());

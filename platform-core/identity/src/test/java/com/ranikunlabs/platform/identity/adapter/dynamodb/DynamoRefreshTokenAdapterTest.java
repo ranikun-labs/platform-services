@@ -114,7 +114,10 @@ class DynamoRefreshTokenAdapterTest {
 
         RotationResult result = adapter.rotate(material(r1), material(r2));
 
-        assertThat(result).isEqualTo(new RotationResult.Rotated(account, familyId));
+        assertThat(result).isInstanceOf(RotationResult.Rotated.class);
+        RotationResult.Rotated rotated = (RotationResult.Rotated) result;
+        assertThat(rotated.accountId()).isEqualTo(account);
+        assertThat(rotated.familyId()).isEqualTo(familyId);
         assertThat(db.item(IDENTITY, rtKey(r1))).containsKey("consumedAt");
         assertThat(db.item(IDENTITY, rtKey(r2))).containsKey("familyId");
         assertThat(db.item(IDENTITY, familyKey(account, familyId))).doesNotContainKey("revokedAt");

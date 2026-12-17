@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
@@ -37,7 +38,9 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
     private final Clock clock;
     private final Duration pendingWindow;
     private final DynamoTransactions transactions;
+    private final EmailIndexKeyer emailKeyer;
 
+    /** 평문 이메일을 EMAIL# 키에 쓰는 기존 동작이다. Dev AI 경로는 HMAC 키 생성기를 받는 생성자를 쓴다. */
     public DynamoAccountRegistrationAdapter(
             DynamoDbClient dynamo,
             String identityTable,
@@ -46,6 +49,21 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
             Duration pendingWindow,
             long conflictRetryDelayMillis
     ) {
+        this(dynamo, identityTable, accountStatusTable, clock, pendingWindow, conflictRetryDelayMillis,
+                EmailIndexKeyer.PLAINTEXT_LEGACY);
+    }
+
+    /** @param emailKeyer EMAIL# 잠금 키 조각 생성기(DEC-167: HMAC-SHA256). */
+    public DynamoAccountRegistrationAdapter(
+            DynamoDbClient dynamo,
+            String identityTable,
+            String accountStatusTable,
+            Clock clock,
+            Duration pendingWindow,
+            long conflictRetryDelayMillis,
+            EmailIndexKeyer emailKeyer
+    ) {
+        this.emailKeyer = Objects.requireNonNull(emailKeyer);
         this.dynamo = Objects.requireNonNull(dynamo);
         this.identityTable = Objects.requireNonNull(identityTable);
         this.accountStatusTable = Objects.requireNonNull(accountStatusTable);
@@ -69,7 +87,7 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
         List<TransactWriteItem> items = List.of(
                 // [0] 이메일 잠금: 없거나, 인증 전이고 pending이 만료된 경우에만 인수한다.
                 DynamoTransactions.put(identityTable, Map.of(
-                                "pk", s("EMAIL#" + emailKey), "sk", s("OWNER"),
+                                "pk", s("EMAIL#" + emailKeyer.indexKey(emailKey)), "sk", s("OWNER"),
                                 "accountId", s(accountId.toString()),
                                 "pendingExpiresAt", n(now + pendingWindow.getSeconds()),
                                 "schemaVersion", n(SCHEMA_VERSION)),
