@@ -1,14 +1,8 @@
 package com.ranikunlabs.platform.identity;
 
-import com.ranikunlabs.platform.identity.adapter.audit.Slf4jDevAiAuditAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusMirrorAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoIdentityHandoffAdapter;
-import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusReconciler;
-import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessService;
-import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusTransitionService;
 import com.ranikunlabs.platform.identity.application.handoff.IdentityBridgeHandoffService;
-import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
-import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusLedgerPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenIssuePort;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenPort;
@@ -26,9 +20,12 @@ import java.security.SecureRandom;
 import java.time.Clock;
 
 /**
- * Wires the DynamoDB-backed account-status and handoff beans. Off by default
+ * Wires the DynamoDB client, the account-status mirror, and the identity handoff beans. Off by default
  * ({@code platform.identity.account-status.enabled=false}). When off, none of these beans exist, so no
  * DynamoDB client is created and no DynamoDB call is made, including during signup.
+ *
+ * <p>The ledger-backed transition, dev-AI access, and reconciler beans live in
+ * {@link IdentityAccountStatusJpaLedgerConfiguration} and exist only for {@code platform.identity.store=jpa}.
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(prefix = "platform.identity.account-status", name = "enabled", havingValue = "true")
@@ -49,39 +46,6 @@ public class IdentityAccountStatusConfiguration {
     AccountStatusMirrorPort accountStatusMirrorPort(DynamoDbClient client, IdentityAccountStatusProperties properties) {
         properties.requireCompleteWhenEnabled();
         return new DynamoAccountStatusMirrorAdapter(client, properties.accountStatusTable(), Clock.systemUTC());
-    }
-
-    @Bean
-    AccountStatusTransitionService accountStatusTransitionService(
-            AccountStatusLedgerPort ledger,
-            AccountStatusMirrorPort mirror,
-            TokenSessionPort tokenSessions,
-            IdentityAccountStatusProperties properties
-    ) {
-        properties.requireCompleteWhenEnabled();
-        return new AccountStatusTransitionService(
-                ledger, mirror, tokenSessions, Clock.systemUTC(), properties.clockSkewSeconds());
-    }
-
-    @Bean
-    DevAiAccessService devAiAccessService(
-            AccountStatusLedgerPort ledger,
-            AccountStatusMirrorPort mirror,
-            IdentityAccountStatusProperties properties
-    ) {
-        properties.requireCompleteWhenEnabled();
-        return new DevAiAccessService(
-                ledger, mirror, Clock.systemUTC(), properties.clockSkewSeconds(), new Slf4jDevAiAuditAdapter());
-    }
-
-    @Bean
-    AccountStatusReconciler accountStatusReconciler(
-            AccountStatusLedgerPort ledger,
-            AccountStatusMirrorPort mirror,
-            AccountStatusTransitionService transitions,
-            DevAiAccessService devAi
-    ) {
-        return new AccountStatusReconciler(ledger, mirror, transitions, devAi);
     }
 
     @Bean
