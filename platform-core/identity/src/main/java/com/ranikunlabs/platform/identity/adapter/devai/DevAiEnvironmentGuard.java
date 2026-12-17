@@ -52,6 +52,11 @@ public final class DevAiEnvironmentGuard {
                 throw new IllegalStateException(
                         "the DEV-only verification sender must not start when " + label + " names a production environment");
             }
+            // 값이 있는 표지는 모두 dev·local·test여야 한다(staging, release 같은 비-dev 표지도 거부).
+            if (value != null && !ALLOWED_ENVIRONMENTS.contains(value.trim().toLowerCase(Locale.ROOT))) {
+                throw new IllegalStateException(
+                        "the DEV-only verification sender requires " + label + " to be dev, local, or test when it is set");
+            }
         }
         // 명시적 dev/local/test 프로필이 없으면(lambda만) 인프라가 넣는 PLATFORM_ENVIRONMENT가 정확히 dev여야 한다.
         if (!explicitDevProfile) {

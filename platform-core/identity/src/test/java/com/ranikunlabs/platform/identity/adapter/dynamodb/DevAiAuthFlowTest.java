@@ -519,6 +519,14 @@ class DevAiAuthFlowTest {
                 assertThat(context.getStartupFailure()).hasStackTraceContaining("dev, local, or test");
             });
         }
+        // 명시 test 프로필이어도 값이 있는 표지가 dev·local·test가 아니면(staging, release 등) 거부된다.
+        for (String label : new String[] {"PLATFORM_ENVIRONMENT", "platform.environment", "platform.metrics.environment"}) {
+            for (String other : new String[] {"staging", "release"}) {
+                env.runner(label + "=" + other).run(context -> assertThat(context).as(label + "=" + other).hasFailed());
+            }
+        }
+        // 값이 있는 표지가 dev·local·test면 대소문자·공백이 달라도 기동한다.
+        env.runner("platform.environment= Local ", "platform.metrics.environment=TEST").run(context -> assertThat(context).hasNotFailed());
         // 명시 test 프로필이면 PLATFORM_ENVIRONMENT가 없어도 기동한다(로컬·시험).
         env.runner().run(context -> assertThat(context).hasNotFailed());
     }
