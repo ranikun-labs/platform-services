@@ -77,8 +77,8 @@ public final class DynamoTransactions {
                 .tableName(table)
                 .item(item)
                 .conditionExpression(condition)
-                .expressionAttributeNames(names)
-                .expressionAttributeValues(values)
+                .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(names))
+                .expressionAttributeValues(DynamoRequestMaps.nullIfEmpty(values))
                 .build()).build();
     }
 
@@ -91,8 +91,8 @@ public final class DynamoTransactions {
                 .key(key)
                 .updateExpression(updateExpression)
                 .conditionExpression(condition)
-                .expressionAttributeNames(names)
-                .expressionAttributeValues(values)
+                .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(names))
+                .expressionAttributeValues(DynamoRequestMaps.nullIfEmpty(values))
                 .build()).build();
     }
 
@@ -104,8 +104,8 @@ public final class DynamoTransactions {
                 .tableName(table)
                 .key(key)
                 .conditionExpression(condition)
-                .expressionAttributeNames(names)
-                .expressionAttributeValues(values)
+                .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(names))
+                .expressionAttributeValues(DynamoRequestMaps.nullIfEmpty(values))
                 .build()).build();
     }
 
