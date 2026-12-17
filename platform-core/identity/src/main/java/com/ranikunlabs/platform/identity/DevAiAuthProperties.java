@@ -55,6 +55,8 @@ public record DevAiAuthProperties(
     public static final int DEFAULT_LOGIN_FAILURE_LIMIT = 10;
     /** 로그인 잠금 시간 기본값(15분). 이메일 코드 제한과 같다. */
     public static final long DEFAULT_LOGIN_LOCKOUT_SECONDS = 900;
+    /** 로그인 잠금 시간 상한(1일). 실패 카운터 행의 TTL보다 길어지지 않게 한다. */
+    public static final long MAX_LOGIN_LOCKOUT_SECONDS = 86_400;
     /** Access 검증 시계 오차 허용의 기본값(계약 O-2 = 10초, 2026-12-10 Owner 결정). */
     public static final long DEFAULT_TOKEN_CLOCK_SKEW_SECONDS = 10;
     /** Access 검증 시계 오차 허용의 상한. 설정이 이 값을 넘으면 기동을 거부한다. */
@@ -120,6 +122,10 @@ public record DevAiAuthProperties(
             throw new IllegalStateException("platform.identity.dev-ai-auth.login-failure-limit must be positive (0 would remove the limit)");
         }
         positive(loginLockoutSeconds, "login-lockout-seconds");
+        if (loginLockoutSeconds > MAX_LOGIN_LOCKOUT_SECONDS) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth.login-lockout-seconds must be at most "
+                    + MAX_LOGIN_LOCKOUT_SECONDS + " (longer lock would outlive the failure-row TTL)");
+        }
         if (tokenClockSkewSeconds < 0 || tokenClockSkewSeconds > MAX_TOKEN_CLOCK_SKEW_SECONDS) {
             throw new IllegalStateException("platform.identity.dev-ai-auth.token-clock-skew-seconds must be between 0 and "
                     + MAX_TOKEN_CLOCK_SKEW_SECONDS);
