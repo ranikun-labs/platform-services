@@ -227,7 +227,17 @@ class DevAiConsentDynamoFlowTest {
             String hs512WithRealKey = env.forge(account, Keys.hmacShaKeyFor(env.signingKey.length >= 64 ? env.signingKey : SecureTokenGenerator.bytes(64)),
                     AUDIENCE, 600, true, Jwts.SIG.HS512);
             String noJti = env.forge(account, good, AUDIENCE, 600, false, Jwts.SIG.HS256);
-            for (String bad : new String[] {forged, wrongAud, expired, hs512, hs512WithRealKey, noJti, "not-a-jwt", null}) {
+            // O2: 서명 없는 alg:none, JWE 모양(점 5개), 서명은 맞지만 crit 헤더가 있는 토큰도 모두 거부된다.
+            var enc = java.util.Base64.getUrlEncoder().withoutPadding();
+            String payload = enc.encodeToString(("{\"iss\":\"" + ISSUER + "\",\"aud\":\"" + AUDIENCE + "\",\"sub\":\"" + account
+                    + "\",\"jti\":\"" + UUID.randomUUID() + "\",\"exp\":" + (env.clock.instant().getEpochSecond() + 600) + "}").getBytes());
+            String algNone = enc.encodeToString("{\"alg\":\"none\"}".getBytes()) + "." + payload + ".";
+            String jwe = "a.b.c.d.e";
+            String critHeader = enc.encodeToString("{\"alg\":\"HS256\",\"crit\":[\"x\"],\"x\":1}".getBytes());
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(env.signingKey, "HmacSHA256"));
+            String crit = critHeader + "." + payload + "." + enc.encodeToString(mac.doFinal((critHeader + "." + payload).getBytes()));
+            for (String bad : new String[] {forged, wrongAud, expired, hs512, hs512WithRealKey, noJti, "not-a-jwt", algNone, jwe, crit, null}) {
                 assertThat(issue(mvc, bad).getResponse().getStatus()).as(String.valueOf(bad)).isEqualTo(401);
                 assertThat(confirm(mvc, bad == null ? "" : bad, "x".repeat(43)).getResponse().getStatus()).isEqualTo(401);
             }
@@ -289,6 +299,14 @@ class DevAiConsentDynamoFlowTest {
             LoginSuccess login = (LoginSuccess) services.session().login(loginId, "correct-horse");
             // client-42는 이 설정에서 override돼 바뀐 목록(index 0 = other)에 없다.
             assertThat(issue(mvc(context), login.access().value()).getResponse().getStatus()).isEqualTo(400);
+        });
+    }
+
+    @Test
+    void consentRoutesRefuseToStartTogetherWithTheProductAuthComposition() {
+        new Env().runner().withPropertyValues("platform.identity.auth.enabled=true").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("cannot be combined with platform.identity.auth.enabled=true");
         });
     }
 }

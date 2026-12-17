@@ -31,6 +31,13 @@ public final class DevAiAccessTokenVerifier {
     public static final long MAX_CLOCK_SKEW_SECONDS = 30;
     private static final Pattern JTI = Pattern.compile("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
 
+    /** 서명 키를 읽거나 쓸 수 없다(토큰 문제가 아님). */
+    public static final class KeyUnavailableException extends RuntimeException {
+        KeyUnavailableException() {
+            super("signing key is unavailable", null, false, false);
+        }
+    }
+
     /** 검증을 통과한 토큰의 계정과 jti. */
     public record Verified(UUID accountId, String jti) {
     }
@@ -50,13 +57,22 @@ public final class DevAiAccessTokenVerifier {
         this.clock = Objects.requireNonNull(clock);
     }
 
-    /** @return 검증된 토큰, 어떤 이유로든 실패하면 비어 있다. 서명 키를 못 읽는 장애도 비어 있다(fail-closed). */
+    /**
+     * @return 검증된 토큰, 토큰 결함이면 비어 있다
+     * @throws KeyUnavailableException 서명 키를 읽을 수 없을 때(통과시키지 않는다. 호출자는 503으로 매핑한다)
+     */
     public Optional<Verified> verify(String compactJwt) {
         if (compactJwt == null || compactJwt.isBlank() || compactJwt.length() > 4096) {
             return Optional.empty();
         }
+        SecretKey key;
         try {
-            SecretKey key = Keys.hmacShaKeyFor(keys.signingKey());
+            key = Keys.hmacShaKeyFor(keys.signingKey());
+        } catch (RuntimeException keyFailure) {
+            // 토큰 결함이 아니라 서버 쪽 키 문제다. 호출자가 401과 구분해 503으로 낼 수 있게 따로 던진다(원인 메시지는 싣지 않는다).
+            throw new KeyUnavailableException();
+        }
+        try {
             Jws<Claims> jws = Jwts.parser()
                     .verifyWith(key)
                     .clock(() -> Date.from(clock.instant()))
