@@ -80,6 +80,7 @@ public class DevAiAuthConfiguration {
         LazySecretKeyProvider.SecretFetcher secrets = fetcherProvider.getIfAvailable(SecretsManagerSecretFetcher::new);
         var signingKeys = LazySecretKeyProvider.forSigning(properties.signingSecretId(), secrets);
         var emailKeys = LazySecretKeyProvider.forEmailIndex(properties.emailKeySecretId(), properties.emailKeyId(), secrets);
+        LazySecretKeyProvider.requireDistinct(signingKeys, emailKeys);
         var hmac = new HmacEmailIndexKeyer(emailKeys);
 
         var statusStore = new DynamoAccountStatusStoreAdapter(dynamo, statusTable, identity, clock);
@@ -104,7 +105,7 @@ public class DevAiAuthConfiguration {
         var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder));
 
         var verification = new DevAiEmailVerificationService(
-                new DynamoDevAiAccountDirectory(dynamo, identity), statusStore,
+                new DynamoDevAiAccountDirectory(dynamo, identity, hmac), statusStore,
                 new DynamoEmailVerificationAdapter(dynamo, identity, statusTable, clock, hmac),
                 hmac, sender, entitlement, clock,
                 new DevAiEmailVerificationService.Settings(

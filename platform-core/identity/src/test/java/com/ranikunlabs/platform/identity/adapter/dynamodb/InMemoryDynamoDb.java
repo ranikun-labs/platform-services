@@ -355,7 +355,19 @@ final class InMemoryDynamoDb implements DynamoDbClient {
                 if (sides.length != 2) {
                     throw new IllegalArgumentException("bad assignment: " + assignment);
                 }
-                target.put(name(sides[0].trim()), value(sides[1].trim()));
+                String rhs = sides[1].trim();
+                if (rhs.contains(" + ")) {
+                    // 지원: "#a + :one" 형태의 숫자 증가(원자적 시도 예약이 쓴다).
+                    long sum = 0;
+                    for (String term : rhs.split(" \\+ ")) {
+                        String t = term.trim();
+                        AttributeValue operand = t.startsWith("#") ? target.get(name(t)) : value(t);
+                        sum += operand == null ? 0 : Long.parseLong(operand.n());
+                    }
+                    target.put(name(sides[0].trim()), AttributeValue.builder().n(Long.toString(sum)).build());
+                } else {
+                    target.put(name(sides[0].trim()), value(rhs));
+                }
             }
         }
 

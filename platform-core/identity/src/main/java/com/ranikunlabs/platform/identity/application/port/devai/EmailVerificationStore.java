@@ -16,11 +16,21 @@ public interface EmailVerificationStore {
 
     Optional<PendingCode> read(UUID accountId);
 
-    /** 코드를 새로 쓴다(이전 코드는 대체). */
-    void issue(UUID accountId, String codeHash, long issuedAt, long expiresAt);
+    /**
+     * 코드를 새로 쓴다(이전 코드는 대체). 누적 시도 횟수는 0으로 되돌리지 않고 {@code carriedAttempts}를 이어받는다
+     * (재발급으로 시도 상한을 우회하지 못하게 한다). 행이 없거나 저장된 시도 횟수가 {@code carriedAttempts}와 같을 때만 쓴다.
+     *
+     * @return 쓰면 true. 그 사이 다른 요청이 시도 횟수를 올려 조건이 어긋나면 false(코드를 보내지 않는다)
+     */
+    boolean issue(UUID accountId, String codeHash, long issuedAt, long expiresAt, int carriedAttempts);
 
-    /** 실패 횟수를 관찰값에서 1 올린다. 경합으로 조건이 어긋나면 조용히 넘어간다(상한은 confirm 조건에서도 막는다). */
-    void recordFailedAttempt(UUID accountId, int observedAttempts);
+    /**
+     * 코드를 비교하기 전에 시도 1회를 원자적으로 예약한다(UpdateItem attempts+1). 코드 행이 있고 소비·만료되지 않았고
+     * 시도 횟수가 상한 미만일 때만 성공한다. 동시 요청이 몇 건이든 성공 횟수는 상한을 넘지 않는다.
+     *
+     * @return 예약했으면 true. false면 즉시 거부한다
+     */
+    boolean reserveAttempt(UUID accountId, int maxAttempts, long now);
 
     ConfirmResult confirm(UUID accountId, String codeHash, int maxAttempts);
 
