@@ -32,6 +32,8 @@ or ARN, and the value is fetched on first use (SnapStart must not freeze it).
 | `PLATFORM_IDENTITY_DEVAIAUTH_MAXATTEMPTS` | yes | Cumulative attempt cap per account (reserved atomically, not reset by reissue) |
 | `PLATFORM_IDENTITY_DEVAIAUTH_RESENDCOOLDOWNSECONDS` | yes (1 or more) | Minimum seconds between code reissues. 0 is refused at startup |
 
+Disconnect handoff (`POST /api/v1/auth/dev-ai/disconnect/handoff`, contract 10.2.b steps 2 and 3): off by default. On a Dev AI only deployment (store=dynamodb, dev-ai-auth on) set `PLATFORM_IDENTITY_DISCONNECT_ENABLED=true` and the route is mounted with the same Dev AI JWT checks as the consent routes (ACTIVE and GRANTED and no open revoke marker, 503 when the store is down). CORS allows the exact `allowed-origins` match with no credentials. When `PLATFORM_IDENTITY_AUTH_ENABLED=true` the product stack serves the route and this mount stays off. The consume side is the OAuth Lambda.
+
 Consent confirmation (G4 issue and G2 confirm) on store=dynamodb, off by default. Both switches must be on:
 
 | Name | Required | Purpose |
