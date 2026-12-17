@@ -526,6 +526,12 @@ class DevAiAuthFlowTest {
             assertThat(context.getStartupFailure()).hasStackTraceContaining("attempt-lockout-seconds");
         });
         assertThat(defaults().attemptLockoutSeconds()).isEqualTo(900L);
+        // 로그인 잠금 상한 1일: 86401은 기동 거부, 86400은 허용(실패 카운터 TTL보다 길어지지 않게 한다).
+        env.runner("platform.identity.dev-ai-auth.login-lockout-seconds=86401").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("login-lockout-seconds");
+        });
+        env.runner("platform.identity.dev-ai-auth.login-lockout-seconds=86400").run(context -> assertThat(context).hasNotFailed());
     }
 
     @Test
