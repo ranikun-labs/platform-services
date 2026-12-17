@@ -1,0 +1,185 @@
+package com.ranikunlabs.platform.identity.application.accountstatus;
+
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorConflictException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusNotFoundException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.Audit;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.GrantMode;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.WriteResult;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.IllegalAccountStatusTransitionException;
+import com.ranikunlabs.platform.identity.core.AccountStatus;
+import com.ranikunlabs.platform.identity.core.AccountStatusRules;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Clock;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+
+/**
+ * YOU-CORE 계정 상태 명령 서비스(계약 §3.5·§3.10, store=dynamodb 전용).
+ *
+ * <p>판정 순서는 이 클래스가 정한다. 읽기(ConsistentRead) → 허용 전이·표식 확인 → 단일 조건부 쓰기 순서다.
+ * 쓰기가 조건 실패하면 다시 읽고 마커를 다시 계산해 상한({@link #MAX_CONDITION_ATTEMPTS})까지 재시도한다.
+ *
+ * <ul>
+ *   <li>마커(revokedAfter·mcpRevokedAfter)는 {@code max(기존, now + O-2)}로만 쓴다. 감소하지 않는다.</li>
+ *   <li>회수는 devAiAccess=REVOKED와 mcpRevokedAfter만 쓴다. 회수가 끝나지 않으면 REVOKE_PENDING을 남겨
+ *       자동 부여를 막는다. 회수 우선이다.</li>
+ *   <li>자동 부여는 재시도하지 않는다. 어떤 실패든 미부여(fail-closed)다.</li>
+ * </ul>
+ */
+public class AccountStatusCommandService {
+
+    /** 조건부 쓰기 재시도 상한. 기존 AccountStatusTransitionService와 같은 값(계약 T28). */
+    public static final int MAX_CONDITION_ATTEMPTS = AccountStatusTransitionService.MAX_CONDITION_ATTEMPTS;
+
+    private static final Logger log = LoggerFactory.getLogger(AccountStatusCommandService.class);
+    private static final String REVOKED = "REVOKED";
+
+    public enum RevokeResult {
+        /** 이번 호출에서 회수했다. */
+        REVOKED,
+        /** 이미 회수된 상태다. 쓰지 않았다. */
+        NOOP,
+        /** 회수가 끝나지 않았다. 미완료 표식을 남겼다(503 대상). */
+        FAILED
+    }
+
+    private final AccountStatusStorePort store;
+    private final Clock clock;
+    private final long clockSkewSeconds;
+
+    public AccountStatusCommandService(AccountStatusStorePort store, Clock clock, long clockSkewSeconds) {
+        if (clockSkewSeconds < 0) {
+            throw new IllegalArgumentException("clockSkewSeconds must not be negative");
+        }
+        this.store = Objects.requireNonNull(store);
+        this.clock = Objects.requireNonNull(clock);
+        this.clockSkewSeconds = clockSkewSeconds;
+    }
+
+    /**
+     * ACTIVE 계정을 차단한다(ACTIVE -> SUSPENDED). 행이 없으면 만들지 않는다(차단할 ACTIVE 상태가 없다).
+     *
+     * @throws AccountStatusNotFoundException 행이 없을 때
+     * @throws IllegalAccountStatusTransitionException 허용되지 않은 전이일 때
+     * @throws AccountStatusMirrorConflictException 조건 재시도가 상한을 넘을 때(503)
+     */
+    public void block(UUID accountId) {
+        Objects.requireNonNull(accountId);
+        for (int attempt = 1; attempt <= MAX_CONDITION_ATTEMPTS; attempt++) {
+            AccountStatusMirror stored = store.read(accountId).orElseThrow(AccountStatusNotFoundException::new);
+            if (!AccountStatusRules.isAllowedTransition(stored.status(), AccountStatus.SUSPENDED)) {
+                throw new IllegalAccountStatusTransitionException(stored.status(), AccountStatus.SUSPENDED);
+            }
+            long target = target();
+            WriteResult result = store.transition(
+                    accountId,
+                    stored,
+                    AccountStatus.SUSPENDED,
+                    stored.version() + 1,
+                    Math.max(orZero(stored.revokedAfter()), target),
+                    Math.max(orZero(stored.mcpRevokedAfter()), target),
+                    new Audit("BLOCK", clock.instant()));
+            if (result == WriteResult.COMMITTED) {
+                return;
+            }
+        }
+        log.error("account-status block kept conflicting; attempts={}", MAX_CONDITION_ATTEMPTS);
+        throw new AccountStatusMirrorConflictException(MAX_CONDITION_ATTEMPTS);
+    }
+
+    /**
+     * Dev AI 자격을 회수한다. 행이 없으면 미완료 표식을 남기고 실패로 끝낸다(행을 만들지 않는다).
+     * 쓰기 조건이 상한까지 계속 실패하면 역시 표식을 남기고 실패로 끝낸다. 거짓 성공은 없다.
+     */
+    public RevokeResult revokeDevAi(UUID accountId) {
+        Objects.requireNonNull(accountId);
+        try {
+            for (int attempt = 1; attempt <= MAX_CONDITION_ATTEMPTS; attempt++) {
+                Optional<AccountStatusMirror> read = store.read(accountId);
+                if (read.isEmpty()) {
+                    markPendingOrAlarm(accountId);
+                    return RevokeResult.FAILED;
+                }
+                AccountStatusMirror stored = read.get();
+                if (REVOKED.equals(stored.devAiAccess())) {
+                    store.resolveRevokePending(accountId);
+                    return RevokeResult.NOOP;
+                }
+                long newMcpRevokedAfter = Math.max(orZero(stored.mcpRevokedAfter()), target());
+                WriteResult result = store.revokeDevAi(accountId, stored, stored.version() + 1, newMcpRevokedAfter);
+                if (result == WriteResult.COMMITTED) {
+                    store.resolveRevokePending(accountId);
+                    return RevokeResult.REVOKED;
+                }
+            }
+        } catch (AccountStatusStoreException storageFailure) {
+            // 쓰기 결과를 모를 수 있다(타임아웃 등). 표식을 남기면 자동 부여는 막히고, 재실행은 NOOP으로 끝난다.
+            markPendingOrAlarm(accountId);
+            return RevokeResult.FAILED;
+        }
+        markPendingOrAlarm(accountId);
+        return RevokeResult.FAILED;
+    }
+
+    /**
+     * 가입·인증 직후 자동 부여. 저장소 장애나 조건 실패는 모두 미부여(false)다. 재시도하지 않는다.
+     * 호출자는 결과와 무관하게 인증 응답을 성공으로 돌려준다(계약 §3.10 보충).
+     */
+    public boolean grantDevAiAutomatically(UUID accountId) {
+        Objects.requireNonNull(accountId);
+        try {
+            Optional<AccountStatusMirror> read = store.read(accountId);
+            if (read.isEmpty()) {
+                return false;
+            }
+            AccountStatusMirror stored = read.get();
+            if (stored.status() != AccountStatus.ACTIVE || stored.devAiAccess() != null) {
+                // REVOKED는 자동으로 되살리지 않는다. 이미 GRANTED여도 다시 쓰지 않는다.
+                return false;
+            }
+            return store.grantDevAi(accountId, stored.version(), stored.version() + 1, GrantMode.AUTOMATIC)
+                    == WriteResult.COMMITTED;
+        } catch (AccountStatusStoreException storageFailure) {
+            log.error("dev AI automatic grant failed closed");
+            return false;
+        }
+    }
+
+    /**
+     * 운영자 재부여. REVOKED이고 ACTIVE인 계정만 대상이다. 마커는 바꾸지 않는다.
+     *
+     * @return 부여했으면 true. 대상이 아니거나 조건이 맞지 않으면 false
+     */
+    public boolean regrantDevAi(UUID accountId) {
+        Objects.requireNonNull(accountId);
+        AccountStatusMirror stored = store.read(accountId).orElseThrow(AccountStatusNotFoundException::new);
+        if (stored.status() != AccountStatus.ACTIVE || !REVOKED.equals(stored.devAiAccess())) {
+            return false;
+        }
+        return store.grantDevAi(accountId, stored.version(), stored.version() + 1, GrantMode.OPERATOR_REGRANT)
+                == WriteResult.COMMITTED;
+    }
+
+    private void markPendingOrAlarm(UUID accountId) {
+        try {
+            store.markRevokePending(accountId);
+        } catch (AccountStatusStoreException markFailure) {
+            // 알려진 한계: 표식 쓰기 자체가 실패하면 자동 부여를 막을 근거가 없다. 경보로 남기고 FAILED로 끝낸다.
+            log.error("dev AI revoke pending mark failed; manual review required");
+        }
+    }
+
+    private long target() {
+        return clock.instant().getEpochSecond() + clockSkewSeconds;
+    }
+
+    private static long orZero(Long value) {
+        return value == null ? 0L : value;
+    }
+}

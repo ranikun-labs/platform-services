@@ -1,0 +1,65 @@
+package com.ranikunlabs.platform.identity.application.port.accountstatus;
+
+import com.ranikunlabs.platform.identity.core.AccountStatus;
+
+import java.time.Instant;
+import java.util.Optional;
+import java.util.UUID;
+
+/**
+ * YOU-CORE 계정 상태 저장소 포트(계약 §3.5·§3.10·§17.2.a, store=dynamodb 전용).
+ *
+ * <p>읽기는 ConsistentRead다. 조건부 쓰기는 조건이 맞지 않으면 {@link WriteResult#CONDITION_FAILED}를 돌려주고,
+ * 저장소 장애는 {@link AccountStatusStoreException}으로 던진다. 판정 순서와 마커 계산은 호출 쪽
+ * {@code AccountStatusCommandService}가 맡고, 이 포트는 한 번의 조건부 쓰기만 한다.
+ *
+ * <p>어떤 쓰기도 {@code ttl}을 쓰지 않는다. 감소하는 마커를 쓰지 않는다(호출 쪽 책임).
+ */
+public interface AccountStatusStorePort {
+
+    enum WriteResult {
+        COMMITTED,
+        CONDITION_FAILED
+    }
+
+    /** 자동 부여는 devAiAccess가 비어 있을 때만, 운영자 재부여는 REVOKED일 때만 허용한다. */
+    enum GrantMode {
+        AUTOMATIC,
+        OPERATOR_REGRANT
+    }
+
+    /** 상태 전이와 같은 Transact로 남기는 감사 기록. 식별자는 어댑터가 무작위로 만든다. */
+    record Audit(String action, Instant at) {
+    }
+
+    Optional<AccountStatusMirror> read(UUID accountId);
+
+    /**
+     * 차단 전이: accountStatus·version·두 마커를 한 항목 UpdateItem으로 쓰고, 감사 Put을 같은 Transact에 넣는다.
+     * 마커 조건은 expected 값과 같아야 한다(absent는 attribute_not_exists).
+     */
+    WriteResult transition(
+            UUID accountId,
+            AccountStatusMirror expected,
+            AccountStatus next,
+            long newVersion,
+            long newRevokedAfter,
+            long newMcpRevokedAfter,
+            Audit audit
+    );
+
+    /** Dev AI 회수: devAiAccess=REVOKED, version, mcpRevokedAfter만 쓴다. accountStatus·revokedAfter는 건드리지 않는다. */
+    WriteResult revokeDevAi(UUID accountId, AccountStatusMirror expected, long newVersion, long newMcpRevokedAfter);
+
+    /**
+     * Dev AI 부여(Transact). 계정 항목은 version = readVersion, accountStatus = ACTIVE 이고 mode에 맞는
+     * devAiAccess 조건을 본다. REVOKE_PENDING#의 미완료 표식이 있으면 항목 조건 실패로 막는다.
+     */
+    WriteResult grantDevAi(UUID accountId, long readVersion, long newVersion, GrantMode mode);
+
+    /** 미완료 회수 표식을 남긴다. 이미 있으면 그대로 둔다. 종결된 표식이면 다시 연다. 쓰기 실패는 예외다. */
+    void markRevokePending(UUID accountId);
+
+    /** 회수가 끝났을 때 표식을 종결한다. 조건 실패는 무시한다(이미 종결됨). */
+    void resolveRevokePending(UUID accountId);
+}
