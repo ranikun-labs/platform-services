@@ -22,7 +22,12 @@ import java.time.Clock;
 @EnableConfigurationProperties(DevAiAuthProperties.class)
 public class DevAiConsentTokenStoreConfiguration {
 
+    /**
+     * @Primary: auth.enabled(Redis)와 함께 켜져 포트 구현이 둘이 돼도 store=dynamodb + dev-ai-auth 쪽이 명시적으로 이긴다
+     * (계약: 정본 저장소는 DynamoDB identity 표, Redis는 쓰지 않는다). 둘 중 임의 선택이나 기동 중 모호성 오류가 나지 않게 한다.
+     */
     @Bean
+    @org.springframework.context.annotation.Primary
     DynamoConsentConfirmTokenAdapter devAiConsentConfirmTokens(
             DevAiAuthProperties properties, DynamoDbClient dynamo, ObjectProvider<Clock> clockProvider) {
         return new DynamoConsentConfirmTokenAdapter(dynamo, properties.identityTable(), clockProvider.getIfAvailable(Clock::systemUTC));
