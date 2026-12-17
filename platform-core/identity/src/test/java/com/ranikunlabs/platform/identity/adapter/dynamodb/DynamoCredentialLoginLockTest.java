@@ -262,6 +262,50 @@ class DynamoCredentialLoginLockTest {
                 .isInstanceOf(NullPointerException.class);
     }
 
+    @Test
+    void aKeyLoadFailureGivesTheSameFailureForAnExistingAndAnUnknownLogin() {
+        CountingKeys keys = new CountingKeys();
+        keys.fail = true;
+        DynamoCredentialAdapter broken = new DynamoCredentialAdapter(db, IDENTITY, encoder, clock, 10, 900, keys);
+        // 있는 계정과 없는 ID 모두 저장소 장애(503 경로)와 같은 예외여야 한다. 한쪽만 401이면 계정 존재가 드러난다.
+        assertThatThrownBy(() -> broken.authenticate("alice", "wrong-password")).isExactlyInstanceOf(AccountStatusStoreException.class);
+        assertThatThrownBy(() -> broken.authenticate("ghost-user", "wrong-password")).isExactlyInstanceOf(AccountStatusStoreException.class);
+        assertThatThrownBy(() -> broken.authenticate("alice", PASSWORD)).isExactlyInstanceOf(AccountStatusStoreException.class);
+    }
+
+    @Test
+    void theCounterKeyIsReadExactlyOnceOnEveryPathSoFirstLoadCostDoesNotRevealAnAccount() {
+        CountingKeys keys = new CountingKeys();
+        DynamoCredentialAdapter counted = new DynamoCredentialAdapter(db, IDENTITY, encoder, clock, 10, 900, keys);
+        assertThat(keys.calls.get()).as("없는 ID").isEqualTo(0);
+        assertThatThrownBy(() -> counted.authenticate("ghost-user", "wrong-password")).isExactlyInstanceOf(InvalidCredentialsException.class);
+        assertThat(keys.calls.get()).as("없는 ID 실패 1회").isEqualTo(1);
+        assertThatThrownBy(() -> counted.authenticate("alice", "wrong-password")).isExactlyInstanceOf(InvalidCredentialsException.class);
+        assertThat(keys.calls.get()).as("있는 계정 실패 1회 추가").isEqualTo(2);
+        assertThat(counted.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice"));
+        assertThat(keys.calls.get()).as("있는 계정 성공 1회 추가").isEqualTo(3);
+    }
+
+    /** 키 공급자. fail이면 값을 읽을 때 실패하고, 호출 수를 센다. */
+    static final class CountingKeys implements EmailIndexKeyProvider {
+        final AtomicInteger calls = new AtomicInteger();
+        volatile boolean fail;
+
+        @Override
+        public String keyId() {
+            return "k1";
+        }
+
+        @Override
+        public byte[] hmacKey() {
+            calls.incrementAndGet();
+            if (fail) {
+                throw new IllegalStateException("secret could not be loaded");
+            }
+            return SHARED_KEY.clone();
+        }
+    }
+
     private void wrongTimes(int times) {
         for (int i = 0; i < times; i++) {
             assertThatThrownBy(() -> adapter.authenticate("alice", "wrong-password"))

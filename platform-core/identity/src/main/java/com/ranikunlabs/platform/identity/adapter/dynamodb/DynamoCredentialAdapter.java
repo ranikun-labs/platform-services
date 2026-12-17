@@ -106,7 +106,9 @@ public class DynamoCredentialAdapter implements CredentialPort {
         boolean known = !login.isEmpty();
         UUID candidate = known ? parseAccountId(login) : null;
         Map<String, AttributeValue> credential = getItem("ACCT#" + (known ? candidate : DUMMY_ACCOUNT), "CRED#PASSWORD");
-        String counterPk = known ? "ACCT#" + candidate : ANON_FAILURE_PREFIX + anonymousId(loginId);
+        // 키는 계정 존재 여부와 무관하게 항상 읽는다. 키 장애가 없는 ID에만 나면 응답으로 계정 존재가 드러난다(MINOR-4).
+        String anonymousPk = ANON_FAILURE_PREFIX + anonymousId(loginId);
+        String counterPk = known ? "ACCT#" + candidate : anonymousPk;
 
         boolean matched = known && !credential.isEmpty() && loginId.equals(optionalString(credential, "loginId"));
         String hash = matched ? requiredString(credential, "passwordHash") : dummyHash;
@@ -216,7 +218,13 @@ public class DynamoCredentialAdapter implements CredentialPort {
 
     /** 도메인 접두로 이메일 인덱스·코드 해시와 입력을 분리한다. 평문 로그인 ID는 출력에 그대로 나가지 않는다(해시 값만). */
     private String anonymousId(String loginId) {
-        byte[] key = anonymousKeys.hmacKey();
+        byte[] key;
+        try {
+            key = anonymousKeys.hmacKey();
+        } catch (RuntimeException keyUnavailable) {
+            // 키 장애는 저장소 장애(503)와 같은 경로로 보낸다. 원인 메시지는 싣지 않는다.
+            throw new AccountStatusStoreException("login counter key is unavailable", null);
+        }
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(key, "HmacSHA256"));
