@@ -39,9 +39,10 @@ public class DevAiEmailVerificationService {
 
     public enum ConfirmOutcome { CONFIRMED, REJECTED, INVALID_INPUT }
 
-    public record Settings(long codeTtlSeconds, int maxAttempts, long resendCooldownSeconds) {
+    /** @param attemptLockoutSeconds 시도 상한에 닿은 뒤 새 코드를 받을 수 없는 시간. 영구 잠금은 없다(Owner 결정: 기본 15분) */
+    public record Settings(long codeTtlSeconds, int maxAttempts, long resendCooldownSeconds, long attemptLockoutSeconds) {
         public Settings {
-            if (codeTtlSeconds < 1 || maxAttempts < 1 || resendCooldownSeconds < 1) {
+            if (codeTtlSeconds < 1 || maxAttempts < 1 || resendCooldownSeconds < 1 || attemptLockoutSeconds < 1) {
                 throw new IllegalArgumentException("verification settings must be positive");
             }
         }
@@ -95,12 +96,19 @@ public class DevAiEmailVerificationService {
             return RequestResult.ACCEPTED;
         }
         int carried = existing.map(PendingCode::attempts).orElse(0);
+        long lastAttemptAt = existing.map(PendingCode::lastAttemptAt).orElse(0L);
+        int written = carried;
         if (carried >= settings.maxAttempts()) {
-            // 누적 시도 상한에 닿은 계정은 재발급으로 상한을 되돌리지 않는다. 응답은 같다.
-            return RequestResult.ACCEPTED;
+            // 상한에 닿은 계정은 임시 제한 시간 동안 재발급으로 풀리지 않는다(새 코드도, 시도 횟수 초기화도 없다). 응답은 같다.
+            // 제한은 상한에 닿은 시도 시각에서 시작해 고정이며, 그 뒤 들어오는 요청으로 늘어나지 않는다.
+            if (now < lastAttemptAt + settings.attemptLockoutSeconds()) {
+                return RequestResult.ACCEPTED;
+            }
+            written = 0;
+            lastAttemptAt = 0;
         }
         String code = newCode();
-        if (!store.issue(id, hasher.hash(id, code), now, now + settings.codeTtlSeconds(), carried,
+        if (!store.issue(id, hasher.hash(id, code), now, now + settings.codeTtlSeconds(), carried, written, lastAttemptAt,
                 existing.map(PendingCode::issuedAt).orElse(null))) {
             return RequestResult.ACCEPTED;
         }

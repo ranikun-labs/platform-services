@@ -215,6 +215,13 @@ class DevAiAuthFlowTest {
                     .isInstanceOf(DevAiSignupService.Conflict.class);
             assertThat(services.signup().signup("dave.two", " Dave@Example.com ", "correct-horse"))
                     .isInstanceOf(DevAiSignupService.Conflict.class);
+            // 겹침은 응답으로 알리지 않고 그 이메일 주소로 가는 안내로만 전달한다. 새 가입에는 안내가 없다.
+            assertThat(DevMailboxes.of(services).noticeCount("other@example.com")).isEqualTo(1);
+            assertThat(DevMailboxes.of(services).noticeCount("dave@example.com")).isEqualTo(1);
+            assertThat(DevMailboxes.of(services).noticeCount("never@example.com")).isZero();
+            // 겹친 요청은 계정도 코드도 만들지 않는다.
+            assertThat(services.verification().request("dave.two")).isEqualTo(RequestResult.ACCEPTED);
+            assertThat(DevMailboxes.of(services).sentCount("dave@example.com")).isZero();
             assertThat(services.signup().signup("x", "x@example.com", "correct-horse"))
                     .isInstanceOf(DevAiSignupService.InvalidInput.class);
             assertThat(services.signup().signup("erin.dev", "no-at-sign", "correct-horse"))
@@ -430,6 +437,85 @@ class DevAiAuthFlowTest {
             assertThat(services.verification().request("lia.dev")).isEqualTo(RequestResult.ACCEPTED);
             assertThat(env.db.item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("EMAILCODE"))).get("attempts").n()).isEqualTo("3");
         });
+    }
+
+    @Test
+    void attemptCapIsATemporaryLockThatReissueCannotLiftAndItEndsAfterTheConfiguredTime() {
+        Env env = new Env();
+        env.with(services -> {
+            var mailbox = DevMailboxes.of(services);
+            services.signup().signup("mia.dev", "mia@example.com", "correct-horse");
+            services.verification().request("mia.dev");
+            String first = mailbox.peek("mia@example.com").orElseThrow();
+            String wrong = first.equals("000000") ? "000001" : "000000";
+            for (int i = 0; i < 3; i++) {
+                assertThat(services.verification().confirm("mia.dev", wrong)).isEqualTo(ConfirmOutcome.REJECTED);
+            }
+            assertThat(mailbox.sentCount("mia@example.com")).isEqualTo(1);
+            // 제한 중에는 맞는 코드도 거부된다.
+            assertThat(services.verification().confirm("mia.dev", first)).isEqualTo(ConfirmOutcome.REJECTED);
+            // 재발급을 반복해도(쿨다운 뒤) 새 코드가 나가지 않고 시도 횟수도 풀리지 않는다. 응답은 같다.
+            UUID account = env.accountOf("mia.dev");
+            for (int i = 0; i < 5; i++) {
+                env.clock.now = env.clock.now.plusSeconds(60);
+                assertThat(services.verification().request("mia.dev")).isEqualTo(RequestResult.ACCEPTED);
+                assertThat(env.db.item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("EMAILCODE"))).get("attempts").n()).isEqualTo("3");
+            }
+            assertThat(mailbox.sentCount("mia@example.com")).as("제한 중 재발급 우회 불가").isEqualTo(1);
+            // 마지막 시도 + 899초까지 계속 막힌다(위 반복으로 300초가 지났다).
+            env.clock.now = env.clock.now.plusSeconds(899 - 300);
+            services.verification().request("mia.dev");
+            assertThat(mailbox.sentCount("mia@example.com")).isEqualTo(1);
+            // 900초가 지나면 새 코드를 받을 수 있고 횟수는 0부터 다시 센다.
+            env.clock.now = env.clock.now.plusSeconds(2);
+            services.verification().request("mia.dev");
+            assertThat(mailbox.sentCount("mia@example.com")).isEqualTo(2);
+            assertThat(env.db.item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("EMAILCODE"))).get("attempts").n()).isEqualTo("0");
+            String second = mailbox.peek("mia@example.com").orElseThrow();
+            assertThat(services.verification().confirm("mia.dev", second)).isEqualTo(ConfirmOutcome.CONFIRMED);
+        });
+    }
+
+    @Test
+    void lockoutLengthIsConfigurableAndDefaultsToFifteenMinutes() {
+        Env env = new Env();
+        env.with(services -> {
+            services.signup().signup("ned.dev", "ned@example.com", "correct-horse");
+            services.verification().request("ned.dev");
+            String wrong = DevMailboxes.of(services).peek("ned@example.com").orElseThrow().equals("000000") ? "000001" : "000000";
+            for (int i = 0; i < 3; i++) {
+                services.verification().confirm("ned.dev", wrong);
+            }
+            env.clock.now = env.clock.now.plusSeconds(11);
+            services.verification().request("ned.dev");
+            assertThat(DevMailboxes.of(services).sentCount("ned@example.com")).isEqualTo(1);
+            env.clock.now = env.clock.now.plusSeconds(10);
+            services.verification().request("ned.dev");
+            assertThat(DevMailboxes.of(services).sentCount("ned@example.com")).isEqualTo(2);
+        }, "platform.identity.dev-ai-auth.attempt-lockout-seconds=20");
+        env.runner("platform.identity.dev-ai-auth.attempt-lockout-seconds=0").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("attempt-lockout-seconds");
+        });
+        assertThat(defaults().attemptLockoutSeconds()).isEqualTo(900L);
+    }
+
+    @Test
+    void tokenClockSkewDefaultsToThirtyAndNeverExceedsIt() {
+        Env env = new Env();
+        assertThat(defaults().tokenClockSkewSeconds()).isEqualTo(30L);
+        env.runner("platform.identity.dev-ai-auth.token-clock-skew-seconds=31").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("token-clock-skew-seconds");
+        });
+        env.runner("platform.identity.dev-ai-auth.token-clock-skew-seconds=10").run(context -> assertThat(context).hasNotFailed());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new com.ranikunlabs.platform.identity.adapter.devai.DevAiAccessTokenVerifier(
+                () -> new byte[48], "iss", "aud", java.time.Clock.systemUTC(), 31)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static com.ranikunlabs.platform.identity.DevAiAuthProperties defaults() {
+        return new com.ranikunlabs.platform.identity.DevAiAuthProperties(true, "dev", "t", "i", "a", "s", "e", "k",
+                java.util.List.of("https://o"), null, "dev", null, 1L, 1L, 1, 1L, null, null);
     }
 
     @Test

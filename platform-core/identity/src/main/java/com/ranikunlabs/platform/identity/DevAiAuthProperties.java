@@ -20,6 +20,8 @@ import java.util.Set;
  * @param allowedOrigins     승인된 FE Origin 목록(정확 일치). 실제 값은 UNKNOWN
  * @param sameSite           기본 Lax. None은 명시했을 때만 허용한다
  * @param sender             인증 코드 발송: dev | ses
+ * @param attemptLockoutSeconds 이메일 인증 코드 시도가 상한에 닿은 뒤의 임시 제한 시간. 기본 900(15분, Owner 결정). 영구 잠금은 없다
+ * @param tokenClockSkewSeconds Access JWT 검증의 시계 오차 허용. 기본 30, 상한 30(Owner 결정). 30을 넘기면 기동에 실패한다
  */
 @ConfigurationProperties(prefix = "platform.identity.dev-ai-auth")
 public record DevAiAuthProperties(
@@ -38,8 +40,15 @@ public record DevAiAuthProperties(
         Long pendingWindowSeconds,
         Long codeTtlSeconds,
         Integer maxAttempts,
-        Long resendCooldownSeconds
+        Long resendCooldownSeconds,
+        Long attemptLockoutSeconds,
+        Long tokenClockSkewSeconds
 ) {
+
+    /** 시도 상한 뒤 임시 제한 기본값(15분). */
+    public static final long DEFAULT_ATTEMPT_LOCKOUT_SECONDS = 900;
+    /** Access 검증 시계 오차 허용의 기본값이자 상한. */
+    public static final long MAX_TOKEN_CLOCK_SKEW_SECONDS = 30;
 
     private static final Set<String> SENDERS = Set.of("dev", "ses");
     private static final Set<String> SAME_SITE = Set.of("Lax", "Strict", "None");
@@ -49,6 +58,12 @@ public record DevAiAuthProperties(
             sameSite = "Lax";
         }
         allowedOrigins = allowedOrigins == null ? List.of() : List.copyOf(allowedOrigins);
+        if (attemptLockoutSeconds == null) {
+            attemptLockoutSeconds = DEFAULT_ATTEMPT_LOCKOUT_SECONDS;
+        }
+        if (tokenClockSkewSeconds == null) {
+            tokenClockSkewSeconds = MAX_TOKEN_CLOCK_SKEW_SECONDS;
+        }
     }
 
     public void requireCompleteWhenEnabled() {
@@ -84,6 +99,11 @@ public record DevAiAuthProperties(
         positive(maxAttempts == null ? null : maxAttempts.longValue(), "max-attempts");
         // 0 은 재발급 제한을 없애 시도 상한 우회의 한 축이 되므로 허용하지 않는다.
         positive(resendCooldownSeconds, "resend-cooldown-seconds");
+        positive(attemptLockoutSeconds, "attempt-lockout-seconds");
+        if (tokenClockSkewSeconds < 0 || tokenClockSkewSeconds > MAX_TOKEN_CLOCK_SKEW_SECONDS) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth.token-clock-skew-seconds must be between 0 and "
+                    + MAX_TOKEN_CLOCK_SKEW_SECONDS);
+        }
     }
 
     private static void text(String value, String name) {

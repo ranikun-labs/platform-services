@@ -56,14 +56,16 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
         }
         try {
             return Optional.of(new PendingCode(item.get("codeHash").s(), Long.parseLong(item.get("expiresAt").n()),
-                    Integer.parseInt(item.get("attempts").n()), Long.parseLong(item.get("issuedAt").n())));
+                    Integer.parseInt(item.get("attempts").n()), Long.parseLong(item.get("issuedAt").n()),
+                    item.get("lastAttemptAt") == null ? 0L : Long.parseLong(item.get("lastAttemptAt").n())));
         } catch (RuntimeException malformed) {
             throw new AccountStatusStoreException("email code row is malformed", malformed);
         }
     }
 
     @Override
-    public boolean issue(UUID accountId, String codeHash, long issuedAt, long expiresAt, int carriedAttempts, Long previousIssuedAt) {
+    public boolean issue(UUID accountId, String codeHash, long issuedAt, long expiresAt, int expectedAttempts, int writtenAttempts,
+                         long lastAttemptAt, Long previousIssuedAt) {
         Map<String, String> names;
         Map<String, AttributeValue> values;
         String condition;
@@ -73,15 +75,19 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
             condition = "attribute_not_exists(#pk)";
         } else {
             names = Map.of("#pk", "pk", "#a", "attempts", "#ia", "issuedAt");
-            values = Map.of(":carried", n(carriedAttempts), ":prev", n(previousIssuedAt));
+            values = Map.of(":carried", n(expectedAttempts), ":prev", n(previousIssuedAt));
             condition = "attribute_exists(#pk) AND #a = :carried AND #ia = :prev";
         }
         DynamoTransactions.requireMatchingPlaceholders(names, values, condition, condition);
         try {
-            dynamo.putItem(PutItemRequest.builder().tableName(identityTable).item(Map.of(
-                            "pk", s("ACCT#" + accountId), "sk", s(CODE_SK),
-                            "codeHash", s(codeHash), "issuedAt", n(issuedAt), "expiresAt", n(expiresAt),
-                            "attempts", n(carriedAttempts), "ttl", n(expiresAt + 86_400)))
+            Map<String, AttributeValue> row = new java.util.HashMap<>(Map.of(
+                    "pk", s("ACCT#" + accountId), "sk", s(CODE_SK),
+                    "codeHash", s(codeHash), "issuedAt", n(issuedAt), "expiresAt", n(expiresAt),
+                    "attempts", n(writtenAttempts), "ttl", n(expiresAt + 86_400)));
+            if (lastAttemptAt > 0) {
+                row.put("lastAttemptAt", n(lastAttemptAt));
+            }
+            dynamo.putItem(PutItemRequest.builder().tableName(identityTable).item(row)
                     .conditionExpression(condition)
                     .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(names))
                     .expressionAttributeValues(DynamoRequestMaps.nullIfEmpty(values)).build());
@@ -95,9 +101,10 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
 
     @Override
     public boolean reserveAttempt(UUID accountId, int maxAttempts, long now) {
-        Map<String, String> names = Map.of("#a", "attempts", "#pk", "pk", "#c", "consumedAt", "#exp", "expiresAt");
+        Map<String, String> names = Map.of("#a", "attempts", "#pk", "pk", "#c", "consumedAt", "#exp", "expiresAt", "#la", "lastAttemptAt");
         Map<String, AttributeValue> values = Map.of(":one", n(1), ":max", n(maxAttempts), ":now", n(now));
-        String update = "SET #a = #a + :one";
+        // lastAttemptAt은 임시 제한(상한 도달 뒤 일정 시간)의 시작점이다. 상한에 닿은 뒤에는 더 쓰이지 않아 제한 시간이 늘어나지 않는다.
+        String update = "SET #a = #a + :one, #la = :now";
         String condition = "attribute_exists(#pk) AND attribute_not_exists(#c) AND #a < :max AND #exp > :now";
         DynamoTransactions.requireMatchingPlaceholders(names, values, update, condition);
         try {

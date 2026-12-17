@@ -31,8 +31,12 @@ or ARN, and the value is fetched on first use (SnapStart must not freeze it).
 | `PLATFORM_IDENTITY_DEVAIAUTH_CODETTLSECONDS` | yes | Verification code lifetime |
 | `PLATFORM_IDENTITY_DEVAIAUTH_MAXATTEMPTS` | yes | Cumulative attempt cap per account (reserved atomically, not reset by reissue) |
 | `PLATFORM_IDENTITY_DEVAIAUTH_RESENDCOOLDOWNSECONDS` | yes (1 or more) | Minimum seconds between code reissues. 0 is refused at startup |
+| `PLATFORM_IDENTITY_DEVAIAUTH_ATTEMPTLOCKOUTSECONDS` | no (default 900) | After the attempt cap is reached no new code is sent (and no attempt count is reset) until this many seconds after the last attempt. Then a new code starts a fresh count. There is no permanent lock. Reissue cannot lift the lock |
+| `PLATFORM_IDENTITY_DEVAIAUTH_TOKENCLOCKSKEWSECONDS` | no (default 30, max 30) | Clock skew allowed when verifying the Access JWT on the consent and disconnect routes. Above 30 refuses startup |
 
-Disconnect handoff (`POST /api/v1/auth/dev-ai/disconnect/handoff`, contract 10.2.b steps 2 and 3): off by default. On a Dev AI only deployment (store=dynamodb, dev-ai-auth on) set `PLATFORM_IDENTITY_DISCONNECT_ENABLED=true` and the route is mounted with the same Dev AI JWT checks as the consent routes (ACTIVE and GRANTED and no open revoke marker, 503 when the store is down). CORS allows the exact `allowed-origins` match with no credentials. When `PLATFORM_IDENTITY_AUTH_ENABLED=true` the product stack serves the route and this mount stays off. The consume side is the OAuth Lambda.
+Signup responses do not reveal whether an account exists: a new signup and a duplicate email or login ID both return `201 {"status":"verification_required"}`. A duplicate only triggers a best-effort notice to the submitted email through the sender port (DEV mailbox records it; the SES sender sends nothing until the Owner confirms a template, UNKNOWN).
+
+Disconnect handoff (`POST /api/v1/auth/dev-ai/disconnect/handoff`, contract 10.2.b steps 2 and 3): off by default. On a Dev AI only deployment (store=dynamodb, dev-ai-auth on) set `PLATFORM_IDENTITY_DISCONNECT_ENABLED=true` and the route is mounted with the same Dev AI JWT checks as the consent routes, except the account only has to be ACTIVE: a REVOKED account or one with an open revoke marker can still disconnect (503 when the store is down). Login, refresh, and the consent routes stay closed to such accounts. CORS allows the exact `allowed-origins` match with no credentials. When `PLATFORM_IDENTITY_AUTH_ENABLED=true` the product stack serves the route and this mount stays off. The consume side is the OAuth Lambda.
 
 Consent confirmation (G4 issue and G2 confirm) on store=dynamodb, off by default. Both switches must be on:
 

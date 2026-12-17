@@ -74,6 +74,21 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
         this.revokePending = Objects.requireNonNull(revokePending);
     }
 
+    private DevAiConsentBearerFilter(DevAiAccessTokenVerifier verifier, AccountStatusMirrorPort accountStatus) {
+        this.verifier = Objects.requireNonNull(verifier);
+        this.accountStatus = Objects.requireNonNull(accountStatus);
+        this.revokePending = null;
+    }
+
+    /**
+     * 연결 해제 핸드오프용: 토큰이 유효하고 계정이 ACTIVE이면 통과한다. 자격(devAiAccess)이 REVOKED이거나 회수 표식이 열려 있어도
+     * 막지 않는다. 권한이 회수된 계정이 자기 연결을 끊고 기존 권한을 폐기하는 길을 닫으면 안 되기 때문이다.
+     * (SUSPENDED 같은 비ACTIVE 계정은 여전히 거부한다.) 새 연결을 여는 동의 경로는 이 필터를 쓰지 않는다.
+     */
+    static DevAiConsentBearerFilter activeAccountOnly(DevAiAccessTokenVerifier verifier, AccountStatusMirrorPort accountStatus) {
+        return new DevAiConsentBearerFilter(verifier, accountStatus);
+    }
+
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         // CORS preflight는 CorsFilter가 먼저 끝낸다. 여기서는 본 요청만 본다.
@@ -103,8 +118,10 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
         DevAiAccessTokenVerifier.Verified token = verified.get();
         try {
             Optional<AccountStatusMirror> stored = accountStatus.read(token.accountId());
-            boolean eligible = stored.isPresent() && stored.get().status() == AccountStatus.ACTIVE
-                    && stored.get().devAiGranted() && !revokePending.isOpen(token.accountId());
+            boolean active = stored.isPresent() && stored.get().status() == AccountStatus.ACTIVE;
+            boolean eligible = revokePending == null
+                    ? active
+                    : active && stored.get().devAiGranted() && !revokePending.isOpen(token.accountId());
             if (!eligible) {
                 reject(response, HttpServletResponse.SC_FORBIDDEN, "DEV_AI_NOT_GRANTED");
                 return;

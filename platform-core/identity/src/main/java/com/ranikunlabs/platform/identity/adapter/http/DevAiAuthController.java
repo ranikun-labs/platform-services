@@ -64,8 +64,8 @@ public class DevAiAuthController {
         return switch (signup.signup(in.get("loginId"), in.get("email"), in.get("password"))) {
             case DevAiSignupService.Created ignored -> response(HttpStatus.CREATED, Map.of("status", "verification_required"));
             case DevAiSignupService.InvalidInput ignored -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
-            // 어느 필드가 겹쳤는지 구분하지 않는다(계정 존재 노출 정책 UNKNOWN). 코드 이름도 Owner 확인 대상이다.
-            case DevAiSignupService.Conflict ignored -> error(HttpStatus.CONFLICT, "CONFLICT");
+            // 이메일·로그인 ID가 이미 있어도 새 가입과 같은 응답이다(계정 존재를 드러내지 않는다). 겹침은 이메일 안내로만 전달한다.
+            case DevAiSignupService.Conflict ignored -> response(HttpStatus.CREATED, Map.of("status", "verification_required"));
         };
     }
 

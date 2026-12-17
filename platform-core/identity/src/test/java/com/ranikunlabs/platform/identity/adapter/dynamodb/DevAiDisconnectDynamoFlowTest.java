@@ -69,6 +69,8 @@ class DevAiDisconnectDynamoFlowTest {
         final InMemoryDynamoDb db = new InMemoryDynamoDb(Map.of(
                 IDENTITY, List.of("pk", "sk"), STATUS, List.of("accountId"), HANDOFF, List.of("nonceHash")));
         final AtomicBoolean failReads = new AtomicBoolean();
+        DevAiAuthServices services;
+        String loginId;
         final byte[] signingKey = SecureTokenGenerator.bytes(48);
         final byte[] emailKey = SecureTokenGenerator.bytes(48);
 
@@ -149,7 +151,9 @@ class DevAiDisconnectDynamoFlowTest {
             runner(extra).run(context -> {
                 assertThat(context).hasNotFailed();
                 DevAiAuthServices services = DevMailboxes.services(context);
+                this.services = services;
                 String loginId = "disc." + UUID.randomUUID().toString().substring(0, 8);
+                this.loginId = loginId;
                 String email = loginId + "@example.com";
                 services.signup().signup(loginId, email, "correct-horse");
                 services.verification().request(loginId);
@@ -255,19 +259,44 @@ class DevAiDisconnectDynamoFlowTest {
     }
 
     @Test
-    void suspendedRevokedOrRevokePendingAccountIsRefused() {
+    void suspendedAccountIsRefusedButRevokedOrRevokePendingAccountCanStillDisconnect() {
         Env env = new Env();
         env.with((mvc, account, token) -> {
             Map<String, AttributeValue> key = Map.of("accountId", s(account.toString()));
             env.db.setAttribute(STATUS, key, "accountStatus", s("SUSPENDED"));
             assertThat(start(mvc, token, BODY).getResponse().getStatus()).isEqualTo(403);
+            assertThat(env.db.items(HANDOFF)).isEmpty();
             env.db.setAttribute(STATUS, key, "accountStatus", s("ACTIVE"));
+            // 권한이 회수된 계정도 연결을 끊고 기존 권한을 폐기하는 길은 열려 있어야 한다.
             env.db.setAttribute(STATUS, key, "devAiAccess", s("REVOKED"));
-            assertThat(start(mvc, token, BODY).getResponse().getStatus()).isEqualTo(403);
+            assertThat(start(mvc, token, BODY).getResponse().getStatus()).isEqualTo(200);
             env.db.setAttribute(STATUS, key, "devAiAccess", s("GRANTED"));
             env.db.putRaw(IDENTITY, Map.of("pk", s("REVOKE_PENDING#" + account), "sk", s("REVOKE")));
-            assertThat(start(mvc, token, BODY).getResponse().getStatus()).isEqualTo(403);
-            assertThat(env.db.items(HANDOFF)).isEmpty();
+            assertThat(start(mvc, token, BODY).getResponse().getStatus()).isEqualTo(200);
+            assertThat(env.db.items(HANDOFF)).hasSize(2).allSatisfy(r -> assertThat(r.get("accountId").s()).isEqualTo(account.toString()));
+        }, ON);
+    }
+
+    @Test
+    void revokedAccountCannotLogInOrRefreshOrStartANewConnectionButCanLogOutAndDisconnect() {
+        Env env = new Env();
+        env.with((mvc, account, token) -> {
+            var services = env.services;
+            // 연결 전에 받은 refresh를 쥔 채로 권한이 회수된다.
+            LoginSuccess login = (LoginSuccess) services.session().login(env.loginId, "correct-horse");
+            Map<String, AttributeValue> key = Map.of("accountId", s(account.toString()));
+            env.db.setAttribute(STATUS, key, "devAiAccess", s("REVOKED"));
+            // 로그인: 거부
+            assertThat(services.session().login(env.loginId, "correct-horse"))
+                    .isInstanceOf(com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginNotGranted.class);
+            // 갱신: 새 토큰을 받지 못한다
+            assertThat(services.session().refresh(login.refreshToken()))
+                    .isNotInstanceOf(com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.RefreshSuccess.class);
+            // 새 연결(동의)은 이 구성에서 열리지 않고, 해제 핸드오프는 열려 있다
+            assertThat(start(mvc, token, BODY).getResponse().getStatus()).isEqualTo(200);
+            // 로그아웃(권한 폐기 경로)도 막히지 않는다
+            assertThat(services.session().logout(login.refreshToken()))
+                    .isEqualTo(com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LogoutResult.CLOSED);
         }, ON);
     }
 
