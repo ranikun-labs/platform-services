@@ -61,11 +61,16 @@ public class DevAiAuthHttpConfiguration {
      * 승인되지 않은 Origin에는 CORS 헤더를 주지 않는다. gateway-app의 DevAiCorsConfiguration(credentials=false)과는 별개다.
      */
     static CorsConfigurationSource corsSource(java.util.List<String> allowedOrigins, Set<String> paths) {
+        return corsSource(allowedOrigins, paths, true);
+    }
+
+    /** credentials 여부를 경로 묶음별로 정한다. 쿠키를 쓰지 않는 경로(해제 핸드오프)는 false다(계약 2026-12-15 CORS 형태: credentials 없음). */
+    static CorsConfigurationSource corsSource(java.util.List<String> allowedOrigins, Set<String> paths, boolean credentials) {
         CorsConfiguration cors = new CorsConfiguration();
         cors.setAllowedOrigins(allowedOrigins.stream().filter(o -> !o.contains("*")).toList());
         cors.setAllowedMethods(java.util.List.of("POST", "OPTIONS"));
         cors.setAllowedHeaders(java.util.List.of("Content-Type", "Authorization"));
-        cors.setAllowCredentials(true);
+        cors.setAllowCredentials(credentials);
         cors.setMaxAge(600L);
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         for (String path : paths) {

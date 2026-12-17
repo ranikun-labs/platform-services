@@ -21,7 +21,8 @@ import org.springframework.security.crypto.password.PasswordEncoder;
         DevAiAuthConfiguration.class,
         DevAiConsentTokenStoreConfiguration.class,
         com.ranikunlabs.platform.identity.adapter.http.DevAiAuthHttpConfiguration.class,
-        com.ranikunlabs.platform.identity.adapter.http.DevAiConsentHttpConfiguration.class
+        com.ranikunlabs.platform.identity.adapter.http.DevAiConsentHttpConfiguration.class,
+        com.ranikunlabs.platform.identity.adapter.http.DevAiDisconnectHttpConfiguration.class
 })
 public class IdentityModuleConfiguration {
 
