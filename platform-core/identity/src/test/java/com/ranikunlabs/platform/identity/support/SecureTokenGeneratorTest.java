@@ -38,6 +38,12 @@ class SecureTokenGeneratorTest {
     }
 
     @Test
+    void usesTheExplicitNonBlockingAlgorithmAndNeverSharesAnInstance() {
+        assertThat(SecureTokenGenerator.newRandom().getAlgorithm()).isEqualTo("NativePRNGNonBlocking");
+        assertThat(SecureTokenGenerator.newRandom()).isNotSameAs(SecureTokenGenerator.newRandom());
+    }
+
+    @Test
     void rejectsNonPositiveLength() {
         assertThatThrownBy(() -> SecureTokenGenerator.bytes(0)).isInstanceOf(IllegalArgumentException.class);
     }

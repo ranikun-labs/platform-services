@@ -221,28 +221,33 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
         }
     }
 
+    /**
+     * 표식 종결을 한 Transact로 쓴다. [0] 계정 항목이 여전히 REVOKED이고 version = observedVersion인지 확인하고,
+     * [1] 미완료 표식에 resolvedAt을 쓴다. 계정이 그 사이 바뀌었으면 표식을 닫지 않는다(KEPT_OPEN, 안전 방향).
+     */
     @Override
-    public void resolveRevokePending(UUID accountId) {
-        Map<String, String> names = Map.of("#pk", "pk", "#res", RESOLVED_AT);
-        Map<String, AttributeValue> values = Map.of(":now", n(clock.instant().getEpochSecond()));
-        String update = "SET #res = :now";
-        String condition = "attribute_exists(#pk) AND attribute_not_exists(#res)";
-        DynamoTransactions.requireMatchingPlaceholders(names, values, update, condition);
-        try {
-            dynamo.updateItem(UpdateItemRequest.builder()
-                    .tableName(identityTable)
-                    .key(pendingKey(accountId))
-                    .updateExpression(update)
-                    .conditionExpression(condition)
-                    .expressionAttributeNames(names)
-                    .expressionAttributeValues(values)
-                    .build());
-        } catch (ConditionalCheckFailedException alreadyResolved) {
-            // 이미 종결됐다. 무시한다.
-        } catch (SdkException failure) {
-            throw new AccountStatusStoreException("revoke pending resolve failed", failure);
-        }
+    public ResolveOutcome resolveRevokePending(UUID accountId, long observedVersion) {
+        Map<String, String> accountNames = Map.of("#d", DEV_AI_ACCESS, "#v", VERSION);
+        Map<String, AttributeValue> accountValues = Map.of(":revoked", s("REVOKED"), ":obsV", n(observedVersion));
+        Map<String, String> pendingNames = Map.of("#pk", "pk", "#res", RESOLVED_AT);
+        Map<String, AttributeValue> pendingValues = Map.of(":now", n(clock.instant().getEpochSecond()));
+        List<TransactWriteItem> items = List.of(
+                DynamoTransactions.check(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
+                        "#d = :revoked AND #v = :obsV", accountNames, accountValues),
+                DynamoTransactions.update(identityTable, pendingKey(accountId),
+                        "SET #res = :now", "attribute_exists(#pk) AND attribute_not_exists(#res)",
+                        pendingNames, pendingValues));
+        return switch (transactions.execute(items, SecureTokenGenerator.uuidV4().toString())) {
+            case DynamoTransactions.Committed ignored -> ResolveOutcome.RESOLVED;
+            // 인덱스 0: 계정이 REVOKED·observedVersion에서 벗어남 → 표식을 열어 둔다.
+            case DynamoTransactions.ConditionFailed failed when failed.index() == 0 -> ResolveOutcome.KEPT_OPEN;
+            // 인덱스 1: 표식이 없거나 이미 종결됨 → 닫을 것이 없다.
+            case DynamoTransactions.ConditionFailed ignored -> ResolveOutcome.ALREADY_CLOSED;
+            // 충돌은 판정하지 않는다. 열어 둔다(fail-safe).
+            case DynamoTransactions.Conflict ignored -> ResolveOutcome.KEPT_OPEN;
+        };
     }
+
 
     /** 미완료 회수 표식이 없어야 한다(종결된 항목은 허용). 부여 Transact의 두 번째 항목이다. */
     private TransactWriteItem pendingCheck(UUID accountId) {
