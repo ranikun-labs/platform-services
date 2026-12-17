@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.adapter.dynamodb;
 import com.ranikunlabs.platform.identity.application.port.AuthenticatedIdentity;
 import com.ranikunlabs.platform.identity.application.port.CredentialPort;
 import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import org.slf4j.Logger;
@@ -19,6 +20,8 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.security.GeneralSecurityException;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
@@ -35,7 +38,8 @@ import java.util.UUID;
  * {@code lockedUntil}도 정한다. 잠금 중이거나 예약이 끝까지 어긋나면 bcrypt는 더미로 1회 돌리고 같은 401을 준다.
  * 잠금 만료 뒤 첫 예약은 카운터를 1부터 다시 센다. 성공하면 카운터를 0으로 되돌린다.
  *
- * <p>없는 로그인 ID의 카운터는 프로세스마다 다른 무작위 키로 HMAC한 행에 둔다. 평문 로그인 ID는 키로 쓰지 않는다.
+ * <p>없는 로그인 ID의 카운터는 이메일 인덱스 HMAC 키를 도메인 접두("devai-loginfail-anon")로 나눠 HMAC한 행에 둔다. 모든 인스턴스가
+ * 같은 설정 비밀에서 같은 키를 얻으므로, 없는 ID와 있는 계정이 같은 방식으로 경쟁하고 잠긴다. 평문 로그인 ID는 키·로그에 쓰지 않는다.
  * 쓰기 충돌이 {@link #MAX_RESERVE_ATTEMPTS}회 넘게 나면 예약하지 않고 저장소 장애(503)로 끝낸다. 우회하지 않는다.
  *
  * <p>ACTIVE 확인은 여기서 하지 않는다. Use Case가 ConsistentRead로 account-status를 읽어 판정한다.
@@ -65,17 +69,20 @@ public class DynamoCredentialAdapter implements CredentialPort {
     private final Clock clock;
     private final int failureLimit;
     private final long lockoutSeconds;
-    /** 없는 로그인 ID 카운터 키용 프로세스 비밀. 기록하지 않고 프로세스 수명 동안만 쓴다. */
-    private final byte[] anonymousKey = SecureTokenGenerator.bytes(32);
+    /** 없는 로그인 ID 카운터 키의 출처(이메일 인덱스 HMAC 키). 없으면 생성자가 거부한다(fail-closed). */
+    private final EmailIndexKeyProvider anonymousKeys;
 
     /**
      * @param encoder 운영에서는 cost 10 BCrypt를 넣는다. 더미 해시도 같은 encoder로 만들어 비용을 맞춘다.
      * @param failureLimit 연속 실패 상한(기본 10). 1 이상이어야 한다. 0이면 제한이 없어 우회 경로가 되므로 거부한다.
      * @param lockoutSeconds 상한에 닿은 뒤 잠금 시간(기본 900). 1 이상 {@link #MAX_LOCKOUT_SECONDS} 이하여야 한다.
+     * @param anonymousKeys 없는 로그인 ID 카운터 키의 출처. 인스턴스 사이에 같은 값이어야 한다(무작위 키 대체 금지).
      */
     public DynamoCredentialAdapter(DynamoDbClient dynamo, String identityTable, PasswordEncoder encoder,
-                                   Clock clock, int failureLimit, long lockoutSeconds) {
+                                   Clock clock, int failureLimit, long lockoutSeconds,
+                                   EmailIndexKeyProvider anonymousKeys) {
         this.dynamo = Objects.requireNonNull(dynamo);
+        this.anonymousKeys = Objects.requireNonNull(anonymousKeys, "anonymous counter key source is required");
         this.identityTable = Objects.requireNonNull(identityTable);
         this.encoder = Objects.requireNonNull(encoder);
         this.clock = Objects.requireNonNull(clock);
@@ -207,13 +214,17 @@ public class DynamoCredentialAdapter implements CredentialPort {
         return new FailureState(exists, numberOrZero(row, "failCount"), numberOrZero(row, "lockedUntil"));
     }
 
+    /** 도메인 접두로 이메일 인덱스·코드 해시와 입력을 분리한다. 평문 로그인 ID는 출력에 그대로 나가지 않는다(해시 값만). */
     private String anonymousId(String loginId) {
+        byte[] key = anonymousKeys.hmacKey();
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(anonymousKey, "HmacSHA256"));
-            return HexFormat.of().formatHex(mac.doFinal(loginId.getBytes(StandardCharsets.UTF_8)));
-        } catch (java.security.GeneralSecurityException failure) {
-            throw new IllegalStateException("HMAC-SHA256 is unavailable", failure);
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            return HexFormat.of().formatHex(mac.doFinal(("devai-loginfail-anon\u0000" + loginId).getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException impossible) {
+            throw new IllegalStateException("HMAC-SHA256 is unavailable", null);
+        } finally {
+            Arrays.fill(key, (byte) 0);
         }
     }
 
