@@ -31,8 +31,11 @@ class StreamLambdaHandlerTest {
     @Test
     void bootsWithLambdaProfileAndRoutesApiGatewayProxyRequests() throws Exception {
         // Actuator health is served by Spring MVC on the single Lambda servlet context (no management port).
-        // The status may be DOWN here (no real DynamoDB or readiness signal), so only routing is asserted.
-        assertThat(invoke("/actuator/health")).contains("status").doesNotContain("\"statusCode\":404");
+        // The status may be DOWN here (no real DynamoDB or readiness signal), so only the body shape is asserted.
+        // show-details: never means the body has "status" but no components or details.
+        String health = invoke("/actuator/health");
+        assertThat(health).doesNotContain("\"statusCode\":404").contains("\\\"status\\\":")
+                .doesNotContain("components").doesNotContain("details");
         // Metrics must not be reachable through API Gateway (prometheus scrape contract).
         assertThat(invoke("/actuator/prometheus")).contains("\"statusCode\":404");
         assertThat(invoke("/actuator/info")).contains("\"statusCode\":404");

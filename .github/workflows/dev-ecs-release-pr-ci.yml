@@ -63,6 +63,30 @@ jobs:
         if: matrix.service == 'core'
         run: ./gradlew -p platform-core test --no-daemon --stacktrace --console=plain
 
+  # Added job only. The existing check names and the container release path are unchanged. The Lambda handler tests
+  # (actuator exposure, lambda profile boot) run in their own job because `test` does not include them.
+  lambda-handler:
+    name: Test Lambda handler (core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out exact PR source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify checkout
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: Set up Java
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Test Lambda handler
+        run: ./gradlew -p platform-core :app:lambdaTestTask --no-daemon --stacktrace --console=plain
+
   caller-contract:
     name: Check DEV release caller contract
     runs-on: ubuntu-latest
