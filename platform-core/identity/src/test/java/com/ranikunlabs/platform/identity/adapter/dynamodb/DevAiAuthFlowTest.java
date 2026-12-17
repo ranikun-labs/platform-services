@@ -477,6 +477,34 @@ class DevAiAuthFlowTest {
     }
 
     @Test
+    void attemptLockoutEndsExactlyAtTheConfiguredSecondAfterTheCapAttempt() {
+        Env env = new Env();
+        env.with(services -> {
+            var mailbox = DevMailboxes.of(services);
+            services.signup().signup("olga.dev", "olga@example.com", "correct-horse");
+            services.verification().request("olga.dev");
+            String first = mailbox.peek("olga@example.com").orElseThrow();
+            String wrong = first.equals("000000") ? "000001" : "000000";
+            // 상한에 닿은 시도 시각 T. 제한은 T + 900초에 끝난다(시도 뒤 재발급 요청으로 늘어나지 않는다).
+            for (int i = 0; i < 3; i++) {
+                assertThat(services.verification().confirm("olga.dev", wrong)).isEqualTo(ConfirmOutcome.REJECTED);
+            }
+            long capAt = env.clock.now.getEpochSecond();
+            env.clock.now = env.clock.now.plusSeconds(100);
+            services.verification().request("olga.dev");
+            env.clock.now = env.clock.now.plusSeconds(799); // T + 899: 만료 직전
+            services.verification().request("olga.dev");
+            assertThat(mailbox.sentCount("olga@example.com")).as("만료 직전 재발급 거부").isEqualTo(1);
+            assertThat(env.clock.now.getEpochSecond() - capAt).isEqualTo(899L);
+            env.clock.now = env.clock.now.plusSeconds(1); // T + 900: 만료 시점
+            services.verification().request("olga.dev");
+            assertThat(mailbox.sentCount("olga@example.com")).as("만료 직후 재발급 허용").isEqualTo(2);
+            String second = mailbox.peek("olga@example.com").orElseThrow();
+            assertThat(services.verification().confirm("olga.dev", second)).isEqualTo(ConfirmOutcome.CONFIRMED);
+        });
+    }
+
+    @Test
     void lockoutLengthIsConfigurableAndDefaultsToFifteenMinutes() {
         Env env = new Env();
         env.with(services -> {
