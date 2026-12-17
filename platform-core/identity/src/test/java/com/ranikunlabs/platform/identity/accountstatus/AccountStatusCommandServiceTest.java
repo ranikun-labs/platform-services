@@ -1,0 +1,417 @@
+package com.ranikunlabs.platform.identity.accountstatus;
+
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService;
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.RevokeResult;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorConflictException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusNotFoundException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.IllegalAccountStatusTransitionException;
+import com.ranikunlabs.platform.identity.core.AccountStatus;
+import org.junit.jupiter.api.Test;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * 판정 순서와 마커 규칙을 시험한다. 저장소는 실제 DynamoDB 조건과 같은 규칙(version, 마커, 상태, 표식)을 가진
+ * 메모리 구현이다. 식 문자열 자체는 DynamoAccountStatusStoreAdapterTest가 고정한다.
+ */
+class AccountStatusCommandServiceTest {
+
+    private static final long NOW = 1_800_000_000L;
+    private static final long SKEW = 10;
+    private static final long FAR_FUTURE = NOW + 100_000;
+
+    private final Clock clock = Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC);
+    private final UUID account = UUID.randomUUID();
+
+    @Test
+    void blockMovesActiveToSuspendedAndNeverLowersMarkers() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 3, null, FAR_FUTURE));
+
+        service(store).block(account);
+
+        AccountStatusMirror after = store.row(account);
+        assertThat(after.status()).isEqualTo(AccountStatus.SUSPENDED);
+        assertThat(after.version()).isEqualTo(4);
+        assertThat(after.revokedAfter()).isEqualTo(NOW + SKEW);
+        assertThat(after.mcpRevokedAfter()).isEqualTo(FAR_FUTURE);
+    }
+
+    @Test
+    void blockOfMissingRowIsNotFoundAndCreatesNothing() {
+        FakeStore store = new FakeStore();
+
+        assertThatThrownBy(() -> service(store).block(account)).isInstanceOf(AccountStatusNotFoundException.class);
+        assertThat(store.row(account)).isNull();
+    }
+
+    @Test
+    void blockFromSuspendedIsRejectedWithoutWriting() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.SUSPENDED, 2, NOW, NOW));
+
+        assertThatThrownBy(() -> service(store).block(account))
+                .isInstanceOf(IllegalAccountStatusTransitionException.class);
+        assertThat(store.writes).isZero();
+    }
+
+    @Test
+    void blockRereadsAndRecomputesAfterAConditionMiss() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 3, null, null));
+        store.beforeNextWrite = () -> store.bumpVersionWithoutStatusChange(account);
+
+        service(store).block(account);
+
+        assertThat(store.row(account).status()).isEqualTo(AccountStatus.SUSPENDED);
+        assertThat(store.writes).isEqualTo(2);
+    }
+
+    @Test
+    void blockGivesUpAfterTheAttemptLimit() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 3, null, null));
+        store.alwaysBumpBeforeWrite = true;
+
+        assertThatThrownBy(() -> service(store).block(account))
+                .isInstanceOf(AccountStatusMirrorConflictException.class);
+        assertThat(store.writes).isEqualTo(AccountStatusCommandService.MAX_CONDITION_ATTEMPTS);
+    }
+
+    @Test
+    void revokeWritesRevokedAndMcpMarkerAndResolvesPending() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+
+        assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.REVOKED);
+
+        AccountStatusMirror after = store.row(account);
+        assertThat(after.devAiAccess()).isEqualTo("REVOKED");
+        assertThat(after.version()).isEqualTo(6);
+        assertThat(after.mcpRevokedAfter()).isEqualTo(NOW + SKEW);
+        // 회수는 계정 상태와 revokedAfter를 건드리지 않는다.
+        assertThat(after.status()).isEqualTo(AccountStatus.ACTIVE);
+        assertThat(after.revokedAfter()).isNull();
+        assertThat(store.pendingOpen(account)).isFalse();
+    }
+
+    @Test
+    void secondRevokeIsNoopAndStillClosesPending() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "REVOKED"));
+        store.markPendingOpen(account);
+
+        assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.NOOP);
+        assertThat(store.writes).isZero();
+        assertThat(store.pendingOpen(account)).isFalse();
+    }
+
+    @Test
+    void revokeOfMissingRowMarksPendingAndCreatesNoRow() {
+        FakeStore store = new FakeStore();
+
+        assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.FAILED);
+        assertThat(store.row(account)).isNull();
+        assertThat(store.pendingOpen(account)).isTrue();
+    }
+
+    @Test
+    void revokeThatNeverWinsItsConditionFailsAndLeavesPendingOpen() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        store.alwaysBumpBeforeWrite = true;
+
+        assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.FAILED);
+        assertThat(store.pendingOpen(account)).isTrue();
+    }
+
+    @Test
+    void storageFailureDuringRevokeMarksPendingAndFailsClosed() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        store.failNextRevokeWrite = true;
+
+        assertThat(service(store).revokeDevAi(account)).isEqualTo(RevokeResult.FAILED);
+        assertThat(store.pendingOpen(account)).isTrue();
+    }
+
+    @Test
+    void automaticGrantSetsGrantedForActiveAccountWithoutDevAiCopy() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 2, null, null));
+
+        assertThat(service(store).grantDevAiAutomatically(account)).isTrue();
+        assertThat(store.row(account).devAiAccess()).isEqualTo("GRANTED");
+        assertThat(store.row(account).version()).isEqualTo(3);
+    }
+
+    @Test
+    void automaticGrantIsDeniedWhilePendingIsOpen() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 2, null, null));
+        store.markPendingOpen(account);
+
+        assertThat(service(store).grantDevAiAutomatically(account)).isFalse();
+        assertThat(store.row(account).devAiAccess()).isNull();
+    }
+
+    @Test
+    void automaticGrantNeverRevivesRevoked() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 4, null, NOW, "REVOKED"));
+
+        assertThat(service(store).grantDevAiAutomatically(account)).isFalse();
+        assertThat(store.row(account).devAiAccess()).isEqualTo("REVOKED");
+    }
+
+    @Test
+    void automaticGrantIsDeniedForNonActiveOrMissingAccounts() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.INACTIVE, 1, null, null));
+
+        assertThat(service(store).grantDevAiAutomatically(account)).isFalse();
+        assertThat(service(store).grantDevAiAutomatically(UUID.randomUUID())).isFalse();
+    }
+
+    @Test
+    void automaticGrantStorageFailureIsDeniedNotThrown() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 2, null, null));
+        store.failReads = true;
+
+        assertThat(service(store).grantDevAiAutomatically(account)).isFalse();
+    }
+
+    @Test
+    void revokeArrivingAfterGrantReadWinsAndGrantIsDenied() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 2, null, null));
+        // 부여가 읽은 뒤, 쓰기 전에 회수가 끝난다.
+        store.afterNextRead = () -> service(store).revokeDevAi(account);
+
+        assertThat(service(store).grantDevAiAutomatically(account)).isFalse();
+        assertThat(store.row(account).devAiAccess()).isEqualTo("REVOKED");
+        assertThat(store.pendingOpen(account)).isFalse();
+    }
+
+    @Test
+    void concurrentRevokeAndAutomaticGrantAlwaysEndRevoked() throws InterruptedException {
+        for (int round = 0; round < 50; round++) {
+            FakeStore store = new FakeStore();
+            UUID id = UUID.randomUUID();
+            store.put(id, new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null));
+            AccountStatusCommandService service = service(store);
+            CountDownLatch start = new CountDownLatch(1);
+            Thread grant = new Thread(() -> await(start, () -> service.grantDevAiAutomatically(id)));
+            Thread revoke = new Thread(() -> await(start, () -> service.revokeDevAi(id)));
+            grant.start();
+            revoke.start();
+            start.countDown();
+            grant.join();
+            revoke.join();
+
+            assertThat(store.row(id).devAiAccess()).isEqualTo("REVOKED");
+            assertThat(store.pendingOpen(id)).isFalse();
+            assertThat(store.row(id).mcpRevokedAfter()).isNotNull();
+        }
+    }
+
+    @Test
+    void regrantOnlyFromRevokedAndActiveAndKeepsMarkers() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 6, null, FAR_FUTURE, "REVOKED"));
+
+        assertThat(service(store).regrantDevAi(account)).isTrue();
+        AccountStatusMirror after = store.row(account);
+        assertThat(after.devAiAccess()).isEqualTo("GRANTED");
+        assertThat(after.mcpRevokedAfter()).isEqualTo(FAR_FUTURE);
+        assertThat(after.version()).isEqualTo(7);
+    }
+
+    @Test
+    void regrantIsDeniedWhenNotRevokedOrWhilePending() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 6, null, null, "GRANTED"));
+        assertThat(service(store).regrantDevAi(account)).isFalse();
+
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 6, null, null, "REVOKED"));
+        store.markPendingOpen(account);
+        assertThat(service(store).regrantDevAi(account)).isFalse();
+        assertThat(store.row(account).devAiAccess()).isEqualTo("REVOKED");
+    }
+
+    @Test
+    void negativeSkewIsRejected() {
+        assertThatThrownBy(() -> new AccountStatusCommandService(new FakeStore(), clock, -1))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private AccountStatusCommandService service(FakeStore store) {
+        return new AccountStatusCommandService(store, clock, SKEW);
+    }
+
+    private static void await(CountDownLatch start, Runnable action) {
+        try {
+            start.await();
+            action.run();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * DynamoDB 조건을 흉내 낸 메모리 저장소. 메서드는 동기화되어 단일 항목 조건부 쓰기처럼 원자적이다.
+     */
+    static final class FakeStore implements AccountStatusStorePort {
+
+        private final Map<UUID, AccountStatusMirror> rows = new HashMap<>();
+        /** 값은 미완료 여부다. 키가 없으면 표식 자체가 없다. */
+        private final Map<UUID, Boolean> pending = new HashMap<>();
+        int writes;
+        boolean alwaysBumpBeforeWrite;
+        boolean failNextRevokeWrite;
+        boolean failReads;
+        Runnable beforeNextWrite;
+        Runnable afterNextRead;
+
+        synchronized void put(UUID id, AccountStatusMirror row) {
+            rows.put(id, row);
+        }
+
+        synchronized AccountStatusMirror row(UUID id) {
+            return rows.get(id);
+        }
+
+        synchronized boolean pendingOpen(UUID id) {
+            return Boolean.TRUE.equals(pending.get(id));
+        }
+
+        synchronized void markPendingOpen(UUID id) {
+            pending.put(id, true);
+        }
+
+        synchronized void bumpVersionWithoutStatusChange(UUID id) {
+            AccountStatusMirror r = rows.get(id);
+            rows.put(id, new AccountStatusMirror(r.status(), r.version() + 1, r.revokedAfter(),
+                    r.mcpRevokedAfter(), r.devAiAccess()));
+        }
+
+        @Override
+        public synchronized Optional<AccountStatusMirror> read(UUID accountId) {
+            if (failReads) {
+                throw new AccountStatusStoreException("injected read failure", null);
+            }
+            AccountStatusMirror snapshot = rows.get(accountId);
+            if (afterNextRead != null) {
+                Runnable hook = afterNextRead;
+                afterNextRead = null;
+                hook.run();
+            }
+            return Optional.ofNullable(snapshot);
+        }
+
+        @Override
+        public synchronized WriteResult transition(UUID accountId, AccountStatusMirror expected, AccountStatus next,
+                                                   long newVersion, long newRevokedAfter, long newMcpRevokedAfter,
+                                                   Audit audit) {
+            beforeWrite();
+            writes++;
+            if (!matches(accountId, expected)) {
+                return WriteResult.CONDITION_FAILED;
+            }
+            AccountStatusMirror current = rows.get(accountId);
+            rows.put(accountId, new AccountStatusMirror(next, newVersion, newRevokedAfter, newMcpRevokedAfter,
+                    current.devAiAccess()));
+            return WriteResult.COMMITTED;
+        }
+
+        @Override
+        public synchronized WriteResult revokeDevAi(UUID accountId, AccountStatusMirror expected, long newVersion,
+                                                    long newMcpRevokedAfter) {
+            beforeWrite();
+            writes++;
+            if (failNextRevokeWrite) {
+                failNextRevokeWrite = false;
+                throw new AccountStatusStoreException("injected revoke failure", null);
+            }
+            if (!matches(accountId, expected)) {
+                return WriteResult.CONDITION_FAILED;
+            }
+            AccountStatusMirror current = rows.get(accountId);
+            rows.put(accountId, new AccountStatusMirror(current.status(), newVersion, current.revokedAfter(),
+                    newMcpRevokedAfter, "REVOKED"));
+            return WriteResult.COMMITTED;
+        }
+
+        @Override
+        public synchronized WriteResult grantDevAi(UUID accountId, long readVersion, long newVersion, GrantMode mode) {
+            beforeWrite();
+            writes++;
+            if (pendingOpen(accountId)) {
+                return WriteResult.CONDITION_FAILED;
+            }
+            AccountStatusMirror current = rows.get(accountId);
+            if (current == null || current.version() != readVersion || current.status() != AccountStatus.ACTIVE) {
+                return WriteResult.CONDITION_FAILED;
+            }
+            boolean modeOk = mode == GrantMode.AUTOMATIC
+                    ? current.devAiAccess() == null
+                    : "REVOKED".equals(current.devAiAccess());
+            if (!modeOk) {
+                return WriteResult.CONDITION_FAILED;
+            }
+            rows.put(accountId, new AccountStatusMirror(current.status(), newVersion, current.revokedAfter(),
+                    current.mcpRevokedAfter(), "GRANTED"));
+            return WriteResult.COMMITTED;
+        }
+
+        @Override
+        public synchronized void markRevokePending(UUID accountId) {
+            pending.put(accountId, true);
+        }
+
+        @Override
+        public synchronized void resolveRevokePending(UUID accountId) {
+            if (pending.containsKey(accountId)) {
+                pending.put(accountId, false);
+            }
+        }
+
+        private void beforeWrite() {
+            if (alwaysBumpBeforeWrite) {
+                // 쓰기 직전마다 다른 쓰기가 끼어든 것처럼 version을 올린다.
+                for (UUID id : List.copyOf(rows.keySet())) {
+                    bumpVersionWithoutStatusChange(id);
+                }
+            }
+            if (beforeNextWrite != null) {
+                Runnable hook = beforeNextWrite;
+                beforeNextWrite = null;
+                hook.run();
+            }
+        }
+
+        private boolean matches(UUID accountId, AccountStatusMirror expected) {
+            AccountStatusMirror current = rows.get(accountId);
+            return current != null
+                    && current.version() == expected.version()
+                    && Objects.equals(current.revokedAfter(), expected.revokedAfter())
+                    && Objects.equals(current.mcpRevokedAfter(), expected.mcpRevokedAfter());
+        }
+    }
+}

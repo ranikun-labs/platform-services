@@ -1,0 +1,293 @@
+package com.ranikunlabs.platform.identity.adapter.dynamodb;
+
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort;
+import com.ranikunlabs.platform.identity.core.AccountStatus;
+import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
+import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
+
+import java.time.Clock;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+
+/**
+ * {@link AccountStatusStorePort}의 DynamoDB 구현(YOU-CORE 항목 3). 조건식 문자열과 Names/Values는
+ * 여기서 만들고, {@link DynamoTransactions}가 1:1 검증을 한다.
+ *
+ * <p>{@code account-status}(PK accountId)와 {@code identity}(PK pk, SK sk) 두 테이블을 쓴다.
+ * 차단 감사와 회수 표식은 identity 테이블에 있다. 조건 실패와 충돌은 "쓰지 않음"으로 보고, 장애는 예외로 보낸다.
+ */
+public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
+
+    static final String ACCOUNT_ID = "accountId";
+    static final String STATUS = "accountStatus";
+    static final String VERSION = "version";
+    static final String REVOKED_AFTER = "revokedAfter";
+    static final String MCP_REVOKED_AFTER = "mcpRevokedAfter";
+    static final String DEV_AI_ACCESS = "devAiAccess";
+    static final String UPDATED_AT = "updatedAt";
+    static final String PENDING_PREFIX = "REVOKE_PENDING#";
+    static final String PENDING_SK = "REVOKE";
+    static final String RESOLVED_AT = "resolvedAt";
+    static final String CREATED_AT = "createdAt";
+    static final String ACCOUNT_PREFIX = "ACCT#";
+
+    private final DynamoDbClient dynamo;
+    private final String accountStatusTable;
+    private final String identityTable;
+    private final Clock clock;
+    private final DynamoTransactions transactions;
+
+    public DynamoAccountStatusStoreAdapter(
+            DynamoDbClient dynamo, String accountStatusTable, String identityTable, Clock clock) {
+        this.dynamo = Objects.requireNonNull(dynamo);
+        this.accountStatusTable = Objects.requireNonNull(accountStatusTable);
+        this.identityTable = Objects.requireNonNull(identityTable);
+        this.clock = Objects.requireNonNull(clock);
+        this.transactions = new DynamoTransactions(dynamo, 0);
+    }
+
+    @Override
+    public Optional<AccountStatusMirror> read(UUID accountId) {
+        Map<String, AttributeValue> item;
+        try {
+            item = dynamo.getItem(GetItemRequest.builder()
+                    .tableName(accountStatusTable)
+                    .key(Map.of(ACCOUNT_ID, s(accountId.toString())))
+                    .consistentRead(true)
+                    .build()).item();
+        } catch (SdkException failure) {
+            throw new AccountStatusStoreException("account-status read failed", failure);
+        }
+        if (item == null || item.isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(new AccountStatusMirror(
+                    AccountStatus.valueOf(item.get(STATUS).s()),
+                    Long.parseLong(item.get(VERSION).n()),
+                    optionalNumber(item, REVOKED_AFTER),
+                    optionalNumber(item, MCP_REVOKED_AFTER),
+                    optionalString(item, DEV_AI_ACCESS)));
+        } catch (RuntimeException malformed) {
+            // 알 수 없는 상태나 필수 속성 누락은 쓸 수 없는 데이터다. 저장소 실패로 보고 거부한다(fail-closed).
+            throw new AccountStatusStoreException("account-status item is malformed", malformed);
+        }
+    }
+
+    @Override
+    public WriteResult transition(
+            UUID accountId,
+            AccountStatusMirror expected,
+            AccountStatus next,
+            long newVersion,
+            long newRevokedAfter,
+            long newMcpRevokedAfter,
+            Audit audit
+    ) {
+        Map<String, AttributeValue> values = new HashMap<>();
+        Map<String, String> names = Map.of(
+                "#s", STATUS, "#v", VERSION, "#ra", REVOKED_AFTER, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT);
+        values.put(":st", s(next.name()));
+        values.put(":newV", n(newVersion));
+        values.put(":ra", n(newRevokedAfter));
+        values.put(":mra", n(newMcpRevokedAfter));
+        values.put(":now", n(clock.instant().getEpochSecond()));
+        values.put(":readV", n(expected.version()));
+        String update = "SET #s = :st, #v = :newV, #ra = :ra, #mra = :mra, #u = :now";
+        String condition = "#v = :readV AND " + markerCondition("#ra", ":readRA", expected.revokedAfter(), values)
+                + " AND " + markerCondition("#mra", ":readMRA", expected.mcpRevokedAfter(), values);
+
+        String auditId = SecureTokenGenerator.uuidV4().toString();
+        Map<String, AttributeValue> auditItem = new HashMap<>();
+        auditItem.put("pk", s(ACCOUNT_PREFIX + accountId));
+        auditItem.put("sk", s("AUDIT#" + audit.at() + "#" + auditId));
+        auditItem.put("action", s(audit.action()));
+        auditItem.put("at", n(audit.at().getEpochSecond()));
+
+        List<TransactWriteItem> items = List.of(
+                DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
+                        update, condition, names, values),
+                DynamoTransactions.put(identityTable, auditItem, "attribute_not_exists(#pk)",
+                        Map.of("#pk", "pk"), Map.of()));
+        return toWriteResult(transactions.execute(items, SecureTokenGenerator.uuidV4().toString()));
+    }
+
+    @Override
+    public WriteResult revokeDevAi(UUID accountId, AccountStatusMirror expected, long newVersion, long newMcpRevokedAfter) {
+        Map<String, AttributeValue> values = new HashMap<>();
+        Map<String, String> names = Map.of("#d", DEV_AI_ACCESS, "#v", VERSION, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT);
+        values.put(":revoked", s("REVOKED"));
+        values.put(":newV", n(newVersion));
+        values.put(":newMRA", n(newMcpRevokedAfter));
+        values.put(":now", n(clock.instant().getEpochSecond()));
+        values.put(":readV", n(expected.version()));
+        String update = "SET #d = :revoked, #v = :newV, #mra = :newMRA, #u = :now";
+        String condition = "#v = :readV AND " + markerCondition("#mra", ":readMRA", expected.mcpRevokedAfter(), values);
+        DynamoTransactions.requireMatchingPlaceholders(names, values, update, condition);
+        try {
+            dynamo.updateItem(UpdateItemRequest.builder()
+                    .tableName(accountStatusTable)
+                    .key(Map.of(ACCOUNT_ID, s(accountId.toString())))
+                    .updateExpression(update)
+                    .conditionExpression(condition)
+                    .expressionAttributeNames(names)
+                    .expressionAttributeValues(values)
+                    .build());
+            return WriteResult.COMMITTED;
+        } catch (ConditionalCheckFailedException conflict) {
+            return WriteResult.CONDITION_FAILED;
+        } catch (SdkException failure) {
+            throw new AccountStatusStoreException("account-status revoke failed", failure);
+        }
+    }
+
+    @Override
+    public WriteResult grantDevAi(UUID accountId, long readVersion, long newVersion, GrantMode mode) {
+        Objects.requireNonNull(mode);
+        Map<String, AttributeValue> values = new HashMap<>();
+        Map<String, String> names = Map.of("#d", DEV_AI_ACCESS, "#v", VERSION, "#s", STATUS, "#u", UPDATED_AT);
+        values.put(":granted", s("GRANTED"));
+        values.put(":newV", n(newVersion));
+        values.put(":now", n(clock.instant().getEpochSecond()));
+        values.put(":readV", n(readVersion));
+        values.put(":active", s(AccountStatus.ACTIVE.name()));
+        String update = "SET #d = :granted, #v = :newV, #u = :now";
+        // 자동 부여는 REVOKED를 되살리지 않는다(attribute_not_exists). 운영자 재부여는 REVOKED에서만 한다.
+        String modeCondition;
+        if (mode == GrantMode.AUTOMATIC) {
+            modeCondition = "attribute_not_exists(#d)";
+        } else {
+            modeCondition = "#d = :revoked";
+            values.put(":revoked", s("REVOKED"));
+        }
+        String condition = "#v = :readV AND #s = :active AND " + modeCondition;
+
+        List<TransactWriteItem> items = List.of(
+                DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
+                        update, condition, names, values),
+                pendingCheck(accountId));
+        return toWriteResult(transactions.execute(items, SecureTokenGenerator.uuidV4().toString()));
+    }
+
+    @Override
+    public void markRevokePending(UUID accountId) {
+        Map<String, AttributeValue> key = pendingKey(accountId);
+        Map<String, AttributeValue> item = new HashMap<>(key);
+        item.put(CREATED_AT, n(clock.instant().getEpochSecond()));
+        try {
+            dynamo.putItem(PutItemRequest.builder()
+                    .tableName(identityTable)
+                    .item(item)
+                    .conditionExpression("attribute_not_exists(#pk)")
+                    .expressionAttributeNames(Map.of("#pk", "pk"))
+                    .build());
+            return;
+        } catch (ConditionalCheckFailedException exists) {
+            // 이미 항목이 있다. 미완료면 createdAt을 보존하고, 종결된 항목이면 다시 연다.
+        } catch (SdkException failure) {
+            throw new AccountStatusStoreException("revoke pending write failed", failure);
+        }
+        Map<String, String> names = Map.of("#res", RESOLVED_AT, "#ca", CREATED_AT);
+        Map<String, AttributeValue> values = Map.of(":now", n(clock.instant().getEpochSecond()));
+        String update = "REMOVE #res SET #ca = :now";
+        String condition = "attribute_exists(#res)";
+        DynamoTransactions.requireMatchingPlaceholders(names, values, update, condition);
+        try {
+            dynamo.updateItem(UpdateItemRequest.builder()
+                    .tableName(identityTable)
+                    .key(key)
+                    .updateExpression(update)
+                    .conditionExpression(condition)
+                    .expressionAttributeNames(names)
+                    .expressionAttributeValues(values)
+                    .build());
+        } catch (ConditionalCheckFailedException stillOpen) {
+            // 이미 미완료 표식이다. 그대로 둔다.
+        } catch (SdkException failure) {
+            throw new AccountStatusStoreException("revoke pending reopen failed", failure);
+        }
+    }
+
+    @Override
+    public void resolveRevokePending(UUID accountId) {
+        Map<String, String> names = Map.of("#pk", "pk", "#res", RESOLVED_AT);
+        Map<String, AttributeValue> values = Map.of(":now", n(clock.instant().getEpochSecond()));
+        String update = "SET #res = :now";
+        String condition = "attribute_exists(#pk) AND attribute_not_exists(#res)";
+        DynamoTransactions.requireMatchingPlaceholders(names, values, update, condition);
+        try {
+            dynamo.updateItem(UpdateItemRequest.builder()
+                    .tableName(identityTable)
+                    .key(pendingKey(accountId))
+                    .updateExpression(update)
+                    .conditionExpression(condition)
+                    .expressionAttributeNames(names)
+                    .expressionAttributeValues(values)
+                    .build());
+        } catch (ConditionalCheckFailedException alreadyResolved) {
+            // 이미 종결됐다. 무시한다.
+        } catch (SdkException failure) {
+            throw new AccountStatusStoreException("revoke pending resolve failed", failure);
+        }
+    }
+
+    /** 미완료 회수 표식이 없어야 한다(종결된 항목은 허용). 부여 Transact의 두 번째 항목이다. */
+    private TransactWriteItem pendingCheck(UUID accountId) {
+        return DynamoTransactions.check(identityTable, pendingKey(accountId),
+                "attribute_not_exists(#pk) OR attribute_exists(#res)",
+                Map.of("#pk", "pk", "#res", RESOLVED_AT), Map.of());
+    }
+
+    private static Map<String, AttributeValue> pendingKey(UUID accountId) {
+        return Map.of("pk", s(PENDING_PREFIX + accountId), "sk", s(PENDING_SK));
+    }
+
+    private static WriteResult toWriteResult(DynamoTransactions.Outcome outcome) {
+        // 조건 실패(계정 항목 또는 표식)와 TransactionConflict는 모두 "쓰지 않음"이다. 부여는 fail-closed다.
+        return switch (outcome) {
+            case DynamoTransactions.Committed ignored -> WriteResult.COMMITTED;
+            case DynamoTransactions.ConditionFailed ignored -> WriteResult.CONDITION_FAILED;
+            case DynamoTransactions.Conflict ignored -> WriteResult.CONDITION_FAILED;
+        };
+    }
+
+    /** 기대값이 없으면 attribute_not_exists, 있으면 같은 값이어야 한다. */
+    private static String markerCondition(String name, String placeholder, Long expected, Map<String, AttributeValue> values) {
+        if (expected == null) {
+            return "attribute_not_exists(" + name + ")";
+        }
+        values.put(placeholder, n(expected));
+        return "(attribute_not_exists(" + name + ") OR " + name + " = " + placeholder + ")";
+    }
+
+    private static String optionalString(Map<String, AttributeValue> item, String name) {
+        AttributeValue value = item.get(name);
+        return value == null ? null : value.s();
+    }
+
+    private static Long optionalNumber(Map<String, AttributeValue> item, String name) {
+        AttributeValue value = item.get(name);
+        return value == null ? null : Long.parseLong(value.n());
+    }
+
+    private static AttributeValue s(String value) {
+        return AttributeValue.builder().s(value).build();
+    }
+
+    private static AttributeValue n(long value) {
+        return AttributeValue.builder().n(Long.toString(value)).build();
+    }
+}
