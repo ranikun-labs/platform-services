@@ -12,6 +12,14 @@ spring:
       - org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration
       - org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration
 
+# Lambda serves everything through API Gateway events. There is no listening port and no second management port,
+# so actuator endpoints share the single servlet context (the separate management child context cannot start there).
+server:
+  port: 0
+management:
+  server:
+    port:
+
 platform:
   identity:
     store: dynamodb
