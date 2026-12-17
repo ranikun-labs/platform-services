@@ -125,7 +125,7 @@ class DevAiConsentTokenFlowIntegrationTest {
 
     private String issueToken() throws Exception {
         String body = mvc.perform(authenticated(TOKEN_PATH,
-                        "{\"clientId\":\"client-42\",\"interactionUid\":\"" + INTERACTION + "\"}"))
+                        "{\"clientId\":\"client-42\",\"interactionUid\":\"" + INTERACTION + "\",\"scope\":\"read write\"}"))
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString();
         Map<?, ?> response = JSON.readValue(body, Map.class);
@@ -134,7 +134,7 @@ class DevAiConsentTokenFlowIntegrationTest {
 
     private String confirmBody(String interaction, String token) {
         return "{\"clientId\":\"client-42\",\"interactionUid\":\"" + interaction + "\",\"bindingHash\":\"" + BINDING
-                + "\",\"consentToken\":\"" + token + "\"}";
+                + "\",\"consentToken\":\"" + token + "\",\"scope\":\"read write\"}";
     }
 
     @Test

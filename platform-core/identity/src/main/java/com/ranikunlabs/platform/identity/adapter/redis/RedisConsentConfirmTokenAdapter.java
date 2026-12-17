@@ -53,14 +53,15 @@ public class RedisConsentConfirmTokenAdapter implements ConsentConfirmTokenIssue
     }
 
     @Override
-    public String issue(UUID accountId, String clientId, String interactionUid, String bearerSha256) {
+    public String issue(UUID accountId, String clientId, String interactionUid, String bearerSha256,
+                        String scope) {
         byte[] raw = new byte[TOKEN_BYTES];
         random.nextBytes(raw);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
         Boolean stored;
         try {
             stored = redisTemplate.opsForValue().setIfAbsent(
-                    key(token), fingerprint(accountId, bearerSha256, interactionUid, clientId), ttl);
+                    key(token), fingerprint(accountId, bearerSha256, interactionUid, clientId, scope), ttl);
         } catch (DataAccessException storeFailure) {
             throw unavailable(storeFailure);
         }
@@ -82,7 +83,8 @@ public class RedisConsentConfirmTokenAdapter implements ConsentConfirmTokenIssue
         if (stored == null) {
             return Outcome.INVALID;
         }
-        String expected = fingerprint(claim.accountId(), claim.bearerSha256(), claim.interactionUid(), claim.clientId());
+        String expected = fingerprint(claim.accountId(), claim.bearerSha256(), claim.interactionUid(), claim.clientId(),
+                claim.scope());
         boolean bound = MessageDigest.isEqual(
                 stored.getBytes(StandardCharsets.UTF_8), expected.getBytes(StandardCharsets.UTF_8));
         return bound ? Outcome.CONSUMED : Outcome.INVALID;
@@ -100,8 +102,9 @@ public class RedisConsentConfirmTokenAdapter implements ConsentConfirmTokenIssue
      * <p>Consequence: a Bearer refresh changes the hash, so a token issued under the old Bearer is refused (fail-closed).
      * The user must reopen the consent screen to get a new token.
      */
-    private static String fingerprint(UUID accountId, String bearerSha256, String interactionUid, String clientId) {
-        return sha256Hex(accountId + "\n" + bearerSha256 + "\n" + interactionUid + "\n" + clientId);
+    private static String fingerprint(UUID accountId, String bearerSha256, String interactionUid, String clientId,
+                                      String scope) {
+        return sha256Hex(accountId + "\n" + bearerSha256 + "\n" + interactionUid + "\n" + clientId + "\n" + scope);
     }
 
     private static ConsentConfirmTokenStoreUnavailableException unavailable(Throwable cause) {

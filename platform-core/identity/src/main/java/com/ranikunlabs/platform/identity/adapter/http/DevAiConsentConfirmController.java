@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity.adapter.http;
 
+import com.ranikunlabs.platform.identity.core.DevAiScope;
 import com.ranikunlabs.platform.identity.application.handoff.IdentityBridgeHandoffService;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenStoreUnavailableException;
@@ -39,7 +40,7 @@ final class DevAiConsentConfirmController {
 
     static final String PATH = "/api/v1/auth/dev-ai/consent/confirm";
 
-    private static final Set<String> REQUEST_FIELDS = Set.of("clientId", "interactionUid", "bindingHash", "consentToken");
+    private static final Set<String> REQUEST_FIELDS = Set.of("clientId", "interactionUid", "bindingHash", "consentToken", "scope");
     private static final Pattern CLIENT_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     private static final Pattern OPAQUE = Pattern.compile("^[\\x21-\\x7e]{1,128}$");
     private static final Pattern BINDING_HASH = Pattern.compile("^[0-9a-f]{64}$");
@@ -77,7 +78,8 @@ final class DevAiConsentConfirmController {
         }
         Request request = Request.from(body);
         HandoffGrant grant = handoffService.createHandoff(accountId, request.clientId(), request.interactionUid(),
-                request.bindingHash(), request.consentToken(), bearerSha256);
+                request.bindingHash(), request.consentToken(), bearerSha256,
+                request.scope());
         return response(HttpStatus.OK, new ConfirmResponse(grant.nonce(), grant.expiresAt()));
     }
 
@@ -94,7 +96,7 @@ final class DevAiConsentConfirmController {
             case CONSENT_TOKEN_EXPIRED -> error(HttpStatus.GONE, "EXPIRED");
             // After the token is consumed, a failure is a server error. A 503 would invite a retry that gets 403 (RPL-447 F5).
             case NONCE_COLLISION, HANDOFF_STORE_FAILED -> error(HttpStatus.INTERNAL_SERVER_ERROR, "GENERAL_FAILURE");
-            case INVALID_CLIENT, INVALID_BINDING, INVALID_INTERACTION, INVALID_DISCONNECT_KEY, DISCONNECT_DISABLED ->
+            case INVALID_CLIENT, INVALID_BINDING, INVALID_INTERACTION, INVALID_SCOPE, INVALID_DISCONNECT_KEY, DISCONNECT_DISABLED ->
                     error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
         };
     }
@@ -128,7 +130,8 @@ final class DevAiConsentConfirmController {
      * Parsed request. Unknown fields, missing fields, non-string values, and malformed formats are all refused
      * as {@code INVALID_REQUEST} before any service call. The values are secrets or bindings and are never echoed.
      */
-    record Request(String clientId, String interactionUid, String bindingHash, String consentToken) {
+    record Request(String clientId, String interactionUid, String bindingHash, String consentToken,
+                   String scope) {
 
         static Request from(Map<String, Object> body) {
             if (body == null || !REQUEST_FIELDS.equals(body.keySet())) {
@@ -150,7 +153,12 @@ final class DevAiConsentConfirmController {
             if (consentToken == null || consentToken.isEmpty()) {
                 throw new HandoffFailureException(HandoffFailureException.Reason.CONSENT_TOKEN_INVALID);
             }
-            return new Request(clientId, interactionUid, bindingHash, consentToken);
+            // G5: non-canonical or empty scope is refused (400 INVALID_REQUEST), never repaired.
+            String scope = string(body, "scope");
+            if (scope == null || !DevAiScope.isCanonical(scope)) {
+                throw new HandoffFailureException(HandoffFailureException.Reason.INVALID_SCOPE);
+            }
+            return new Request(clientId, interactionUid, bindingHash, consentToken, scope);
         }
 
         private static String string(Map<String, Object> body, String key) {

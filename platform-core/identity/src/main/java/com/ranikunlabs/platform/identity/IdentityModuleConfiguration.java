@@ -19,6 +19,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
         IdentityDynamoStoreConfiguration.class,
         SharedSignupConfiguration.class,
         DevAiAuthConfiguration.class,
+        DevAiConsentTokenStoreConfiguration.class,
         com.ranikunlabs.platform.identity.adapter.http.DevAiAuthHttpConfiguration.class
 })
 public class IdentityModuleConfiguration {

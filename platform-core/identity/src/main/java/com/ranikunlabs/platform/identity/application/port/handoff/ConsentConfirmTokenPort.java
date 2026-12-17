@@ -35,7 +35,7 @@ public interface ConsentConfirmTokenPort {
      * {@code bearerSha256} is the SHA-256 hex of the Bearer access token presented with this request (RPL-447).
      * A refreshed access token has a different hash, so a token issued before the refresh is refused.
      */
-    record Claim(String rawToken, UUID accountId, String clientId, String interactionUid, String bearerSha256) {
+    record Claim(String rawToken, UUID accountId, String clientId, String interactionUid, String bearerSha256, String scope) {
 
         public Claim {
             Objects.requireNonNull(rawToken, "rawToken");
@@ -43,6 +43,7 @@ public interface ConsentConfirmTokenPort {
             Objects.requireNonNull(clientId, "clientId");
             Objects.requireNonNull(interactionUid, "interactionUid");
             Objects.requireNonNull(bearerSha256, "bearerSha256");
+            Objects.requireNonNull(scope, "scope");
         }
 
         @Override

@@ -11,6 +11,7 @@ import com.ranikunlabs.platform.identity.application.port.handoff.HandoffGrant;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffRecord;
 import com.ranikunlabs.platform.identity.application.port.handoff.IdentityHandoffStorePort;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
+import com.ranikunlabs.platform.identity.core.DevAiScope;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -154,7 +155,8 @@ public class IdentityBridgeHandoffService {
             String interactionUid,
             String bindingHash,
             String consentToken,
-            String bearerSha256
+            String bearerSha256,
+            String scope
     ) {
         Objects.requireNonNull(accountId);
         if (clientId == null || clientId.isBlank()) {
@@ -169,6 +171,7 @@ public class IdentityBridgeHandoffService {
         if (consentToken == null || consentToken.isEmpty()) {
             throw new HandoffFailureException(Reason.CONSENT_TOKEN_INVALID);
         }
+        requireCanonicalScope(scope);
         requireBearerSha256(bearerSha256);
         Optional<AccountStatusMirror> stored = accountStatus.read(accountId);
         if (stored.isEmpty() || stored.get().status() != AccountStatus.ACTIVE) {
@@ -178,7 +181,7 @@ public class IdentityBridgeHandoffService {
         if (!stored.get().devAiGranted()) {
             throw new HandoffFailureException(Reason.DEV_AI_NOT_GRANTED);
         }
-        switch (consentTokens.consume(new ConsentConfirmTokenPort.Claim(consentToken, accountId, clientId, interactionUid, bearerSha256))) {
+        switch (consentTokens.consume(new ConsentConfirmTokenPort.Claim(consentToken, accountId, clientId, interactionUid, bearerSha256, scope))) {
             case CONSUMED -> { }
             case EXPIRED -> throw new HandoffFailureException(Reason.CONSENT_TOKEN_EXPIRED);
             case INVALID -> throw new HandoffFailureException(Reason.CONSENT_TOKEN_INVALID);
@@ -197,7 +200,8 @@ public class IdentityBridgeHandoffService {
                 t + HANDOFF_LIFETIME_SECONDS + clockSkewSeconds,
                 t,
                 clientId,
-                interactionUid);
+                interactionUid,
+                scope);
         boolean written;
         try {
             written = handoffStore.putIfAbsent(record);
@@ -224,9 +228,11 @@ public class IdentityBridgeHandoffService {
      * @throws com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenStoreUnavailableException
      *         when the token store is down. Fail-closed, no token.
      */
-    public String issueConsentToken(UUID accountId, String clientId, String interactionUid, String bearerSha256) {
+    public String issueConsentToken(UUID accountId, String clientId, String interactionUid, String bearerSha256,
+                                    String scope) {
         Objects.requireNonNull(accountId);
         requireBearerSha256(bearerSha256);
+        requireCanonicalScope(scope);
         if (clientId == null || clientId.isBlank()) {
             throw new HandoffFailureException(Reason.INVALID_CLIENT);
         }
@@ -240,7 +246,7 @@ public class IdentityBridgeHandoffService {
         if (!stored.get().devAiGranted()) {
             throw new HandoffFailureException(Reason.DEV_AI_NOT_GRANTED);
         }
-        return consentIssuer.issue(accountId, clientId, interactionUid, bearerSha256);
+        return consentIssuer.issue(accountId, clientId, interactionUid, bearerSha256, scope);
     }
 
     /**
@@ -294,6 +300,13 @@ public class IdentityBridgeHandoffService {
             throw new HandoffFailureException(Reason.NONCE_COLLISION);
         }
         return new HandoffGrant(nonce, expiresAt);
+    }
+
+    /** G5: only the canonical form is accepted. A scope that would change under normalization is refused, not repaired. */
+    private static void requireCanonicalScope(String scope) {
+        if (scope == null || !DevAiScope.isCanonical(scope)) {
+            throw new HandoffFailureException(Reason.INVALID_SCOPE);
+        }
     }
 
     /** Refuses a missing or malformed Bearer hash before any store is touched (fail-closed, RPL-447). */

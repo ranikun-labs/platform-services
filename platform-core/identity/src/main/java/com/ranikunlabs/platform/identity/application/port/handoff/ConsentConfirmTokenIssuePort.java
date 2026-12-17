@@ -14,14 +14,15 @@ public interface ConsentConfirmTokenIssuePort {
     /**
      * Refuses to issue anything. The production default until an adapter is wired, so issuance fails closed.
      */
-    ConsentConfirmTokenIssuePort DENY_ALL = (accountId, clientId, interactionUid, bearerSha256) -> {
+    ConsentConfirmTokenIssuePort DENY_ALL = (accountId, clientId, interactionUid, bearerSha256, scope) -> {
         throw new ConsentConfirmTokenStoreUnavailableException("consent token issuance is not wired", null);
     };
 
     /**
      * @param bearerSha256 lowercase hex SHA-256 of the raw Bearer access token. The raw Bearer is never passed in.
+     * @param scope        the canonical interaction scope the token is bound to (contract G4, G5). Never widened later.
      * @return the raw token, which is a secret and must never be logged or stored
      * @throws ConsentConfirmTokenStoreUnavailableException when the store cannot record the token
      */
-    String issue(UUID accountId, String clientId, String interactionUid, String bearerSha256);
+    String issue(UUID accountId, String clientId, String interactionUid, String bearerSha256, String scope);
 }
