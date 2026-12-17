@@ -1,0 +1,1 @@
+{"memory": 1024, "snapstart": false, "version": "1", "optimization": "Off", "sample": "cold", "path": "", "client_ms": 8696.6, "fn_error": null, "duration_ms": 182.89, "billed_ms": 7039.0, "max_mem_mb": 314.0, "init_ms": 6855.72, "restore_ms": null, "billed_restore_ms": null, "status": 404, "body": ""}
