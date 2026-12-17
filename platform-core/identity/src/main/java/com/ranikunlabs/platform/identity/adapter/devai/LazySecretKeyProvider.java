@@ -25,6 +25,7 @@ public final class LazySecretKeyProvider implements SigningKeyProvider, EmailInd
     private final SecretFetcher fetcher;
     private final int minBytes;
     private volatile byte[] cached;
+    private volatile LazySecretKeyProvider distinctPeer;
 
     public LazySecretKeyProvider(String secretId, String keyId, SecretFetcher fetcher, int minBytes) {
         if (secretId == null || secretId.isBlank()) {
@@ -49,7 +50,25 @@ public final class LazySecretKeyProvider implements SigningKeyProvider, EmailInd
         return new LazySecretKeyProvider(secretId, keyId, fetcher, 32);
     }
 
+    /**
+     * 두 공급자의 키 값이 같으면 처음 로드할 때 실패한다(fail-closed). 서명 키와 이메일 HMAC 키를 Secret ID 문자열만으로
+     * 분리했다고 믿지 않고 값 수준에서도 확인한다. 양쪽에 서로 걸어 둔다.
+     */
+    public static void requireDistinct(LazySecretKeyProvider a, LazySecretKeyProvider b) {
+        a.distinctPeer = Objects.requireNonNull(b);
+        b.distinctPeer = Objects.requireNonNull(a);
+    }
+
     private byte[] load() {
+        byte[] value = loadUnchecked();
+        LazySecretKeyProvider peer = distinctPeer;
+        if (peer != null && java.security.MessageDigest.isEqual(value, peer.loadUnchecked())) {
+            throw new IllegalStateException("signing key and email index key must not have the same value");
+        }
+        return value;
+    }
+
+    private byte[] loadUnchecked() {
         byte[] value = cached;
         if (value == null) {
             synchronized (this) {

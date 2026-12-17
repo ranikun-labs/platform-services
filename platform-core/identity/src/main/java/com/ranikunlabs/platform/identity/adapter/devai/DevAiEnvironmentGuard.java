@@ -12,7 +12,7 @@ import java.util.Set;
 public final class DevAiEnvironmentGuard {
 
     static final Set<String> ALLOWED_ENVIRONMENTS = Set.of("dev", "local", "test");
-    static final Set<String> PRODUCTION_PROFILES = Set.of("prod", "production", "prd", "live");
+    static final Set<String> PRODUCTION_MARKERS = Set.of("prod", "prd", "live");
 
     private DevAiEnvironmentGuard() {
     }
@@ -22,10 +22,26 @@ public final class DevAiEnvironmentGuard {
             throw new IllegalStateException(
                     "the DEV-only verification sender requires platform.identity.dev-ai-auth.environment to be dev, local, or test");
         }
+        // 활성 프로필 전체가 허용 목록에 있어야 한다. 프로필이 없거나 하나라도 목록 밖이면, 또는 prod 계열 문자열을
+        // 포함하면 거부한다(정확 일치만 보지 않는다).
+        if (activeProfiles == null || activeProfiles.isEmpty()) {
+            throw new IllegalStateException("the DEV-only verification sender requires an explicit dev, local, or test profile");
+        }
         for (String profile : activeProfiles) {
-            if (profile != null && PRODUCTION_PROFILES.contains(profile.trim().toLowerCase(Locale.ROOT))) {
-                throw new IllegalStateException("the DEV-only verification sender must not start under a production profile");
+            String normalized = profile == null ? "" : profile.trim().toLowerCase(Locale.ROOT);
+            if (isProductionLike(normalized) || !ALLOWED_ENVIRONMENTS.contains(normalized)) {
+                throw new IllegalStateException(
+                        "the DEV-only verification sender must not start unless every active profile is dev, local, or test");
             }
         }
+    }
+
+    private static boolean isProductionLike(String profile) {
+        for (String marker : PRODUCTION_MARKERS) {
+            if (profile.contains(marker)) {
+                return true;
+            }
+        }
+        return false;
     }
 }
