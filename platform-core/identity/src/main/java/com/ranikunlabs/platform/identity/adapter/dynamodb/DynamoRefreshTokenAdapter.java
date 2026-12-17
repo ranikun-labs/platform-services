@@ -149,7 +149,7 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
                 pause();
             }
             return switch (outcome) {
-                case DynamoTransactions.Committed ignored -> new OpenResult.Opened(familyId);
+                case DynamoTransactions.Committed ignored -> new OpenResult.Opened(familyId, absolute);
                 case DynamoTransactions.ConditionFailed failed -> switch (failed.index()) {
                     case 2 -> new OpenResult.AccountDenied();
                     case 3 -> new OpenResult.EntitlementDenied();
@@ -161,6 +161,18 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
         } catch (AccountStatusStoreException | RefreshFamilyStoreException failure) {
             return new OpenResult.Unavailable();
         }
+    }
+
+    @Override
+    public java.util.Optional<com.ranikunlabs.platform.identity.application.port.devai.FamilyRef> resolveFamily(RefreshMaterial presented) {
+        Objects.requireNonNull(presented);
+        Map<String, AttributeValue> token = readToken(presented.tokenHash());
+        if (token == null) {
+            return java.util.Optional.empty();
+        }
+        requireKnownSchema(token);
+        return java.util.Optional.of(new com.ranikunlabs.platform.identity.application.port.devai.FamilyRef(
+                uuid(token, ACCOUNT_ID), str(token, FAMILY_ID)));
     }
 
     @Override
@@ -216,7 +228,7 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
                     // [4] 회수 표식이 미완료면 거부한다.
                     pendingCheck(accountId));
 
-            return toRotationResult(rotateTransact(items, presented.tokenHash()), accountId, familyId);
+            return toRotationResult(rotateTransact(items, presented.tokenHash()), accountId, familyId, absolute);
         } catch (AccountStatusStoreException | RefreshFamilyStoreException failure) {
             return new RotationResult.Unavailable();
         }
@@ -301,9 +313,9 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
         return outcome;
     }
 
-    private RotationResult toRotationResult(DynamoTransactions.Outcome outcome, UUID accountId, String familyId) {
+    private RotationResult toRotationResult(DynamoTransactions.Outcome outcome, UUID accountId, String familyId, long absolute) {
         return switch (outcome) {
-            case DynamoTransactions.Committed ignored -> new RotationResult.Rotated(accountId, familyId);
+            case DynamoTransactions.Committed ignored -> new RotationResult.Rotated(accountId, familyId, absolute);
             case DynamoTransactions.Conflict ignored -> new RotationResult.Unavailable();
             case DynamoTransactions.ConditionFailed failed -> switch (failed.index()) {
                 case 0 -> reuse(accountId, familyId, AuditKind.CONCURRENT_LOSER);

@@ -15,6 +15,12 @@ import java.util.UUID;
  */
 public interface RefreshFamilyPort {
 
+    /**
+     * 제시된 토큰이 속한 family를 읽기만 한다(소비하지 않는다). 로그아웃이 현재 family만 폐기할 때 쓴다.
+     * 토큰이 없으면 비어 있다. 저장소 장애는 {@link RefreshFamilyStoreException}이다.
+     */
+    java.util.Optional<FamilyRef> resolveFamily(RefreshMaterial presented);
+
     /** 로그인 시 family를 새로 만든다. 계정 상태·회수 표식 조건을 같은 트랜잭션에서 확인한다. */
     OpenResult open(UUID accountId, RefreshMaterial initial);
 
@@ -35,7 +41,7 @@ public interface RefreshFamilyPort {
     sealed interface OpenResult permits OpenResult.Opened, OpenResult.AccountDenied,
             OpenResult.EntitlementDenied, OpenResult.Unavailable {
 
-        record Opened(String familyId) implements OpenResult {
+        record Opened(String familyId, long absoluteExpiresAt) implements OpenResult {
         }
 
         /** 계정 상태가 ACTIVE가 아니거나 devAiAccess가 GRANTED가 아니거나 회수 마커가 family 생성 시각 이후다. 401. */
@@ -56,7 +62,7 @@ public interface RefreshFamilyPort {
             RotationResult.Invalid, RotationResult.AccountDenied, RotationResult.EntitlementDenied,
             RotationResult.Unavailable {
 
-        record Rotated(UUID accountId, String familyId) implements RotationResult {
+        record Rotated(UUID accountId, String familyId, long absoluteExpiresAt) implements RotationResult {
         }
 
         /** 소비된 토큰이 다시 왔다. family를 폐기했다. 401. */
