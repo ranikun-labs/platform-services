@@ -140,12 +140,12 @@ class DevAiConsentDynamoFlowTest {
         void with(Body body) {
             runner().run(context -> {
                 assertThat(context).hasNotFailed();
-                DevAiAuthServices services = context.getBean(DevAiAuthServices.class);
+                DevAiAuthServices services = DevMailboxes.services(context);
                 String loginId = "cons." + UUID.randomUUID().toString().substring(0, 8);
                 String email = loginId + "@example.com";
                 services.signup().signup(loginId, email, "correct-horse");
                 services.verification().request(loginId);
-                assertThat(services.verification().confirm(loginId, services.devMailbox().peek(email).orElseThrow()))
+                assertThat(services.verification().confirm(loginId, DevMailboxes.of(services).peek(email).orElseThrow()))
                         .isEqualTo(ConfirmOutcome.CONFIRMED);
                 LoginSuccess login = (LoginSuccess) services.session().login(loginId, "correct-horse");
                 UUID account = UUID.fromString(db.item(IDENTITY, Map.of("pk", s("LOGIN#" + loginId), "sk", s("OWNER")))
@@ -291,11 +291,11 @@ class DevAiConsentDynamoFlowTest {
                 "platform.identity.dev-ai.consent-clients[0].name=Other",
                 "platform.identity.dev-ai.consent-clients[0].scopes-cap=read").run(context -> {
             assertThat(context).hasNotFailed();
-            DevAiAuthServices services = context.getBean(DevAiAuthServices.class);
+            DevAiAuthServices services = DevMailboxes.services(context);
             String loginId = "cons." + UUID.randomUUID().toString().substring(0, 8);
             services.signup().signup(loginId, loginId + "@example.com", "correct-horse");
             services.verification().request(loginId);
-            services.verification().confirm(loginId, services.devMailbox().peek(loginId + "@example.com").orElseThrow());
+            services.verification().confirm(loginId, DevMailboxes.of(services).peek(loginId + "@example.com").orElseThrow());
             LoginSuccess login = (LoginSuccess) services.session().login(loginId, "correct-horse");
             // client-42는 이 설정에서 override돼 바뀐 목록(index 0 = other)에 없다.
             assertThat(issue(mvc(context), login.access().value()).getResponse().getStatus()).isEqualTo(400);

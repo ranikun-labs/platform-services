@@ -16,6 +16,7 @@ or ARN, and the value is fetched on first use (SnapStart must not freeze it).
 | `PLATFORM_IDENTITY_STORE` | yes (`dynamodb`) | Store selection. The feature works only with `dynamodb` |
 | `PLATFORM_IDENTITY_DEVAIAUTH_ENABLED` | no (default off) | Turns the whole feature on. When off, no beans and no endpoints exist |
 | `PLATFORM_IDENTITY_DEVAIAUTH_ENVIRONMENT` | yes | `dev`, `local`, or `test` is the only value the DEV mailbox accepts |
+| `PLATFORM_ENVIRONMENT` | yes on a DEV Lambda with `sender=dev` | Must be exactly `dev` (trim, case-insensitive) when the only profile is `lambda`. Missing or any other value refuses startup. If `PLATFORM_ENVIRONMENT`, `platform.environment`, or `platform.metrics.environment` names prod, prd, production, or live, startup is refused whatever the other values say. Pinning this value in the PROD Terraform is an item for the operations session to confirm (UNKNOWN) |
 | `PLATFORM_IDENTITY_DEVAIAUTH_IDENTITYTABLE` | yes | Identity table name |
 | `PLATFORM_IDENTITY_DEVAIAUTH_ISSUER` | yes | JWT `iss` (owner string confirmation before activation) |
 | `PLATFORM_IDENTITY_DEVAIAUTH_AUDIENCE` | yes | JWT `aud` (owner string confirmation before activation) |
