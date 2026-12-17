@@ -8,6 +8,8 @@ import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
 import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.PutItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsResponse;
@@ -147,6 +149,22 @@ final class InMemoryDynamoDb implements DynamoDbClient {
         if (valuesSent && values.isEmpty()) {
             throw DynamoDbException.builder().message("ExpressionAttributeValues must not be empty").build();
         }
+    }
+
+    @Override
+    public synchronized PutItemResponse putItem(PutItemRequest request) {
+        rejectEmptyExpressionMaps(request.hasExpressionAttributeNames(), request.expressionAttributeNames(),
+                request.hasExpressionAttributeValues(), request.expressionAttributeValues());
+        String table = request.tableName();
+        String key = keyString(table, request.item());
+        Map<String, AttributeValue> current = tables.getOrDefault(table, Map.of()).get(key);
+        if (request.conditionExpression() != null && !new Evaluator(request.expressionAttributeNames(),
+                request.expressionAttributeValues()).condition(request.conditionExpression(), current)) {
+            throw ConditionalCheckFailedException.builder().message("condition failed").build();
+        }
+        tables.computeIfAbsent(table, t -> new HashMap<>()).put(key, new HashMap<>(request.item()));
+        record(table, key);
+        return PutItemResponse.builder().build();
     }
 
     @Override
@@ -316,10 +334,23 @@ final class InMemoryDynamoDb implements DynamoDbClient {
         }
 
         void applySet(String expression, Map<String, AttributeValue> target) {
-            if (!expression.startsWith("SET ")) {
-                throw new IllegalArgumentException("only SET is supported: " + expression);
+            // 지원: "SET a = :v, ..." 와 "REMOVE a[, b] SET ..." 혼합(재개방 경로가 쓴다).
+            String setPart = expression;
+            if (expression.startsWith("REMOVE ")) {
+                int set = expression.indexOf(" SET ");
+                String removePart = set < 0 ? expression.substring(7) : expression.substring(7, set);
+                for (String attribute : removePart.split(",")) {
+                    target.remove(name(attribute.trim()));
+                }
+                setPart = set < 0 ? "" : expression.substring(set + 1);
+                if (setPart.isEmpty()) {
+                    return;
+                }
             }
-            for (String assignment : expression.substring(4).split(",")) {
+            if (!setPart.startsWith("SET ")) {
+                throw new IllegalArgumentException("unsupported update expression: " + expression);
+            }
+            for (String assignment : setPart.substring(4).split(",")) {
                 String[] sides = assignment.trim().split("=");
                 if (sides.length != 2) {
                     throw new IllegalArgumentException("bad assignment: " + assignment);
