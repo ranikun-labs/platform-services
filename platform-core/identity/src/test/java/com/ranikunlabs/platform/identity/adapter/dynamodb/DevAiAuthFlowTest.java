@@ -688,6 +688,11 @@ class DevAiAuthFlowTest {
             assertThat(context).hasFailed();
             assertThat(context.getStartupFailure()).hasStackTraceContaining("issuer is required");
         });
+        // 없는 ID 카운터 키의 출처(이메일 HMAC 키)가 없으면 기동을 거부한다(무작위 키로 대체하지 않는다).
+        env.runner("platform.identity.dev-ai-auth.email-key-secret-id=").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("email-key-secret-id is required");
+        });
         env.runner("platform.identity.dev-ai-auth.email-key-secret-id=" + SIGNING_SECRET).run(context -> {
             assertThat(context).hasFailed();
             assertThat(context.getStartupFailure()).hasStackTraceContaining("must differ");

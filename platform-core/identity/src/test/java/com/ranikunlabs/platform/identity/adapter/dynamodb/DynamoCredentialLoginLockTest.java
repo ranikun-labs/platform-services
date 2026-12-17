@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.adapter.dynamodb;
 import com.ranikunlabs.platform.identity.application.port.AuthenticatedIdentity;
 import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
 import org.junit.jupiter.api.Test;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -42,7 +43,8 @@ class DynamoCredentialLoginLockTest {
     private final CountingEncoder encoder = new CountingEncoder(new BCryptPasswordEncoder(4));
     private final DynamoRefreshTokenAdapterTest.MutableClock clock =
             new DynamoRefreshTokenAdapterTest.MutableClock(Instant.ofEpochSecond(T0));
-    private final DynamoCredentialAdapter adapter = new DynamoCredentialAdapter(db, IDENTITY, encoder, clock, 10, 900);
+    private final DynamoCredentialAdapter adapter = new DynamoCredentialAdapter(db, IDENTITY, encoder, clock, 10, 900,
+            keys(SHARED_KEY));
 
     DynamoCredentialLoginLockTest() {
         db.putRaw(IDENTITY, Map.of("pk", s("LOGIN#alice"), "sk", s("OWNER"), "accountId", s(account.toString())));
@@ -151,7 +153,7 @@ class DynamoCredentialLoginLockTest {
     @Test
     void conflictingReservationsRetryUpToFiveTimesBeforeBcryptAndThenSucceed() {
         ConflictingDynamo flaky = new ConflictingDynamo(db, 4);
-        DynamoCredentialAdapter retrying = new DynamoCredentialAdapter(flaky, IDENTITY, encoder, clock, 10, 900);
+        DynamoCredentialAdapter retrying = new DynamoCredentialAdapter(flaky, IDENTITY, encoder, clock, 10, 900, keys(SHARED_KEY));
         assertThat(retrying.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice"));
         // 충돌 4회 + 성공한 예약 1회 + 성공 뒤 초기화 1회
         assertThat(flaky.updateCalls).isEqualTo(6);
@@ -160,7 +162,7 @@ class DynamoCredentialLoginLockTest {
     @Test
     void fiveConflictsFailClosedWithoutAnyBcryptCall() {
         ConflictingDynamo flaky = new ConflictingDynamo(db, 5);
-        DynamoCredentialAdapter failing = new DynamoCredentialAdapter(flaky, IDENTITY, encoder, clock, 10, 900);
+        DynamoCredentialAdapter failing = new DynamoCredentialAdapter(flaky, IDENTITY, encoder, clock, 10, 900, keys(SHARED_KEY));
         int before = encoder.matchCalls.get();
         assertThatThrownBy(() -> failing.authenticate("alice", PASSWORD)).isInstanceOf(AccountStatusStoreException.class);
         assertThat(encoder.matchCalls.get() - before).as("예약 없이 bcrypt 없음").isZero();
@@ -176,6 +178,88 @@ class DynamoCredentialLoginLockTest {
                     .isExactlyInstanceOf(InvalidCredentialsException.class);
         }
         assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice"));
+    }
+
+    @Test
+    void twoInstancesWithTheSameKeyShareTheCounterForAnUnknownLoginId() {
+        ConflictingDynamo first = new ConflictingDynamo(db, 0);
+        ConflictingDynamo second = new ConflictingDynamo(db, 0);
+        DynamoCredentialAdapter a = new DynamoCredentialAdapter(first, IDENTITY, encoder, clock, 10, 900, keys(SHARED_KEY));
+        DynamoCredentialAdapter b = new DynamoCredentialAdapter(second, IDENTITY, encoder, clock, 10, 900, keys(SHARED_KEY));
+        for (int i = 0; i < 5; i++) {
+            assertThatThrownBy(() -> a.authenticate("ghost-user", "wrong-password")).isExactlyInstanceOf(InvalidCredentialsException.class);
+            assertThatThrownBy(() -> b.authenticate("ghost-user", "wrong-password")).isExactlyInstanceOf(InvalidCredentialsException.class);
+        }
+        // 두 인스턴스가 합쳐 10회 실패했으므로 이후 시도는 어느 인스턴스에서도 예약되지 않는다(쓰기 0회).
+        int writesBefore = first.writesOk + second.writesOk;
+        assertThatThrownBy(() -> a.authenticate("ghost-user", "wrong-password")).isExactlyInstanceOf(InvalidCredentialsException.class);
+        assertThatThrownBy(() -> b.authenticate("ghost-user", "wrong-password")).isExactlyInstanceOf(InvalidCredentialsException.class);
+        assertThat(first.writesOk + second.writesOk - writesBefore).as("공유 잠금이면 쓰기 없이 거부").isZero();
+    }
+
+    @Test
+    void anUnknownLoginIdAndAnExistingAccountShowTheSameStormInvariants() throws Exception {
+        StormResult unknown = storm("ghost-user", false);
+        StormResult existing = storm("alice", true);
+        for (StormResult r : List.of(unknown, existing)) {
+            assertThat(r.allowedWrites).as("잠기기 전 예약은 한도 이하").isLessThanOrEqualTo(10);
+            assertThat(r.bcryptCalls).as("503 아닌 응답마다 bcrypt 1회").isEqualTo(r.unauthorized + r.ok);
+            assertThat(r.unauthorized + r.unavailable).isEqualTo(30);
+        }
+        // 경쟁 결과의 정확한 개수는 실행마다 달라질 수 있어 같음(equality)은 단언하지 않는다. 불변식만 확인한다.
+    }
+
+    private record StormResult(int allowedWrites, int bcryptCalls, int unauthorized, int unavailable, int ok) {
+    }
+
+    /** 같은 조건의 동시 실패 요청 30개. 새 DB에서 돌린다. */
+    private StormResult storm(String loginId, boolean seedAccount) throws Exception {
+        InMemoryDynamoDb fresh = new InMemoryDynamoDb(Map.of(IDENTITY, List.of("pk", "sk")));
+        if (seedAccount) {
+            fresh.putRaw(IDENTITY, Map.of("pk", s("LOGIN#alice"), "sk", s("OWNER"), "accountId", s(account.toString())));
+            fresh.putRaw(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("CRED#PASSWORD"),
+                    "loginId", s("alice"), "passwordHash", s(encoder.encode(PASSWORD))));
+        }
+        ConflictingDynamo counting = new ConflictingDynamo(fresh, 0);
+        CountingEncoder local = new CountingEncoder(new BCryptPasswordEncoder(4));
+        DynamoCredentialAdapter storm = new DynamoCredentialAdapter(counting, IDENTITY, local, clock, 10, 900, keys(SHARED_KEY));
+        int threads = 30;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<String>> outcomes = new ArrayList<>();
+        for (int i = 0; i < threads; i++) {
+            outcomes.add(pool.submit(() -> {
+                start.await();
+                try {
+                    storm.authenticate(loginId, "wrong-password");
+                    return "ok";
+                } catch (InvalidCredentialsException denied) {
+                    return "401";
+                } catch (AccountStatusStoreException conflicted) {
+                    return "503";
+                }
+            }));
+        }
+        start.countDown();
+        int ok = 0;
+        int unauthorized = 0;
+        int unavailable = 0;
+        for (Future<String> outcome : outcomes) {
+            String value = outcome.get(60, TimeUnit.SECONDS);
+            switch (value) {
+                case "ok" -> ok++;
+                case "401" -> unauthorized++;
+                default -> unavailable++;
+            }
+        }
+        pool.shutdown();
+        return new StormResult(counting.writesOk, local.matchCalls.get(), unauthorized, unavailable, ok);
+    }
+
+    @Test
+    void nullAnonymousKeySourceIsRefused() {
+        assertThatThrownBy(() -> new DynamoCredentialAdapter(db, IDENTITY, encoder, clock, 10, 900, null))
+                .isInstanceOf(NullPointerException.class);
     }
 
     private void wrongTimes(int times) {
@@ -195,6 +279,27 @@ class DynamoCredentialLoginLockTest {
 
     private static AttributeValue s(String value) {
         return AttributeValue.builder().s(value).build();
+    }
+
+    /** 이메일 인덱스 HMAC 키 자리. 인스턴스들이 같은 값을 받아야 없는 ID 카운터 행이 같다. */
+    static final byte[] SHARED_KEY = new byte[32];
+
+    static {
+        java.util.Arrays.fill(SHARED_KEY, (byte) 42);
+    }
+
+    static EmailIndexKeyProvider keys(byte[] key) {
+        return new EmailIndexKeyProvider() {
+            @Override
+            public String keyId() {
+                return "k1";
+            }
+
+            @Override
+            public byte[] hmacKey() {
+                return key.clone();
+            }
+        };
     }
 
     /** matches 호출을 센다. 실제 자격증명과 비교한 호출은 따로 센다(더미 비교와 구분). */
@@ -228,6 +333,7 @@ class DynamoCredentialLoginLockTest {
         private final InMemoryDynamoDb db;
         private int conflictsLeft;
         int updateCalls;
+        int writesOk;
 
         ConflictingDynamo(InMemoryDynamoDb db, int conflicts) {
             this.db = db;
@@ -255,7 +361,9 @@ class DynamoCredentialLoginLockTest {
                 conflictsLeft--;
                 throw ConditionalCheckFailedException.builder().message("conflict").build();
             }
-            return db.updateItem(request);
+            UpdateItemResponse ok = db.updateItem(request);
+            writesOk++;
+            return ok;
         }
     }
 }

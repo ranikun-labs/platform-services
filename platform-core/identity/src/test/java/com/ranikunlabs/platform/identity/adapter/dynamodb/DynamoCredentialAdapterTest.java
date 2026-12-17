@@ -35,7 +35,17 @@ class DynamoCredentialAdapterTest {
     private final PasswordEncoder encoder = spy(new BCryptPasswordEncoder(4));
     private final Map<String, Map<String, AttributeValue>> table = new HashMap<>();
     private final DynamoCredentialAdapter adapter = new DynamoCredentialAdapter(dynamo, "identity", encoder,
-            java.time.Clock.systemUTC(), 10, 900);
+            java.time.Clock.systemUTC(), 10, 900, new com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider() {
+                @Override
+                public String keyId() {
+                    return "k1";
+                }
+
+                @Override
+                public byte[] hmacKey() {
+                    return new byte[32];
+                }
+            });
 
     DynamoCredentialAdapterTest() {
         when(dynamo.getItem(any(GetItemRequest.class))).thenAnswer(invocation -> {
