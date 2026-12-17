@@ -29,7 +29,7 @@ class SecretsManagerSecretFetcherTest {
         });
         assertThat(created).hasValue(0);
         when(client.getSecretValue(any(GetSecretValueRequest.class)))
-                .thenReturn(GetSecretValueResponse.builder().secretString("s".repeat(40)).build());
+                .thenReturn(GetSecretValueResponse.builder().secretString(java.util.Base64.getEncoder().encodeToString(new byte[40])).build());
         assertThat(fetcher.fetch("secret/id")).hasSize(40);
         fetcher.fetch("secret/id");
         assertThat(created).hasValue(1);
@@ -63,5 +63,18 @@ class SecretsManagerSecretFetcherTest {
     void blankSecretIdIsRefused() {
         assertThatThrownBy(() -> new SecretsManagerSecretFetcher(() -> mock(SecretsManagerClient.class)).fetch(" "))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void stringValueMustBeBase64AndAtLeast32BytesElseFailClosed() {
+        SecretsManagerClient client = mock(SecretsManagerClient.class);
+        when(client.getSecretValue(any(GetSecretValueRequest.class)))
+                .thenReturn(GetSecretValueResponse.builder().secretString("not base64 !!").build())
+                .thenReturn(GetSecretValueResponse.builder().secretString(java.util.Base64.getEncoder().encodeToString(new byte[31])).build())
+                .thenReturn(GetSecretValueResponse.builder().secretBinary(SdkBytes.fromByteArray(new byte[31])).build());
+        SecretsManagerSecretFetcher fetcher = new SecretsManagerSecretFetcher(() -> client);
+        assertThatThrownBy(() -> fetcher.fetch("a")).isInstanceOf(IllegalStateException.class).hasMessageNotContaining("base64 !!");
+        assertThatThrownBy(() -> fetcher.fetch("b")).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> fetcher.fetch("c")).isInstanceOf(IllegalStateException.class);
     }
 }

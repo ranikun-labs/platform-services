@@ -88,7 +88,14 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
             reject(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHENTICATED");
             return;
         }
-        Optional<DevAiAccessTokenVerifier.Verified> verified = verifier.verify(header.substring(PREFIX.length()));
+        Optional<DevAiAccessTokenVerifier.Verified> verified;
+        try {
+            verified = verifier.verify(header.substring(PREFIX.length()));
+        } catch (DevAiAccessTokenVerifier.KeyUnavailableException keyFailure) {
+            // 서명 키를 못 읽는 것은 토큰 결함이 아니다. 통과시키지 않고 503으로 구분한다.
+            reject(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "unavailable");
+            return;
+        }
         if (verified.isEmpty()) {
             reject(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHENTICATED");
             return;

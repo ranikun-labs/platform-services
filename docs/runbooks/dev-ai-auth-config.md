@@ -37,11 +37,21 @@ Consent confirmation (G4 issue and G2 confirm) on store=dynamodb, off by default
 |---|---|---|
 | `PLATFORM_IDENTITY_DEVAI_CONSENTCONFIRM_ENABLED` | no (default off) | Registers the two consent routes, the Dev AI JWT verification chain, and CORS for them |
 | `PLATFORM_IDENTITY_DEVAI_FEORIGIN` | yes when on | The one FE origin the consent routes accept (exact match, no wildcard) |
-| `PLATFORM_IDENTITY_DEVAI_CONSENTCLIENTS_0_CLIENTID`, `_NAME`, `_SCOPESCAP` (and `_1_...`) | yes when on | G5 client table. Empty by default, so every request gets 400. `SCOPESCAP` must be a canonical scope string. Values are Owner-decided (UNKNOWN); none are in code |
+| `PLATFORM_IDENTITY_DEVAI_CONSENTCLIENTS_0_CLIENTID`, `_NAME`, `_SCOPESCAP` (and `_1_...`) | **required** when on (empty means every request gets 400) | G5 client table. Empty by default, so every request gets 400. `SCOPESCAP` must be a canonical scope string. Values are Owner-decided (UNKNOWN); none are in code |
 
 The consent token is bound to the access token `jti` (DEC-155). The consent routes need the account-status settings below.
 
-Secret values are fetched from AWS Secrets Manager on first use (`SecretString` as UTF-8, or `SecretBinary`). Nothing is read at startup or snapshot time.
+The consent routes cannot start together with `platform.identity.auth.enabled=true` (the product Bearer composition): startup fails with a clear message. Whether the two may ever run together is an Owner decision (UNKNOWN).
+
+Secret values are fetched from AWS Secrets Manager on first use. Nothing is read at startup or snapshot time. Recommended format (Owner to confirm): `SecretBinary` holding 32 or more random bytes. A `SecretString` must be Base64 of 32 or more bytes. A value that is not valid Base64 or is too short fails closed. Create one without printing it:
+
+```
+openssl rand 48 > key.bin
+aws secretsmanager create-secret --name <secret-id> --secret-binary fileb://key.bin
+shred -u key.bin
+```
+
+The signing key and the email key must be two different values.
 
 The account status settings from `identity-lambda-runner.md` (`PLATFORM_IDENTITY_ACCOUNT_STATUS_*`) are also required.
 
