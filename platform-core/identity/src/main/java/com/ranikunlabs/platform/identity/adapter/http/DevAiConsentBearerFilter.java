@@ -1,0 +1,123 @@
+package com.ranikunlabs.platform.identity.adapter.http;
+
+import com.ranikunlabs.platform.identity.adapter.devai.DevAiAccessTokenVerifier;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.devai.RevokePendingPort;
+import com.ranikunlabs.platform.identity.core.AccountStatus;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.security.authentication.AbstractAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * store=dynamodb에서 동의 확인 경로(G4 발급·G2 확정)의 Bearer 인증. Dev AI Access JWT를 검증한 뒤(서명·alg·iss·aud·exp·sub·jti),
+ * 서명만으로 통과시키지 않고 계정이 ACTIVE이고 devAiAccess가 GRANTED이며 미완료 회수 표식이 없는지 다시 확인한다(D3·D6).
+ *
+ * <p>응답: Bearer 없음·무효·jti 없음은 401 {@code UNAUTHENTICATED}, 계정 조건 미충족은 403 {@code DEV_AI_NOT_GRANTED}, 저장소 장애는
+ * 503이다(통과시키지 않는다). 이 필터는 Dev AI 체인에만 붙고 기존 auth.enabled(Redis·JPA) 경로와 Gateway 블랙리스트는 건드리지 않는다.
+ * 동의 토큰은 이 인증이 만든 jti에 묶인다(DEC-155).
+ */
+final class DevAiConsentBearerFilter extends OncePerRequestFilter {
+
+    private static final String PREFIX = "Bearer ";
+
+    /** 검증된 요청의 인증 정보. name은 accountId, details는 jti다. 자격 증명(JWT 원문)은 보관하지 않는다. */
+    static final class DevAiConsentAuthentication extends AbstractAuthenticationToken {
+        private final String accountId;
+        private final String jti;
+
+        DevAiConsentAuthentication(String accountId, String jti) {
+            super(List.of());
+            this.accountId = accountId;
+            this.jti = jti;
+            setAuthenticated(true);
+        }
+
+        String jti() {
+            return jti;
+        }
+
+        @Override
+        public Object getCredentials() {
+            return "";
+        }
+
+        @Override
+        public Object getPrincipal() {
+            return accountId;
+        }
+
+        @Override
+        public String getName() {
+            return accountId;
+        }
+    }
+
+    private final DevAiAccessTokenVerifier verifier;
+    private final AccountStatusMirrorPort accountStatus;
+    private final RevokePendingPort revokePending;
+
+    DevAiConsentBearerFilter(DevAiAccessTokenVerifier verifier, AccountStatusMirrorPort accountStatus, RevokePendingPort revokePending) {
+        this.verifier = Objects.requireNonNull(verifier);
+        this.accountStatus = Objects.requireNonNull(accountStatus);
+        this.revokePending = Objects.requireNonNull(revokePending);
+    }
+
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        // CORS preflight는 CorsFilter가 먼저 끝낸다. 여기서는 본 요청만 본다.
+        return "OPTIONS".equalsIgnoreCase(request.getMethod());
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
+            throws ServletException, IOException {
+        String header = request.getHeader("Authorization");
+        if (header == null || !header.startsWith(PREFIX)) {
+            reject(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHENTICATED");
+            return;
+        }
+        Optional<DevAiAccessTokenVerifier.Verified> verified = verifier.verify(header.substring(PREFIX.length()));
+        if (verified.isEmpty()) {
+            reject(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHENTICATED");
+            return;
+        }
+        DevAiAccessTokenVerifier.Verified token = verified.get();
+        try {
+            Optional<AccountStatusMirror> stored = accountStatus.read(token.accountId());
+            boolean eligible = stored.isPresent() && stored.get().status() == AccountStatus.ACTIVE
+                    && stored.get().devAiGranted() && !revokePending.isOpen(token.accountId());
+            if (!eligible) {
+                reject(response, HttpServletResponse.SC_FORBIDDEN, "DEV_AI_NOT_GRANTED");
+                return;
+            }
+        } catch (AccountStatusStoreException unavailable) {
+            reject(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "unavailable");
+            return;
+        }
+        SecurityContextHolder.getContext().setAuthentication(new DevAiConsentAuthentication(token.accountId().toString(), token.jti()));
+        try {
+            chain.doFilter(request, response);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    private static void reject(HttpServletResponse response, int status, String code) throws IOException {
+        response.setStatus(status);
+        response.setHeader("Cache-Control", "no-store");
+        response.setContentType("application/json");
+        response.getOutputStream().write(("{\"error\":\"" + code + "\"}").getBytes(StandardCharsets.UTF_8));
+    }
+}

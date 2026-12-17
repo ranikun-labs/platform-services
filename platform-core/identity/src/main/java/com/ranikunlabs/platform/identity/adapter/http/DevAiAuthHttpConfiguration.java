@@ -42,7 +42,7 @@ public class DevAiAuthHttpConfiguration {
     @Bean
     @Order(1)
     SecurityFilterChain devAiAuthSecurityFilterChain(HttpSecurity http, DevAiAuthProperties properties) throws Exception {
-        CorsConfigurationSource corsSource = corsSource(properties.allowedOrigins());
+        CorsConfigurationSource corsSource = corsSource(properties.allowedOrigins(), PATHS);
         http
                 // 6개 경로는 메서드와 무관하게 이 체인이 잡는다(브라우저 preflight OPTIONS가 인증 없이 통과해야 한다).
                 .securityMatcher(PATHS.toArray(String[]::new))
@@ -60,7 +60,7 @@ public class DevAiAuthHttpConfiguration {
      * 메서드는 POST·OPTIONS, 요청 헤더는 Content-Type·Authorization만 허용한다. 응답에는 Vary: Origin이 붙는다.
      * 승인되지 않은 Origin에는 CORS 헤더를 주지 않는다. gateway-app의 DevAiCorsConfiguration(credentials=false)과는 별개다.
      */
-    static CorsConfigurationSource corsSource(java.util.List<String> allowedOrigins) {
+    static CorsConfigurationSource corsSource(java.util.List<String> allowedOrigins, Set<String> paths) {
         CorsConfiguration cors = new CorsConfiguration();
         cors.setAllowedOrigins(allowedOrigins.stream().filter(o -> !o.contains("*")).toList());
         cors.setAllowedMethods(java.util.List.of("POST", "OPTIONS"));
@@ -68,7 +68,7 @@ public class DevAiAuthHttpConfiguration {
         cors.setAllowCredentials(true);
         cors.setMaxAge(600L);
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
-        for (String path : PATHS) {
+        for (String path : paths) {
             source.registerCorsConfiguration(path, cors);
         }
         return source;

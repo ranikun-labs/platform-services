@@ -1,0 +1,65 @@
+package com.ranikunlabs.platform.identity.adapter.http;
+
+import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailureException;
+import com.ranikunlabs.platform.identity.core.DevAiScope;
+import org.springframework.boot.context.properties.bind.Bindable;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.core.env.Environment;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * G5 고정 client 표(계약 §10.2 #116 통합 블록): {@code clientId → {name, scopesCap}}. 값은 코드에 두지 않고 설정 목록으로만 받는다
+ * ({@code platform.identity.dev-ai.consent-clients[n].client-id / name / scopes-cap}). 기본은 빈 목록이다. 실제 clientId와 앱 이름은
+ * Owner 확정 전(UNKNOWN)이라 이 클래스는 값을 만들지 않는다. fail-closed: 목록이 비었거나 미등록 clientId, 상한을 넘는 scope는 400이다.
+ *
+ * <p>scopesCap은 G5 정규형 문자열이다. 요청 scope의 토큰이 모두 cap의 토큰이어야 한다(부분집합). cap이 정규형이 아니면 기동 실패다.
+ */
+final class DevAiConsentClients {
+
+    static final String PREFIX = "platform.identity.dev-ai.consent-clients";
+
+    /** 설정 한 줄. */
+    record Entry(String clientId, String name, String scopesCap) {
+    }
+
+    /** 검증을 통과한 한 client. */
+    record Client(String name, Set<String> scopeCap) {
+    }
+
+    private final java.util.Map<String, Client> byId = new java.util.HashMap<>();
+
+    DevAiConsentClients(Environment environment) {
+        List<Entry> entries = Binder.get(environment).bind(PREFIX, Bindable.listOf(Entry.class)).orElse(List.of());
+        for (Entry entry : new ArrayList<>(entries)) {
+            if (entry.clientId() == null || entry.clientId().isBlank() || entry.name() == null || entry.name().isBlank()
+                    || entry.scopesCap() == null || !DevAiScope.isCanonical(entry.scopesCap())) {
+                throw new IllegalStateException(PREFIX + " entries need client-id, name, and a canonical scopes-cap");
+            }
+            if (byId.put(entry.clientId(), new Client(entry.name(), new HashSet<>(Arrays.asList(entry.scopesCap().split(" "))))) != null) {
+                throw new IllegalStateException(PREFIX + " has a duplicate client-id");
+            }
+        }
+    }
+
+    /**
+     * 등록된 client이고 scope가 상한 안일 때만 그 client를 돌려준다. 아니면 400에 해당하는 예외다(값은 싣지 않는다).
+     *
+     * @param scope G5 정규형으로 이미 검증된 scope
+     */
+    Client require(String clientId, String scope) {
+        Client client = Optional.ofNullable(byId.get(clientId))
+                .orElseThrow(() -> new HandoffFailureException(HandoffFailureException.Reason.INVALID_CLIENT));
+        for (String token : scope.split(" ")) {
+            if (!client.scopeCap().contains(token)) {
+                throw new HandoffFailureException(HandoffFailureException.Reason.INVALID_SCOPE);
+            }
+        }
+        return client;
+    }
+}
