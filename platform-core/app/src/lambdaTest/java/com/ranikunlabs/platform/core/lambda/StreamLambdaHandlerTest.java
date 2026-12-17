@@ -21,7 +21,6 @@ class StreamLambdaHandlerTest {
     @BeforeAll
     static void lambdaEnvironment() {
         // Same names as the Lambda environment variables. Values are test-only placeholders, not secrets.
-        System.setProperty("PLATFORM_CORE_PORT", "0");
         System.setProperty("PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION", "ap-northeast-2");
         System.setProperty("PLATFORM_IDENTITY_ACCOUNT_STATUS_TABLE", "test-account-status");
         System.setProperty("PLATFORM_IDENTITY_HANDOFF_TABLE", "test-handoff");
@@ -31,8 +30,12 @@ class StreamLambdaHandlerTest {
 
     @Test
     void bootsWithLambdaProfileAndRoutesApiGatewayProxyRequests() throws Exception {
-        // Actuator info is served by Spring MVC on the single Lambda servlet context (no management port).
-        assertThat(invoke("/actuator/info")).contains("\"statusCode\":200");
+        // Actuator health is served by Spring MVC on the single Lambda servlet context (no management port).
+        // The status may be DOWN here (no real DynamoDB or readiness signal), so only routing is asserted.
+        assertThat(invoke("/actuator/health")).contains("status").doesNotContain("\"statusCode\":404");
+        // Metrics must not be reachable through API Gateway (prometheus scrape contract).
+        assertThat(invoke("/actuator/prometheus")).contains("\"statusCode\":404");
+        assertThat(invoke("/actuator/info")).contains("\"statusCode\":404");
         // An unknown path is a clean 404 from the dispatcher, not a crash.
         assertThat(invoke("/no-such-route")).contains("\"statusCode\":404");
     }
