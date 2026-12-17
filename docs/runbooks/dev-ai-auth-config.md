@@ -1,0 +1,53 @@
+# Dev AI authentication API: settings, IAM, and CORS (Draft, RPL-446)
+
+Status: Draft. The contract this depends on (appendix J of `platform-v2-auth-contract.md`, DEC-158 to DEC-167) is not in
+force, so the feature stays off and must not be activated or deployed before it is. This page lists what an operator must
+set. It is meant to be merged into `identity-lambda-runner.md` once that runbook (PR #107) is on the base branch; it was
+not edited there because that file is not on this branch.
+
+## Environment variables
+
+Spring relaxed binding turns `platform.identity.dev-ai-auth.<name>` into `PLATFORM_IDENTITY_DEVAIAUTH_<NAME>` (dashes
+removed, upper case). Secret values are never environment variables: the two secret settings below hold only a Secret ID
+or ARN, and the value is fetched on first use (SnapStart must not freeze it).
+
+| Name | Required | Purpose |
+|---|---|---|
+| `PLATFORM_IDENTITY_STORE` | yes (`dynamodb`) | Store selection. The feature works only with `dynamodb` |
+| `PLATFORM_IDENTITY_DEVAIAUTH_ENABLED` | no (default off) | Turns the whole feature on. When off, no beans and no endpoints exist |
+| `PLATFORM_IDENTITY_DEVAIAUTH_ENVIRONMENT` | yes | `dev`, `local`, or `test` is the only value the DEV mailbox accepts |
+| `PLATFORM_IDENTITY_DEVAIAUTH_IDENTITYTABLE` | yes | Identity table name |
+| `PLATFORM_IDENTITY_DEVAIAUTH_ISSUER` | yes | JWT `iss` (owner string confirmation before activation) |
+| `PLATFORM_IDENTITY_DEVAIAUTH_AUDIENCE` | yes | JWT `aud` (owner string confirmation before activation) |
+| `PLATFORM_IDENTITY_DEVAIAUTH_SIGNINGSECRETID` | yes | Secret ID or ARN of the Access signing key. ID only, never the value |
+| `PLATFORM_IDENTITY_DEVAIAUTH_EMAILKEYSECRETID` | yes | Secret ID or ARN of the email index HMAC key. Must differ from the signing secret, and the values must differ too (checked on first load) |
+| `PLATFORM_IDENTITY_DEVAIAUTH_EMAILKEYID` | yes | Key id used in the `EMAIL#` partition key (`[A-Za-z0-9_-]{1,32}`). Format and rotation are UNKNOWN |
+| `PLATFORM_IDENTITY_DEVAIAUTH_ALLOWEDORIGINS_0` (and `_1`, ...) | yes | Exact FE origins. Used for both the Origin check and CORS. No wildcard |
+| `PLATFORM_IDENTITY_DEVAIAUTH_SAMESITE` | no (default `Lax`) | Refresh cookie SameSite. `None` only when set explicitly |
+| `PLATFORM_IDENTITY_DEVAIAUTH_SENDER` | yes | `dev` (in-memory mailbox, DEV only) or `ses` |
+| `PLATFORM_IDENTITY_DEVAIAUTH_SESFROMADDRESS` | when sender is `ses` | Sender address (a verified SES identity) |
+| `PLATFORM_IDENTITY_DEVAIAUTH_PENDINGWINDOWSECONDS` | yes | How long an unverified signup holds its email and login ID |
+| `PLATFORM_IDENTITY_DEVAIAUTH_CODETTLSECONDS` | yes | Verification code lifetime |
+| `PLATFORM_IDENTITY_DEVAIAUTH_MAXATTEMPTS` | yes | Cumulative attempt cap per account (reserved atomically, not reset by reissue) |
+| `PLATFORM_IDENTITY_DEVAIAUTH_RESENDCOOLDOWNSECONDS` | yes (1 or more) | Minimum seconds between code reissues. 0 is refused at startup |
+
+The account status settings from `identity-lambda-runner.md` (`PLATFORM_IDENTITY_ACCOUNT_STATUS_*`) are also required.
+
+## IAM (what the Dev AI code calls)
+
+| Permission | Resource | Why |
+|---|---|---|
+| `dynamodb:GetItem`, `PutItem`, `UpdateItem` | identity table | Signup, verification, sessions, consent tokens |
+| `dynamodb:GetItem`, `UpdateItem` (and `PutItem` for transactions) | account status table | Status and entitlement writes through `TransactWriteItems` |
+| `dynamodb:PutItem` | handoff table | The handoff row (now carries `scope`) |
+| `secretsmanager:GetSecretValue` | the two secret ARNs only | Lazy fetch of the signing and email keys (the fetcher is still a skeleton) |
+| `ses:SendEmail` | the verified sender identity ARN only | Only when sender is `ses` (platform-infra #103) |
+
+No `dynamodb:DeleteItem` is needed: consent tokens and refresh tokens are consumed with a conditional `UpdateItem`.
+
+## CORS decision
+
+The Identity Lambda answers CORS itself, on the six Dev AI paths only: exact allowed origins, credentials on, methods
+POST and OPTIONS, headers `Content-Type` and `Authorization`, `Vary: Origin`, no CORS headers for other origins. Do not
+add CORS in API Gateway: both would send the headers and the browser rejects duplicates. The gateway-app
+`DevAiCorsConfiguration` (credentials off) is a different path and is not changed.

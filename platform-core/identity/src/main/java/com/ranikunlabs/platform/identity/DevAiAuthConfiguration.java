@@ -29,6 +29,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.sesv2.SesV2Client;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -68,7 +69,8 @@ public class DevAiAuthConfiguration {
             PasswordEncoder passwordEncoder,
             Environment environment,
             ObjectProvider<Clock> clockProvider,
-            ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider
+            ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
+            ObjectProvider<SesV2Client> sesProvider
     ) {
         properties.requireCompleteWhenEnabled();
         accountStatus.requireCompleteWhenEnabled();
@@ -94,10 +96,9 @@ public class DevAiAuthConfiguration {
             mailbox = new DevVerificationMailbox();
             sender = mailbox;
         } else {
-            // 골격이다. 실제 SES 클라이언트가 연결되기 전에는 발송이 실패한다(fail-closed).
-            sender = new SesVerificationCodeSender((from, to, subject, body) -> {
-                throw new UnsupportedOperationException("SES client is not bound in this Draft");
-            }, properties.sesFromAddress());
+            // sender=ses: 클라이언트 Bean이 있으면 그것을(시험·특수 설정), 없으면 기본 SesV2Client를 쓴다.
+            // 기본 클라이언트의 지역·자격증명은 실행 환경(Lambda)에서 SDK가 찾는다. 발송 때까지 값을 설정에 두지 않는다.
+            sender = new SesVerificationCodeSender(sesProvider.getIfAvailable(SesV2Client::create), properties.sesFromAddress());
         }
 
         var registration = new DynamoAccountRegistrationAdapter(dynamo, identity, statusTable, clock,

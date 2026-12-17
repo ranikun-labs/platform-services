@@ -38,6 +38,8 @@ dependencies {
     // below the adapter boundary. Version comes from the BOM so that module versions stay aligned.
     implementation(platform("software.amazon.awssdk:bom:2.60.3"))
     implementation("software.amazon.awssdk:dynamodb")
+    // Dev AI 인증 코드 메일 발송(sender=ses). SDK 타입은 adapter.devai 경계 안에만 둔다(RPL-446 D-5).
+    implementation("software.amazon.awssdk:sesv2")
 
     runtimeOnly("io.jsonwebtoken:jjwt-impl:0.12.3")
     runtimeOnly("io.jsonwebtoken:jjwt-jackson:0.12.3")
