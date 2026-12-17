@@ -205,6 +205,24 @@ class DevAiDisconnectDynamoFlowTest {
     }
 
     @Test
+    void anAccountIdInTheBodyNeverChoosesTheAccount() {
+        Env env = new Env();
+        env.with((mvc, account, token) -> {
+            UUID other = UUID.randomUUID();
+            String forged = BODY.substring(0, BODY.length() - 1) + ",\"accountId\":\"" + other + "\",\"sub\":\"" + other + "\"}";
+            int status = start(mvc, token, forged).getResponse().getStatus();
+            // 모르는 필드는 거부(400)되거나 무시(200)된다. 어느 쪽이든 계정은 토큰 sub에서만 정해진다.
+            assertThat(status).isIn(200, 400);
+            var records = env.db.items(HANDOFF);
+            assertThat(records).allSatisfy(record -> assertThat(record.get("accountId").s()).isEqualTo(account.toString()));
+            assertThat(records).noneSatisfy(record -> assertThat(record.get("accountId").s()).isEqualTo(other.toString()));
+            if (status == 200) {
+                assertThat(records).hasSize(1);
+            }
+        }, ON);
+    }
+
+    @Test
     void switchOffMeansTheRouteDoesNotExist() {
         Env env = new Env();
         env.runner().run(context -> {
