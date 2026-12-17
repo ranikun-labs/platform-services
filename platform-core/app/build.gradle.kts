@@ -16,9 +16,11 @@ base {
 
 // Lambda entry point lives in its own source set so the Lambda-only libraries (aws-serverless container,
 // spring-cloud-function serverless-web) never enter main, bootJar, or the container runtime classpath.
+// Its classpath comes only from the lambda* configurations (which extend implementation/runtimeOnly) plus the
+// main output, so the zip is built from one resolved set of jars.
 val lambda: SourceSet by sourceSets.creating {
-    compileClasspath += sourceSets.main.get().output + configurations.runtimeClasspath.get()
-    runtimeClasspath += output + compileClasspath
+    compileClasspath += sourceSets.main.get().output
+    runtimeClasspath += sourceSets.main.get().output
 }
 
 val lambdaImplementation: Configuration by configurations.getting {
@@ -50,8 +52,8 @@ dependencies {
 }
 
 val lambdaTest: SourceSet by sourceSets.creating {
-    compileClasspath += lambda.output + lambda.runtimeClasspath
-    runtimeClasspath += output + compileClasspath
+    compileClasspath += sourceSets.main.get().output + lambda.output
+    runtimeClasspath += sourceSets.main.get().output + lambda.output
 }
 val lambdaTestImplementation: Configuration by configurations.getting {
     extendsFrom(configurations.testImplementation.get(), lambdaImplementation)
@@ -77,7 +79,9 @@ val lambdaTestTask by tasks.registering(Test::class) {
     classpath = lambdaTest.runtimeClasspath
     useJUnitPlatform()
 }
-tasks.named("test") { dependsOn(lambdaTestTask) }
+// Wired to check only, so the container release workflows that run `test` are not tied to the Lambda tests.
+// Run it directly with: ./gradlew -p platform-core :app:lambdaTestTask
+tasks.named("check") { dependsOn(lambdaTestTask) }
 
 // Deployment artifact for AWS Lambda (java21): classes at the zip root and dependency jars under lib/.
 // Handler: com.ranikunlabs.platform.core.lambda.StreamLambdaHandler::handleRequest
@@ -88,6 +92,6 @@ val lambdaZip by tasks.registering(Zip::class) {
     from(sourceSets.main.get().output)
     from(lambda.output)
     into("lib") {
-        from(lambda.runtimeClasspath - sourceSets.main.get().output - lambda.output)
+        from(configurations.named("lambdaRuntimeClasspath"))
     }
 }

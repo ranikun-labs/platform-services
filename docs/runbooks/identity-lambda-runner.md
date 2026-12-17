@@ -19,20 +19,35 @@ Java 21, Spring Boot (lambda profile), SnapStart, 1024 MB, Non-VPC, API Gateway 
 | Container module | `com.amazonaws.serverless:aws-serverless-java-container-springboot4:3.0.6` is the latest release on Maven Central (`maven-metadata.xml`, lastUpdated 2026-12-04). |
 | Built against | Its POM pins Spring Boot 4.0.8, Spring Framework 7.0.9, and `spring-cloud-function-serverless-web` 5.0.4. |
 | This repo | Spring Boot 4.1.1. No release built for 4.1 exists, so this is a minor-version gap. |
-| Verification | The handler compiles on 4.1.1 and `StreamLambdaHandlerTest` boots the real context with the lambda profile and gets 200 for `/actuator/info` and 404 for an unknown path through an API Gateway proxy event. |
+| Verification | The handler compiles on 4.1.1 and `StreamLambdaHandlerTest` boots the real context with the lambda profile and gets a routed `/actuator/health` and 404 for `/actuator/prometheus`, `/actuator/info`, and unknown paths through an API Gateway proxy event. |
 | Not verified | Behavior on a real Lambda runtime, SnapStart restore, and authenticated flows. Release notes could not be read (GitHub API was not reachable), so the evidence is the Maven Central POM and the passing test. |
 
 Re-check this table on every Spring Boot minor upgrade.
 
 ## SnapStart cautions
 
-- Do not keep secrets, `SecureRandom` or other seeds, nonces, or open connections created during init. Snapshot
-  copies share them. Create them per request or after restore.
-- The DynamoDB client is created lazily. Treat any SDK connection as stale after restore.
-- Env values read during init are fixed in the snapshot. Changing them needs a new function version.
+Real risks are state created during init and then shared by every restored copy:
+- Do not create seeds or random sources at init and reuse them, especially non-`SecureRandom` generators
+  (`java.util.Random`, `ThreadLocalRandom` seeds, `new Random(seed)`).
+- Do not cache a UUID, nonce, token, or request id at init. Generate them per request.
+- Do not keep secrets or open network connections created during init. The DynamoDB client is created lazily, and any
+  SDK connection must be treated as stale after restore.
+- Environment values read during init are fixed in the snapshot. Changing them needs a new function version.
+- Whether the managed Java runtime re-seeds `SecureRandom` after restore is UNKNOWN (not verified here). Do not rely
+  on it. Keep randomness per request until it is confirmed.
 - No CRaC hook is registered. Add one only when a concrete init-phase secret, seed, or connection appears.
-- The lambda profile sets `server.port: 0` and an empty `management.server.port`, so actuator shares the one servlet
-  context (the management child context cannot start under the container).
+
+## Endpoints and metrics
+
+The lambda profile has no management port. It shares one servlet context reachable through API Gateway, so it exposes
+only `health` (`show-details: never`). `/actuator/prometheus` and `/actuator/info` return 404 there, which keeps the rule
+in `docs/observability/aws-v1-prometheus-scrape.md` (no metrics on the normal port). Lambda metrics must use a separate
+path such as CloudWatch (Lambda built-in metrics or EMF). That path is not implemented here.
+
+## Running the Lambda tests
+
+`:app:lambdaTestTask` is wired to `check`, not to `test`, so container release workflows that run `test` are unaffected.
+Run it directly with `./gradlew -p platform-core :app:lambdaTestTask`.
 
 ## Environment variables (names only)
 
@@ -55,9 +70,10 @@ to the relational runtime and are not used by the lambda profile today.
 
 | Permission | Resource | Why |
 |---|---|---|
-| `dynamodb:GetItem`, `PutItem`, `UpdateItem`, `Query` | the account status table and the handoff table (no index queries exist in the code today) | The two DynamoDB adapters call exactly these four operations |
+| `dynamodb:GetItem`, `PutItem`, `UpdateItem` | account status table | The account status adapter calls these |
+| `dynamodb:PutItem` | handoff table | The handoff adapter only writes |
 | `logs:CreateLogGroup`, `CreateLogStream`, `PutLogEvents` | the function log group | Standard Lambda logging |
 | `secretsmanager:GetSecretValue` | only the specific secret ARNs | Only when a secret is read at runtime. The current code reads secrets from env values |
 | `ses:SendEmail` | none today | The identity module has no SES caller yet. Add only with the feature that needs it |
 
-Do not grant `dynamodb:Scan` or wildcard resources. This document is a requirement list, not an applied policy.
+Do not grant `dynamodb:Scan`, `dynamodb:Query`, or wildcard resources. This document is a requirement list, not an applied policy.

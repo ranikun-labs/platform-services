@@ -19,6 +19,15 @@ server:
 management:
   server:
     port:
+  # The single Lambda servlet context is reachable through API Gateway, so expose only health here.
+  # Prometheus scraping stays off the normal port (docs/observability/aws-v1-prometheus-scrape.md).
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
 
 platform:
   identity:
