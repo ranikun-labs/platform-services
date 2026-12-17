@@ -1,0 +1,25 @@
+# Lambda runtime profile (Slice 1 wiring). Selects the DynamoDB store and removes the relational
+# auto-configuration, so the context starts with no DataSource, Flyway, or Hibernate.
+# Values come from the environment at runtime. Nothing secret is committed here.
+spring:
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration
+      - org.springframework.boot.jdbc.autoconfigure.DataSourceInitializationAutoConfiguration
+      - org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerAutoConfiguration
+      - org.springframework.boot.jdbc.autoconfigure.JdbcTemplateAutoConfiguration
+      - org.springframework.boot.jdbc.autoconfigure.JdbcClientAutoConfiguration
+      - org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration
+      - org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration
+
+platform:
+  identity:
+    store: dynamodb
+    account-status:
+      enabled: true
+      region: ${PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION:}
+      account-status-table: ${PLATFORM_IDENTITY_ACCOUNT_STATUS_TABLE:}
+      handoff-table: ${PLATFORM_IDENTITY_HANDOFF_TABLE:}
+      # O-2 has no default. Startup fails when it is unset.
+      clock-skew-seconds: ${PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS}
+      endpoint-override: ${PLATFORM_IDENTITY_ACCOUNT_STATUS_ENDPOINT_OVERRIDE:}
