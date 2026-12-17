@@ -17,7 +17,9 @@ import org.springframework.security.crypto.password.PasswordEncoder;
         FinanceReferenceIdentityConfiguration.class,
         IdentityAccountStatusConfiguration.class,
         IdentityDynamoStoreConfiguration.class,
-        SharedSignupConfiguration.class
+        SharedSignupConfiguration.class,
+        DevAiAuthConfiguration.class,
+        com.ranikunlabs.platform.identity.adapter.http.DevAiAuthHttpConfiguration.class
 })
 public class IdentityModuleConfiguration {
 
