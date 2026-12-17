@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
 import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
@@ -133,8 +134,22 @@ final class InMemoryDynamoDb implements DynamoDbClient {
         return GetItemResponse.builder().item(item == null ? Map.of() : Map.copyOf(item)).build();
     }
 
+    /**
+     * 실제 엔진처럼 빈 식 맵을 거부한다. 빈 ExpressionAttributeNames/Values는 ValidationException이다
+     * (RPL-446 실제 엔진 시험에서 확인). 이전 인메모리 대체는 이를 통과시켜 결함을 숨겼다.
+     */
+    private static void rejectEmptyExpressionMaps(Map<String, String> names, Map<String, AttributeValue> values) {
+        if (names != null && names.isEmpty()) {
+            throw DynamoDbException.builder().message("ExpressionAttributeNames must not be empty").build();
+        }
+        if (values != null && values.isEmpty()) {
+            throw DynamoDbException.builder().message("ExpressionAttributeValues must not be empty").build();
+        }
+    }
+
     @Override
     public synchronized UpdateItemResponse updateItem(UpdateItemRequest request) {
+        rejectEmptyExpressionMaps(request.expressionAttributeNames(), request.expressionAttributeValues());
         String table = request.tableName();
         String key = keyString(table, request.key());
         Map<String, AttributeValue> current = tables.getOrDefault(table, Map.of()).get(key);
@@ -201,6 +216,7 @@ final class InMemoryDynamoDb implements DynamoDbClient {
 
     private boolean evaluateItem(TransactWriteItem write) {
         if (write.put() != null) {
+            rejectEmptyExpressionMaps(write.put().expressionAttributeNames(), write.put().expressionAttributeValues());
             var put = write.put();
             Map<String, AttributeValue> current = find(put.tableName(), put.item());
             return new Evaluator(put.expressionAttributeNames(), put.expressionAttributeValues())
@@ -208,12 +224,14 @@ final class InMemoryDynamoDb implements DynamoDbClient {
         }
         if (write.update() != null) {
             var update = write.update();
+            rejectEmptyExpressionMaps(update.expressionAttributeNames(), update.expressionAttributeValues());
             Map<String, AttributeValue> current = find(update.tableName(), update.key());
             return new Evaluator(update.expressionAttributeNames(), update.expressionAttributeValues())
                     .condition(update.conditionExpression(), current);
         }
         if (write.conditionCheck() != null) {
             var check = write.conditionCheck();
+            rejectEmptyExpressionMaps(check.expressionAttributeNames(), check.expressionAttributeValues());
             Map<String, AttributeValue> current = find(check.tableName(), check.key());
             return new Evaluator(check.expressionAttributeNames(), check.expressionAttributeValues())
                     .condition(check.conditionExpression(), current);
