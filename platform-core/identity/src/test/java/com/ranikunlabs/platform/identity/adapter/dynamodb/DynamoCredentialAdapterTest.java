@@ -34,7 +34,8 @@ class DynamoCredentialAdapterTest {
     /** 실제 cost와 무관하게 시험을 빠르게 하려고 4를 쓴다. 어댑터는 주입된 encoder를 그대로 쓴다. */
     private final PasswordEncoder encoder = spy(new BCryptPasswordEncoder(4));
     private final Map<String, Map<String, AttributeValue>> table = new HashMap<>();
-    private final DynamoCredentialAdapter adapter = new DynamoCredentialAdapter(dynamo, "identity", encoder);
+    private final DynamoCredentialAdapter adapter = new DynamoCredentialAdapter(dynamo, "identity", encoder,
+            java.time.Clock.systemUTC(), 10, 900);
 
     DynamoCredentialAdapterTest() {
         when(dynamo.getItem(any(GetItemRequest.class))).thenAnswer(invocation -> {
@@ -50,12 +51,12 @@ class DynamoCredentialAdapterTest {
     }
 
     @Test
-    void validLoginReturnsAccountAndUsesTwoConsistentReadsAndOneMatch() {
+    void validLoginReturnsAccountAndUsesThreeConsistentReadsAndOneMatch() {
         AuthenticatedIdentity identity = adapter.authenticate("alice", password);
 
         assertThat(identity).isEqualTo(new AuthenticatedIdentity(account, "alice"));
         verify(encoder, times(1)).matches(any(), any());
-        verify(dynamo, times(2)).getItem(any(GetItemRequest.class));
+        verify(dynamo, times(3)).getItem(any(GetItemRequest.class));
     }
 
     @Test
@@ -75,7 +76,7 @@ class DynamoCredentialAdapterTest {
             clearInvocations(encoder, dynamo);
             assertThatThrownBy(() -> adapter.authenticate(c[0], c[1])).isInstanceOf(InvalidCredentialsException.class);
             verify(encoder, times(1)).matches(any(), any());
-            verify(dynamo, times(2)).getItem(any(GetItemRequest.class));
+            verify(dynamo, times(3)).getItem(any(GetItemRequest.class));
         }
     }
 
