@@ -22,6 +22,7 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.BillingMode;
 import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
+import software.amazon.awssdk.services.dynamodb.model.ConditionCheck;
 import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
 import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.KeyType;
@@ -146,19 +147,28 @@ class DynamoDbLocalIntegrationTest {
     }
 
     /**
-     * 빈 맵과 null이 실제 엔진에서 다르게 처리되는지 직접 확인한다. 같은 조건식, 같은 키 형태, 다른 키 값만 쓴다.
-     * 인메모리 대체는 두 경우를 구분하지 않았다.
+     * 엔진 제약 회귀 감시. 빈 ExpressionAttributeValues를 요청에 실으면 실제 엔진이 거부하고, 필드를 생략하면 통과한다.
+     * DynamoTransactions 헬퍼는 빈 맵을 생략하므로 여기서는 헬퍼를 거치지 않고 SDK 요청을 직접 만든다.
      */
     @Test
-    void emptyExpressionAttributeValuesProbe() {
-        String condition = "attribute_not_exists(#pk)";
-        Map<String, String> names = Map.of("#pk", "pk");
-        String emptyMap = probe(DynamoTransactions.check(IDENTITY,
-                Map.of("pk", s("PROBE#" + UUID.randomUUID()), "sk", s("TOKEN")), condition, names, Map.of()));
-        String nullMap = probe(DynamoTransactions.check(IDENTITY,
-                Map.of("pk", s("PROBE#" + UUID.randomUUID()), "sk", s("TOKEN")), condition, names, null));
-        assertThat(nullMap).as("null values map=%s; empty values map=%s", nullMap, emptyMap).isEqualTo("OK");
-        assertThat(emptyMap).as("null values map=%s; empty values map=%s", nullMap, emptyMap).isEqualTo("OK");
+    void emptyExpressionAttributeValuesIsRejectedByTheEngineAndOmissionPasses() {
+        String emptyMap = probe(rawCheck(true));
+        String omitted = probe(rawCheck(false));
+        assertThat(omitted).as("omitted values=%s; empty values=%s", omitted, emptyMap).isEqualTo("OK");
+        assertThat(emptyMap).as("omitted values=%s; empty values=%s", omitted, emptyMap).contains("ValidationException");
+    }
+
+    /** 키만 다른 ConditionCheck 한 항목. sendValuesMap이면 빈 ExpressionAttributeValues를 실어 보낸다. */
+    private static TransactWriteItem rawCheck(boolean sendValuesMap) {
+        ConditionCheck.Builder check = ConditionCheck.builder()
+                .tableName(IDENTITY)
+                .key(Map.of("pk", s("PROBE#" + UUID.randomUUID()), "sk", s("TOKEN")))
+                .conditionExpression("attribute_not_exists(#pk)")
+                .expressionAttributeNames(Map.of("#pk", "pk"));
+        if (sendValuesMap) {
+            check.expressionAttributeValues(Map.of());
+        }
+        return TransactWriteItem.builder().conditionCheck(check.build()).build();
     }
 
     // ---- (B) refresh family ------------------------------------------------------------
