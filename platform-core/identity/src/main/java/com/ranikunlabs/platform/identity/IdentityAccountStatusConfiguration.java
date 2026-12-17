@@ -9,6 +9,7 @@ import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirm
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
@@ -30,6 +31,7 @@ import java.time.Clock;
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(prefix = "platform.identity.account-status", name = "enabled", havingValue = "true")
 @EnableConfigurationProperties(IdentityAccountStatusProperties.class)
+@Import(IdentityAccountStatusJpaLedgerConfiguration.class)
 public class IdentityAccountStatusConfiguration {
 
     @Bean(destroyMethod = "close")

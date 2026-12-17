@@ -28,8 +28,9 @@ public class IdentityAccountStatusJpaLedgerConfiguration {
 
     @Bean
     AccountStatusTransitionService accountStatusTransitionService(
-            AccountStatusLedgerPort ledger,
+            // Mirror first: resolving it validates the DynamoDB account-status settings before the ledger is required.
             AccountStatusMirrorPort mirror,
+            AccountStatusLedgerPort ledger,
             TokenSessionPort tokenSessions,
             IdentityAccountStatusProperties properties
     ) {
@@ -40,8 +41,8 @@ public class IdentityAccountStatusJpaLedgerConfiguration {
 
     @Bean
     DevAiAccessService devAiAccessService(
-            AccountStatusLedgerPort ledger,
             AccountStatusMirrorPort mirror,
+            AccountStatusLedgerPort ledger,
             IdentityAccountStatusProperties properties
     ) {
         properties.requireCompleteWhenEnabled();
@@ -51,8 +52,8 @@ public class IdentityAccountStatusJpaLedgerConfiguration {
 
     @Bean
     AccountStatusReconciler accountStatusReconciler(
-            AccountStatusLedgerPort ledger,
             AccountStatusMirrorPort mirror,
+            AccountStatusLedgerPort ledger,
             AccountStatusTransitionService transitions,
             DevAiAccessService devAi
     ) {
