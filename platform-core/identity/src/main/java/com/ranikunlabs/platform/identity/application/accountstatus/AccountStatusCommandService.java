@@ -14,7 +14,12 @@ import com.ranikunlabs.platform.identity.core.AccountStatusRules;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.util.HexFormat;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -39,6 +44,14 @@ public class AccountStatusCommandService {
 
     private static final Logger log = LoggerFactory.getLogger(AccountStatusCommandService.class);
     private static final String REVOKED = "REVOKED";
+
+    /** 운영자 재부여 결과. PENDING_REVOKE_OPEN은 미완료 회수 표식 때문에 거부됐다는 뜻이다. */
+    public enum RegrantResult {
+        REGRANTED,
+        /** 대상이 아니거나(ACTIVE 아님, REVOKED 아님) 계정 조건이 그 사이 바뀌었다. */
+        NOT_ELIGIBLE,
+        PENDING_REVOKE_OPEN
+    }
 
     public enum RevokeResult {
         /** 이번 호출에서 회수했다. */
@@ -89,7 +102,7 @@ public class AccountStatusCommandService {
                 return;
             }
         }
-        log.error("account-status block kept conflicting; attempts={}", MAX_CONDITION_ATTEMPTS);
+        log.error("account-status block kept conflicting; attempts={} accountRef={}", MAX_CONDITION_ATTEMPTS, accountRef(accountId));
         throw new AccountStatusMirrorConflictException(MAX_CONDITION_ATTEMPTS);
     }
 
@@ -148,7 +161,7 @@ public class AccountStatusCommandService {
             return store.grantDevAi(accountId, stored.version(), stored.version() + 1, GrantMode.AUTOMATIC)
                     == WriteResult.COMMITTED;
         } catch (AccountStatusStoreException storageFailure) {
-            log.error("dev AI automatic grant failed closed");
+            log.error("dev AI automatic grant failed closed; accountRef={}", accountRef(accountId));
             return false;
         }
     }
@@ -158,14 +171,22 @@ public class AccountStatusCommandService {
      *
      * @return 부여했으면 true. 대상이 아니거나 조건이 맞지 않으면 false
      */
-    public boolean regrantDevAi(UUID accountId) {
+    public RegrantResult regrantDevAi(UUID accountId) {
         Objects.requireNonNull(accountId);
         AccountStatusMirror stored = store.read(accountId).orElseThrow(AccountStatusNotFoundException::new);
         if (stored.status() != AccountStatus.ACTIVE || !REVOKED.equals(stored.devAiAccess())) {
-            return false;
+            return RegrantResult.NOT_ELIGIBLE;
         }
-        return store.grantDevAi(accountId, stored.version(), stored.version() + 1, GrantMode.OPERATOR_REGRANT)
-                == WriteResult.COMMITTED;
+        WriteResult result = store.grantDevAi(accountId, stored.version(), stored.version() + 1, GrantMode.OPERATOR_REGRANT);
+        if (result == WriteResult.COMMITTED) {
+            return RegrantResult.REGRANTED;
+        }
+        if (result == WriteResult.PENDING_OPEN) {
+            log.warn("dev AI regrant refused: revoke pending mark is open; run revoke again to close it, then regrant. accountRef={}",
+                    accountRef(accountId));
+            return RegrantResult.PENDING_REVOKE_OPEN;
+        }
+        return RegrantResult.NOT_ELIGIBLE;
     }
 
     /**
@@ -176,10 +197,11 @@ public class AccountStatusCommandService {
         try {
             if (store.resolveRevokePending(accountId, observedVersion)
                     == AccountStatusStorePort.ResolveOutcome.KEPT_OPEN) {
-                log.warn("dev AI revoke pending kept open: account changed after the observed version");
+                log.warn("dev AI revoke pending kept open: account changed after the observed version; accountRef={}",
+                        accountRef(accountId));
             }
         } catch (AccountStatusStoreException resolveFailure) {
-            log.error("dev AI revoke pending resolve failed; pending is kept open");
+            log.error("dev AI revoke pending resolve failed; pending is kept open; accountRef={}", accountRef(accountId));
             markPendingOrAlarm(accountId);
         }
     }
@@ -189,7 +211,18 @@ public class AccountStatusCommandService {
             store.markRevokePending(accountId);
         } catch (AccountStatusStoreException markFailure) {
             // 알려진 한계: 표식 쓰기 자체가 실패하면 자동 부여를 막을 근거가 없다. 경보로 남기고 FAILED로 끝낸다.
-            log.error("dev AI revoke pending mark failed; manual review required");
+            log.error("dev AI revoke pending mark failed; manual review required; accountRef={}", accountRef(accountId));
+        }
+    }
+
+    /** 로그용 계정 참조. 감사 어댑터(Slf4jDevAiAuditAdapter.accountRef)와 같은 방식이다(UUID 소문자 SHA-256 앞 32자리). */
+    static String accountRef(UUID accountId) {
+        String canonical = accountId.toString().toLowerCase(Locale.ROOT);
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest).substring(0, 32);
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException("SHA-256 is unavailable", unavailable);
         }
     }
 

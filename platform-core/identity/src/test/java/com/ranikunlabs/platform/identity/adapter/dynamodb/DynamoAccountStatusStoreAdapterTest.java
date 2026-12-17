@@ -184,6 +184,14 @@ class DynamoAccountStatusStoreAdapterTest {
         when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class)))
                 .thenThrow(canceled("None", "ConditionalCheckFailed"));
 
+        assertThat(adapter.grantDevAi(account, 2, 3, GrantMode.AUTOMATIC)).isEqualTo(WriteResult.PENDING_OPEN);
+    }
+
+    @Test
+    void accountConditionFailureIsDistinctFromPendingMarkDenial() {
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenThrow(canceled("ConditionalCheckFailed", "None"));
+
         assertThat(adapter.grantDevAi(account, 2, 3, GrantMode.AUTOMATIC)).isEqualTo(WriteResult.CONDITION_FAILED);
     }
 

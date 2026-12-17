@@ -179,7 +179,13 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
                 DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
                         update, condition, names, values),
                 pendingCheck(accountId));
-        return toWriteResult(transactions.execute(items, SecureTokenGenerator.uuidV4().toString()));
+        return switch (transactions.execute(items, SecureTokenGenerator.uuidV4().toString())) {
+            case DynamoTransactions.Committed ignored -> WriteResult.COMMITTED;
+            // 인덱스 1은 회수 표식 확인이다. 계정 조건 실패(0)와 구분해 돌려준다.
+            case DynamoTransactions.ConditionFailed failed when failed.index() == 1 -> WriteResult.PENDING_OPEN;
+            case DynamoTransactions.ConditionFailed ignored -> WriteResult.CONDITION_FAILED;
+            case DynamoTransactions.Conflict ignored -> WriteResult.CONDITION_FAILED;
+        };
     }
 
     @Override
