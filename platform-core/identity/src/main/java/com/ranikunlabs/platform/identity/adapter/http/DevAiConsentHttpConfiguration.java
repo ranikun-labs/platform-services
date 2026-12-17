@@ -79,7 +79,7 @@ public class DevAiConsentHttpConfiguration {
             AccountStatusMirrorPort accountStatus, RevokePendingPort revokePending) throws Exception {
         http
                 .securityMatcher(PATHS.toArray(String[]::new))
-                .cors(cors -> cors.configurationSource(DevAiAuthHttpConfiguration.corsSource(properties.allowedOrigins(), PATHS)))
+                .cors(cors -> cors.configurationSource(DevAiAuthHttpConfiguration.corsSource(properties.allowedOrigins(), PATHS, false)))
                 .addFilterAfter(new DevAiRequestBodyLimitFilter(), CorsFilter.class)
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))

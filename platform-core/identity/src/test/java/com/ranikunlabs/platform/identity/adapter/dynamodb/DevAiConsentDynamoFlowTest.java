@@ -303,6 +303,31 @@ class DevAiConsentDynamoFlowTest {
     }
 
     @Test
+    void consentRoutesAllowTheExactOriginWithoutCredentials() {
+        Env env = new Env();
+        env.with((services, mvc, account, token, loginId) -> {
+            for (String path : new String[] {"/api/v1/auth/dev-ai/consent/token", "/api/v1/auth/dev-ai/consent/confirm"}) {
+                var preflight = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options(path)
+                        .header("Origin", ORIGIN).header("Access-Control-Request-Method", "POST")
+                        .header("Access-Control-Request-Headers", "authorization,content-type")).andReturn().getResponse();
+                assertThat(preflight.getStatus()).as(path).isEqualTo(200);
+                assertThat(preflight.getHeader("Access-Control-Allow-Origin")).isEqualTo(ORIGIN);
+                assertThat(preflight.getHeader("Access-Control-Allow-Credentials")).as(path).isNull();
+                var other = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options(path)
+                        .header("Origin", "https://evil.example.test").header("Access-Control-Request-Method", "POST"))
+                        .andReturn().getResponse();
+                assertThat(other.getStatus()).as(path).isEqualTo(403);
+                assertThat(other.getHeader("Access-Control-Allow-Origin")).isNull();
+            }
+            // 실제 요청 응답에도 credentials 헤더가 없다.
+            var actual = issue(mvc, token).getResponse();
+            assertThat(actual.getStatus()).isEqualTo(200);
+            assertThat(actual.getHeader("Access-Control-Allow-Origin")).isEqualTo(ORIGIN);
+            assertThat(actual.getHeader("Access-Control-Allow-Credentials")).isNull();
+        });
+    }
+
+    @Test
     void consentRoutesRefuseToStartTogetherWithTheProductAuthComposition() {
         new Env().runner().withPropertyValues("platform.identity.auth.enabled=true").run(context -> {
             assertThat(context).hasFailed();
