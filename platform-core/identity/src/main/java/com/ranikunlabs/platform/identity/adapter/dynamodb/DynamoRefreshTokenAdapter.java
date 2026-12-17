@@ -13,9 +13,17 @@ import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedExce
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Duration;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -72,20 +80,36 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
     /** 계약 T28의 재조회 상한과 같다. 재조회 뒤에도 충돌이면 503이다. */
     static final int MAX_CONFLICT_REREADS = DynamoTransactions.MAX_CONFLICT_ATTEMPTS;
 
+    private static final Logger log = LoggerFactory.getLogger(DynamoRefreshTokenAdapter.class);
+    private static final int ACCOUNT_REF_HEX_LENGTH = 32;
+
     private final DynamoDbClient dynamo;
     private final String identityTable;
     private final String accountStatusTable;
     private final Clock clock;
     private final DynamoTransactions transactions;
     private final long retryDelayMillis;
+    private final long consumedRetentionSeconds;
+
+    /** 소비 기록 TTL 여유는 0이다(Owner O-2 미확정). */
+    public DynamoRefreshTokenAdapter(
+            DynamoDbClient dynamo, String identityTable, String accountStatusTable, Clock clock, long retryDelayMillis) {
+        this(dynamo, identityTable, accountStatusTable, clock, retryDelayMillis, Duration.ZERO);
+    }
 
     /**
      * @param retryDelayMillis 충돌 재조회 사이 간격. 운영은 40ms다. 시험만 0을 쓴다.
+     * @param consumedRetention 행 TTL을 절대 만료 뒤 얼마나 늦출지(정리 여유). 판정에는 쓰지 않는다. 음수는 거부한다.
      */
     public DynamoRefreshTokenAdapter(
-            DynamoDbClient dynamo, String identityTable, String accountStatusTable, Clock clock, long retryDelayMillis) {
+            DynamoDbClient dynamo, String identityTable, String accountStatusTable, Clock clock,
+            long retryDelayMillis, Duration consumedRetention) {
         if (retryDelayMillis < 0) {
             throw new IllegalArgumentException("retryDelayMillis must not be negative");
+        }
+        Objects.requireNonNull(consumedRetention);
+        if (consumedRetention.isNegative()) {
+            throw new IllegalArgumentException("consumedRetention must not be negative");
         }
         this.dynamo = Objects.requireNonNull(dynamo);
         this.identityTable = Objects.requireNonNull(identityTable);
@@ -93,6 +117,7 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
         this.clock = Objects.requireNonNull(clock);
         this.transactions = new DynamoTransactions(dynamo, 0);
         this.retryDelayMillis = retryDelayMillis;
+        this.consumedRetentionSeconds = consumedRetention.getSeconds();
     }
 
     @Override
@@ -152,12 +177,13 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
             String familyId = str(token, FAMILY_ID);
             Map<String, AttributeValue> family = readFamily(accountId, familyId);
             if (family == null) {
-                // 토큰 행은 있는데 family가 없다. 정합성 이상이므로 거부한다(경보 연결은 후속).
+                // 토큰 행은 있는데 family가 없다. 정합성 이상이므로 거부하고 경보 로그 1줄을 남긴다.
+                log.warn("dev_ai_refresh_family_missing accountRef={}", accountRef(accountId));
                 return new RotationResult.Invalid();
             }
             requireKnownSchema(family);
             if (token.containsKey(CONSUMED_AT)) {
-                return reuse(accountId, familyId);
+                return reuse(accountId, familyId, AuditKind.REUSE);
             }
 
             long now = nowSeconds();
@@ -196,36 +222,57 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
         }
     }
 
+    /**
+     * family를 폐기하고 감사 항목 1건을 같은 트랜잭션에 쓴다. 감사 항목은 사건 종류·familyId·시각만 담는다(토큰·해시 원문 없음).
+     * 이미 폐기됐거나 family가 없으면 아무것도 쓰지 않고 성공으로 본다. 쓰기 실패·충돌은 예외다(503).
+     */
     @Override
     public void revokeFamily(UUID accountId, String familyId, String reason) {
         Objects.requireNonNull(accountId);
         Objects.requireNonNull(familyId);
         Objects.requireNonNull(reason);
+        long now = nowSeconds();
+        List<TransactWriteItem> items = List.of(
+                DynamoTransactions.update(identityTable,
+                        Map.of(PK, s(ACCOUNT_PREFIX + accountId), SK, s(FAMILY_PREFIX + familyId)),
+                        "SET #ra = :now, #rr = :reason",
+                        "attribute_exists(#pk) AND attribute_not_exists(#ra)",
+                        Map.of("#pk", PK, "#ra", REVOKED_AT, "#rr", REVOKE_REASON),
+                        Map.of(":now", n(now), ":reason", s(reason))),
+                DynamoTransactions.put(identityTable,
+                        Map.of(PK, s(ACCOUNT_PREFIX + accountId),
+                                SK, s("AUDIT#" + now + "#" + SecureTokenGenerator.uuidV4()),
+                                "action", s(reason), "familyId", s(familyId), "at", n(now)),
+                        NOT_EXISTS_PK, NAMES_PK, Map.of()));
+        DynamoTransactions.Outcome outcome;
         try {
-            dynamo.updateItem(UpdateItemRequest.builder()
-                    .tableName(identityTable)
-                    .key(Map.of(PK, s(ACCOUNT_PREFIX + accountId), SK, s(FAMILY_PREFIX + familyId)))
-                    .updateExpression("SET #ra = :now, #rr = :reason")
-                    .conditionExpression("attribute_exists(#pk) AND attribute_not_exists(#ra)")
-                    .expressionAttributeNames(Map.of("#pk", PK, "#ra", REVOKED_AT, "#rr", REVOKE_REASON))
-                    .expressionAttributeValues(Map.of(":now", n(nowSeconds()), ":reason", s(reason)))
-                    .build());
-        } catch (ConditionalCheckFailedException alreadyRevoked) {
-            // 이미 폐기됐다(또는 행이 없다). 폐기 상태라는 목표는 이미 충족됐다.
-        } catch (SdkException failure) {
+            outcome = transactions.execute(items, SecureTokenGenerator.uuidV4().toString());
+        } catch (AccountStatusStoreException failure) {
             throw new RefreshFamilyStoreException("family revoke failed", failure);
+        }
+        switch (outcome) {
+            case DynamoTransactions.Committed ignored -> { }
+            // 인덱스 0: 이미 폐기됐거나 행이 없다. 폐기 상태라는 목표는 이미 충족됐으므로 감사를 쓰지 않는다.
+            case DynamoTransactions.ConditionFailed failed when failed.index() == 0 -> { }
+            case DynamoTransactions.ConditionFailed failed ->
+                    throw new RefreshFamilyStoreException("family revoke rejected at index " + failed.index());
+            case DynamoTransactions.Conflict ignored ->
+                    throw new RefreshFamilyStoreException("family revoke conflicted");
         }
     }
 
     /** 재사용 탐지 경로. family를 폐기하고 성공해야만 Reused다. 폐기가 실패하면 503이다. */
-    private RotationResult reuse(UUID accountId, String familyId) {
+    private RotationResult reuse(UUID accountId, String familyId, AuditKind kind) {
         try {
-            revokeFamily(accountId, familyId, "REUSE");
+            revokeFamily(accountId, familyId, kind.name());
             return new RotationResult.Reused(familyId);
         } catch (RefreshFamilyStoreException failure) {
             return new RotationResult.Unavailable();
         }
     }
+
+    /** 감사 항목의 사건 종류. REUSE는 제시된 토큰이 이미 소비된 경우, CONCURRENT_LOSER는 같은 토큰을 다른 요청이 먼저 소비한 경우다. */
+    enum AuditKind { REUSE, CONCURRENT_LOSER }
 
     /** 회수 경로에서 쓰는 폐기. 계정 마커가 이미 거부하므로 폐기 실패는 응답을 바꾸지 않는다. */
     private void bestEffortRevoke(UUID accountId, String familyId, String reason) {
@@ -259,7 +306,7 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
             case DynamoTransactions.Committed ignored -> new RotationResult.Rotated(accountId, familyId);
             case DynamoTransactions.Conflict ignored -> new RotationResult.Unavailable();
             case DynamoTransactions.ConditionFailed failed -> switch (failed.index()) {
-                case 0 -> reuse(accountId, familyId);
+                case 0 -> reuse(accountId, familyId, AuditKind.CONCURRENT_LOSER);
                 case 1 -> new RotationResult.Unavailable();
                 case 2 -> {
                     bestEffortRevoke(accountId, familyId, "FAMILY_STATE");
@@ -309,8 +356,8 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
                 EXPIRES_AT, n(issuedAt + RefreshTokenLifetime.IDLE.getSeconds()),
                 FAMILY_CREATED_AT, n(familyCreatedAt),
                 SCHEMA_VERSION, n(RefreshTokenLifetime.SCHEMA_VERSION),
-                // TTL은 정리용이다. 절대 만료 시각으로만 둔다. 판정에는 쓰지 않는다.
-                TTL, n(absolute));
+                // TTL은 정리용이다. 절대 만료 뒤 정리 여유를 더한다. 판정에는 쓰지 않는다.
+                TTL, n(absolute + consumedRetentionSeconds));
     }
 
     /**
@@ -354,6 +401,17 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new RefreshFamilyStoreException("interrupted while re-reading after a conflict", interrupted);
+        }
+    }
+
+    /** 로그용 계정 참조. 원문 계정 ID를 남기지 않는다. Slf4jDevAiAuditAdapter.accountRef와 같은 식(그 메서드는 패키지 밖이라 재사용하지 못함). */
+    static String accountRef(UUID accountId) {
+        String canonical = accountId.toString().toLowerCase(Locale.ROOT);
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest).substring(0, ACCOUNT_REF_HEX_LENGTH);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 is required by the JDK", impossible);
         }
     }
 

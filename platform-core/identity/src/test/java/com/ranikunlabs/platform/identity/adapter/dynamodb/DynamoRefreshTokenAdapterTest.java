@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -22,6 +23,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Dev AI refresh family 어댑터 시험(계약 §4, Owner D7). 메모리 DynamoDB({@link InMemoryDynamoDb})로 조건식을 실제로 평가한다.
@@ -411,6 +413,91 @@ class DynamoRefreshTokenAdapterTest {
         // 이미 폐기된 family를 다시 폐기해도 예외 없이 성공이다.
         adapter.revokeFamily(account, familyId, "X");
         assertThat(db.item(IDENTITY, familyKey(account, familyId))).containsKey("revokedAt");
+    }
+
+    // ---- 감사 항목·TTL 여유 ---------------------------------------------------------------
+
+    private List<Map<String, AttributeValue>> auditItems() {
+        return db.items(IDENTITY).stream().filter(row -> row.get("sk").s().startsWith("AUDIT#")).toList();
+    }
+
+    @Test
+    void reuseWritesExactlyOneAuditItemWithoutTokenMaterial() {
+        setUp();
+        String r1 = raw();
+        String r2 = raw();
+        String r3 = raw();
+        String familyId = openFamily(r1);
+        adapter.rotate(material(r1), material(r2));
+
+        assertThat(adapter.rotate(material(r1), material(r3))).isEqualTo(new RotationResult.Reused(familyId));
+
+        List<Map<String, AttributeValue>> audits = auditItems();
+        assertThat(audits).hasSize(1);
+        assertThat(audits.get(0).get("action").s()).isEqualTo("REUSE");
+        assertThat(audits.get(0).get("familyId").s()).isEqualTo(familyId);
+        assertThat(audits.get(0).get("pk").s()).isEqualTo("ACCT#" + account);
+        // 감사 항목에도 토큰이나 해시 원문이 없다.
+        assertThat(db.allStringValues()).doesNotContain(r1, r2, r3, material(r1).tokenHash());
+    }
+
+    @Test
+    void concurrentLoserIsAuditedAsConcurrentLoser() {
+        setUp();
+        String r1 = raw();
+        String familyId = openFamily(r1);
+        db.inject(new InMemoryDynamoDb.Fault(InMemoryDynamoDb.FaultKind.CONFLICT, null,
+                () -> db.setAttribute(IDENTITY, rtKey(r1), "consumedAt", n(T0))));
+
+        assertThat(adapter.rotate(material(r1), material(raw()))).isEqualTo(new RotationResult.Reused(familyId));
+        assertThat(auditItems()).hasSize(1);
+        assertThat(auditItems().get(0).get("action").s()).isEqualTo("CONCURRENT_LOSER");
+    }
+
+    @Test
+    void failedRevokeWritesNoAuditAndReturnsUnavailable() {
+        setUp();
+        String r1 = raw();
+        String familyId = openFamily(r1);
+        db.setAttribute(IDENTITY, rtKey(r1), "consumedAt", n(T0));
+        db.inject(new InMemoryDynamoDb.Fault(InMemoryDynamoDb.FaultKind.THROW_BEFORE_COMMIT,
+                InMemoryDynamoDb.sdkFailure("timeout"), null));
+
+        assertThat(adapter.rotate(material(r1), material(raw()))).isInstanceOf(RotationResult.Unavailable.class);
+        assertThat(auditItems()).isEmpty();
+        assertThat(db.item(IDENTITY, familyKey(account, familyId))).doesNotContainKey("revokedAt");
+    }
+
+    @Test
+    void consumedRetentionExtendsRowTtlBeyondAbsoluteExpiry() {
+        setUp();
+        DynamoRefreshTokenAdapter retained = new DynamoRefreshTokenAdapter(
+                db, IDENTITY, STATUS, clock, 0, Duration.ofDays(7));
+        String r1 = raw();
+        String r2 = raw();
+        assertThat(retained.open(account, material(r1))).isInstanceOf(OpenResult.Opened.class);
+        assertThat(retained.rotate(material(r1), material(r2))).isInstanceOf(RotationResult.Rotated.class);
+
+        long absolute = T0 + RefreshTokenLifetime.ABSOLUTE.getSeconds();
+        assertThat(Long.parseLong(db.item(IDENTITY, rtKey(r2)).get("ttl").n()))
+                .isEqualTo(absolute + Duration.ofDays(7).getSeconds());
+    }
+
+    @Test
+    void defaultRetentionKeepsTtlAtAbsoluteExpiry() {
+        setUp();
+        String r1 = raw();
+        openFamily(r1);
+        assertThat(Long.parseLong(db.item(IDENTITY, rtKey(r1)).get("ttl").n()))
+                .isEqualTo(T0 + RefreshTokenLifetime.ABSOLUTE.getSeconds());
+    }
+
+    @Test
+    void negativeConsumedRetentionIsRejected() {
+        setUp();
+        assertThatThrownBy(() -> new DynamoRefreshTokenAdapter(
+                db, IDENTITY, STATUS, clock, 0, Duration.ofSeconds(-1)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     // ---- 경쟁 -------------------------------------------------------------------------
