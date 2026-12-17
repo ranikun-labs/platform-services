@@ -99,7 +99,7 @@ public class DevAiAuthConfiguration {
         } else {
             // sender=ses: 클라이언트 Bean이 있으면 그것을(시험·특수 설정), 없으면 기본 SesV2Client를 쓴다.
             // 기본 클라이언트의 지역·자격증명은 실행 환경(Lambda)에서 SDK가 찾는다. 발송 때까지 값을 설정에 두지 않는다.
-            sender = new SesVerificationCodeSender(sesProvider.getIfAvailable(SesV2Client::create), properties.sesFromAddress());
+            sender = new SesVerificationCodeSender(() -> sesProvider.getIfAvailable(SesV2Client::create), properties.sesFromAddress());
         }
 
         var registration = new DynamoAccountRegistrationAdapter(dynamo, identity, statusTable, clock,
