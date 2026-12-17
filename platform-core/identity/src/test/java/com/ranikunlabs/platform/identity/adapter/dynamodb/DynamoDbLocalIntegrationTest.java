@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
@@ -42,6 +43,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -93,43 +95,70 @@ class DynamoDbLocalIntegrationTest {
         UUID account = UUID.randomUUID();
         putAccount(account, "ACTIVE", null, 1);
 
-        assertThat(store.grantDevAi(account, 1, 2, GrantMode.AUTOMATIC)).isEqualTo(WriteResult.COMMITTED);
+        WriteResult first = call("grantDevAi(AUTOMATIC) first", () -> store.grantDevAi(account, 1, 2, GrantMode.AUTOMATIC));
+        assertThat(first).as("first grant=%s", first).isEqualTo(WriteResult.COMMITTED);
         AccountStatusMirror granted = store.read(account).orElseThrow();
         assertThat(granted.devAiAccess()).isEqualTo("GRANTED");
 
-        assertThat(store.revokeDevAi(account, granted, 3, 0)).isEqualTo(WriteResult.COMMITTED);
+        WriteResult revoked = call("revokeDevAi", () -> store.revokeDevAi(account, granted, 3, 0));
+        assertThat(revoked).as("revoke=%s", revoked).isEqualTo(WriteResult.COMMITTED);
 
-        store.markRevokePending(account);
+        call("markRevokePending", () -> {
+            store.markRevokePending(account);
+            return null;
+        });
         // 회수 표식이 미완료면 부여는 PENDING_OPEN(부여 Transact의 인덱스 1 실패)으로 막힌다.
-        assertThat(store.grantDevAi(account, 3, 4, GrantMode.OPERATOR_REGRANT)).isEqualTo(WriteResult.PENDING_OPEN);
+        WriteResult blocked = call("grantDevAi(OPERATOR_REGRANT) while pending",
+                () -> store.grantDevAi(account, 3, 4, GrantMode.OPERATOR_REGRANT));
+        assertThat(blocked).as("grant while pending=%s", blocked).isEqualTo(WriteResult.PENDING_OPEN);
 
         // 같은 버전으로만 닫힌다. 옛 버전의 종결 시도는 열린 채로 둔다.
-        assertThat(store.resolveRevokePending(account, 2)).isEqualTo(ResolveOutcome.KEPT_OPEN);
-        assertThat(store.resolveRevokePending(account, 3)).isEqualTo(ResolveOutcome.RESOLVED);
-        assertThat(store.grantDevAi(account, 3, 4, GrantMode.OPERATOR_REGRANT)).isEqualTo(WriteResult.COMMITTED);
+        ResolveOutcome stale = call("resolveRevokePending(stale)", () -> store.resolveRevokePending(account, 2));
+        assertThat(stale).as("stale resolve=%s", stale).isEqualTo(ResolveOutcome.KEPT_OPEN);
+        ResolveOutcome current = call("resolveRevokePending(current)", () -> store.resolveRevokePending(account, 3));
+        assertThat(current).as("current resolve=%s", current).isEqualTo(ResolveOutcome.RESOLVED);
+        WriteResult regranted = call("grantDevAi(OPERATOR_REGRANT) after resolve",
+                () -> store.grantDevAi(account, 3, 4, GrantMode.OPERATOR_REGRANT));
+        assertThat(regranted).as("regrant=%s", regranted).isEqualTo(WriteResult.COMMITTED);
     }
 
     @Test
     void cancellationReasonsUseTheCodesTheAdapterAssumes() {
-        // 첫 항목은 통과하고 둘째 항목만 실패하는 트랜잭션을 실제 엔진에 보낸다.
+        // null 값 맵을 써서 빈 ExpressionAttributeValues 문제와 분리한다. 이 시험은 취소 사유 코드 형식만 본다.
         TransactWriteItem passes = DynamoTransactions.check(IDENTITY,
                 Map.of("pk", s("CHECK#" + UUID.randomUUID()), "sk", s("TOKEN")),
-                "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of());
+                "attribute_not_exists(#pk)", Map.of("#pk", "pk"), null);
         TransactWriteItem fails = DynamoTransactions.check(STATUS,
                 Map.of("accountId", s(UUID.randomUUID().toString())),
-                "attribute_exists(#pk)", Map.of("#pk", "accountId"), Map.of());
+                "attribute_exists(#pk)", Map.of("#pk", "accountId"), null);
 
         try {
             client.transactWriteItems(TransactWriteItemsRequest.builder()
                     .transactItems(passes, fails)
                     .clientRequestToken(UUID.randomUUID().toString())
                     .build());
-            throw new AssertionError("expected the transaction to be cancelled");
+            throw new AssertionError("expected the transaction to be cancelled, but it committed");
         } catch (TransactionCanceledException canceled) {
             List<String> codes = canceled.cancellationReasons().stream().map(CancellationReason::code).toList();
             // 인메모리 시험 가정: 통과 항목은 "None", 실패 항목은 "ConditionalCheckFailed".
-            assertThat(codes).containsExactly("None", "ConditionalCheckFailed");
+            assertThat(codes).as("reasons=%s", awsDescription(canceled)).containsExactly("None", "ConditionalCheckFailed");
         }
+    }
+
+    /**
+     * 빈 맵과 null이 실제 엔진에서 다르게 처리되는지 직접 확인한다. 같은 조건식, 같은 키 형태, 다른 키 값만 쓴다.
+     * 인메모리 대체는 두 경우를 구분하지 않았다.
+     */
+    @Test
+    void emptyExpressionAttributeValuesProbe() {
+        String condition = "attribute_not_exists(#pk)";
+        Map<String, String> names = Map.of("#pk", "pk");
+        String emptyMap = probe(DynamoTransactions.check(IDENTITY,
+                Map.of("pk", s("PROBE#" + UUID.randomUUID()), "sk", s("TOKEN")), condition, names, Map.of()));
+        String nullMap = probe(DynamoTransactions.check(IDENTITY,
+                Map.of("pk", s("PROBE#" + UUID.randomUUID()), "sk", s("TOKEN")), condition, names, null));
+        assertThat(nullMap).as("null values map=%s; empty values map=%s", nullMap, emptyMap).isEqualTo("OK");
+        assertThat(emptyMap).as("null values map=%s; empty values map=%s", nullMap, emptyMap).isEqualTo("OK");
     }
 
     // ---- (B) refresh family ------------------------------------------------------------
@@ -143,20 +172,20 @@ class DynamoDbLocalIntegrationTest {
         String r2 = raw();
         String r3 = raw();
 
-        OpenResult opened = refresh.open(account, RefreshMaterial.fromRawToken(r1));
-        assertThat(opened).isInstanceOf(OpenResult.Opened.class);
+        OpenResult opened = call("open", () -> refresh.open(account, RefreshMaterial.fromRawToken(r1)));
+        assertThat(opened).as("open=%s", opened).isInstanceOf(OpenResult.Opened.class);
         String familyId = ((OpenResult.Opened) opened).familyId();
 
-        assertThat(refresh.rotate(RefreshMaterial.fromRawToken(r1), RefreshMaterial.fromRawToken(r2)))
-                .isInstanceOf(RotationResult.Rotated.class);
-        assertThat(refresh.rotate(RefreshMaterial.fromRawToken(r1), RefreshMaterial.fromRawToken(r3)))
-                .isEqualTo(new RotationResult.Reused(familyId));
+        RotationResult first = call("rotate#1", () -> refresh.rotate(RefreshMaterial.fromRawToken(r1), RefreshMaterial.fromRawToken(r2)));
+        assertThat(first).as("first rotate=%s", first).isInstanceOf(RotationResult.Rotated.class);
+        RotationResult reuse = call("rotate#2", () -> refresh.rotate(RefreshMaterial.fromRawToken(r1), RefreshMaterial.fromRawToken(r3)));
+        assertThat(reuse).as("reuse rotate=%s", reuse).isEqualTo(new RotationResult.Reused(familyId));
         // 승자 토큰도 family 폐기로 거부된다.
-        assertThat(refresh.rotate(RefreshMaterial.fromRawToken(r2), RefreshMaterial.fromRawToken(raw())))
-                .isInstanceOf(RotationResult.Invalid.class);
+        RotationResult afterRevoke = call("rotate#3", () -> refresh.rotate(RefreshMaterial.fromRawToken(r2), RefreshMaterial.fromRawToken(raw())));
+        assertThat(afterRevoke).as("after revoke=%s", afterRevoke).isInstanceOf(RotationResult.Invalid.class);
 
         List<Map<String, AttributeValue>> audits = auditItems(account);
-        assertThat(audits).hasSize(1);
+        assertThat(audits).as("audit items=%d", audits.size()).hasSize(1);
         assertThat(audits.get(0).get("action").s()).isEqualTo("REUSE");
         assertThat(audits.get(0).get("familyId").s()).isEqualTo(familyId);
     }
@@ -167,7 +196,8 @@ class DynamoDbLocalIntegrationTest {
         UUID account = UUID.randomUUID();
         putAccount(account, "ACTIVE", "GRANTED", 1);
         String r1 = raw();
-        assertThat(refresh.open(account, RefreshMaterial.fromRawToken(r1))).isInstanceOf(OpenResult.Opened.class);
+        OpenResult opened = call("open", () -> refresh.open(account, RefreshMaterial.fromRawToken(r1)));
+        assertThat(opened).as("open=%s", opened).isInstanceOf(OpenResult.Opened.class);
 
         int contenders = 20;
         ExecutorService pool = Executors.newFixedThreadPool(contenders);
@@ -182,13 +212,12 @@ class DynamoDbLocalIntegrationTest {
                 }));
             }
             start.countDown();
-            long rotated = 0;
+            List<RotationResult> results = new ArrayList<>();
             for (Future<RotationResult> future : futures) {
-                if (future.get() instanceof RotationResult.Rotated) {
-                    rotated++;
-                }
+                results.add(future.get());
             }
-            assertThat(rotated).isLessThanOrEqualTo(1);
+            long rotated = results.stream().filter(r -> r instanceof RotationResult.Rotated).count();
+            assertThat(rotated).as("results=%s", results).isLessThanOrEqualTo(1);
         } finally {
             pool.shutdownNow();
         }
@@ -200,22 +229,64 @@ class DynamoDbLocalIntegrationTest {
         UUID account = UUID.randomUUID();
         putAccount(account, "ACTIVE", "GRANTED", 1);
         String r1 = raw();
-        assertThat(refresh.open(account, RefreshMaterial.fromRawToken(r1))).isInstanceOf(OpenResult.Opened.class);
+        OpenResult opened = call("open", () -> refresh.open(account, RefreshMaterial.fromRawToken(r1)));
+        assertThat(opened).as("open=%s", opened).isInstanceOf(OpenResult.Opened.class);
 
         // 마커를 family 생성 시각보다 미래로 둔다. 기존 family와 새 family 모두 거부돼야 한다.
         long future = System.currentTimeMillis() / 1000 + 3600;
-        client.updateItem(UpdateItemRequest.builder()
+        call("set revokedAfter", () -> client.updateItem(UpdateItemRequest.builder()
                 .tableName(STATUS)
                 .key(Map.of("accountId", s(account.toString())))
                 .updateExpression("SET #ra = :ra")
                 .expressionAttributeNames(Map.of("#ra", "revokedAfter"))
                 .expressionAttributeValues(Map.of(":ra", n(future)))
-                .build());
+                .build()));
 
-        assertThat(refresh.rotate(RefreshMaterial.fromRawToken(r1), RefreshMaterial.fromRawToken(raw())))
-                .isInstanceOf(RotationResult.AccountDenied.class);
-        assertThat(refresh.open(account, RefreshMaterial.fromRawToken(raw())))
-                .isInstanceOf(OpenResult.AccountDenied.class);
+        RotationResult rotated = call("rotate after marker", () -> refresh.rotate(RefreshMaterial.fromRawToken(r1), RefreshMaterial.fromRawToken(raw())));
+        assertThat(rotated).as("rotate after marker=%s", rotated).isInstanceOf(RotationResult.AccountDenied.class);
+        OpenResult reopened = call("open after marker", () -> refresh.open(account, RefreshMaterial.fromRawToken(raw())));
+        assertThat(reopened).as("open after marker=%s", reopened).isInstanceOf(OpenResult.AccountDenied.class);
+    }
+
+    // ---- 진단 도우미 --------------------------------------------------------------------
+
+    /** 원인 체인에서 AWS 오류 코드·메시지와 (있으면) 취소 사유를 한 줄로 만든다. */
+    static String awsDescription(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof AwsServiceException aws) {
+                String code = aws.awsErrorDetails() == null ? "none" : aws.awsErrorDetails().errorCode();
+                String message = aws.awsErrorDetails() == null ? aws.getMessage() : aws.awsErrorDetails().errorMessage();
+                String reasons = "";
+                if (cause instanceof TransactionCanceledException canceled && canceled.cancellationReasons() != null) {
+                    reasons = " reasons=" + canceled.cancellationReasons().stream()
+                            .map(r -> r.code() + "/" + r.message()).toList();
+                }
+                return cause.getClass().getSimpleName() + " code=" + code + " message=" + message + reasons;
+            }
+        }
+        return failure.getClass().getSimpleName() + ": " + failure.getMessage();
+    }
+
+    /** 실패를 원인과 함께 AssertionError로 올린다. 어댑터가 감싼 SDK 예외도 드러난다. */
+    private static <T> T call(String label, Supplier<T> action) {
+        try {
+            return action.get();
+        } catch (RuntimeException failure) {
+            throw new AssertionError(label + " threw " + awsDescription(failure), failure);
+        }
+    }
+
+    /** 한 항목 트랜잭션을 보내고 결과를 문자열로 돌려준다. */
+    private static String probe(TransactWriteItem item) {
+        try {
+            client.transactWriteItems(TransactWriteItemsRequest.builder()
+                    .transactItems(item)
+                    .clientRequestToken(UUID.randomUUID().toString())
+                    .build());
+            return "OK";
+        } catch (RuntimeException failure) {
+            return awsDescription(failure);
+        }
     }
 
     // ---- 도우미 ------------------------------------------------------------------------
