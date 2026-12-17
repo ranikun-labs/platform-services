@@ -3,8 +3,10 @@ package com.ranikunlabs.platform.identity.adapter.dynamodb;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.Map;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 /**
  * Maps the non-secret account profile item ({@code pk = ACCT#<accountId>}, {@code sk = PROFILE}) between the
@@ -28,11 +30,17 @@ public final class DynamoAccountProfileMapper {
     private static final String SCHEMA_VERSION = "schemaVersion";
     private static final String PK_PREFIX = "ACCT#";
     private static final String PROFILE_SK = "PROFILE";
+    /** accountId is a canonical UUID. Rejecting everything else keeps '#' and other key delimiters out of pk. */
+    private static final Pattern ACCOUNT_ID = Pattern.compile(
+            "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
 
     public record AccountProfile(String accountId, String primaryEmail, Instant createdAt) {
 
         public AccountProfile {
             requireText(accountId, "accountId");
+            if (!ACCOUNT_ID.matcher(accountId).matches()) {
+                throw new IllegalArgumentException("accountId must be a canonical UUID");
+            }
             requireText(primaryEmail, "primaryEmail");
             Objects.requireNonNull(createdAt, "createdAt");
         }
@@ -64,10 +72,24 @@ public final class DynamoAccountProfileMapper {
             throw new IllegalStateException("account profile item has an unexpected sort key");
         }
         requireSupportedSchemaVersion(item);
-        return new AccountProfile(
-                pk.substring(PK_PREFIX.length()),
-                requiredString(item, PRIMARY_EMAIL),
-                Instant.parse(requiredString(item, CREATED_AT)));
+        Instant createdAt = parseCreatedAt(requiredString(item, CREATED_AT));
+        try {
+            return new AccountProfile(
+                    pk.substring(PK_PREFIX.length()),
+                    requiredString(item, PRIMARY_EMAIL),
+                    createdAt);
+        } catch (IllegalArgumentException invalid) {
+            // Stored data is untrusted input here, so a violated domain rule is a fail-closed read error.
+            throw new IllegalStateException("account profile item violates a domain rule", invalid);
+        }
+    }
+
+    private static Instant parseCreatedAt(String value) {
+        try {
+            return Instant.parse(value);
+        } catch (DateTimeParseException e) {
+            throw new IllegalStateException("account profile item has an unparseable createdAt", e);
+        }
     }
 
     private static void requireSupportedSchemaVersion(Map<String, AttributeValue> item) {

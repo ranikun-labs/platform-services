@@ -14,13 +14,13 @@ class DynamoAccountProfileMapperTest {
 
     private final DynamoAccountProfileMapper mapper = new DynamoAccountProfileMapper();
     private final DynamoAccountProfileMapper.AccountProfile profile = new DynamoAccountProfileMapper.AccountProfile(
-            "acc-1", "user@example.com", Instant.parse("2026-12-17T00:00:00Z"));
+            "0f8fad5b-d9cb-469f-a165-70867728950e", "user@example.com", Instant.parse("2026-12-17T00:00:00Z"));
 
     @Test
     void roundTripsTheProfileItemWithFixedKeysAndSupportedVersion() {
         Map<String, AttributeValue> item = mapper.toItem(profile);
 
-        assertThat(item.get("pk").s()).isEqualTo("ACCT#acc-1");
+        assertThat(item.get("pk").s()).isEqualTo("ACCT#0f8fad5b-d9cb-469f-a165-70867728950e");
         assertThat(item.get("sk").s()).isEqualTo("PROFILE");
         assertThat(item.get("schemaVersion").n()).isEqualTo("1");
         assertThat(mapper.fromItem(item)).isEqualTo(profile);
@@ -73,8 +73,32 @@ class DynamoAccountProfileMapperTest {
     void rejectsBlankRequiredFieldsInTheDomainRecord() {
         assertThatThrownBy(() -> new DynamoAccountProfileMapper.AccountProfile(" ", "u@example.com", Instant.EPOCH))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new DynamoAccountProfileMapper.AccountProfile("a", "", Instant.EPOCH))
+        assertThatThrownBy(() -> new DynamoAccountProfileMapper.AccountProfile(
+                "0f8fad5b-d9cb-469f-a165-70867728950e", "", Instant.EPOCH))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void rejectsANonUuidAccountIdOnWriteAndRead() {
+        for (String bad : new String[] {"acc-1", "a#b", "ACCT#0f8fad5b-d9cb-469f-a165-70867728950e", "1-1-1-1-1"}) {
+            assertThatThrownBy(() -> new DynamoAccountProfileMapper.AccountProfile(
+                    bad, "u@example.com", Instant.EPOCH))
+                    .as("write %s", bad)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        // A stored item whose partition key carries an extra delimiter must fail closed on read.
+        Map<String, AttributeValue> item = new HashMap<>(mapper.toItem(profile));
+        item.put("pk", AttributeValue.builder().s("ACCT#0f8fad5b-d9cb-469f-a165-70867728950e#x").build());
+        assertThatThrownBy(() -> mapper.fromItem(item)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void unparseableCreatedAtFailsClosedAsAnIllegalStateException() {
+        Map<String, AttributeValue> item = new HashMap<>(mapper.toItem(profile));
+        item.put("createdAt", AttributeValue.builder().s("2026-13-99").build());
+        assertThatThrownBy(() -> mapper.fromItem(item))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("createdAt");
     }
 
     private Map<String, AttributeValue> withSchemaVersion(AttributeValue version) {
