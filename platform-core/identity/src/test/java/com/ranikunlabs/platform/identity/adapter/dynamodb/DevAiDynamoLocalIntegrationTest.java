@@ -1,0 +1,333 @@
+package com.ranikunlabs.platform.identity.adapter.dynamodb;
+
+import com.ranikunlabs.platform.identity.DevAiAuthConfiguration;
+import com.ranikunlabs.platform.identity.DevAiAuthConfiguration.DevAiAuthServices;
+import com.ranikunlabs.platform.identity.adapter.devai.InMemorySecretFetcher;
+import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRefreshTokenAdapterTest.MutableClock;
+import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
+import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.RequestResult;
+import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService;
+import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginSuccess;
+import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.RefreshSuccess;
+import com.ranikunlabs.platform.identity.application.devai.DevAiSignupService;
+import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenPort;
+import com.ranikunlabs.platform.identity.application.port.handoff.HandoffRecord;
+import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.utility.DockerImageName;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.BillingMode;
+import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
+import software.amazon.awssdk.services.dynamodb.model.KeyType;
+import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
+
+import java.net.URI;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Dev AI 인증용 DynamoDB 어댑터를 실제 엔진(DynamoDB Local, Testcontainers)으로 확인한다(RPL-446 검수 MINOR-3).
+ * 메모리 대체가 가정한 조건식 의미를 실제 엔진으로 다시 본다: 가입 → 인증(5개 항목 Transact) → 자격 부여 → 로그인·refresh·재사용,
+ * 시도 상한의 원자적 예약, 재발급 누적, 이메일 잠금 인수, GRANT_PENDING 종결, 동의 토큰 단일 소비, 핸드오프 scope 기록.
+ * 자격증명은 더미이고 실제 AWS에는 연결하지 않는다. Docker가 없으면 컨테이너 시작에서 실패한다.
+ */
+class DevAiDynamoLocalIntegrationTest {
+
+    private static final GenericContainer<?> DYNAMODB =
+            new GenericContainer<>(DockerImageName.parse("amazon/dynamodb-local:2.5.2")).withExposedPorts(8000);
+
+    static {
+        DYNAMODB.start();
+    }
+
+    private static final String SUFFIX = UUID.randomUUID().toString().replace("-", "");
+    private static final String IDENTITY = "identity-devai-" + SUFFIX;
+    private static final String STATUS = "status-devai-" + SUFFIX;
+    private static final String HANDOFF = "handoff-devai-" + SUFFIX;
+    private static final String SIGNING_SECRET = "secret/signing";
+    private static final String EMAIL_SECRET = "secret/email";
+    private static DynamoDbClient client;
+
+    @BeforeAll
+    static void createTables() {
+        client = DynamoDbClient.builder()
+                .endpointOverride(URI.create("http://" + DYNAMODB.getHost() + ":" + DYNAMODB.getMappedPort(8000)))
+                .region(Region.US_EAST_1)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("local", "local")))
+                .build();
+        createTable(IDENTITY, "pk", "sk");
+        createTable(STATUS, "accountId", null);
+        createTable(HANDOFF, "nonceHash", null);
+    }
+
+    @AfterAll
+    static void stop() {
+        if (client != null) {
+            client.close();
+        }
+        DYNAMODB.stop();
+    }
+
+    private static void createTable(String name, String hashKey, String rangeKey) {
+        CreateTableRequest.Builder builder = CreateTableRequest.builder().tableName(name).billingMode(BillingMode.PAY_PER_REQUEST);
+        if (rangeKey == null) {
+            builder.attributeDefinitions(AttributeDefinition.builder().attributeName(hashKey).attributeType(ScalarAttributeType.S).build())
+                    .keySchema(KeySchemaElement.builder().attributeName(hashKey).keyType(KeyType.HASH).build());
+        } else {
+            builder.attributeDefinitions(
+                            AttributeDefinition.builder().attributeName(hashKey).attributeType(ScalarAttributeType.S).build(),
+                            AttributeDefinition.builder().attributeName(rangeKey).attributeType(ScalarAttributeType.S).build())
+                    .keySchema(
+                            KeySchemaElement.builder().attributeName(hashKey).keyType(KeyType.HASH).build(),
+                            KeySchemaElement.builder().attributeName(rangeKey).keyType(KeyType.RANGE).build());
+        }
+        client.createTable(builder.build());
+    }
+
+    private static AttributeValue s(String v) {
+        return AttributeValue.builder().s(v).build();
+    }
+
+    private static Map<String, AttributeValue> item(String table, Map<String, AttributeValue> key) {
+        Map<String, AttributeValue> item = client.getItem(GetItemRequest.builder().tableName(table).key(key).consistentRead(true).build()).item();
+        return item == null ? Map.of() : item;
+    }
+
+    private interface Body {
+        void run(DevAiAuthServices services, MutableClock clock) throws Exception;
+    }
+
+    /** 시험마다 새 컨텍스트와 시계를 쓴다. 사용자 이름은 시험이 고유하게 정한다(테이블은 공유). */
+    private static void withServices(Body body) {
+        MutableClock clock = new MutableClock(Instant.now());
+        byte[] signing = SecureTokenGenerator.bytes(48);
+        byte[] email = SecureTokenGenerator.bytes(48);
+        LazySecretKeyProvider.SecretFetcher fetcher =
+                id -> new InMemorySecretFetcher().put(SIGNING_SECRET, signing).put(EMAIL_SECRET, email).fetch(id);
+        new ApplicationContextRunner()
+                .withUserConfiguration(DevAiAuthConfiguration.class)
+                // 컨텍스트가 닫힐 때 공유 클라이언트를 닫지 않게 한다(destroy 메서드 추론 끄기).
+                .withBean(DynamoDbClient.class, () -> client, definition -> definition.setDestroyMethodName(""))
+                .withBean(PasswordEncoder.class, () -> new BCryptPasswordEncoder(4))
+                .withBean(Clock.class, () -> clock)
+                .withBean(LazySecretKeyProvider.SecretFetcher.class, () -> fetcher)
+                .withPropertyValues(
+                        "spring.profiles.active=test",
+                        "platform.identity.store=dynamodb",
+                        "platform.identity.account-status.enabled=true",
+                        "platform.identity.account-status.region=ap-northeast-2",
+                        "platform.identity.account-status.account-status-table=" + STATUS,
+                        "platform.identity.account-status.handoff-table=" + HANDOFF,
+                        "platform.identity.account-status.clock-skew-seconds=30",
+                        "platform.identity.dev-ai-auth.enabled=true",
+                        "platform.identity.dev-ai-auth.environment=test",
+                        "platform.identity.dev-ai-auth.identity-table=" + IDENTITY,
+                        "platform.identity.dev-ai-auth.issuer=urn:test:issuer",
+                        "platform.identity.dev-ai-auth.audience=test-audience",
+                        "platform.identity.dev-ai-auth.signing-secret-id=" + SIGNING_SECRET,
+                        "platform.identity.dev-ai-auth.email-key-secret-id=" + EMAIL_SECRET,
+                        "platform.identity.dev-ai-auth.email-key-id=k1",
+                        "platform.identity.dev-ai-auth.allowed-origins[0]=https://fe.example.test",
+                        "platform.identity.dev-ai-auth.sender=dev",
+                        "platform.identity.dev-ai-auth.pending-window-seconds=86400",
+                        "platform.identity.dev-ai-auth.code-ttl-seconds=600",
+                        "platform.identity.dev-ai-auth.max-attempts=3",
+                        "platform.identity.dev-ai-auth.resend-cooldown-seconds=1")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    try {
+                        body.run(context.getBean(DevAiAuthServices.class), clock);
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                });
+    }
+
+    private static UUID accountOf(String loginId) {
+        return UUID.fromString(item(IDENTITY, Map.of("pk", s("LOGIN#" + loginId), "sk", s("OWNER"))).get("accountId").s());
+    }
+
+    private static String unique(String prefix) {
+        return prefix + "." + UUID.randomUUID().toString().substring(0, 8);
+    }
+
+    @Test
+    void signupConfirmGrantLoginRefreshAndReuseWorkOnTheRealEngine() {
+        withServices((services, clock) -> {
+            String loginId = unique("real");
+            String email = loginId + "@example.com";
+            assertThat(services.signup().signup(loginId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(services.verification().request(loginId)).isEqualTo(RequestResult.ACCEPTED);
+            String code = services.devMailbox().peek(email).orElseThrow();
+            // 5개 항목 Transact(코드 소비, ACTIVE, verifiedAt, GRANT_PENDING#, 감사)가 실제 엔진에서 한 번에 통과한다.
+            assertThat(services.verification().confirm(loginId, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
+            UUID account = accountOf(loginId);
+            assertThat(item(STATUS, Map.of("accountId", s(account.toString()))).get("accountStatus").s()).isEqualTo("ACTIVE");
+            // 자격 부여와 GRANT_PENDING 종결.
+            assertThat(item(STATUS, Map.of("accountId", s(account.toString()))).get("devAiAccess").s()).isEqualTo("GRANTED");
+            Map<String, AttributeValue> marker = item(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT")));
+            assertThat(marker).containsKey("resolvedAt");
+
+            LoginSuccess login = (LoginSuccess) services.session().login(loginId, "correct-horse");
+            RefreshSuccess next = (RefreshSuccess) services.session().refresh(login.refreshToken());
+            assertThat(services.session().refresh(login.refreshToken())).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
+            assertThat(services.session().refresh(next.refreshToken())).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
+        });
+    }
+
+    @Test
+    void concurrentWrongCodesNeverExceedTheCapOnTheRealEngine() {
+        withServices((services, clock) -> {
+            String loginId = unique("race");
+            String email = loginId + "@example.com";
+            services.signup().signup(loginId, email, "correct-horse");
+            services.verification().request(loginId);
+            String right = services.devMailbox().peek(email).orElseThrow();
+            String wrong = right.equals("000000") ? "000001" : "000000";
+            ExecutorService pool = Executors.newFixedThreadPool(12);
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<ConfirmOutcome>> futures = new ArrayList<>();
+            for (int i = 0; i < 12; i++) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    return services.verification().confirm(loginId, wrong);
+                }));
+            }
+            start.countDown();
+            for (Future<ConfirmOutcome> f : futures) {
+                assertThat(f.get()).isEqualTo(ConfirmOutcome.REJECTED);
+            }
+            pool.shutdown();
+            UUID account = accountOf(loginId);
+            assertThat(item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("EMAILCODE"))).get("attempts").n()).isEqualTo("3");
+            assertThat(services.verification().confirm(loginId, right)).isEqualTo(ConfirmOutcome.REJECTED);
+        });
+    }
+
+    @Test
+    void reissueKeepsTheAccumulatedAttemptsOnTheRealEngine() {
+        withServices((services, clock) -> {
+            String loginId = unique("reissue");
+            String email = loginId + "@example.com";
+            services.signup().signup(loginId, email, "correct-horse");
+            services.verification().request(loginId);
+            String first = services.devMailbox().peek(email).orElseThrow();
+            String wrong = first.equals("000000") ? "000001" : "000000";
+            services.verification().confirm(loginId, wrong);
+            services.verification().confirm(loginId, wrong);
+            clock.now = clock.now.plusSeconds(5);
+            services.verification().request(loginId);
+            UUID account = accountOf(loginId);
+            assertThat(item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("EMAILCODE"))).get("attempts").n()).isEqualTo("2");
+        });
+    }
+
+    @Test
+    void oldAccountIsRejectedAfterAnotherAccountTookTheEmailLock() {
+        withServices((services, clock) -> {
+            String oldId = unique("old");
+            String newId = unique("new");
+            String email = "shared-" + UUID.randomUUID().toString().substring(0, 8) + "@example.com";
+            assertThat(services.signup().signup(oldId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            services.verification().request(oldId);
+            String oldCode = services.devMailbox().peek(email).orElseThrow();
+            clock.now = clock.now.plusSeconds(86_400 + 5);
+            assertThat(services.signup().signup(newId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            // 잠금을 빼앗긴 옛 계정의 confirm은 실제 엔진에서도 Transact 조건(EMAIL# 소유자) 때문에 거부된다.
+            assertThat(services.verification().confirm(oldId, oldCode)).isEqualTo(ConfirmOutcome.REJECTED);
+            UUID oldAccount = accountOf(oldId);
+            assertThat(item(STATUS, Map.of("accountId", s(oldAccount.toString()))).get("accountStatus").s()).isEqualTo("INACTIVE");
+        });
+    }
+
+    // ---- G4 동의 토큰 단일 소비 ------------------------------------------------------
+
+    private static ConsentConfirmTokenPort.Claim claim(String token, UUID account, String scope) {
+        return new ConsentConfirmTokenPort.Claim(token, account, "client-42", "interaction-uid-0001", "b".repeat(64), scope);
+    }
+
+    @Test
+    void consentTokenIsConsumedExactlyOnceUnderConcurrencyOnTheRealEngine() throws Exception {
+        MutableClock clock = new MutableClock(Instant.now());
+        DynamoConsentConfirmTokenAdapter adapter = new DynamoConsentConfirmTokenAdapter(client, IDENTITY, clock);
+        UUID account = UUID.randomUUID();
+        String token = adapter.issue(account, "client-42", "interaction-uid-0001", "b".repeat(64), "read write");
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicInteger consumed = new AtomicInteger();
+        List<Future<?>> futures = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            futures.add(pool.submit(() -> {
+                start.await();
+                if (adapter.consume(claim(token, account, "read write")) == ConsentConfirmTokenPort.Outcome.CONSUMED) {
+                    consumed.incrementAndGet();
+                }
+                return null;
+            }));
+        }
+        start.countDown();
+        for (Future<?> f : futures) {
+            f.get();
+        }
+        pool.shutdown();
+        assertThat(consumed.get()).isEqualTo(1);
+        assertThat(adapter.consume(claim(token, account, "read write"))).isEqualTo(ConsentConfirmTokenPort.Outcome.INVALID);
+    }
+
+    @Test
+    void consentTokenScopeMismatchBurnsTheTokenAndExpiryIsJudgedByExpiresAtNotTtl() {
+        MutableClock clock = new MutableClock(Instant.now());
+        DynamoConsentConfirmTokenAdapter adapter = new DynamoConsentConfirmTokenAdapter(client, IDENTITY, clock);
+        UUID account = UUID.randomUUID();
+        String token = adapter.issue(account, "client-42", "interaction-uid-0001", "b".repeat(64), "read write");
+        assertThat(adapter.consume(claim(token, account, "read"))).isEqualTo(ConsentConfirmTokenPort.Outcome.INVALID);
+        // 불일치로 소각돼 올바른 scope로도 다시 쓸 수 없다.
+        assertThat(adapter.consume(claim(token, account, "read write"))).isEqualTo(ConsentConfirmTokenPort.Outcome.INVALID);
+
+        String expiring = adapter.issue(account, "client-42", "interaction-uid-0001", "b".repeat(64), "read write");
+        clock.now = clock.now.plusSeconds(301);
+        // TTL 정리는 아직 일어나지 않았어도(행이 남아 있다) 만료는 expiresAt 비교로 거부한다. 만료도 INVALID(403 균일).
+        assertThat(adapter.consume(claim(expiring, account, "read write"))).isEqualTo(ConsentConfirmTokenPort.Outcome.INVALID);
+        assertThat(adapter.consume(claim("never-issued", account, "read write"))).isEqualTo(ConsentConfirmTokenPort.Outcome.INVALID);
+    }
+
+    @Test
+    void handoffRecordCarriesTheScopeOnTheRealEngine() {
+        DynamoIdentityHandoffAdapter handoff = new DynamoIdentityHandoffAdapter(client, HANDOFF);
+        String nonceHash = SecureTokenGenerator.uuidV4().toString().replace("-", "") + "0".repeat(32);
+        UUID account = UUID.randomUUID();
+        assertThat(handoff.putIfAbsent(HandoffRecord.loginBridge(nonceHash, account, "b".repeat(64), 1L, 61L,
+                Instant.now().getEpochSecond() + 3600, 1L, "client-42", "interaction-uid-0001", "read write"))).isTrue();
+        Map<String, AttributeValue> stored = item(HANDOFF, Map.of("nonceHash", s(nonceHash)));
+        assertThat(stored.get("scope").s()).isEqualTo("read write");
+        assertThat(stored.get("purpose").s()).isEqualTo("login_bridge");
+        // 같은 nonce의 두 번째 쓰기는 거부된다.
+        assertThat(handoff.putIfAbsent(HandoffRecord.loginBridge(nonceHash, account, "b".repeat(64), 1L, 61L,
+                Instant.now().getEpochSecond() + 3600, 1L, "client-42", "interaction-uid-0001", "read write"))).isFalse();
+    }
+}

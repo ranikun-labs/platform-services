@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity.adapter.http;
 
+import com.ranikunlabs.platform.identity.core.DevAiScope;
 import com.ranikunlabs.platform.identity.application.handoff.IdentityBridgeHandoffService;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenStoreUnavailableException;
@@ -39,7 +40,7 @@ final class DevAiConsentTokenController {
 
     static final String PATH = "/api/v1/auth/dev-ai/consent/token";
 
-    private static final Set<String> REQUEST_FIELDS = Set.of("clientId", "interactionUid");
+    private static final Set<String> REQUEST_FIELDS = Set.of("clientId", "interactionUid", "scope");
     private static final Pattern CLIENT_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     private static final Pattern OPAQUE = Pattern.compile("^[\\x21-\\x7e]{1,128}$");
 
@@ -75,9 +76,11 @@ final class DevAiConsentTokenController {
             return error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
         }
         Request request = Request.from(body);
-        String consentToken = handoffService.issueConsentToken(accountId, request.clientId(), request.interactionUid(), bearerSha256);
+        String consentToken = handoffService.issueConsentToken(accountId, request.clientId(), request.interactionUid(), bearerSha256,
+                request.scope());
         return response(HttpStatus.OK,
-                new TokenResponse(consentToken, IdentityBridgeHandoffService.CONSENT_TOKEN_LIFETIME_SECONDS));
+                new TokenResponse(consentToken, IdentityBridgeHandoffService.CONSENT_TOKEN_LIFETIME_SECONDS,
+                        new ClientView(request.scope())));
     }
 
     /** Exact, non-empty match only. A blank or wildcard configured origin matches nothing. */
@@ -89,7 +92,7 @@ final class DevAiConsentTokenController {
     ResponseEntity<Object> refused(HandoffFailureException refused) {
         return switch (refused.reason()) {
             case ACCOUNT_NOT_ACTIVE, DEV_AI_NOT_GRANTED -> error(HttpStatus.FORBIDDEN, "DEV_AI_NOT_GRANTED");
-            case INVALID_CLIENT, INVALID_INTERACTION -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
+            case INVALID_CLIENT, INVALID_INTERACTION, INVALID_SCOPE -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
             default -> error(HttpStatus.SERVICE_UNAVAILABLE, "unavailable");
         };
     }
@@ -123,7 +126,7 @@ final class DevAiConsentTokenController {
      * Parsed request. Unknown fields, missing fields, and malformed values are refused as {@code INVALID_REQUEST}
      * before any service call. The values are never echoed.
      */
-    record Request(String clientId, String interactionUid) {
+    record Request(String clientId, String interactionUid, String scope) {
 
         static Request from(Map<String, Object> body) {
             if (body == null || !REQUEST_FIELDS.equals(body.keySet())) {
@@ -137,7 +140,12 @@ final class DevAiConsentTokenController {
             if (interactionUid == null || !OPAQUE.matcher(interactionUid).matches()) {
                 throw new HandoffFailureException(HandoffFailureException.Reason.INVALID_INTERACTION);
             }
-            return new Request(clientId, interactionUid);
+            // G5: only the canonical scope is accepted. It is refused, never normalized into another value.
+            String scope = string(body, "scope");
+            if (scope == null || !DevAiScope.isCanonical(scope)) {
+                throw new HandoffFailureException(HandoffFailureException.Reason.INVALID_SCOPE);
+            }
+            return new Request(clientId, interactionUid, scope);
         }
 
         private static String string(Map<String, Object> body, String key) {
@@ -152,11 +160,18 @@ final class DevAiConsentTokenController {
     }
 
     /** The consent token is a one-time secret. It is never logged and is masked in {@code toString}. */
-    record TokenResponse(String consentToken, long expiresIn) {
+    record TokenResponse(String consentToken, long expiresIn, ClientView client) {
         @Override
         public String toString() {
             return "TokenResponse[consentToken=<redacted>, expiresIn=" + expiresIn + "]";
         }
+    }
+
+    /**
+     * G4 response {@code client}. Only {@code scopes} (the normalized interaction scope) is returned. The contract's
+     * {@code client.name} comes from a fixed client table whose values are not decided (UNKNOWN), so it is not invented here.
+     */
+    record ClientView(String scopes) {
     }
 
     record ErrorResponse(String error) {

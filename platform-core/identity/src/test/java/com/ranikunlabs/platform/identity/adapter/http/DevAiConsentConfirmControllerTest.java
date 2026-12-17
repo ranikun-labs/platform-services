@@ -64,7 +64,7 @@ class DevAiConsentConfirmControllerTest {
     private static final String CONSENT_TOKEN = "k".repeat(43);
     private static final long NOW = 1_800_000_000L;
     private static final String BODY = "{\"clientId\":\"client-42\",\"interactionUid\":\"interaction-uid-0001\","
-            + "\"bindingHash\":\"" + BINDING + "\",\"consentToken\":\"" + CONSENT_TOKEN + "\"}";
+            + "\"bindingHash\":\"" + BINDING + "\",\"consentToken\":\"" + CONSENT_TOKEN + "\",\"scope\":\"read write\"}";
 
     @Autowired WebApplicationContext context;
     @Autowired TokenProviderPort tokenProvider;
@@ -119,6 +119,7 @@ class DevAiConsentConfirmControllerTest {
         assertThat(record.clientId()).isEqualTo("client-42");
         assertThat(record.bindingHash()).isEqualTo(BINDING);
         assertThat(record.interactionUid()).isEqualTo("interaction-uid-0001");
+        assertThat(record.scope()).isEqualTo("read write");
         assertThat(record.consentedAt()).isEqualTo(record.createdAt());
         assertThat(record.createdAt()).isEqualTo(clockNow());
     }
@@ -227,5 +228,14 @@ class DevAiConsentConfirmControllerTest {
                                                     ConsentConfirmTokenPort tokens, Clock clock) {
             return new IdentityBridgeHandoffService(mirror, store, tokens, clock, 45L, new SecureRandom(), false);
         }
+    }
+
+    @Test
+    void nonCanonicalOrMissingScopeIsRefusedAsInvalidRequestNeverRepaired() throws Exception {
+        for (String bad : new String[] {"write read", "read  write", " read write", "read write ", "read read", "", "read\u00e9"}) {
+            mvc.perform(authenticated(BODY.replace("\"scope\":\"read write\"", "\"scope\":\"" + bad + "\"")))
+                    .andExpect(status().isBadRequest());
+        }
+        mvc.perform(authenticated(BODY.replace(",\"scope\":\"read write\"", ""))).andExpect(status().isBadRequest());
     }
 }

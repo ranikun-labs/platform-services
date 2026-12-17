@@ -59,7 +59,7 @@ class ConsentTokenIssuanceServiceTest {
 
     private Reason refusedIssue(String clientId, String interactionUid) {
         try {
-            service.issueConsentToken(account, clientId, interactionUid, BEARER);
+            service.issueConsentToken(account, clientId, interactionUid, BEARER, "read write");
         } catch (HandoffFailureException refused) {
             return refused.reason();
         }
@@ -68,10 +68,10 @@ class ConsentTokenIssuanceServiceTest {
 
     @Test
     void issuesThroughThePortOnlyForAnActiveGrantedAccount() {
-        when(issuer.issue(account, "client-42", INTERACTION, BEARER)).thenReturn("issued-token");
+        when(issuer.issue(account, "client-42", INTERACTION, BEARER, "read write")).thenReturn("issued-token");
 
-        assertThat(service.issueConsentToken(account, "client-42", INTERACTION, BEARER)).isEqualTo("issued-token");
-        verify(issuer).issue(eq(account), eq("client-42"), eq(INTERACTION), eq(BEARER));
+        assertThat(service.issueConsentToken(account, "client-42", INTERACTION, BEARER, "read write")).isEqualTo("issued-token");
+        verify(issuer).issue(eq(account), eq("client-42"), eq(INTERACTION), eq(BEARER), eq("read write"));
     }
 
     @Test
@@ -101,9 +101,9 @@ class ConsentTokenIssuanceServiceTest {
 
     @Test
     void issuerFailureIsPropagatedAndNoHandoffIsWritten() {
-        when(issuer.issue(any(), any(), any(), any())).thenThrow(new ConsentConfirmTokenStoreUnavailableException("down", null));
+        when(issuer.issue(any(), any(), any(), any(), any())).thenThrow(new ConsentConfirmTokenStoreUnavailableException("down", null));
 
-        assertThatThrownBy(() -> service.issueConsentToken(account, "client-42", INTERACTION, BEARER))
+        assertThatThrownBy(() -> service.issueConsentToken(account, "client-42", INTERACTION, BEARER, "read write"))
                 .isInstanceOf(ConsentConfirmTokenStoreUnavailableException.class);
         verifyNoInteractions(store);
     }
@@ -112,7 +112,7 @@ class ConsentTokenIssuanceServiceTest {
     void confirmWithAnUnavailableTokenStoreWritesNoHandoff() {
         when(tokens.consume(any())).thenThrow(new ConsentConfirmTokenStoreUnavailableException("down", null));
 
-        assertThatThrownBy(() -> service.createHandoff(account, "client-42", INTERACTION, BINDING, "t".repeat(43), BEARER))
+        assertThatThrownBy(() -> service.createHandoff(account, "client-42", INTERACTION, BINDING, "t".repeat(43), BEARER, "read write"))
                 .isInstanceOf(ConsentConfirmTokenStoreUnavailableException.class);
         verify(store, never()).putIfAbsent(any());
     }
@@ -122,7 +122,7 @@ class ConsentTokenIssuanceServiceTest {
         IdentityBridgeHandoffService unwired = new IdentityBridgeHandoffService(mirror, store, tokens,
                 Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC), 45L, new SecureRandom(), false);
 
-        assertThatThrownBy(() -> unwired.issueConsentToken(account, "client-42", INTERACTION, BEARER))
+        assertThatThrownBy(() -> unwired.issueConsentToken(account, "client-42", INTERACTION, BEARER, "read write"))
                 .isInstanceOf(ConsentConfirmTokenStoreUnavailableException.class);
         assertThat(IdentityBridgeHandoffService.CONSENT_TOKEN_LIFETIME_SECONDS).isEqualTo(300L);
     }

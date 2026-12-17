@@ -44,6 +44,8 @@ public class DynamoIdentityHandoffAdapter implements IdentityHandoffStorePort {
             if (record.interactionUid() != null) {
                 item.put("interactionUid", s(record.interactionUid()));
             }
+            // §17.2.b scope: the canonical scope the user consented to (G5). Written here; equality is judged at consume time.
+            item.put("scope", s(record.scope()));
         } else {
             // disconnect never carries consentedAt: a disconnect does not create consent (§10.2.b).
             item.put("disconnectKey", s(record.disconnectKey()));

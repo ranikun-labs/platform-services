@@ -20,6 +20,8 @@ public class HandoffFailureException extends RuntimeException {
         INVALID_DISCONNECT_KEY,
         /** interactionUid is absent or malformed (contract §10.2.b step 2). */
         INVALID_INTERACTION,
+        /** The scope is empty or not in the G5 canonical form (contract G5: refused, never repaired). */
+        INVALID_SCOPE,
         /** The handoff could not be stored after the consent token was consumed (RPL-447 F5). Not retryable by a 503. */
         HANDOFF_STORE_FAILED
     }
