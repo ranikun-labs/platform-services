@@ -1,0 +1,410 @@
+package com.ranikunlabs.platform.identity.adapter.dynamodb;
+
+import com.ranikunlabs.platform.identity.DevAiAuthConfiguration;
+import com.ranikunlabs.platform.identity.DevAiAuthConfiguration.DevAiAuthServices;
+import com.ranikunlabs.platform.identity.adapter.devai.InMemorySecretFetcher;
+import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRefreshTokenAdapterTest.MutableClock;
+import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
+import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.RequestResult;
+import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService;
+import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginSuccess;
+import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.RefreshSuccess;
+import com.ranikunlabs.platform.identity.application.devai.DevAiSignupService;
+import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.security.Keys;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Dev AI 인증 흐름 시험(RPL-446). 실제 어댑터를 메모리 DynamoDB({@link InMemoryDynamoDb})로 조립해 설정 클래스까지 통과시킨다.
+ * 비밀 키는 시험 안에서 무작위로 만든다(고정 키 없음). 실제 엔진(DynamoDB Local)·SES·Secrets Manager는 이 파일의 범위 밖이다.
+ */
+class DevAiAuthFlowTest {
+
+    static final String IDENTITY = "identity";
+    static final String STATUS = "acct-status";
+    static final String SIGNING_SECRET = "secret/signing";
+    static final String EMAIL_SECRET = "secret/email";
+    static final String ISSUER = "urn:test:issuer";
+    static final String AUDIENCE = "test-audience";
+
+    private static final String[] BASE = {
+            "platform.identity.store=dynamodb",
+            "platform.identity.account-status.enabled=true",
+            "platform.identity.account-status.region=ap-northeast-2",
+            "platform.identity.account-status.account-status-table=" + STATUS,
+            "platform.identity.account-status.handoff-table=test-handoff",
+            "platform.identity.account-status.clock-skew-seconds=30",
+            "platform.identity.dev-ai-auth.enabled=true",
+            "platform.identity.dev-ai-auth.environment=test",
+            "platform.identity.dev-ai-auth.identity-table=" + IDENTITY,
+            "platform.identity.dev-ai-auth.issuer=" + ISSUER,
+            "platform.identity.dev-ai-auth.audience=" + AUDIENCE,
+            "platform.identity.dev-ai-auth.signing-secret-id=" + SIGNING_SECRET,
+            "platform.identity.dev-ai-auth.email-key-secret-id=" + EMAIL_SECRET,
+            "platform.identity.dev-ai-auth.email-key-id=k1",
+            "platform.identity.dev-ai-auth.allowed-origins[0]=https://fe.example.test",
+            "platform.identity.dev-ai-auth.sender=dev",
+            "platform.identity.dev-ai-auth.pending-window-seconds=86400",
+            "platform.identity.dev-ai-auth.code-ttl-seconds=600",
+            "platform.identity.dev-ai-auth.max-attempts=3",
+            "platform.identity.dev-ai-auth.resend-cooldown-seconds=0"
+    };
+
+    /** 시험 하나가 쓰는 환경. */
+    static final class Env {
+        final MutableClock clock = new MutableClock(Instant.now());
+        final InMemoryDynamoDb db = new InMemoryDynamoDb(Map.of(IDENTITY, List.of("pk", "sk"), STATUS, List.of("accountId")));
+        final byte[] signingKey = SecureTokenGenerator.bytes(48);
+        final byte[] emailKey = SecureTokenGenerator.bytes(48);
+        final AtomicInteger fetches = new AtomicInteger();
+        final LazySecretKeyProvider.SecretFetcher fetcher = id -> {
+            fetches.incrementAndGet();
+            return new InMemorySecretFetcher().put(SIGNING_SECRET, signingKey).put(EMAIL_SECRET, emailKey).fetch(id);
+        };
+
+        ApplicationContextRunner runner(String... extra) {
+            return new ApplicationContextRunner()
+                    .withUserConfiguration(DevAiAuthConfiguration.class)
+                    .withBean(DynamoDbClient.class, () -> db)
+                    .withBean(PasswordEncoder.class, () -> new BCryptPasswordEncoder(4))
+                    .withBean(Clock.class, () -> clock)
+                    .withBean(LazySecretKeyProvider.SecretFetcher.class, () -> fetcher)
+                    .withPropertyValues(BASE)
+                    .withPropertyValues(extra);
+        }
+
+        /** 마지막 단계의 오류를 숨기지 않도록 예외는 그대로 던진다. */
+        void with(ThrowingBody body, String... extra) {
+            runner(extra).run(context -> {
+                assertThat(context).hasNotFailed();
+                try {
+                    body.run(context.getBean(DevAiAuthServices.class));
+                } catch (Exception failure) {
+                    throw new AssertionError(failure);
+                }
+            });
+        }
+
+        String signupAndVerify(DevAiAuthServices s, String loginId, String email) {
+            assertThat(s.signup().signup(loginId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(s.verification().request(loginId)).isEqualTo(RequestResult.ACCEPTED);
+            String code = s.devMailbox().peek(email.toLowerCase()).orElseThrow();
+            assertThat(s.verification().confirm(loginId, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
+            return code;
+        }
+
+        UUID accountOf(String loginId) {
+            return UUID.fromString(db.item(IDENTITY, Map.of("pk", s("LOGIN#" + loginId), "sk", s("OWNER"))).get("accountId").s());
+        }
+
+        Map<String, AttributeValue> status(UUID account) {
+            return db.item(STATUS, Map.of("accountId", s(account.toString())));
+        }
+    }
+
+    interface ThrowingBody {
+        void run(DevAiAuthServices services) throws Exception;
+    }
+
+    static AttributeValue s(String v) {
+        return AttributeValue.builder().s(v).build();
+    }
+
+    static AttributeValue n(long v) {
+        return AttributeValue.builder().n(Long.toString(v)).build();
+    }
+
+    // ---- 정상 흐름 ---------------------------------------------------------------
+
+    @Test
+    void signupVerifyLoginRefreshLogoutThenRefreshIsRejected() {
+        Env env = new Env();
+        env.with(services -> {
+            env.signupAndVerify(services, "Alice.Dev", "Alice@Example.com");
+            UUID account = env.accountOf("alice.dev");
+            assertThat(env.status(account).get("accountStatus").s()).isEqualTo("ACTIVE");
+            assertThat(env.status(account).get("devAiAccess").s()).isEqualTo("GRANTED");
+
+            var login = services.session().login("ALICE.dev", "correct-horse");
+            assertThat(login).isInstanceOf(LoginSuccess.class);
+            LoginSuccess ok = (LoginSuccess) login;
+            assertThat(ok.refreshMaxAgeSeconds()).isEqualTo(30L * 86_400);
+
+            var refreshed = services.session().refresh(ok.refreshToken());
+            assertThat(refreshed).isInstanceOf(RefreshSuccess.class);
+            String second = ((RefreshSuccess) refreshed).refreshToken();
+            assertThat(second).isNotEqualTo(ok.refreshToken());
+
+            assertThat(services.session().logout(second)).isEqualTo(DevAiSessionService.LogoutResult.CLOSED);
+            assertThat(services.session().refresh(second)).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
+            // 같은 쿠키로 다시 로그아웃해도 멱등이다.
+            assertThat(services.session().logout(second)).isEqualTo(DevAiSessionService.LogoutResult.CLOSED);
+        });
+    }
+
+    @Test
+    void accessTokenHasOnlyTheDevAiClaimsAndLivesExactly30Minutes() {
+        Env env = new Env();
+        env.with(services -> {
+            env.signupAndVerify(services, "bob.dev", "bob@example.com");
+            LoginSuccess ok = (LoginSuccess) services.session().login("bob.dev", "correct-horse");
+            Claims claims = Jwts.parser().verifyWith(Keys.hmacShaKeyFor(env.signingKey)).build()
+                    .parseSignedClaims(ok.access().value()).getPayload();
+            assertThat(claims.keySet()).containsExactlyInAnyOrder("iss", "aud", "sub", "jti", "iat", "exp");
+            assertThat(claims.getIssuer()).isEqualTo(ISSUER);
+            assertThat(claims.getAudience()).containsExactly(AUDIENCE);
+            assertThat(claims.getSubject()).isEqualTo(env.accountOf("bob.dev").toString());
+            assertThat(claims.getExpiration().getTime() - claims.getIssuedAt().getTime()).isEqualTo(1_800_000L);
+            assertThat(claims.getSubject()).doesNotContain("@");
+        });
+    }
+
+    // ---- 키·평문 ---------------------------------------------------------------
+
+    @Test
+    void secretsAreNotReadAtStartupAndEmailIsNeverPartOfAnIndexKey() {
+        Env env = new Env();
+        env.runner().run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(env.fetches.get()).as("키는 기동 때 읽지 않는다(SnapStart)").isZero();
+            DevAiAuthServices s = context.getBean(DevAiAuthServices.class);
+            env.signupAndVerify(s, "carol.dev", "carol@example.com");
+            assertThat(env.fetches.get()).isPositive();
+            for (var item : env.db.items(IDENTITY)) {
+                String pk = item.get("pk").s();
+                if (pk.startsWith("EMAIL#")) {
+                    assertThat(pk).doesNotContain("carol").doesNotContain("@").startsWith("EMAIL#k1#");
+                    assertThat(item.get("verifiedAt")).as("인증 뒤 잠금에 verifiedAt").isNotNull();
+                }
+                if (item.containsKey("action")) {
+                    // 감사 항목에는 이메일 평문이 없다(accountId로 식별).
+                    assertThat(item.values().stream().map(AttributeValue::s).toList()).noneMatch(v -> v != null && v.contains("@"));
+                }
+            }
+            assertThat(env.db.allStringValues()).noneMatch(v -> v.equals("correct-horse"));
+        });
+    }
+
+    // ---- 중복·인증 코드 ----------------------------------------------------------
+
+    @Test
+    void duplicateLoginIdOrEmailIsOneIndistinguishableConflict() {
+        Env env = new Env();
+        env.with(services -> {
+            assertThat(services.signup().signup("dave.dev", "dave@example.com", "correct-horse"))
+                    .isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(services.signup().signup("DAVE.dev", "other@example.com", "correct-horse"))
+                    .isInstanceOf(DevAiSignupService.Conflict.class);
+            assertThat(services.signup().signup("dave.two", " Dave@Example.com ", "correct-horse"))
+                    .isInstanceOf(DevAiSignupService.Conflict.class);
+            assertThat(services.signup().signup("x", "x@example.com", "correct-horse"))
+                    .isInstanceOf(DevAiSignupService.InvalidInput.class);
+            assertThat(services.signup().signup("erin.dev", "no-at-sign", "correct-horse"))
+                    .isInstanceOf(DevAiSignupService.InvalidInput.class);
+        });
+    }
+
+    @Test
+    void wrongCodesExhaustAttemptsAndThenEvenTheRightCodeIsRejected() {
+        Env env = new Env();
+        env.with(services -> {
+            services.signup().signup("fay.dev", "fay@example.com", "correct-horse");
+            services.verification().request("fay.dev");
+            String right = services.devMailbox().peek("fay@example.com").orElseThrow();
+            String wrong = right.equals("000000") ? "000001" : "000000";
+            for (int i = 0; i < 3; i++) {
+                assertThat(services.verification().confirm("fay.dev", wrong)).isEqualTo(ConfirmOutcome.REJECTED);
+            }
+            assertThat(services.verification().confirm("fay.dev", right)).isEqualTo(ConfirmOutcome.REJECTED);
+            assertThat(env.status(env.accountOf("fay.dev")).get("accountStatus").s()).isEqualTo("INACTIVE");
+            // 인증 전에는 로그인도 거부된다.
+            assertThat(services.session().login("fay.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+        });
+    }
+
+    @Test
+    void expiredCodeIsRejectedAndRequestForUnknownAccountLooksTheSame() {
+        Env env = new Env();
+        env.with(services -> {
+            services.signup().signup("gus.dev", "gus@example.com", "correct-horse");
+            services.verification().request("gus.dev");
+            String code = services.devMailbox().peek("gus@example.com").orElseThrow();
+            env.clock.now = env.clock.now.plusSeconds(601);
+            assertThat(services.verification().confirm("gus.dev", code)).isEqualTo(ConfirmOutcome.REJECTED);
+            assertThat(services.verification().request("nobody.dev")).isEqualTo(RequestResult.ACCEPTED);
+            assertThat(services.devMailbox().peek("nobody@example.com")).isEmpty();
+        });
+    }
+
+    // ---- refresh 재사용·상태 ------------------------------------------------------
+
+    @Test
+    void reusedRefreshRevokesTheWholeFamily() {
+        Env env = new Env();
+        env.with(services -> {
+            env.signupAndVerify(services, "hal.dev", "hal@example.com");
+            LoginSuccess login = (LoginSuccess) services.session().login("hal.dev", "correct-horse");
+            String r2 = ((RefreshSuccess) services.session().refresh(login.refreshToken())).refreshToken();
+            // 이미 소비된 r1을 다시 낸다(탈취 시나리오). Grace는 없다.
+            assertThat(services.session().refresh(login.refreshToken())).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
+            // 정당한 최신 토큰도 같은 Family라 폐기됐다.
+            assertThat(services.session().refresh(r2)).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
+        });
+    }
+
+    @Test
+    void idleExpiryAfter30DaysRejectsRefresh() {
+        Env env = new Env();
+        env.with(services -> {
+            env.signupAndVerify(services, "ivy.dev", "ivy@example.com");
+            LoginSuccess login = (LoginSuccess) services.session().login("ivy.dev", "correct-horse");
+            env.clock.now = env.clock.now.plusSeconds(30L * 86_400 + 1);
+            assertThat(services.session().refresh(login.refreshToken())).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
+        });
+    }
+
+    @Test
+    void suspendedAccountCannotRefreshOrLogin() {
+        Env env = new Env();
+        env.with(services -> {
+            env.signupAndVerify(services, "jon.dev", "jon@example.com");
+            LoginSuccess login = (LoginSuccess) services.session().login("jon.dev", "correct-horse");
+            UUID account = env.accountOf("jon.dev");
+            env.db.setAttribute(STATUS, Map.of("accountId", s(account.toString())), "accountStatus", s("SUSPENDED"));
+            assertThat(services.session().refresh(login.refreshToken())).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
+            assertThat(services.session().login("jon.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+        });
+    }
+
+    @Test
+    void wrongPasswordIsUnauthenticatedAndNeverIssuesAFamily() {
+        Env env = new Env();
+        env.with(services -> {
+            env.signupAndVerify(services, "kim.dev", "kim@example.com");
+            long before = env.db.items(IDENTITY).stream().filter(i -> i.get("sk").s().startsWith("RFAM#")).count();
+            assertThat(services.session().login("kim.dev", "wrong-password")).isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
+            assertThat(services.session().login("ghost.dev", "wrong-password")).isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
+            long after = env.db.items(IDENTITY).stream().filter(i -> i.get("sk").s().startsWith("RFAM#")).count();
+            assertThat(after).isEqualTo(before);
+        });
+    }
+
+    // ---- 자격 복구·회수 ----------------------------------------------------------
+
+    @Test
+    void revokedAccountIsNeverRegrantedEvenWithAnOpenGrantPendingMarker() {
+        Env env = new Env();
+        env.with(services -> {
+            env.signupAndVerify(services, "lee.dev", "lee@example.com");
+            UUID account = env.accountOf("lee.dev");
+            Map<String, AttributeValue> key = Map.of("accountId", s(account.toString()));
+            env.db.setAttribute(STATUS, key, "devAiAccess", s("REVOKED"));
+            // 미완료 표식을 다시 열어 둔다(resolvedAt 없는 새 행).
+            env.db.putRaw(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT"), "createdAt", n(1)));
+            long versionBefore = Long.parseLong(env.status(account).get("version").n());
+
+            assertThat(services.session().login("lee.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertThat(env.status(account).get("devAiAccess").s()).isEqualTo("REVOKED");
+            assertThat(Long.parseLong(env.status(account).get("version").n())).isEqualTo(versionBefore);
+        });
+    }
+
+    @Test
+    void failedAutoGrantIsRecoveredOnceByLoginAndTheMarkerIsClosed() {
+        Env env = new Env();
+        env.with(services -> {
+            env.signupAndVerify(services, "max.dev", "max@example.com");
+            UUID account = env.accountOf("max.dev");
+            // 자동 부여가 실패했던 상태를 만든다: 값 없음 + 열린 표식. (version은 그대로 둔다.)
+            env.db.putRaw(STATUS, Map.of("accountId", s(account.toString()), "accountStatus", s("ACTIVE"), "version", n(5)));
+            env.db.putRaw(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT"), "createdAt", n(1)));
+
+            assertThat(services.session().login("max.dev", "correct-horse")).isInstanceOf(LoginSuccess.class);
+            assertThat(env.status(account).get("devAiAccess").s()).isEqualTo("GRANTED");
+            assertThat(env.status(account).get("version").n()).isEqualTo("6");
+            assertThat(env.db.item(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT")))).containsKey("resolvedAt");
+        });
+    }
+
+    @Test
+    void accountWithoutAMarkerIsNotGrantedByRecovery() {
+        Env env = new Env();
+        env.with(services -> {
+            env.signupAndVerify(services, "nan.dev", "nan@example.com");
+            UUID account = env.accountOf("nan.dev");
+            // Carelog·Finance 가입 계정 흉내: ACTIVE이고 값도 표식도 없다.
+            env.db.putRaw(STATUS, Map.of("accountId", s(account.toString()), "accountStatus", s("ACTIVE"), "version", n(5)));
+            env.db.remove(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT")));
+
+            assertThat(services.session().login("nan.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertThat(env.status(account)).doesNotContainKey("devAiAccess");
+        });
+    }
+
+    @Test
+    void openRevokePendingBlocksLoginAndRefresh() {
+        Env env = new Env();
+        env.with(services -> {
+            env.signupAndVerify(services, "oli.dev", "oli@example.com");
+            LoginSuccess login = (LoginSuccess) services.session().login("oli.dev", "correct-horse");
+            UUID account = env.accountOf("oli.dev");
+            env.db.putRaw(IDENTITY, Map.of("pk", s("REVOKE_PENDING#" + account), "sk", s("REVOKE"), "createdAt", n(1)));
+            assertThat(services.session().refresh(login.refreshToken())).isInstanceOf(DevAiSessionService.RefreshNotGranted.class);
+            assertThat(services.session().login("oli.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+        });
+    }
+
+    // ---- 기동 조건 ---------------------------------------------------------------
+
+    @Test
+    void devOnlyMailboxRefusesToStartInProdEnvironmentOrProdProfile() {
+        Env env = new Env();
+        env.runner("platform.identity.dev-ai-auth.environment=prod").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("dev, local, or test");
+        });
+        env.runner().withInitializer(c -> c.getEnvironment().addActiveProfile("prod")).run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("production profile");
+        });
+    }
+
+    @Test
+    void noBeansWhenDisabledOrWhenStoreIsNotDynamodb() {
+        Env env = new Env();
+        env.runner("platform.identity.dev-ai-auth.enabled=false")
+                .run(context -> assertThat(context).doesNotHaveBean(DevAiAuthServices.class));
+        env.runner("platform.identity.store=jpa")
+                .run(context -> assertThat(context).doesNotHaveBean(DevAiAuthServices.class));
+    }
+
+    @Test
+    void startupFailsWhenRequiredValuesAreMissingOrKeysShareASecret() {
+        Env env = new Env();
+        env.runner("platform.identity.dev-ai-auth.issuer=").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("issuer is required");
+        });
+        env.runner("platform.identity.dev-ai-auth.email-key-secret-id=" + SIGNING_SECRET).run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("must differ");
+        });
+    }
+}

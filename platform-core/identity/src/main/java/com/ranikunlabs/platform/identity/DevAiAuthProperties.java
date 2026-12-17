@@ -1,0 +1,106 @@
+package com.ranikunlabs.platform.identity;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+import java.util.List;
+import java.util.Set;
+
+/**
+ * Dev AI 인증 API 설정(RPL-446, 계약 부록 J). 기본은 꺼져 있다. 켜면 아래 값이 모두 필수이며 하나라도 없으면 기동에 실패한다.
+ * 기본값을 두지 않은 이유: iss·aud·Origin·환경·시간 값은 Owner 확인 전 값(확정안·UNKNOWN)이라 코드에 고정하지 않는다.
+ * 비밀 값(서명 키·이메일 HMAC 키)은 여기에 두지 않는다. Secret 이름·ARN만 받고, 값은 처음 사용할 때 가져온다(SnapStart).
+ *
+ * @param environment        dev|local|test|prod. DEV 전용 우편함은 dev·local·test에서만 허용된다.
+ * @param identityTable      identity 테이블 이름(런타임 주입)
+ * @param issuer             Access iss (확정안 urn:ranikunlabs:identity:devai, Owner 문자열 확인 전 활성화 금지)
+ * @param audience           Access aud (확정안 devai-identity-api, 같은 조건)
+ * @param signingSecretId    Access 서명 키의 Secret 이름·ARN (값 아님)
+ * @param emailKeySecretId   이메일 HMAC 키의 Secret 이름·ARN (서명 키와 달라야 한다)
+ * @param emailKeyId         HMAC keyId(EMAIL# 키에 들어간다). 형식·회전 주기는 UNKNOWN
+ * @param allowedOrigins     승인된 FE Origin 목록(정확 일치). 실제 값은 UNKNOWN
+ * @param sameSite           기본 Lax. None은 명시했을 때만 허용한다
+ * @param sender             인증 코드 발송: dev | ses
+ */
+@ConfigurationProperties(prefix = "platform.identity.dev-ai-auth")
+public record DevAiAuthProperties(
+        boolean enabled,
+        String environment,
+        String identityTable,
+        String issuer,
+        String audience,
+        String signingSecretId,
+        String emailKeySecretId,
+        String emailKeyId,
+        List<String> allowedOrigins,
+        String sameSite,
+        String sender,
+        String sesFromAddress,
+        Long pendingWindowSeconds,
+        Long codeTtlSeconds,
+        Integer maxAttempts,
+        Long resendCooldownSeconds
+) {
+
+    private static final Set<String> SENDERS = Set.of("dev", "ses");
+    private static final Set<String> SAME_SITE = Set.of("Lax", "Strict", "None");
+
+    public DevAiAuthProperties {
+        if (sameSite == null || sameSite.isBlank()) {
+            sameSite = "Lax";
+        }
+        allowedOrigins = allowedOrigins == null ? List.of() : List.copyOf(allowedOrigins);
+    }
+
+    public void requireCompleteWhenEnabled() {
+        if (!enabled) {
+            return;
+        }
+        text(environment, "environment");
+        text(identityTable, "identity-table");
+        text(issuer, "issuer");
+        text(audience, "audience");
+        text(signingSecretId, "signing-secret-id");
+        text(emailKeySecretId, "email-key-secret-id");
+        text(emailKeyId, "email-key-id");
+        text(sender, "sender");
+        if (signingSecretId.equals(emailKeySecretId)) {
+            throw new IllegalStateException(
+                    "platform.identity.dev-ai-auth.signing-secret-id and email-key-secret-id must differ (keys are separate)");
+        }
+        if (!SENDERS.contains(sender)) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth.sender must be dev or ses");
+        }
+        if ("ses".equals(sender)) {
+            text(sesFromAddress, "ses-from-address");
+        }
+        if (!SAME_SITE.contains(sameSite)) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth.same-site must be Lax, Strict, or None");
+        }
+        if (allowedOrigins.isEmpty()) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth.allowed-origins is required when enabled");
+        }
+        positive(pendingWindowSeconds, "pending-window-seconds");
+        positive(codeTtlSeconds, "code-ttl-seconds");
+        positive(maxAttempts == null ? null : maxAttempts.longValue(), "max-attempts");
+        if (resendCooldownSeconds == null || resendCooldownSeconds < 0) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth.resend-cooldown-seconds is required (0 or more)");
+        }
+    }
+
+    private static void text(String value, String name) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth." + name + " is required when enabled");
+        }
+    }
+
+    private static void positive(Long value, String name) {
+        if (value == null || value < 1) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth." + name + " is required and must be positive");
+        }
+    }
+
+    @Override
+    public String toString() {
+        return "DevAiAuthProperties[enabled=" + enabled + ", environment=" + environment + ", sender=" + sender + "]";
+    }
+}
