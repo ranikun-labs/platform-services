@@ -161,4 +161,35 @@ class DynamoTransactionsTest {
     private static TransactWriteItemsRequest argThatHasToken(String token) {
         return org.mockito.ArgumentMatchers.argThat(request -> request != null && token.equals(request.clientRequestToken()));
     }
+
+    /**
+     * 빈 ExpressionAttributeValues 맵은 실제 DynamoDB가 거부한다(RPL-446 실제 엔진 시험 실패 원인).
+     * 식이 값을 쓰지 않으면 요청 필드를 아예 만들지 않아야 한다. hasX()는 필드가 설정됐는지 본다.
+     */
+    @Test
+    void emptyValuesMapIsOmittedFromCheckRequest() {
+        var check = DynamoTransactions.check("t", Map.of("pk", s("A")), "attribute_not_exists(#pk)",
+                Map.of("#pk", "pk"), Map.of()).conditionCheck();
+
+        assertThat(check.hasExpressionAttributeValues()).isFalse();
+        assertThat(check.hasExpressionAttributeNames()).isTrue();
+    }
+
+    @Test
+    void emptyValuesMapIsOmittedFromPutRequest() {
+        var put = DynamoTransactions.put("t", Map.of("pk", s("A")), "attribute_not_exists(#pk)",
+                Map.of("#pk", "pk"), Map.of()).put();
+
+        assertThat(put.hasExpressionAttributeValues()).isFalse();
+        assertThat(put.hasExpressionAttributeNames()).isTrue();
+    }
+
+    @Test
+    void nonEmptyValuesMapIsKeptOnUpdateRequest() {
+        var update = DynamoTransactions.update("t", Map.of("pk", s("A")), "SET #v = :v",
+                "attribute_exists(#pk)", Map.of("#v", "value", "#pk", "pk"), Map.of(":v", s("x"))).update();
+
+        assertThat(update.hasExpressionAttributeValues()).isTrue();
+        assertThat(update.expressionAttributeValues()).containsEntry(":v", s("x"));
+    }
 }

@@ -54,7 +54,7 @@ public class DynamoIdentityHandoffAdapter implements IdentityHandoffStorePort {
                     .tableName(tableName)
                     .item(item)
                     .conditionExpression("attribute_not_exists(#h)")
-                    .expressionAttributeNames(Map.of("#h", "nonceHash"))
+                    .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(Map.of("#h", "nonceHash")))
                     .build());
             return true;
         } catch (ConditionalCheckFailedException collision) {
