@@ -53,13 +53,20 @@ public class DevAiAuthConfiguration {
 
     private static final long CONFLICT_RETRY_DELAY_MILLIS = 40;
 
-    /** 한 번에 만드는 Dev AI 서비스 묶음. devMailbox는 sender=dev일 때만 있다(그 외 null). */
+    /** 한 번에 만드는 Dev AI 서비스 묶음. DEV 우편함은 여기에 싣지 않고 sender=dev일 때만 별도 Bean으로 둔다. */
     public record DevAiAuthServices(
             DevAiSignupService signup,
             DevAiEmailVerificationService verification,
             DevAiSessionService session,
-            DevVerificationMailbox devMailbox,
             com.ranikunlabs.platform.identity.application.port.devai.SigningKeyProvider signingKeys) {
+    }
+
+    /** sender=dev일 때만 생긴다. DEV 전용 가드를 통과하지 못하면 기동에 실패한다. */
+    @Bean
+    @ConditionalOnProperty(prefix = "platform.identity.dev-ai-auth", name = "sender", havingValue = "dev")
+    DevVerificationMailbox devVerificationMailbox(DevAiAuthProperties properties, Environment environment) {
+        DevAiEnvironmentGuard.requireDevOnly(properties.environment(), List.of(environment.getActiveProfiles()), environment);
+        return new DevVerificationMailbox();
     }
 
     @Bean
@@ -68,7 +75,7 @@ public class DevAiAuthConfiguration {
             IdentityAccountStatusProperties accountStatus,
             DynamoDbClient dynamo,
             PasswordEncoder passwordEncoder,
-            Environment environment,
+            ObjectProvider<DevVerificationMailbox> mailboxProvider,
             ObjectProvider<Clock> clockProvider,
             ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
             ObjectProvider<SesV2Client> sesProvider
@@ -90,11 +97,9 @@ public class DevAiAuthConfiguration {
         var pending = new DynamoGrantPendingAdapter(dynamo, identity, clock);
         var entitlement = new DevAiEntitlementService(statusStore, pending);
 
-        DevVerificationMailbox mailbox = null;
         VerificationCodeSender sender;
-        if ("dev".equals(properties.sender())) {
-            DevAiEnvironmentGuard.requireDevOnly(properties.environment(), List.of(environment.getActiveProfiles()));
-            mailbox = new DevVerificationMailbox();
+        DevVerificationMailbox mailbox = "dev".equals(properties.sender()) ? mailboxProvider.getObject() : null;
+        if (mailbox != null) {
             sender = mailbox;
         } else {
             // sender=ses: 클라이언트 Bean이 있으면 그것을(시험·특수 설정), 없으면 기본 SesV2Client를 쓴다.
@@ -117,6 +122,6 @@ public class DevAiAuthConfiguration {
                 new DynamoCredentialAdapter(dynamo, identity, passwordEncoder), entitlement,
                 new DynamoRefreshTokenAdapter(dynamo, identity, statusTable, clock, CONFLICT_RETRY_DELAY_MILLIS),
                 new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock), clock);
-        return new DevAiAuthServices(signup, verification, session, mailbox, signingKeys);
+        return new DevAiAuthServices(signup, verification, session, signingKeys);
     }
 }

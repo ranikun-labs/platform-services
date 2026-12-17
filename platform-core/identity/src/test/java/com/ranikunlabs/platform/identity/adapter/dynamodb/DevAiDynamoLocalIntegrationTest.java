@@ -161,7 +161,7 @@ class DevAiDynamoLocalIntegrationTest {
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     try {
-                        body.run(context.getBean(DevAiAuthServices.class), clock);
+                        body.run(DevMailboxes.services(context), clock);
                     } catch (Exception failure) {
                         throw new AssertionError(failure);
                     }
@@ -183,7 +183,7 @@ class DevAiDynamoLocalIntegrationTest {
             String email = loginId + "@example.com";
             assertThat(services.signup().signup(loginId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
             assertThat(services.verification().request(loginId)).isEqualTo(RequestResult.ACCEPTED);
-            String code = services.devMailbox().peek(email).orElseThrow();
+            String code = DevMailboxes.of(services).peek(email).orElseThrow();
             // 5개 항목 Transact(코드 소비, ACTIVE, verifiedAt, GRANT_PENDING#, 감사)가 실제 엔진에서 한 번에 통과한다.
             assertThat(services.verification().confirm(loginId, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
             UUID account = accountOf(loginId);
@@ -207,7 +207,7 @@ class DevAiDynamoLocalIntegrationTest {
             String email = loginId + "@example.com";
             services.signup().signup(loginId, email, "correct-horse");
             services.verification().request(loginId);
-            String right = services.devMailbox().peek(email).orElseThrow();
+            String right = DevMailboxes.of(services).peek(email).orElseThrow();
             String wrong = right.equals("000000") ? "000001" : "000000";
             ExecutorService pool = Executors.newFixedThreadPool(12);
             CountDownLatch start = new CountDownLatch(1);
@@ -236,7 +236,7 @@ class DevAiDynamoLocalIntegrationTest {
             String email = loginId + "@example.com";
             services.signup().signup(loginId, email, "correct-horse");
             services.verification().request(loginId);
-            String first = services.devMailbox().peek(email).orElseThrow();
+            String first = DevMailboxes.of(services).peek(email).orElseThrow();
             String wrong = first.equals("000000") ? "000001" : "000000";
             services.verification().confirm(loginId, wrong);
             services.verification().confirm(loginId, wrong);
@@ -255,7 +255,7 @@ class DevAiDynamoLocalIntegrationTest {
             String email = "shared-" + UUID.randomUUID().toString().substring(0, 8) + "@example.com";
             assertThat(services.signup().signup(oldId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
             services.verification().request(oldId);
-            String oldCode = services.devMailbox().peek(email).orElseThrow();
+            String oldCode = DevMailboxes.of(services).peek(email).orElseThrow();
             clock.now = clock.now.plusSeconds(86_400 + 5);
             assertThat(services.signup().signup(newId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
             // 잠금을 빼앗긴 옛 계정의 confirm은 실제 엔진에서도 Transact 조건(EMAIL# 소유자) 때문에 거부된다.
@@ -272,7 +272,7 @@ class DevAiDynamoLocalIntegrationTest {
             String email = loginId + "@example.com";
             services.signup().signup(loginId, email, "correct-horse");
             services.verification().request(loginId);
-            assertThat(services.devMailbox().sentCount(email)).isEqualTo(1);
+            assertThat(DevMailboxes.of(services).sentCount(email)).isEqualTo(1);
             clock.now = clock.now.plusSeconds(5);
             int threads = 12;
             ExecutorService pool = Executors.newFixedThreadPool(threads);
@@ -290,7 +290,7 @@ class DevAiDynamoLocalIntegrationTest {
             }
             pool.shutdown();
             // 쿨다운이 지난 뒤 동시에 온 12건 중 조건부 Put(issuedAt 일치)을 이긴 1건만 메일을 보낸다: 처음 1통 + 1통.
-            assertThat(services.devMailbox().sentCount(email)).isEqualTo(2);
+            assertThat(DevMailboxes.of(services).sentCount(email)).isEqualTo(2);
         });
     }
 

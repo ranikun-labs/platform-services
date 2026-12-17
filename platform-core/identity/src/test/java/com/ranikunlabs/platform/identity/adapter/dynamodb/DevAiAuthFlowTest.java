@@ -96,7 +96,7 @@ class DevAiAuthFlowTest {
             runner(extra).run(context -> {
                 assertThat(context).hasNotFailed();
                 try {
-                    body.run(context.getBean(DevAiAuthServices.class));
+                    body.run(DevMailboxes.services(context));
                 } catch (Exception failure) {
                     throw new AssertionError(failure);
                 }
@@ -106,7 +106,7 @@ class DevAiAuthFlowTest {
         String signupAndVerify(DevAiAuthServices s, String loginId, String email) {
             assertThat(s.signup().signup(loginId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
             assertThat(s.verification().request(loginId)).isEqualTo(RequestResult.ACCEPTED);
-            String code = s.devMailbox().peek(email.toLowerCase()).orElseThrow();
+            String code = DevMailboxes.of(s).peek(email.toLowerCase()).orElseThrow();
             assertThat(s.verification().confirm(loginId, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
             return code;
         }
@@ -185,7 +185,7 @@ class DevAiAuthFlowTest {
         env.runner().run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(env.fetches.get()).as("키는 기동 때 읽지 않는다(SnapStart)").isZero();
-            DevAiAuthServices s = context.getBean(DevAiAuthServices.class);
+            DevAiAuthServices s = DevMailboxes.services(context);
             env.signupAndVerify(s, "carol.dev", "carol@example.com");
             assertThat(env.fetches.get()).isPositive();
             for (var item : env.db.items(IDENTITY)) {
@@ -228,7 +228,7 @@ class DevAiAuthFlowTest {
         env.with(services -> {
             services.signup().signup("fay.dev", "fay@example.com", "correct-horse");
             services.verification().request("fay.dev");
-            String right = services.devMailbox().peek("fay@example.com").orElseThrow();
+            String right = DevMailboxes.of(services).peek("fay@example.com").orElseThrow();
             String wrong = right.equals("000000") ? "000001" : "000000";
             for (int i = 0; i < 3; i++) {
                 assertThat(services.verification().confirm("fay.dev", wrong)).isEqualTo(ConfirmOutcome.REJECTED);
@@ -246,11 +246,11 @@ class DevAiAuthFlowTest {
         env.with(services -> {
             services.signup().signup("gus.dev", "gus@example.com", "correct-horse");
             services.verification().request("gus.dev");
-            String code = services.devMailbox().peek("gus@example.com").orElseThrow();
+            String code = DevMailboxes.of(services).peek("gus@example.com").orElseThrow();
             env.clock.now = env.clock.now.plusSeconds(601);
             assertThat(services.verification().confirm("gus.dev", code)).isEqualTo(ConfirmOutcome.REJECTED);
             assertThat(services.verification().request("nobody.dev")).isEqualTo(RequestResult.ACCEPTED);
-            assertThat(services.devMailbox().peek("nobody@example.com")).isEmpty();
+            assertThat(DevMailboxes.of(services).peek("nobody@example.com")).isEmpty();
         });
     }
 
@@ -382,7 +382,7 @@ class DevAiAuthFlowTest {
         env.with(services -> {
             services.signup().signup("ken.dev", "ken@example.com", "correct-horse");
             services.verification().request("ken.dev");
-            String right = services.devMailbox().peek("ken@example.com").orElseThrow();
+            String right = DevMailboxes.of(services).peek("ken@example.com").orElseThrow();
             String wrong = right.equals("000000") ? "000001" : "000000";
             int threads = 16;
             var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
@@ -413,7 +413,7 @@ class DevAiAuthFlowTest {
         env.with(services -> {
             services.signup().signup("lia.dev", "lia@example.com", "correct-horse");
             services.verification().request("lia.dev");
-            String first = services.devMailbox().peek("lia@example.com").orElseThrow();
+            String first = DevMailboxes.of(services).peek("lia@example.com").orElseThrow();
             String wrong = first.equals("000000") ? "000001" : "000000";
             services.verification().confirm("lia.dev", wrong);
             services.verification().confirm("lia.dev", wrong);
@@ -422,7 +422,7 @@ class DevAiAuthFlowTest {
             UUID account = env.accountOf("lia.dev");
             var row = env.db.item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("EMAILCODE")));
             assertThat(row.get("attempts").n()).as("재발급 뒤에도 누적 2").isEqualTo("2");
-            String second = services.devMailbox().peek("lia@example.com").orElseThrow();
+            String second = DevMailboxes.of(services).peek("lia@example.com").orElseThrow();
             String wrong2 = second.equals("000000") ? "000001" : "000000";
             services.verification().confirm("lia.dev", wrong2);
             assertThat(services.verification().confirm("lia.dev", second)).isEqualTo(ConfirmOutcome.REJECTED);
@@ -449,9 +449,9 @@ class DevAiAuthFlowTest {
             env.clock.now = env.clock.now.plusSeconds(86_400 + 5);
             assertThat(services.signup().signup("max.two", "same@example.com", "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
             assertThat(services.verification().request("max.dev")).isEqualTo(RequestResult.ACCEPTED);
-            assertThat(services.devMailbox().peek("same@example.com")).isEmpty();
+            assertThat(DevMailboxes.of(services).peek("same@example.com")).isEmpty();
             assertThat(services.verification().request("max.two")).isEqualTo(RequestResult.ACCEPTED);
-            String code = services.devMailbox().peek("same@example.com").orElseThrow();
+            String code = DevMailboxes.of(services).peek("same@example.com").orElseThrow();
             assertThat(services.verification().confirm("max.dev", code)).isEqualTo(ConfirmOutcome.REJECTED);
             assertThat(services.verification().confirm("max.two", code)).isEqualTo(ConfirmOutcome.CONFIRMED);
         });
@@ -481,27 +481,46 @@ class DevAiAuthFlowTest {
     }
 
     @Test
-    void lambdaIsANeutralProfileSoTheEnvironmentValueDecidesDevVersusProd() {
+    void lambdaIsANeutralProfileSoTheEnvironmentValueAndThePlatformLabelDecideDevVersusProd() {
         Env env = new Env();
-        // lambda + environment=dev: DEV Lambda는 기동한다.
-        env.runner().withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda"))
+        // lambda + environment=dev + PLATFORM_ENVIRONMENT=dev(대소문자·공백 무시): DEV Lambda는 기동한다.
+        env.runner("PLATFORM_ENVIRONMENT= DEV ").withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda"))
                 .run(context -> assertThat(context).hasNotFailed());
+        // lambda + environment=dev + PLATFORM_ENVIRONMENT=prod: 거부된다.
+        env.runner("PLATFORM_ENVIRONMENT=prod").withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda"))
+                .run(context -> assertThat(context).hasFailed());
+        // lambda + environment=dev + PLATFORM_ENVIRONMENT 없음: 거부된다.
+        env.runner().withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda")).run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("PLATFORM_ENVIRONMENT=dev");
+        });
+        // PLATFORM_ENVIRONMENT=staging 같은 dev 아닌 값도 거부된다.
+        env.runner("PLATFORM_ENVIRONMENT=staging").withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda"))
+                .run(context -> assertThat(context).hasFailed());
+        // 다른 표지 어디에든 prod 계열이 있으면 PLATFORM_ENVIRONMENT=dev여도, 명시 test 프로필이어도 거부된다.
+        for (String label : new String[] {"platform.environment", "platform.metrics.environment", "PLATFORM_ENVIRONMENT"}) {
+            for (String prod : new String[] {"prod", "prd", "production", "live", " PROD "}) {
+                env.runner("PLATFORM_ENVIRONMENT=dev", label + "=" + prod)
+                        .withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda"))
+                        .run(context -> assertThat(context).as(label + "=" + prod).hasFailed());
+                env.runner(label + "=" + prod).run(context -> assertThat(context).as("test profile " + label + "=" + prod).hasFailed());
+            }
+        }
         // lambda + environment=prod: 거부된다.
-        env.runner("platform.identity.dev-ai-auth.environment=prod")
+        env.runner("platform.identity.dev-ai-auth.environment=prod", "PLATFORM_ENVIRONMENT=dev")
                 .withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda")).run(context -> {
                     assertThat(context).hasFailed();
                     assertThat(context.getStartupFailure()).hasStackTraceContaining("dev, local, or test");
                 });
-        // lambda + prod 계열 프로필: environment=dev여도 거부된다.
+        // lambda + prod 계열 프로필: 거부된다.
         for (String prod : new String[] {"prod-eu", "prod", "preprod", "prd", "live"}) {
-            env.runner().withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda", prod)).run(context -> {
+            env.runner("PLATFORM_ENVIRONMENT=dev").withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda", prod)).run(context -> {
                 assertThat(context).as(prod).hasFailed();
                 assertThat(context.getStartupFailure()).hasStackTraceContaining("dev, local, or test");
             });
         }
-        // lambda만 있고 environment가 비면(설정 누락) 거부된다.
-        env.runner("platform.identity.dev-ai-auth.environment=staging")
-                .withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda")).run(context -> assertThat(context).hasFailed());
+        // 명시 test 프로필이면 PLATFORM_ENVIRONMENT가 없어도 기동한다(로컬·시험).
+        env.runner().run(context -> assertThat(context).hasNotFailed());
     }
 
     @Test
