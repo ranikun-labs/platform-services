@@ -100,7 +100,8 @@ public class DevAiEmailVerificationService {
             return RequestResult.ACCEPTED;
         }
         String code = newCode();
-        if (!store.issue(id, hasher.hash(id, code), now, now + settings.codeTtlSeconds(), carried)) {
+        if (!store.issue(id, hasher.hash(id, code), now, now + settings.codeTtlSeconds(), carried,
+                existing.map(PendingCode::issuedAt).orElse(null))) {
             return RequestResult.ACCEPTED;
         }
         try {
