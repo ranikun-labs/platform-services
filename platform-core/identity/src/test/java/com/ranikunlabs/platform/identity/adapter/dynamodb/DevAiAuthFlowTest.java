@@ -481,6 +481,30 @@ class DevAiAuthFlowTest {
     }
 
     @Test
+    void lambdaIsANeutralProfileSoTheEnvironmentValueDecidesDevVersusProd() {
+        Env env = new Env();
+        // lambda + environment=dev: DEV Lambda는 기동한다.
+        env.runner().withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda"))
+                .run(context -> assertThat(context).hasNotFailed());
+        // lambda + environment=prod: 거부된다.
+        env.runner("platform.identity.dev-ai-auth.environment=prod")
+                .withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda")).run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure()).hasStackTraceContaining("dev, local, or test");
+                });
+        // lambda + prod 계열 프로필: environment=dev여도 거부된다.
+        for (String prod : new String[] {"prod-eu", "prod", "preprod", "prd", "live"}) {
+            env.runner().withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda", prod)).run(context -> {
+                assertThat(context).as(prod).hasFailed();
+                assertThat(context.getStartupFailure()).hasStackTraceContaining("dev, local, or test");
+            });
+        }
+        // lambda만 있고 environment가 비면(설정 누락) 거부된다.
+        env.runner("platform.identity.dev-ai-auth.environment=staging")
+                .withInitializer(c -> c.getEnvironment().setActiveProfiles("lambda")).run(context -> assertThat(context).hasFailed());
+    }
+
+    @Test
     void devOnlyMailboxRefusesToStartInProdEnvironmentOrProdProfile() {
         Env env = new Env();
         env.runner("platform.identity.dev-ai-auth.environment=prod").run(context -> {

@@ -12,6 +12,11 @@ import java.util.Set;
 public final class DevAiEnvironmentGuard {
 
     static final Set<String> ALLOWED_ENVIRONMENTS = Set.of("dev", "local", "test");
+    /**
+     * 실행 방식을 나타낼 뿐 환경을 구분하지 않는 프로필. Lambda 진입점(StreamLambdaHandler)이 DEV와 PROD 모두에서 이 프로필을 강제하므로
+     * 허용 목록에 넣되, 이것만으로는 DEV임을 증명하지 못한다. 환경 구분은 {@code environment} 설정값이 한다.
+     */
+    static final Set<String> NEUTRAL_PROFILES = Set.of("lambda");
     static final Set<String> PRODUCTION_MARKERS = Set.of("prod", "prd", "live");
 
     private DevAiEnvironmentGuard() {
@@ -29,7 +34,7 @@ public final class DevAiEnvironmentGuard {
         }
         for (String profile : activeProfiles) {
             String normalized = profile == null ? "" : profile.trim().toLowerCase(Locale.ROOT);
-            if (isProductionLike(normalized) || !ALLOWED_ENVIRONMENTS.contains(normalized)) {
+            if (isProductionLike(normalized) || !(ALLOWED_ENVIRONMENTS.contains(normalized) || NEUTRAL_PROFILES.contains(normalized))) {
                 throw new IllegalStateException(
                         "the DEV-only verification sender must not start unless every active profile is dev, local, or test");
             }
