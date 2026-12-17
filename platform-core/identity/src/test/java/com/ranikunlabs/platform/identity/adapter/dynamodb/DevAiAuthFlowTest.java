@@ -501,13 +501,21 @@ class DevAiAuthFlowTest {
     }
 
     @Test
-    void tokenClockSkewDefaultsToThirtyAndNeverExceedsIt() {
+    void tokenClockSkewDefaultsToTenPerContractO2AndNeverExceedsThirty() {
         Env env = new Env();
-        assertThat(defaults().tokenClockSkewSeconds()).isEqualTo(30L);
+        // 계약 O-2(2026-12-10 Owner 결정) = 10초. 구현 기본값도 10이어야 한다.
+        assertThat(defaults().tokenClockSkewSeconds()).isEqualTo(10L);
+        assertThat(com.ranikunlabs.platform.identity.DevAiAuthProperties.DEFAULT_TOKEN_CLOCK_SKEW_SECONDS).isEqualTo(10L);
+        assertThat(com.ranikunlabs.platform.identity.DevAiAuthProperties.MAX_TOKEN_CLOCK_SKEW_SECONDS).isEqualTo(30L);
         env.runner("platform.identity.dev-ai-auth.token-clock-skew-seconds=31").run(context -> {
             assertThat(context).hasFailed();
             assertThat(context.getStartupFailure()).hasStackTraceContaining("token-clock-skew-seconds");
         });
+        env.runner("platform.identity.dev-ai-auth.token-clock-skew-seconds=-1").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("token-clock-skew-seconds");
+        });
+        env.runner("platform.identity.dev-ai-auth.token-clock-skew-seconds=30").run(context -> assertThat(context).hasNotFailed());
         env.runner("platform.identity.dev-ai-auth.token-clock-skew-seconds=10").run(context -> assertThat(context).hasNotFailed());
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> new com.ranikunlabs.platform.identity.adapter.devai.DevAiAccessTokenVerifier(
                 () -> new byte[48], "iss", "aud", java.time.Clock.systemUTC(), 31)).isInstanceOf(IllegalArgumentException.class);

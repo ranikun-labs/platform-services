@@ -32,7 +32,7 @@ or ARN, and the value is fetched on first use (SnapStart must not freeze it).
 | `PLATFORM_IDENTITY_DEVAIAUTH_MAXATTEMPTS` | yes | Cumulative attempt cap per account (reserved atomically, not reset by reissue) |
 | `PLATFORM_IDENTITY_DEVAIAUTH_RESENDCOOLDOWNSECONDS` | yes (1 or more) | Minimum seconds between code reissues. 0 is refused at startup |
 | `PLATFORM_IDENTITY_DEVAIAUTH_ATTEMPTLOCKOUTSECONDS` | no (default 900) | After the attempt cap is reached no new code is sent (and no attempt count is reset) until this many seconds after the last attempt. Then a new code starts a fresh count. There is no permanent lock. Reissue cannot lift the lock |
-| `PLATFORM_IDENTITY_DEVAIAUTH_TOKENCLOCKSKEWSECONDS` | no (default 30, max 30) | Clock skew allowed when verifying the Access JWT on the consent and disconnect routes. Above 30 refuses startup |
+| `PLATFORM_IDENTITY_DEVAIAUTH_TOKENCLOCKSKEWSECONDS` | no (default 10 per contract O-2, max 30) | Clock skew allowed when verifying the Access JWT on the consent and disconnect routes. Above 30 or negative refuses startup |
 
 Signup responses do not reveal whether an account exists: a new signup and a duplicate email or login ID both return `201 {"status":"verification_required"}`. A duplicate only triggers a best-effort notice to the submitted email through the sender port (DEV mailbox records it; the SES sender sends nothing until the Owner confirms a template, UNKNOWN).
 
