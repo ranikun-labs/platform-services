@@ -63,10 +63,19 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
     }
 
     @Override
-    public boolean issue(UUID accountId, String codeHash, long issuedAt, long expiresAt, int carriedAttempts) {
-        Map<String, String> names = Map.of("#pk", "pk", "#a", "attempts");
-        Map<String, AttributeValue> values = Map.of(":carried", n(carriedAttempts));
-        String condition = "attribute_not_exists(#pk) OR #a = :carried";
+    public boolean issue(UUID accountId, String codeHash, long issuedAt, long expiresAt, int carriedAttempts, Long previousIssuedAt) {
+        Map<String, String> names;
+        Map<String, AttributeValue> values;
+        String condition;
+        if (previousIssuedAt == null) {
+            names = Map.of("#pk", "pk");
+            values = Map.of();
+            condition = "attribute_not_exists(#pk)";
+        } else {
+            names = Map.of("#pk", "pk", "#a", "attempts", "#ia", "issuedAt");
+            values = Map.of(":carried", n(carriedAttempts), ":prev", n(previousIssuedAt));
+            condition = "attribute_exists(#pk) AND #a = :carried AND #ia = :prev";
+        }
         DynamoTransactions.requireMatchingPlaceholders(names, values, condition, condition);
         try {
             dynamo.putItem(PutItemRequest.builder().tableName(identityTable).item(Map.of(

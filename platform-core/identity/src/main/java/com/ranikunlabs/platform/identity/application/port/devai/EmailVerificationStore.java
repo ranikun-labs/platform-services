@@ -18,11 +18,12 @@ public interface EmailVerificationStore {
 
     /**
      * 코드를 새로 쓴다(이전 코드는 대체). 누적 시도 횟수는 0으로 되돌리지 않고 {@code carriedAttempts}를 이어받는다
-     * (재발급으로 시도 상한을 우회하지 못하게 한다). 행이 없거나 저장된 시도 횟수가 {@code carriedAttempts}와 같을 때만 쓴다.
+     * (재발급으로 시도 상한을 우회하지 못하게 한다). 읽은 상태 그대로일 때만 쓴다: {@code previousIssuedAt}이 null이면 행이 없어야 하고,
+     * 아니면 저장된 {@code issuedAt}과 시도 횟수가 읽은 값과 같아야 한다(동시 재발급이 쿨다운을 우회해 메일이 여러 통 나가지 않게 한다).
      *
      * @return 쓰면 true. 그 사이 다른 요청이 시도 횟수를 올려 조건이 어긋나면 false(코드를 보내지 않는다)
      */
-    boolean issue(UUID accountId, String codeHash, long issuedAt, long expiresAt, int carriedAttempts);
+    boolean issue(UUID accountId, String codeHash, long issuedAt, long expiresAt, int carriedAttempts, Long previousIssuedAt);
 
     /**
      * 코드를 비교하기 전에 시도 1회를 원자적으로 예약한다(UpdateItem attempts+1). 코드 행이 있고 소비·만료되지 않았고

@@ -15,10 +15,18 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class DevVerificationMailbox implements VerificationCodeSender {
 
     private final Map<String, String> codes = new ConcurrentHashMap<>();
+    private final Map<String, java.util.concurrent.atomic.AtomicInteger> counts = new ConcurrentHashMap<>();
 
     @Override
     public void send(String normalizedEmail, String code, long ttlSeconds) {
         codes.put(normalizedEmail, code);
+        counts.computeIfAbsent(normalizedEmail, k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+    }
+
+    /** 지금까지 보낸 메일 수. DEV 시험 전용(동시 재발급이 메일 한 통만 보내는지 확인한다). */
+    public int sentCount(String normalizedEmail) {
+        var count = counts.get(normalizedEmail);
+        return count == null ? 0 : count.get();
     }
 
     /** 마지막으로 보낸 코드. DEV 시험·개발 도구 전용이다. */

@@ -265,6 +265,35 @@ class DevAiDynamoLocalIntegrationTest {
         });
     }
 
+    @Test
+    void concurrentReissueRequestsSendExactlyOneMailOnTheRealEngine() {
+        withServices((services, clock) -> {
+            String loginId = unique("burst");
+            String email = loginId + "@example.com";
+            services.signup().signup(loginId, email, "correct-horse");
+            services.verification().request(loginId);
+            assertThat(services.devMailbox().sentCount(email)).isEqualTo(1);
+            clock.now = clock.now.plusSeconds(5);
+            int threads = 12;
+            ExecutorService pool = Executors.newFixedThreadPool(threads);
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<?>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    return services.verification().request(loginId);
+                }));
+            }
+            start.countDown();
+            for (Future<?> f : futures) {
+                f.get();
+            }
+            pool.shutdown();
+            // 쿨다운이 지난 뒤 동시에 온 12건 중 조건부 Put(issuedAt 일치)을 이긴 1건만 메일을 보낸다: 처음 1통 + 1통.
+            assertThat(services.devMailbox().sentCount(email)).isEqualTo(2);
+        });
+    }
+
     // ---- G4 동의 토큰 단일 소비 ------------------------------------------------------
 
     private static ConsentConfirmTokenPort.Claim claim(String token, UUID account, String scope) {
