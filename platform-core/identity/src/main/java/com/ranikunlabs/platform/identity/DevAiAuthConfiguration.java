@@ -15,6 +15,12 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiAccountDire
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailVerificationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoGrantPendingAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRefreshTokenAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoGoogleAccountAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoOAuthStateAdapter;
+import com.ranikunlabs.platform.identity.adapter.devai.GoogleTokenClient;
+import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
+import java.nio.charset.StandardCharsets;
+import java.util.function.Supplier;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEntitlementService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService;
@@ -22,6 +28,8 @@ import com.ranikunlabs.platform.identity.application.devai.DevAiSignupService;
 import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeSender;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
@@ -130,5 +138,40 @@ public class DevAiAuthConfiguration {
                 new DynamoRefreshTokenAdapter(dynamo, identity, statusTable, clock, CONFLICT_RETRY_DELAY_MILLIS),
                 new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock), clock);
         return new DevAiAuthServices(signup, verification, session, signingKeys);
+    }
+
+    /**
+     * Google 로그인 조립(RPL-557). 기능 플래그가 꺼져 있으면 Bean이 없고, 그러면 Google 경로도 없다(404).
+     * 값은 환경 변수 이름 그대로 읽는다. client secret은 Secret ID로만 받고 값은 처음 사용할 때 가져온다.
+     */
+    @Bean
+    @ConditionalOnExpression("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED:false}")
+    GoogleOidcLoginService googleOidcLoginService(
+            DevAiAuthServices services,
+            DevAiAuthProperties properties,
+            IdentityAccountStatusProperties accountStatus,
+            DynamoDbClient dynamo,
+            ObjectProvider<Clock> clockProvider,
+            ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
+            @Value("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTID:}") String googleClientId,
+            @Value("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTSECRETID:}") String googleClientSecretId,
+            @Value("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_REDIRECTURI:}") String googleRedirectUri,
+            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin
+    ) {
+        if (googleClientId.isBlank() || googleClientSecretId.isBlank() || googleRedirectUri.isBlank()
+                || feOrigin.isBlank() || feOrigin.contains("*")) {
+            throw new IllegalStateException("Google login is enabled but its client id, secret id, redirect URI, or fe-origin is missing");
+        }
+        Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);
+        String identity = properties.identityTable();
+        LazySecretKeyProvider.SecretFetcher secrets = fetcherProvider.getIfAvailable(SecretsManagerSecretFetcher::new);
+        Supplier<String> clientSecret = () -> new String(secrets.fetch(googleClientSecretId), StandardCharsets.UTF_8);
+        var emailKeys = LazySecretKeyProvider.forEmailIndex(properties.emailKeySecretId(), properties.emailKeyId(), secrets);
+        return new GoogleOidcLoginService(
+                new DynamoOAuthStateAdapter(dynamo, identity),
+                GoogleTokenClient.create(googleClientId, clientSecret),
+                new DynamoGoogleAccountAdapter(dynamo, identity, accountStatus.accountStatusTable(), clock,
+                        new HmacEmailIndexKeyer(emailKeys), CONFLICT_RETRY_DELAY_MILLIS),
+                services.session(), clock, googleClientId, googleRedirectUri, properties.tokenClockSkewSeconds());
     }
 }

@@ -1,0 +1,31 @@
+package com.ranikunlabs.platform.identity.application.port.devai;
+
+import java.util.UUID;
+
+/**
+ * Google 검증 이메일로 계정을 확정하는 포트(RPL-557). 저장 원자성은 구현이 Transact로 보장한다.
+ *
+ * <p>규칙: GOOGLE#sub가 있으면 그 계정. 없고 EMAIL# 잠금이 인증 완료(verifiedAt)면 {@link EmailInUse}(자동 연결 금지).
+ * 없거나 인증 전 잠금만 있으면 새 계정을 만들고 잠금을 인수한다. 새 계정은 ACTIVE이고 Beta 권한(devAiAccess)과 GRANT_PENDING#을 쓰지 않는다.
+ */
+public interface GoogleAccountPort {
+
+    /**
+     * @param sub              Google 계정 고유 식별자(id_token sub). 검증된 값만 넘어온다.
+     * @param normalizedEmail  email_verified=true인 이메일(정규화 완료)
+     * @param candidateAccountId 신규 가입일 때 쓸 계정 ID(호출자가 만든다)
+     */
+    Resolution resolve(String sub, String normalizedEmail, UUID candidateAccountId, long now);
+
+    sealed interface Resolution permits Linked, Created, EmailInUse {
+    }
+
+    record Linked(UUID accountId) implements Resolution {
+    }
+
+    record Created(UUID accountId) implements Resolution {
+    }
+
+    record EmailInUse() implements Resolution {
+    }
+}

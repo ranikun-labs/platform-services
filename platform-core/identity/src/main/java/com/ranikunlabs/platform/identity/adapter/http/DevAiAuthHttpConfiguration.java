@@ -2,7 +2,11 @@ package com.ranikunlabs.platform.identity.adapter.http;
 
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration;
 import com.ranikunlabs.platform.identity.DevAiAuthProperties;
+import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
+import org.springframework.core.env.Environment;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -31,12 +35,23 @@ public class DevAiAuthHttpConfiguration {
 
     private static final Set<String> PATHS = Set.of(
             DevAiAuthController.SIGNUP, DevAiAuthController.VERIFY_REQUEST, DevAiAuthController.VERIFY_CONFIRM,
-            DevAiAuthController.LOGIN, DevAiAuthController.REFRESH, DevAiAuthController.LOGOUT);
+            DevAiAuthController.LOGIN, DevAiAuthController.REFRESH, DevAiAuthController.LOGOUT,
+            DevAiGoogleController.START, DevAiGoogleController.CALLBACK);
 
     @Bean
     DevAiAuthController devAiAuthController(DevAiAuthConfiguration.DevAiAuthServices services, DevAiAuthProperties properties) {
         return new DevAiAuthController(services.signup(), services.verification(), services.session(),
                 new DevAiOriginPolicy(properties.allowedOrigins()), new DevAiRefreshCookie(properties.sameSite()));
+    }
+
+    /** Google 로그인 경로(RPL-557). 플래그가 꺼져 있으면 Bean이 없어 두 경로는 404다. */
+    @Bean
+    @ConditionalOnExpression("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED:false}")
+    DevAiGoogleController devAiGoogleController(GoogleOidcLoginService service, DevAiAuthProperties properties,
+                                                Environment environment,
+                                                @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin) {
+        return new DevAiGoogleController(service, new DevAiConsentClients(environment),
+                new DevAiRefreshCookie(properties.sameSite()), feOrigin);
     }
 
     @Bean

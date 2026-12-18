@@ -97,28 +97,44 @@ public class DevAiSessionService {
         }
         try {
             AuthenticatedIdentity identity = credentials.authenticate(normalized.get(), password);
-            DevAiEntitlementService.Result entitled = entitlement.ensureGranted(identity.accountId());
-            if (entitled == DevAiEntitlementService.Result.UNAVAILABLE) {
-                return new LoginUnavailable();
-            }
-            if (entitled != DevAiEntitlementService.Result.GRANTED) {
-                return new LoginNotGranted();
-            }
-            accessTokens.ensureReady();
-            String raw = SecureTokenGenerator.urlToken();
-            OpenResult opened = families.open(identity.accountId(), RefreshMaterial.fromRawToken(raw));
-            return switch (opened) {
-                case OpenResult.Opened ok -> new LoginSuccess(
-                        accessTokens.issue(identity.accountId()), raw, maxAge(ok.absoluteExpiresAt()));
-                case OpenResult.AccountDenied ignored -> new LoginNotGranted();
-                case OpenResult.EntitlementDenied ignored -> new LoginNotGranted();
-                case OpenResult.Unavailable ignored -> new LoginUnavailable();
-            };
+            return openSessionOrDeny(identity.accountId());
         } catch (InvalidCredentialsException invalid) {
             return new LoginUnauthenticated();
         } catch (AccountStatusStoreException | RefreshFamilyStoreException | IllegalStateException unavailable) {
             return new LoginUnavailable();
         }
+    }
+
+    /**
+     * 이미 신원이 확인된 계정(Google 로그인 등)에 세션을 연다. 자격 판정(ACTIVE + GRANTED)과 refresh family 발급은
+     * 이메일 로그인과 같다. 비밀번호 확인만 건너뛴다.
+     */
+    public LoginResult openSession(java.util.UUID accountId) {
+        try {
+            return openSessionOrDeny(accountId);
+        } catch (AccountStatusStoreException | RefreshFamilyStoreException | IllegalStateException unavailable) {
+            return new LoginUnavailable();
+        }
+    }
+
+    private LoginResult openSessionOrDeny(java.util.UUID accountId) {
+        DevAiEntitlementService.Result entitled = entitlement.ensureGranted(accountId);
+        if (entitled == DevAiEntitlementService.Result.UNAVAILABLE) {
+            return new LoginUnavailable();
+        }
+        if (entitled != DevAiEntitlementService.Result.GRANTED) {
+            return new LoginNotGranted();
+        }
+        accessTokens.ensureReady();
+        String raw = SecureTokenGenerator.urlToken();
+        OpenResult opened = families.open(accountId, RefreshMaterial.fromRawToken(raw));
+        return switch (opened) {
+            case OpenResult.Opened ok -> new LoginSuccess(
+                    accessTokens.issue(accountId), raw, maxAge(ok.absoluteExpiresAt()));
+            case OpenResult.AccountDenied ignored -> new LoginNotGranted();
+            case OpenResult.EntitlementDenied ignored -> new LoginNotGranted();
+            case OpenResult.Unavailable ignored -> new LoginUnavailable();
+        };
     }
 
     public RefreshResult refresh(String presentedRefresh) {
