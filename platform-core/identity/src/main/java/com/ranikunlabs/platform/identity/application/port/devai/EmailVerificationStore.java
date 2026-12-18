@@ -36,6 +36,22 @@ public interface EmailVerificationStore {
      */
     boolean reserveAttempt(UUID accountId, int maxAttempts, long now);
 
+    /**
+     * 같은 이메일(색인 기준)의 인증 코드 확인 실패 총량이 기간 안에서 상한에 닿았는지 본다(읽기 전용). 계정·코드·잠금 해제·재가입과 무관하다.
+     * 닿았으면 서비스는 새 코드를 발급·발송하지 않는다.
+     *
+     * @param windowSeconds 기간 길이. 기간은 첫 시도 시각에서 시작해 고정이다(슬라이딩이 아니다)
+     */
+    boolean emailAttemptsExhausted(String email, long now, int limit, long windowSeconds);
+
+    /**
+     * 확인 시도 1회를 이메일 단위 총량에 원자적으로 기록한다. 기간 안 횟수가 상한 미만일 때만 1 증가하므로 상한을 넘지 않는다.
+     * 기간이 끝났거나 행이 없으면 새 기간을 연다.
+     *
+     * @return 기록했으면 true. false면 상한에 닿아 확인을 거부한다(코드 비교 전)
+     */
+    boolean reserveEmailAttempt(String email, long now, int limit, long windowSeconds);
+
     ConfirmResult confirm(UUID accountId, String codeHash, int maxAttempts);
 
     enum ConfirmResult {
