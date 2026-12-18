@@ -1,0 +1,59 @@
+package com.ranikunlabs.platform.identity;
+
+import com.ranikunlabs.platform.identity.adapter.audit.Slf4jDevAiAuditAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusLedgerAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusStoreAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCommittedGrantMirror;
+import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessService;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusLedgerPort;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Conditional;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+
+import java.time.Clock;
+
+/**
+ * DynamoDB 원장 기반 운영자 부여(store=dynamodb 전용, RPL-446 후속). Aurora 원장 없이 같은 DynamoDB 계정 항목에서 부여한다.
+ * 신규 시스템이나 테이블은 없다. 기존 account-status 테이블과 identity 테이블(회수 표식·감사)을 쓴다.
+ *
+ * <p>identity 테이블 이름은 {@code platform.identity.dev-ai-auth.identity-table}을 그대로 쓴다. 비어 있으면 기동을 거부한다.
+ */
+@Configuration(proxyBeanMethods = false)
+@ConditionalOnProperty(prefix = "platform.identity.account-status", name = "enabled", havingValue = "true")
+@Conditional(IdentityStore.DynamoCondition.class)
+public class IdentityAccountStatusDynamoLedgerConfiguration {
+
+    static final String IDENTITY_TABLE_PROPERTY = "platform.identity.dev-ai-auth.identity-table";
+
+    @Bean
+    DynamoAccountStatusStoreAdapter dynamoAccountStatusStoreAdapter(
+            DynamoDbClient client, IdentityAccountStatusProperties properties, Environment environment) {
+        properties.requireCompleteWhenEnabled();
+        String identityTable = environment.getProperty(IDENTITY_TABLE_PROPERTY);
+        if (identityTable == null || identityTable.isBlank()) {
+            throw new IllegalStateException(IDENTITY_TABLE_PROPERTY + " is required for the DynamoDB grant ledger");
+        }
+        return new DynamoAccountStatusStoreAdapter(client, properties.accountStatusTable(), identityTable, Clock.systemUTC());
+    }
+
+    @Bean
+    AccountStatusLedgerPort accountStatusLedgerPort(DynamoAccountStatusStoreAdapter store) {
+        return new DynamoAccountStatusLedgerAdapter(store, Clock.systemUTC());
+    }
+
+    @Bean
+    DevAiAccessService devAiAccessService(
+            AccountStatusMirrorPort mirror,
+            AccountStatusLedgerPort ledger,
+            IdentityAccountStatusProperties properties
+    ) {
+        properties.requireCompleteWhenEnabled();
+        return new DevAiAccessService(
+                ledger, new DynamoCommittedGrantMirror(mirror), Clock.systemUTC(),
+                properties.clockSkewSeconds(), new Slf4jDevAiAuditAdapter());
+    }
+}

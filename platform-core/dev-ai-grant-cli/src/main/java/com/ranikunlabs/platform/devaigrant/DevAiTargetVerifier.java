@@ -21,6 +21,8 @@ final class DevAiTargetVerifier {
     static final String KEY_ACCOUNT_STATUS_TABLE = "platform.identity.account-status.account-status-table";
     static final String KEY_HANDOFF_TABLE = "platform.identity.account-status.handoff-table";
     static final String KEY_ENDPOINT_OVERRIDE = "platform.identity.account-status.endpoint-override";
+    static final String KEY_IDENTITY_TABLE = "platform.identity.dev-ai-auth.identity-table";
+    static final String KEY_STORE = "platform.identity.store";
 
     private static final Pattern POSTGRES_URL = Pattern.compile(
             "jdbc:postgresql://([A-Za-z0-9.-]+)(?::(\\d{1,5}))?/([A-Za-z0-9_-]+)(?:\\?([A-Za-z0-9_=&./%-]*))?");
@@ -34,6 +36,24 @@ final class DevAiTargetVerifier {
      * @throws TargetMismatchException when a value differs from the trusted DEV target
      */
     static void verify(TrustedDevTarget target, Function<String, String> properties) {
+        verify(target, properties, StoreMode.JPA);
+    }
+
+    /**
+     * DynamoDB mode checks the store property and the DynamoDB target only. The Aurora URL is not used and not checked.
+     * If the store property were {@code jpa} here, the Aurora ledger would be used, so it is refused.
+     */
+    static void verify(TrustedDevTarget target, Function<String, String> properties, StoreMode mode) {
+        if (mode == StoreMode.DYNAMODB) {
+            if (!StoreMode.DYNAMODB.value().equals(properties.apply(KEY_STORE))) {
+                throw new TargetMismatchException("저장소 설정이 dynamodb가 아니라서 거부합니다.");
+            }
+            verifyDynamo(target, properties);
+            if (target.identityTable() == null || !target.identityTable().equals(properties.apply(KEY_IDENTITY_TABLE))) {
+                throw new TargetMismatchException("identity 테이블 이름이 DEV 대상과 다르다고 확인되어 거부합니다.");
+            }
+            return;
+        }
         verifyAurora(target, properties.apply(KEY_DATASOURCE_URL));
         verifyDynamo(target, properties);
     }

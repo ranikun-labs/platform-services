@@ -34,6 +34,7 @@
 - 필수 설정 변수(이름만 기록):
   - `PLATFORM_ENVIRONMENT`: 정확히 `dev`. 다른 값·미설정은 모두 거부한다.
   - `PLATFORM_IDENTITY_ACCOUNT_STATUS_ENABLED`: 정확히 `true`. 아니면 거부한다.
+  - `PLATFORM_IDENTITY_STORE`(선택): 미설정 또는 `jpa`면 Aurora 경로, `dynamodb`면 §2-2 경로다.
   - 실행 주체 허용 역할과 DEV 대상(AWS 계정 ID, Aurora 호스트·DB, DynamoDB 리전·테이블)은 환경 변수가 아니라 SSM Parameter Store에서 읽는다. 경로는 `/dev/platform/devai-grant/` 아래 7개이며 CLI 코드(`TrustedDevTarget`)에 고정되어 있다. 모두 `String`이고 복호화 없이 읽는다. 읽기 실패·누락·빈 값은 `DENIED_CONFIG`(종료 코드 3)로 거부하며, STS 호출과 부여는 하지 않는다.
   - SSM 리전은 `ap-northeast-2`로 코드에 고정한다. 엔드포인트나 리전을 재지정하는 환경 변수(`AWS_ENDPOINT_URL*`, `AWS_REGION`, `AWS_DEFAULT_REGION`)와 시스템 프로퍼티(`aws.*endpoint*`, `aws.region`)가 있으면 SSM 클라이언트를 만들기 전에 거부한다. 셸에 `AWS_REGION`이 설정된 운영자는 실행 전에 그 값을 해제해야 한다.
   - 아래 설정 값(Aurora URL, DynamoDB 리전·테이블)은 SSM에서 읽은 DEV 대상과 같아야 한다. 다르면 연결 전에 거부한다(종료 코드 3).
@@ -55,6 +56,35 @@
     - 범위 밖: IAM DB 인증 전환은 이번 범위가 아니다.
 - 사본 접속: 실행 주체 역할이 사본 테이블에 쓸 권한을 가져야 한다. 권한은 이 문서 밖에서 정한다(§6).
 - 종료 코드: `0`은 `COMPLETED` 또는 `NO_OP`일 때만이다. `1`은 `REFUSED`·`REFUSED_MIRROR_ONLY_GRANTED`·`ALERT_*`·실행 예외다. `2`는 인자 오류, `3`은 거부(주체·계정·설정·환경·기능 OFF·대상 불일치, 감사 결과 `DENIED_*`)다. `1` 이상이면 GRANTED로 보고하지 않는다.
+
+### 2-2. DynamoDB 모드 실행 (`PLATFORM_IDENTITY_STORE=dynamodb`)
+
+서비스의 `platform.identity.store=dynamodb`와 같은 저장소 설정이다. DynamoDB 계정 항목이 원장이 되고 Aurora에는 접속하지 않는다.
+Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여할 수 있다(RPL-446 후속). 신규 시스템이나 테이블은 없다.
+
+- 모드 선택: `PLATFORM_IDENTITY_STORE`가 미설정이면 기존 Aurora 경로(`jpa`)다. `dynamodb`일 때만 이 모드다. 다른 값(대소문자 포함)은 `DENIED_CONFIG`(종료 코드 3)로 거부하고 SSM을 읽지 않는다.
+- 필수 환경 변수(이름만 기록, 값은 실행 세션에 주입):
+  - `PLATFORM_ENVIRONMENT`: `dev`
+  - `PLATFORM_IDENTITY_ACCOUNT_STATUS_ENABLED`: `true`
+  - `PLATFORM_IDENTITY_STORE`: `dynamodb`
+  - `PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION`: SSM `region`과 같은 값
+  - `PLATFORM_IDENTITY_ACCOUNT_STATUS_ACCOUNT_STATUS_TABLE`: SSM `account-status-table`과 같은 값
+  - `PLATFORM_IDENTITY_ACCOUNT_STATUS_HANDOFF_TABLE`: SSM `handoff-table`과 같은 값
+  - `PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS`: 서비스와 같은 O-2 값(기본값 없음)
+  - `PLATFORM_IDENTITY_DEV_AI_AUTH_IDENTITY_TABLE`: SSM `identity-table`과 같은 값
+- SSM 경로(`/dev/platform/devai-grant/` 아래 6개, 모두 String, 복호화 없이 읽음): `aws-account-id`, `operator-role-arn`, `region`, `account-status-table`, `handoff-table`, `identity-table`. 이 모드는 `aurora-host`, `aurora-database`를 읽지 않는다. 새로 필요한 경로는 `identity-table` 하나다.
+  - 기존 JPA 모드 경로 7개는 그대로 둔다. 같은 SSM 경로 계층을 쓴다.
+- 실행 명령(운영 세션, 값은 주입): `<dev-ai-grant-cli 실행 파일> grant --account-id <UUID>`. 종료 코드 0은 `COMPLETED` 또는 `NO_OP`(이미 부여됨)다.
+  - 실행 파일 이름은 이 저장소 빌드 산출물 이름을 확인해야 한다(UNKNOWN). 인자 형식은 기존과 같다.
+- 실행 조건 확인(서버 쪽 조건식 기준): 계정 항목 `accountStatus`=ACTIVE, `version`이 읽은 값과 같아야 한다. 값이 없거나 `REVOKED`일 때만 쓴다. 회수 미완료 표식(`REVOKE_PENDING#`)이 열려 있으면 쓰지 않는다. 이 경우 종료 코드 1로 끝나고 재실행 전에 회수를 먼저 종결한다.
+- 감사: 부여 Transact 안에서 identity 테이블에 `action=DEV_AI_GRANT` 항목이 함께 쓰인다. 부여가 쓰이지 않았으면 감사 항목도 없다.
+- 실패 처리: 버전 경합이나 조건 실패는 쓰지 않은 것이다. 같은 명령을 1회 재실행해도 된다. 두 번 이상 실패하면 중단하고 보고한다.
+
+필요 IAM 권한(운영자 역할, 리소스는 DEV 테이블·파라미터 ARN으로 한정):
+- `ssm:GetParameter`: 위 SSM 경로 6개(복호화 불필요이므로 KMS 권한은 없음)
+- `dynamodb:GetItem`: account-status 테이블, identity 테이블(회수 표식 확인과 원장 읽기는 강한 일관 읽기)
+- `dynamodb:TransactWriteItems`(그 안의 `UpdateItem` on account-status, `ConditionCheckItem`과 `PutItem` on identity)
+- `sts:GetCallerIdentity`: 권한 정책 불필요(호출자 확인용)
 
 ## 3. 회수 (revoke)
 

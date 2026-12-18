@@ -22,7 +22,8 @@ class SpringGrantExecutorTargetTest {
             "dev-aurora.cluster-test.ap-northeast-2.rds.amazonaws.com",
             "identity",
             "dev-account-status",
-            "dev-handoff");
+            "dev-handoff",
+            null);
 
     @AfterEach
     void clearProperties() {
@@ -34,7 +35,7 @@ class SpringGrantExecutorTargetTest {
         // Declares a non-DEV cluster through a system property, which is part of the effective Spring environment.
         System.setProperty("platform.identity.datasource.url", "jdbc:postgresql://prod-aurora.example.internal:5432/identity");
 
-        assertThatThrownBy(() -> new SpringGrantExecutor().grant(UUID.randomUUID(), "arn:aws:sts::123456789012:assumed-role/dev-ai-operator/s", TARGET))
+        assertThatThrownBy(() -> new SpringGrantExecutor().grant(UUID.randomUUID(), "arn:aws:sts::123456789012:assumed-role/dev-ai-operator/s", TARGET, StoreMode.JPA))
                 .isInstanceOf(TargetMismatchException.class)
                 .hasMessageContaining("호스트");
     }
