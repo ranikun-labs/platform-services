@@ -130,6 +130,18 @@ class DynamoAccountStatusLedgerAdapterTest {
         assertThat(auditCount(id)).isZero();
     }
 
+    // An unknown devAiAccess value is never overwritten by a grant (fail-closed at the condition).
+    @Test
+    void unknownDevAiValueIsNeverOverwrittenByAGrant() {
+        UUID id = UUID.randomUUID();
+        seed(id, "ACTIVE", 5L, "FOO");
+
+        assertThatThrownBy(() -> service.grant(id, OPERATOR)).isInstanceOf(AccountStatusStoreException.class);
+
+        assertThat(db.item(STATUS, key(id)).get("devAiAccess").s()).isEqualTo("FOO");
+        assertThat(db.item(STATUS, key(id)).get("version").n()).isEqualTo("5");
+    }
+
     @Test
     void openRevokePendingMarkBlocksGrantAndWritesNothing() {
         UUID id = UUID.randomUUID();
