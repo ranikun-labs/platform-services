@@ -52,8 +52,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Dev AI 인증용 DynamoDB 어댑터를 실제 엔진(DynamoDB Local, Testcontainers)으로 확인한다(RPL-446 검수 MINOR-3).
- * 메모리 대체가 가정한 조건식 의미를 실제 엔진으로 다시 본다: 가입 → 인증(5개 항목 Transact) → 자격 부여 → 로그인·refresh·재사용,
- * 시도 상한의 원자적 예약, 재발급 누적, 이메일 잠금 인수, GRANT_PENDING 종결, 동의 토큰 단일 소비, 핸드오프 scope 기록.
+ * 메모리 대체가 가정한 조건식 의미를 실제 엔진으로 다시 본다: 가입 → 인증(4개 항목 Transact) → 자격 부여(운영자) → 로그인·refresh·재사용,
+ * 시도 상한의 원자적 예약, 재발급 누적, 이메일 잠금 인수, 동의 토큰 단일 소비, 핸드오프 scope 기록.
  * 자격증명은 더미이고 실제 AWS에는 연결하지 않는다. Docker가 없으면 컨테이너 시작에서 실패한다.
  */
 class DevAiDynamoLocalIntegrationTest {
@@ -184,14 +184,18 @@ class DevAiDynamoLocalIntegrationTest {
             assertThat(services.signup().signup(loginId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
             assertThat(services.verification().request(loginId)).isEqualTo(RequestResult.ACCEPTED);
             String code = DevMailboxes.of(services).peek(email).orElseThrow();
-            // 5개 항목 Transact(코드 소비, ACTIVE, verifiedAt, GRANT_PENDING#, 감사)가 실제 엔진에서 한 번에 통과한다.
+            // 4개 항목 Transact(코드 소비, ACTIVE, verifiedAt, 감사)가 실제 엔진에서 한 번에 통과한다. 자격 부여는 하지 않는다(RPL-446).
             assertThat(services.verification().confirm(loginId, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
             UUID account = accountOf(loginId);
             assertThat(item(STATUS, Map.of("accountId", s(account.toString()))).get("accountStatus").s()).isEqualTo("ACTIVE");
-            // 자격 부여와 GRANT_PENDING 종결.
-            assertThat(item(STATUS, Map.of("accountId", s(account.toString()))).get("devAiAccess").s()).isEqualTo("GRANTED");
-            Map<String, AttributeValue> marker = item(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT")));
-            assertThat(marker).containsKey("resolvedAt");
+            assertThat(item(STATUS, Map.of("accountId", s(account.toString())))).doesNotContainKey("devAiAccess");
+            assertThat(item(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT")))).isEmpty();
+            assertThat(services.session().login(loginId, "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            // 운영자 부여 결과를 흉내 낸다(테스트 전용 DB 설정). 이 뒤에만 로그인이 열린다.
+            client.updateItem(software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest.builder().tableName(STATUS)
+                    .key(Map.of("accountId", s(account.toString())))
+                    .updateExpression("SET devAiAccess = :g")
+                    .expressionAttributeValues(Map.of(":g", s("GRANTED"))).build());
 
             LoginSuccess login = (LoginSuccess) services.session().login(loginId, "correct-horse");
             RefreshSuccess next = (RefreshSuccess) services.session().refresh(login.refreshToken());

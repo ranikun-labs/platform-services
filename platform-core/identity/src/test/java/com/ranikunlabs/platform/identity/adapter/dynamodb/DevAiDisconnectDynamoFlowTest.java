@@ -159,6 +159,9 @@ class DevAiDisconnectDynamoFlowTest {
                 services.verification().request(loginId);
                 assertThat(services.verification().confirm(loginId, DevMailboxes.of(services).peek(email).orElseThrow()))
                         .isEqualTo(ConfirmOutcome.CONFIRMED);
+                // 운영자 부여 결과를 흉내 낸다(RPL-446: 이메일 인증은 자격을 주지 않는다).
+                db.setAttribute(STATUS, Map.of("accountId", s(db.item(IDENTITY, Map.of("pk", s("LOGIN#" + loginId), "sk", s("OWNER")))
+                        .get("accountId").s())), "devAiAccess", s("GRANTED"));
                 LoginSuccess login = (LoginSuccess) services.session().login(loginId, "correct-horse");
                 UUID account = UUID.fromString(db.item(IDENTITY, Map.of("pk", s("LOGIN#" + loginId), "sk", s("OWNER")))
                         .get("accountId").s());
