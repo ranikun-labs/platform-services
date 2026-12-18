@@ -23,6 +23,7 @@ final class DevAiTargetVerifier {
     static final String KEY_ENDPOINT_OVERRIDE = "platform.identity.account-status.endpoint-override";
     static final String KEY_IDENTITY_TABLE = "platform.identity.dev-ai-auth.identity-table";
     static final String KEY_STORE = "platform.identity.store";
+    static final String KEY_LEDGER_OPT_IN = "platform.identity.dev-ai-grant.dynamodb-ledger";
 
     private static final Pattern POSTGRES_URL = Pattern.compile(
             "jdbc:postgresql://([A-Za-z0-9.-]+)(?::(\\d{1,5}))?/([A-Za-z0-9_-]+)(?:\\?([A-Za-z0-9_=&./%-]*))?");
@@ -44,15 +45,26 @@ final class DevAiTargetVerifier {
      * If the store property were {@code jpa} here, the Aurora ledger would be used, so it is refused.
      */
     static void verify(TrustedDevTarget target, Function<String, String> properties, StoreMode mode) {
+        // Both modes check the effective values, not the defaults this CLI passes. A default property has the lowest
+        // precedence, so an environment variable or SPRING_APPLICATION_JSON can override it. The store must equal the
+        // selected mode, and the DynamoDB ledger opt-in is the only switch that opens the operator ledger.
+        if (!mode.value().equals(properties.apply(KEY_STORE))) {
+            throw new TargetMismatchException("저장소 설정이 선택한 모드와 다르다고 확인되어 거부합니다.");
+        }
+        String ledgerOptIn = properties.apply(KEY_LEDGER_OPT_IN);
         if (mode == StoreMode.DYNAMODB) {
-            if (!StoreMode.DYNAMODB.value().equals(properties.apply(KEY_STORE))) {
-                throw new TargetMismatchException("저장소 설정이 dynamodb가 아니라서 거부합니다.");
+            if (!"true".equals(ledgerOptIn)) {
+                throw new TargetMismatchException("DynamoDB 원장 opt-in이 정확히 true가 아니라서 거부합니다.");
             }
             verifyDynamo(target, properties);
             if (target.identityTable() == null || !target.identityTable().equals(properties.apply(KEY_IDENTITY_TABLE))) {
                 throw new TargetMismatchException("identity 테이블 이름이 DEV 대상과 다르다고 확인되어 거부합니다.");
             }
             return;
+        }
+        // JPA mode never opens the DynamoDB ledger. Any opt-in value, even "false", is refused (fail-closed).
+        if (ledgerOptIn != null) {
+            throw new TargetMismatchException("JPA 모드에서 DynamoDB 원장 opt-in이 설정되어 거부합니다.");
         }
         verifyAurora(target, properties.apply(KEY_DATASOURCE_URL));
         verifyDynamo(target, properties);

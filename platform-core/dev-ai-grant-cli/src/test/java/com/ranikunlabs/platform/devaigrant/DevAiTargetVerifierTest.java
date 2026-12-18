@@ -41,6 +41,7 @@ class DevAiTargetVerifierTest {
     private static Map<String, String> dynamoMatching() {
         Map<String, String> values = new HashMap<>();
         values.put(DevAiTargetVerifier.KEY_STORE, "dynamodb");
+        values.put(DevAiTargetVerifier.KEY_LEDGER_OPT_IN, "true");
         values.put(DevAiTargetVerifier.KEY_IDENTITY_TABLE, "dev-identity");
         values.put(DevAiTargetVerifier.KEY_REGION, "ap-northeast-2");
         values.put(DevAiTargetVerifier.KEY_ACCOUNT_STATUS_TABLE, "dev-account-status");
@@ -51,6 +52,7 @@ class DevAiTargetVerifierTest {
 
     private static Map<String, String> matching() {
         Map<String, String> values = new HashMap<>();
+        values.put(DevAiTargetVerifier.KEY_STORE, "jpa");
         values.put(DevAiTargetVerifier.KEY_DATASOURCE_URL, URL);
         values.put(DevAiTargetVerifier.KEY_REGION, "ap-northeast-2");
         values.put(DevAiTargetVerifier.KEY_ACCOUNT_STATUS_TABLE, "dev-account-status");
@@ -76,6 +78,43 @@ class DevAiTargetVerifierTest {
         Map<String, String> values = dynamoMatching();
         values.put(DevAiTargetVerifier.KEY_STORE, "jpa");
         assertThatThrownBy(() -> DevAiTargetVerifier.verify(DYNAMO_TARGET, values::get, StoreMode.DYNAMODB))
+                .isInstanceOf(TargetMismatchException.class);
+    }
+
+    // FAIL to PASS (R1 MAJOR): JPA mode must refuse when the effective store setting is dynamodb.
+    @Test
+    void jpaModeRefusesWhenTheEffectiveStoreSettingIsDynamodb() {
+        Map<String, String> values = matching();
+        values.put(DevAiTargetVerifier.KEY_STORE, "dynamodb");
+        assertThatThrownBy(() -> verify(values)).isInstanceOf(TargetMismatchException.class);
+    }
+
+    // FAIL to PASS: a missing store setting is refused in JPA mode too (no implicit default).
+    @Test
+    void jpaModeRefusesWhenTheStoreSettingIsMissing() {
+        Map<String, String> values = matching();
+        values.remove(DevAiTargetVerifier.KEY_STORE);
+        assertThatThrownBy(() -> verify(values)).isInstanceOf(TargetMismatchException.class);
+    }
+
+    // FAIL to PASS (R1 MAJOR): an effective DynamoDB ledger opt-in in JPA mode would reach unverified identity writes.
+    @Test
+    void jpaModeRefusesWhenTheDynamoLedgerOptInIsTrue() {
+        Map<String, String> values = matching();
+        values.put(DevAiTargetVerifier.KEY_LEDGER_OPT_IN, "true");
+        assertThatThrownBy(() -> verify(values)).isInstanceOf(TargetMismatchException.class);
+    }
+
+    // FAIL to PASS: DynamoDB mode requires the opt-in to be exactly true (missing or false is refused).
+    @Test
+    void dynamoModeRefusesWhenTheOptInIsMissingOrNotTrue() {
+        Map<String, String> missing = dynamoMatching();
+        missing.remove(DevAiTargetVerifier.KEY_LEDGER_OPT_IN);
+        assertThatThrownBy(() -> DevAiTargetVerifier.verify(DYNAMO_TARGET, missing::get, StoreMode.DYNAMODB))
+                .isInstanceOf(TargetMismatchException.class);
+        Map<String, String> off = dynamoMatching();
+        off.put(DevAiTargetVerifier.KEY_LEDGER_OPT_IN, "false");
+        assertThatThrownBy(() -> DevAiTargetVerifier.verify(DYNAMO_TARGET, off::get, StoreMode.DYNAMODB))
                 .isInstanceOf(TargetMismatchException.class);
     }
 
