@@ -31,7 +31,7 @@ import java.time.Clock;
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(prefix = "platform.identity.account-status", name = "enabled", havingValue = "true")
 @EnableConfigurationProperties(IdentityAccountStatusProperties.class)
-@Import(IdentityAccountStatusJpaLedgerConfiguration.class)
+@Import({IdentityAccountStatusJpaLedgerConfiguration.class, IdentityAccountStatusDynamoLedgerConfiguration.class})
 public class IdentityAccountStatusConfiguration {
 
     @Bean(destroyMethod = "close")

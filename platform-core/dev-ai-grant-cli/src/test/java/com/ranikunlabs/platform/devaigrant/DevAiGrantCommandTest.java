@@ -36,7 +36,19 @@ class DevAiGrantCommandTest {
             "dev-aurora.cluster-test.ap-northeast-2.rds.amazonaws.com",
             "identity",
             "dev-account-status",
-            "dev-handoff");
+            "dev-handoff",
+            null);
+
+    static final String DYNAMO_IDENTITY = "dev-identity";
+
+    /** The six SSM values read in DynamoDB mode (no Aurora host or database). */
+    static final Map<String, String> DYNAMO_VALUES = Map.of(
+            TrustedDevTarget.PATH_ACCOUNT_ID, DEV_ACCOUNT,
+            TrustedDevTarget.PATH_OPERATOR_ROLE_ARN, ROLE_ARN,
+            TrustedDevTarget.PATH_REGION, TARGET.region(),
+            TrustedDevTarget.PATH_ACCOUNT_STATUS_TABLE, TARGET.accountStatusTable(),
+            TrustedDevTarget.PATH_HANDOFF_TABLE, TARGET.handoffTable(),
+            TrustedDevTarget.PATH_IDENTITY_TABLE, DYNAMO_IDENTITY);
 
     /** The seven SSM parameter values, keyed by the fixed path constants (RPL-447). */
     static final Map<String, String> SSM_VALUES = Map.of(
@@ -251,6 +263,40 @@ class DevAiGrantCommandTest {
     }
 
     @Test
+    void dynamoDbModeReadsOnlyTheDynamoPathsAndPassesTheMode() {
+        setUp();
+        parameters = new FakeParameters(new HashMap<>(DYNAMO_VALUES));
+        Map<String, String> env = allowedEnv();
+        env.put(StoreMode.ENV_IDENTITY_STORE, "dynamodb");
+
+        assertThat(command().run(GRANT_ARGS, env)).isEqualTo(DevAiGrantCommand.EXIT_OK);
+        assertThat(parameters.requested).containsExactlyElementsOf(TrustedDevTarget.DYNAMODB_PATHS);
+        assertThat(executor.lastMode).isEqualTo(StoreMode.DYNAMODB);
+        assertThat(executor.lastTarget.auroraHost()).isNull();
+        assertThat(executor.lastTarget.identityTable()).isEqualTo(DYNAMO_IDENTITY);
+    }
+
+    @Test
+    void unsetStoreUsesTheJpaPathsAndMode() {
+        setUp();
+
+        assertThat(command().run(GRANT_ARGS, allowedEnv())).isEqualTo(DevAiGrantCommand.EXIT_OK);
+        assertThat(parameters.requested).containsExactlyElementsOf(TrustedDevTarget.PATHS);
+        assertThat(executor.lastMode).isEqualTo(StoreMode.JPA);
+    }
+
+    @Test
+    void unknownStoreValueIsDeniedBeforeAnySsmReadOrGrant() {
+        setUp();
+        Map<String, String> env = allowedEnv();
+        env.put(StoreMode.ENV_IDENTITY_STORE, "Dynamodb");
+
+        assertThat(command().run(GRANT_ARGS, env)).isEqualTo(DevAiGrantCommand.EXIT_DENIED);
+        assertThat(parameters.requested).isEmpty();
+        assertThat(executor.calls).isZero();
+    }
+
+    @Test
     void noOpExitsZeroWithoutAnyExtraWriteFlag() {
         setUp();
         executor.result = GrantResult.NO_OP;
@@ -434,16 +480,18 @@ class DevAiGrantCommandTest {
         int calls;
         String lastOperator;
         TrustedDevTarget lastTarget;
+        StoreMode lastMode;
 
         FakeExecutor(GrantResult result) {
             this.result = result;
         }
 
         @Override
-        public GrantResult grant(UUID accountId, String operator, TrustedDevTarget target) {
+        public GrantResult grant(UUID accountId, String operator, TrustedDevTarget target, StoreMode mode) {
             calls++;
             lastOperator = operator;
             lastTarget = target;
+            lastMode = mode;
             if (failure != null) {
                 throw failure;
             }

@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.accountstatus;
 import com.ranikunlabs.platform.identity.IdentityAccountStatusConfiguration;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusReconciler;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusTransitionService;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusLedgerAdapter;
 import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessService;
 import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusLedgerPort;
@@ -45,11 +46,31 @@ class DevAiGrantWiringTest {
         });
     }
 
+    /** DynamoDB 저장소는 DynamoDB 원장으로 부여 서비스를 만들고, JPA 전이·재조정 빈은 만들지 않는다(RPL-446 후속). */
     @Test
-    void dynamodbStoreDoesNotCreateTheLedgerBackedServices() {
-        runner.withPropertyValues(ACCOUNT_STATUS)
+    void dynamodbStoreProvidesTheGrantServiceOnTheDynamoLedgerOnly() {
+        new ApplicationContextRunner()
+                .withUserConfiguration(IdentityAccountStatusConfiguration.class)
+                .withPropertyValues(ACCOUNT_STATUS)
+                .withPropertyValues("platform.identity.store=dynamodb",
+                        "platform.identity.dev-ai-auth.identity-table=test-identity")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(DevAiAccessService.class);
+                    assertThat(context.getBean(AccountStatusLedgerPort.class))
+                            .isInstanceOf(DynamoAccountStatusLedgerAdapter.class);
+                    assertThat(context).doesNotHaveBean(AccountStatusTransitionService.class);
+                    assertThat(context).doesNotHaveBean(AccountStatusReconciler.class);
+                });
+    }
+
+    @Test
+    void dynamodbStoreRefusesToStartWithoutTheIdentityTable() {
+        new ApplicationContextRunner()
+                .withUserConfiguration(IdentityAccountStatusConfiguration.class)
+                .withPropertyValues(ACCOUNT_STATUS)
                 .withPropertyValues("platform.identity.store=dynamodb")
-                .run(context -> assertThat(context).doesNotHaveBean(DevAiAccessService.class));
+                .run(context -> assertThat(context).hasFailed());
     }
 
     @Configuration(proxyBeanMethods = false)

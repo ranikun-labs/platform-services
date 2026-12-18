@@ -25,7 +25,29 @@ class DevAiTargetVerifierTest {
             HOST,
             "identity",
             "dev-account-status",
-            "dev-handoff");
+            "dev-handoff",
+            null);
+
+    private static final TrustedDevTarget DYNAMO_TARGET = new TrustedDevTarget(
+            "123456789012",
+            Set.of("arn:aws:sts::123456789012:assumed-role/dev-ai-operator"),
+            "ap-northeast-2",
+            null,
+            null,
+            "dev-account-status",
+            "dev-handoff",
+            "dev-identity");
+
+    private static Map<String, String> dynamoMatching() {
+        Map<String, String> values = new HashMap<>();
+        values.put(DevAiTargetVerifier.KEY_STORE, "dynamodb");
+        values.put(DevAiTargetVerifier.KEY_IDENTITY_TABLE, "dev-identity");
+        values.put(DevAiTargetVerifier.KEY_REGION, "ap-northeast-2");
+        values.put(DevAiTargetVerifier.KEY_ACCOUNT_STATUS_TABLE, "dev-account-status");
+        values.put(DevAiTargetVerifier.KEY_HANDOFF_TABLE, "dev-handoff");
+        values.put(DevAiTargetVerifier.KEY_ENDPOINT_OVERRIDE, "https://dynamodb.ap-northeast-2.amazonaws.com");
+        return values;
+    }
 
     private static Map<String, String> matching() {
         Map<String, String> values = new HashMap<>();
@@ -39,6 +61,31 @@ class DevAiTargetVerifierTest {
 
     private static void verify(Map<String, String> values) {
         DevAiTargetVerifier.verify(TARGET, values::get);
+    }
+
+    @Test
+    void dynamoModePassesWithMatchingStoreAndIdentityTableAndIgnoresAurora() {
+        Map<String, String> values = dynamoMatching();
+        values.put(DevAiTargetVerifier.KEY_DATASOURCE_URL, "jdbc:postgresql://prod-aurora.example.internal:5432/identity");
+        assertThatCode(() -> DevAiTargetVerifier.verify(DYNAMO_TARGET, values::get, StoreMode.DYNAMODB))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    void dynamoModeRefusesWhenTheStoreSettingIsNotDynamodb() {
+        Map<String, String> values = dynamoMatching();
+        values.put(DevAiTargetVerifier.KEY_STORE, "jpa");
+        assertThatThrownBy(() -> DevAiTargetVerifier.verify(DYNAMO_TARGET, values::get, StoreMode.DYNAMODB))
+                .isInstanceOf(TargetMismatchException.class);
+    }
+
+    @Test
+    void dynamoModeRefusesAnIdentityTableOutsideTheDevTarget() {
+        Map<String, String> values = dynamoMatching();
+        values.put(DevAiTargetVerifier.KEY_IDENTITY_TABLE, "prod-identity");
+        assertThatThrownBy(() -> DevAiTargetVerifier.verify(DYNAMO_TARGET, values::get, StoreMode.DYNAMODB))
+                .isInstanceOf(TargetMismatchException.class)
+                .hasMessageContaining("identity");
     }
 
     @Test

@@ -188,6 +188,43 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
         };
     }
 
+    /**
+     * 운영자 부여 한 번의 조건부 쓰기(DynamoDB 원장). 계정 항목의 version·ACTIVE를 읽은 값과 맞춘 뒤 devAiAccess=GRANTED로 바꾸고,
+     * 회수 미완료 표식 확인과 감사 기록을 같은 Transact에 넣는다. 이미 GRANTED면 쓰지 않는다(조건 실패).
+     * 결과: COMMITTED, CONDITION_FAILED(버전·상태 불일치, 경합 포함), PENDING_OPEN(회수 미완료 표식).
+     */
+    public WriteResult commitOperatorGrant(UUID accountId, long readVersion, long newVersion, Audit audit) {
+        Objects.requireNonNull(audit);
+        Map<String, String> names = Map.of("#d", DEV_AI_ACCESS, "#v", VERSION, "#s", STATUS, "#u", UPDATED_AT);
+        Map<String, AttributeValue> values = Map.of(
+                ":granted", s("GRANTED"),
+                ":revoked", s("REVOKED"),
+                ":newV", n(newVersion),
+                ":now", n(clock.instant().getEpochSecond()),
+                ":readV", n(readVersion),
+                ":active", s(AccountStatus.ACTIVE.name()));
+        String update = "SET #d = :granted, #v = :newV, #u = :now";
+        // 값이 없거나 REVOKED일 때만 쓴다. 이미 GRANTED이거나 알 수 없는 값이면 쓰지 않는다(fail-closed).
+        String condition = "#v = :readV AND #s = :active AND (attribute_not_exists(#d) OR #d = :revoked)";
+        Map<String, AttributeValue> auditItem = new HashMap<>();
+        auditItem.put("pk", s(ACCOUNT_PREFIX + accountId));
+        auditItem.put("sk", s("AUDIT#" + audit.at() + "#" + SecureTokenGenerator.uuidV4()));
+        auditItem.put("action", s(audit.action()));
+        auditItem.put("at", n(audit.at().getEpochSecond()));
+        List<TransactWriteItem> items = List.of(
+                DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
+                        update, condition, names, values),
+                pendingCheck(accountId),
+                DynamoTransactions.put(identityTable, auditItem, "attribute_not_exists(#pk)",
+                        Map.of("#pk", "pk"), Map.of()));
+        return switch (transactions.execute(items, SecureTokenGenerator.uuidV4().toString())) {
+            case DynamoTransactions.Committed ignored -> WriteResult.COMMITTED;
+            case DynamoTransactions.ConditionFailed failed when failed.index() == 1 -> WriteResult.PENDING_OPEN;
+            case DynamoTransactions.ConditionFailed ignored -> WriteResult.CONDITION_FAILED;
+            case DynamoTransactions.Conflict ignored -> WriteResult.CONDITION_FAILED;
+        };
+    }
+
     @Override
     public void markRevokePending(UUID accountId) {
         Map<String, AttributeValue> key = pendingKey(accountId);

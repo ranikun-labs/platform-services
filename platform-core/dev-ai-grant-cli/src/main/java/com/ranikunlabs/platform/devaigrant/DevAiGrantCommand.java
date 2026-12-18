@@ -82,9 +82,15 @@ public final class DevAiGrantCommand {
         }
         UUID accountId = parsed.get();
 
+        Optional<StoreMode> storeMode = StoreMode.fromEnvironment(env.get(StoreMode.ENV_IDENTITY_STORE));
+        if (storeMode.isEmpty()) {
+            return deny(accountId, "DENIED_CONFIG", null,
+                    StoreMode.ENV_IDENTITY_STORE + " 값은 jpa 또는 dynamodb여야 해서 거부합니다.");
+        }
+
         TrustedDevTarget target;
         try {
-            target = TrustedDevTarget.load(parameters);
+            target = TrustedDevTarget.load(parameters, storeMode.get());
         } catch (ParameterUnavailableException refused) {
             return deny(accountId, "DENIED_CONFIG", null, refused.getMessage());
         } catch (RuntimeException failure) {
@@ -124,7 +130,7 @@ public final class DevAiGrantCommand {
 
         GrantResult result;
         try {
-            result = executor.grant(accountId, verifiedOperator, target);
+            result = executor.grant(accountId, verifiedOperator, target, storeMode.get());
         } catch (TargetMismatchException mismatch) {
             // Thrown before any write, when a connection setting is not the trusted DEV target.
             return deny(accountId, "DENIED_TARGET", verifiedOperator, mismatch.getMessage());
