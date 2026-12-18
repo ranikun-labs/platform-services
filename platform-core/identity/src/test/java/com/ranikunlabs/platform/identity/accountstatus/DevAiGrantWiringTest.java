@@ -53,6 +53,7 @@ class DevAiGrantWiringTest {
                 .withUserConfiguration(IdentityAccountStatusConfiguration.class)
                 .withPropertyValues(ACCOUNT_STATUS)
                 .withPropertyValues("platform.identity.store=dynamodb",
+                        "platform.identity.dev-ai-grant.dynamodb-ledger=true",
                         "platform.identity.dev-ai-auth.identity-table=test-identity")
                 .run(context -> {
                     assertThat(context).hasNotFailed();
@@ -64,12 +65,26 @@ class DevAiGrantWiringTest {
                 });
     }
 
+    /** 서비스 런타임(Lambda 프로필, store=dynamodb)에는 운영자 원장을 만들지 않는다. 그래서 identity-table도 요구하지 않는다. */
     @Test
-    void dynamodbStoreRefusesToStartWithoutTheIdentityTable() {
+    void dynamodbStoreWithoutTheOperatorOptInCreatesNoGrantLedger() {
         new ApplicationContextRunner()
                 .withUserConfiguration(IdentityAccountStatusConfiguration.class)
                 .withPropertyValues(ACCOUNT_STATUS)
                 .withPropertyValues("platform.identity.store=dynamodb")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean(DevAiAccessService.class);
+                });
+    }
+
+    @Test
+    void operatorOptInWithoutTheIdentityTableRefusesToStart() {
+        new ApplicationContextRunner()
+                .withUserConfiguration(IdentityAccountStatusConfiguration.class)
+                .withPropertyValues(ACCOUNT_STATUS)
+                .withPropertyValues("platform.identity.store=dynamodb",
+                        "platform.identity.dev-ai-grant.dynamodb-ledger=true")
                 .run(context -> assertThat(context).hasFailed());
     }
 

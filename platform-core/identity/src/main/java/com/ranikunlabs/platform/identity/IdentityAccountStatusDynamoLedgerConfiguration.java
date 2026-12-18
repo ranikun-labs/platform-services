@@ -21,11 +21,16 @@ import java.time.Clock;
  * 신규 시스템이나 테이블은 없다. 기존 account-status 테이블과 identity 테이블(회수 표식·감사)을 쓴다.
  *
  * <p>identity 테이블 이름은 {@code platform.identity.dev-ai-auth.identity-table}을 그대로 쓴다. 비어 있으면 기동을 거부한다.
+ * 서비스 런타임에는 켜지지 않는다. 운영자 CLI만 {@code platform.identity.dev-ai-grant.dynamodb-ledger=true}를 설정한다.
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(prefix = "platform.identity.account-status", name = "enabled", havingValue = "true")
+@ConditionalOnProperty(prefix = "platform.identity.dev-ai-grant", name = "dynamodb-ledger", havingValue = "true")
 @Conditional(IdentityStore.DynamoCondition.class)
 public class IdentityAccountStatusDynamoLedgerConfiguration {
+
+    /** Opt-in for the operator grant CLI only. The service runtime (Lambda profile) never sets it, so it gets no grant ledger. */
+    public static final String OPT_IN_PROPERTY = "platform.identity.dev-ai-grant.dynamodb-ledger";
 
     static final String IDENTITY_TABLE_PROPERTY = "platform.identity.dev-ai-auth.identity-table";
 
