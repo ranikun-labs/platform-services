@@ -6,17 +6,22 @@ import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginServic
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Failed;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Started;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Succeeded;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailureException;
 import com.ranikunlabs.platform.identity.core.DevAiScope;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseCookie;
 import org.springframework.http.ResponseEntity;
+import org.springframework.util.MultiValueMap;
 import org.springframework.web.bind.annotation.CookieValue;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -24,7 +29,6 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import org.springframework.util.MultiValueMap;
 import java.util.regex.Pattern;
 
 /**
@@ -34,7 +38,10 @@ import java.util.regex.Pattern;
  * callback: 결과와 상관없이 state 결합 쿠키를 지우고, FE 완료 경로로 302한다. 성공이면 refresh 쿠키를 함께 심는다.
  * 실패 코드는 FE 쿼리 {@code error}로만 전달한다. 원문 code·state·토큰은 응답과 로그에 싣지 않는다.
  */
+@RestController
 public class DevAiGoogleController {
+
+    private static final Logger LOG = LoggerFactory.getLogger(DevAiGoogleController.class);
 
     public static final String START = "/api/v1/auth/dev-ai/google/start";
     public static final String CALLBACK = "/api/v1/auth/dev-ai/google/callback";
@@ -92,7 +99,14 @@ public class DevAiGoogleController {
             }
             entry = new ConsentEntry(clientId, interactionUid, bindingHash, scope);
         }
-        Started started = service.start(entry);
+        Started started;
+        try {
+            started = service.start(entry);
+        } catch (AccountStatusStoreException unavailable) {
+            // 계약 L.7: 저장소 장애는 503 temporarily_unavailable이다. 값·예외 내용은 싣지 않는다.
+            LOG.warn("google start unavailable: exception={}", unavailable.getClass().getSimpleName());
+            return error(HttpStatus.SERVICE_UNAVAILABLE, "temporarily_unavailable");
+        }
         return ResponseEntity.status(HttpStatus.FOUND)
                 .cacheControl(CacheControl.noStore()).header(HttpHeaders.PRAGMA, "no-cache")
                 .header("Referrer-Policy", "no-referrer")
@@ -111,7 +125,8 @@ public class DevAiGoogleController {
         try {
             result = service.complete(code, state, googleError, bindingCookie);
         } catch (RuntimeException unexpected) {
-            // 예외 내용은 싣지 않는다. 같은 흐름을 다시 시작할 수 있게 일반 실패로 돌린다.
+            // 사유 코드와 예외 클래스명만 남긴다(메시지·값·토큰은 싣지 않는다). 같은 흐름을 다시 시작할 수 있게 일반 실패로 돌린다.
+            LOG.warn("google callback unexpected: reason=general_error exception={}", unexpected.getClass().getSimpleName());
             result = new Failed(GoogleOidcLoginService.GENERAL_ERROR, null);
         }
         HttpHeaders headers = new HttpHeaders();
