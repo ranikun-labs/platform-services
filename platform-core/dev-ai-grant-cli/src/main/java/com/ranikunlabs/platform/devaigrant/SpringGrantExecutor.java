@@ -70,6 +70,7 @@ public final class SpringGrantExecutor implements GrantExecutor {
                 "platform.identity.store=" + mode.value()));
         if (mode == StoreMode.DYNAMODB) {
             properties.add("spring.autoconfigure.exclude=" + DYNAMODB_EXCLUDED_AUTOCONFIG);
+            properties.add("platform.identity.dev-ai-grant.dynamodb-ledger=true");
         }
         return properties.toArray(String[]::new);
     }
