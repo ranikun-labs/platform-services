@@ -69,27 +69,38 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
                 // 같은 이메일의 인증 완료 계정이 있다. 자동 연결하지 않는다.
                 return new EmailInUse();
             }
-            Resolution created = tryCreate(sub, normalizedEmail, emailPk, candidateAccountId, now);
+            // 인증 전(pending) 잠금의 소유자. 없으면 null이다. 인증 완료 잠금은 위에서 EmailInUse로 끝났다.
+            String pendingOwner = emailOwner.isEmpty() ? null : emailOwner.get("accountId").s();
+            Resolution created = tryCreate(sub, normalizedEmail, emailPk, candidateAccountId, now, pendingOwner);
             if (created != null) {
                 return created;
             }
-            // 외부 계정 잠금 경쟁에서 졌다. 다시 읽으면 상대 계정이 보인다.
+            // 잠금 또는 외부 계정 경쟁에서 졌다. 다시 읽으면 상대 상태(인증 완료 포함)가 보인다.
         }
         throw new AccountStatusStoreException("google account resolution kept conflicting", new IllegalStateException("conflict"));
     }
 
-    /** null이면 외부 계정 잠금 경쟁에서 졌다는 뜻이다(호출자가 다시 읽는다). */
-    private Resolution tryCreate(String sub, String email, String emailPk, UUID accountId, long now) {
+    /**
+     * null이면 경쟁에서 졌다는 뜻이다(호출자가 다시 읽는다). pendingOwner가 있으면 그 pending 잠금을 인수하고,
+     * 인수당한 계정 쪽에 DEV_AI_GOOGLE_PENDING_TAKEOVER 감사를 같은 Transact로 남긴다.
+     * EMAIL# 조건은 읽은 소유자와 같을 때만 통과하므로 읽은 뒤 잠금이 바뀌었으면 실패 후 다시 읽는다.
+     */
+    private Resolution tryCreate(String sub, String email, String emailPk, UUID accountId, long now, String pendingOwner) {
         String acct = accountId.toString();
         String auditSk = "AUDIT#" + clock.instant() + "#" + SecureTokenGenerator.uuidV4();
-        List<TransactWriteItem> items = List.of(
-                // [0] 인증 완료가 아닌 잠금만 인수한다(없거나 pending).
+        List<TransactWriteItem> items = new java.util.ArrayList<>(List.of(
+                // [0] 잠금이 없을 때는 아무도 새로 만들지 않았어야 하고, pending일 때는 읽은 소유자 그대로여야 한다.
                 DynamoTransactions.put(identityTable, Map.of(
                                 "pk", s(emailPk), "sk", s("OWNER"),
                                 "accountId", s(acct), "verifiedAt", n(now),
                                 "schemaVersion", n(SCHEMA_VERSION)),
-                        "attribute_not_exists(#pk) OR attribute_not_exists(#va)",
-                        Map.of("#pk", "pk", "#va", "verifiedAt"), Map.of()),
+                        pendingOwner == null
+                                ? "attribute_not_exists(#pk)"
+                                : "attribute_exists(#pk) AND attribute_not_exists(#va) AND #acct = :prev",
+                        pendingOwner == null
+                                ? Map.of("#pk", "pk")
+                                : Map.of("#pk", "pk", "#va", "verifiedAt", "#acct", "accountId"),
+                        pendingOwner == null ? Map.of() : Map.of(":prev", s(pendingOwner))),
                 // [1] 외부 계정 잠금(sub당 한 계정)
                 DynamoTransactions.put(identityTable, Map.of(
                                 "pk", s(EXT_PREFIX + sub), "sk", s("OWNER"),
@@ -111,16 +122,25 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
                                 "accountId", s(acct), "accountStatus", s("ACTIVE"),
                                 "version", n(1), "updatedAt", n(now)),
                         "attribute_not_exists(#k)", Map.of("#k", "accountId"), Map.of()),
-                // [5] 감사
+                // [5] 가입 감사(계약 L.8)
                 DynamoTransactions.put(identityTable, Map.of(
                                 "pk", s("ACCT#" + acct), "sk", s(auditSk),
-                                "action", s("GOOGLE_SIGNUP"), "at", n(now)),
-                        "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
+                                "action", s("DEV_AI_GOOGLE_SIGNUP"), "at", n(now)),
+                        "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of())));
+        if (pendingOwner != null) {
+            // [6] 인수당한 pending 계정 쪽 감사(계약 L.8). 같은 Transact라서 인수와 감사가 함께 성공하거나 함께 실패한다.
+            items.add(DynamoTransactions.put(identityTable, Map.of(
+                            "pk", s("ACCT#" + pendingOwner), "sk", s("AUDIT#" + now + "#" + SecureTokenGenerator.uuidV4()),
+                            "action", s("DEV_AI_GOOGLE_PENDING_TAKEOVER"), "at", n(now),
+                            "takenOverBy", s(acct)),
+                    "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
+        }
         DynamoTransactions.Outcome outcome = transactions.executeWithRetry(items,
                 SecureTokenGenerator.uuidV4().toString());
         return switch (outcome) {
             case DynamoTransactions.Committed ignored -> new Created(accountId);
-            case DynamoTransactions.ConditionFailed failed when failed.index() == 0 -> new EmailInUse();
+            // [0] 실패는 누가 잠금을 바꿨다는 뜻이다. 다시 읽으면 인증 완료면 EmailInUse, 아니면 새 pending을 본다.
+            case DynamoTransactions.ConditionFailed failed when failed.index() == 0 -> null;
             case DynamoTransactions.ConditionFailed failed when failed.index() == 1 -> null;
             case DynamoTransactions.ConditionFailed failed ->
                     throw new AccountStatusStoreException("google registration collided", new IllegalStateException("index " + failed.index()));
