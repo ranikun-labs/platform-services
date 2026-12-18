@@ -23,6 +23,8 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import org.springframework.util.MultiValueMap;
 import java.util.regex.Pattern;
 
 /**
@@ -41,6 +43,7 @@ public class DevAiGoogleController {
     static final String COMPLETE_PATH = "/login/google/complete";
     static final long STATE_COOKIE_MAX_AGE_SECONDS = GoogleOidcLoginService.STATE_TTL_SECONDS;
 
+    private static final Set<String> ENTRY_FIELDS = Set.of("clientId", "interactionUid", "bindingHash", "scope");
     private static final Pattern CLIENT_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     private static final Pattern OPAQUE = Pattern.compile("^[\\x21-\\x7e]{1,128}$");
     private static final Pattern BINDING_HASH = Pattern.compile("^[0-9a-f]{64}$");
@@ -58,24 +61,38 @@ public class DevAiGoogleController {
         this.feOrigin = feOrigin == null ? "" : feOrigin;
     }
 
+    /**
+     * 동의 진입값 규칙(기존 로그인 진입과 같다): 네 값(clientId·interactionUid·bindingHash·scope)이 모두 있거나 모두 없어야 한다.
+     * 모르는 이름, 같은 이름의 중복 값, 형식 위반은 400이다. scope는 정규형이어야 하고 client 표의 상한 안이어야 한다.
+     * 모두 없으면 웹 로그인 진입이다(동의 진입 없음, prompt=select_account만).
+     */
     @GetMapping(START)
-    ResponseEntity<Object> start(
-            @RequestParam(name = "clientId", required = false) String clientId,
-            @RequestParam(name = "interactionUid", required = false) String interactionUid,
-            @RequestParam(name = "bindingHash", required = false) String bindingHash,
-            @RequestParam(name = "scope", required = false) String scope) {
-        if (clientId == null || !CLIENT_ID.matcher(clientId).matches()
-                || interactionUid == null || !OPAQUE.matcher(interactionUid).matches()
-                || bindingHash == null || !BINDING_HASH.matcher(bindingHash).matches()
-                || scope == null || !DevAiScope.isCanonical(scope)) {
-            return error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
+    ResponseEntity<Object> start(@RequestParam MultiValueMap<String, String> params) {
+        for (String name : params.keySet()) {
+            if (!ENTRY_FIELDS.contains(name) || params.get(name) == null || params.get(name).size() != 1) {
+                return error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
+            }
         }
-        try {
-            clients.require(clientId, scope);
-        } catch (HandoffFailureException refused) {
-            return error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
+        ConsentEntry entry = null;
+        if (!params.isEmpty()) {
+            String clientId = params.getFirst("clientId");
+            String interactionUid = params.getFirst("interactionUid");
+            String bindingHash = params.getFirst("bindingHash");
+            String scope = params.getFirst("scope");
+            if (clientId == null || !CLIENT_ID.matcher(clientId).matches()
+                    || interactionUid == null || !OPAQUE.matcher(interactionUid).matches()
+                    || bindingHash == null || !BINDING_HASH.matcher(bindingHash).matches()
+                    || scope == null || !DevAiScope.isCanonical(scope)) {
+                return error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
+            }
+            try {
+                clients.require(clientId, scope);
+            } catch (HandoffFailureException refused) {
+                return error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
+            }
+            entry = new ConsentEntry(clientId, interactionUid, bindingHash, scope);
         }
-        Started started = service.start(new ConsentEntry(clientId, interactionUid, bindingHash, scope));
+        Started started = service.start(entry);
         return ResponseEntity.status(HttpStatus.FOUND)
                 .cacheControl(CacheControl.noStore()).header(HttpHeaders.PRAGMA, "no-cache")
                 .header("Referrer-Policy", "no-referrer")
@@ -95,7 +112,7 @@ public class DevAiGoogleController {
             result = service.complete(code, state, googleError, bindingCookie);
         } catch (RuntimeException unexpected) {
             // 예외 내용은 싣지 않는다. 같은 흐름을 다시 시작할 수 있게 일반 실패로 돌린다.
-            result = new Failed(GoogleOidcLoginService.UNAVAILABLE, null);
+            result = new Failed(GoogleOidcLoginService.GENERAL_ERROR, null);
         }
         HttpHeaders headers = new HttpHeaders();
         headers.add(HttpHeaders.SET_COOKIE, stateCookie("", 0));

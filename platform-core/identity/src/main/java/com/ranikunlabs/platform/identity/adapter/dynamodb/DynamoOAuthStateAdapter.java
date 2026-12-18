@@ -39,10 +39,11 @@ public class DynamoOAuthStateAdapter implements OAuthStatePort {
             item.put("sk", s(SORT));
             item.put("codeVerifier", s(state.codeVerifier()));
             item.put("nonce", s(state.nonce()));
-            item.put("consentClientId", s(state.consentClientId()));
-            item.put("interactionUid", s(state.interactionUid()));
-            item.put("bindingHash", s(state.bindingHash()));
-            item.put("scope", s(state.scope()));
+            // 동의 진입값은 웹 로그인 진입에서 없다. 없는 속성은 쓰지 않는다.
+            putIfPresent(item, "consentClientId", state.consentClientId());
+            putIfPresent(item, "interactionUid", state.interactionUid());
+            putIfPresent(item, "bindingHash", state.bindingHash());
+            putIfPresent(item, "scope", state.scope());
             item.put("bindingCookieHash", s(state.bindingCookieHash()));
             item.put("expiresAt", n(state.expiresAt()));
             item.put("ttl", n(state.expiresAt()));
@@ -70,8 +71,8 @@ public class DynamoOAuthStateAdapter implements OAuthStatePort {
                 return Optional.empty();
             }
             return Optional.of(new OAuthState(
-                    old.get("codeVerifier").s(), old.get("nonce").s(), old.get("consentClientId").s(),
-                    old.get("interactionUid").s(), old.get("bindingHash").s(), old.get("scope").s(),
+                    old.get("codeVerifier").s(), old.get("nonce").s(), text(old, "consentClientId"),
+                    text(old, "interactionUid"), text(old, "bindingHash"), text(old, "scope"),
                     old.get("bindingCookieHash").s(), Long.parseLong(old.get("expiresAt").n())));
         } catch (ConditionalCheckFailedException gone) {
             return Optional.empty();
@@ -80,6 +81,17 @@ public class DynamoOAuthStateAdapter implements OAuthStatePort {
         } catch (RuntimeException malformed) {
             throw new AccountStatusStoreException("oauth state row is malformed", malformed);
         }
+    }
+
+    private static void putIfPresent(Map<String, AttributeValue> item, String name, String value) {
+        if (value != null) {
+            item.put(name, AttributeValue.builder().s(value).build());
+        }
+    }
+
+    private static String text(Map<String, AttributeValue> item, String name) {
+        AttributeValue value = item.get(name);
+        return value == null ? null : value.s();
     }
 
     private static AttributeValue s(String v) {
