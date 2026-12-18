@@ -5,19 +5,22 @@ import java.util.UUID;
 /**
  * Google 검증 이메일로 계정을 확정하는 포트(RPL-557). 저장 원자성은 구현이 Transact로 보장한다.
  *
- * <p>규칙: GOOGLE#sub가 있으면 그 계정. 없고 EMAIL# 잠금이 인증 완료(verifiedAt)면 {@link EmailInUse}(자동 연결 금지).
- * 없거나 인증 전 잠금만 있으면 새 계정을 만들고 잠금을 인수한다. 새 계정은 ACTIVE이고 Beta 권한(devAiAccess)과 GRANT_PENDING#을 쓰지 않는다.
+ * <p>규칙: 외부 계정 잠금 EXT#google#sub가 있으면 그 계정으로 로그인한다(이메일 조건 없음).
+ * 없으면 이메일 권위 조건을 먼저 본다. {@code emailAuthoritative}가 false면 가입·인수·연결 판정을 하지 않는다({@link NotAuthoritative}).
+ * 권위가 있을 때 EMAIL# 잠금이 인증 완료(verifiedAt)면 {@link EmailInUse}(자동 연결 금지).
+ * 없거나 인증 전 잠금만 있으면 새 계정을 만들고 잠금을 인수한다. 새 계정은 ACTIVE이고 devAiAccess와 GRANT_PENDING#을 쓰지 않는다.
  */
 public interface GoogleAccountPort {
 
     /**
-     * @param sub              Google 계정 고유 식별자(id_token sub). 검증된 값만 넘어온다.
-     * @param normalizedEmail  email_verified=true인 이메일(정규화 완료)
-     * @param candidateAccountId 신규 가입일 때 쓸 계정 ID(호출자가 만든다)
+     * @param sub                 Google 계정 고유 식별자(id_token sub). 검증된 값만 넘어온다.
+     * @param normalizedEmail     email_verified=true인 이메일(정규화 완료)
+     * @param candidateAccountId  신규 가입일 때 쓸 계정 ID(호출자가 만든다)
+     * @param emailAuthoritative  도메인(gmail.com·googlemail.com) 또는 hd claim으로 이메일 권위가 확인됐는지
      */
-    Resolution resolve(String sub, String normalizedEmail, UUID candidateAccountId, long now);
+    Resolution resolve(String sub, String normalizedEmail, UUID candidateAccountId, long now, boolean emailAuthoritative);
 
-    sealed interface Resolution permits Linked, Created, EmailInUse {
+    sealed interface Resolution permits Linked, Created, EmailInUse, NotAuthoritative {
     }
 
     record Linked(UUID accountId) implements Resolution {
@@ -27,5 +30,9 @@ public interface GoogleAccountPort {
     }
 
     record EmailInUse() implements Resolution {
+    }
+
+    /** 이메일 권위가 없어 가입·인수·이메일 중복 판정을 하지 않았다. 쓰기는 없었다. */
+    record NotAuthoritative() implements Resolution {
     }
 }

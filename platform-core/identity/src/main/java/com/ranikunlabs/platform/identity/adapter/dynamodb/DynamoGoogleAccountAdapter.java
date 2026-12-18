@@ -52,12 +52,17 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
     }
 
     @Override
-    public Resolution resolve(String sub, String normalizedEmail, UUID candidateAccountId, long now) {
+    public Resolution resolve(String sub, String normalizedEmail, UUID candidateAccountId, long now, boolean emailAuthoritative) {
         String emailPk = "EMAIL#" + emailKeyer.indexKey(normalizedEmail);
         for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
             Map<String, AttributeValue> linked = get(identityTable, Map.of("pk", s(EXT_PREFIX + sub), "sk", s("OWNER")));
             if (!linked.isEmpty()) {
+                // 이미 연결된 외부 계정은 이메일 권위 조건 없이 로그인한다.
                 return new Linked(UUID.fromString(linked.get("accountId").s()));
+            }
+            if (!emailAuthoritative) {
+                // 권위 없는 이메일로는 가입·잠금 인수·email_in_use 판정을 하지 않는다.
+                return new NotAuthoritative();
             }
             Map<String, AttributeValue> emailOwner = get(identityTable, Map.of("pk", s(emailPk), "sk", s("OWNER")));
             if (!emailOwner.isEmpty() && emailOwner.containsKey("verifiedAt")) {

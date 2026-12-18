@@ -96,7 +96,8 @@ public final class GoogleTokenClient implements GoogleTokenExchangePort {
                 text(claims, "iss"), text(claims, "sub"), text(claims, "aud"), text(claims, "azp"),
                 text(claims, "nonce"), text(claims, "email"),
                 verified != null && verified.isBoolean() ? verified.booleanValue() : null,
-                number(claims, "exp"), number(claims, "iat"));
+                number(claims, "exp"), number(claims, "iat"),
+                text(claims, "hd"), number(claims, "auth_time"));
     }
 
     private String secret() {
