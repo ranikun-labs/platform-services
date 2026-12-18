@@ -195,7 +195,10 @@ class DevAiAuthFlowTest {
                 String pk = item.get("pk").s();
                 if (pk.startsWith("EMAIL#")) {
                     assertThat(pk).doesNotContain("carol").doesNotContain("@").startsWith("EMAIL#k1#");
-                    assertThat(item.get("verifiedAt")).as("인증 뒤 잠금에 verifiedAt").isNotNull();
+                    // 이메일 단위 실패 총량 행(CODEATTEMPTS)은 같은 pk를 쓰므로 잠금(OWNER) 행에만 verifiedAt을 본다.
+                    if ("OWNER".equals(item.get("sk").s())) {
+                        assertThat(item.get("verifiedAt")).as("인증 뒤 잠금에 verifiedAt").isNotNull();
+                    }
                 }
                 if (item.containsKey("action")) {
                     // 감사 항목에는 이메일 평문이 없다(accountId로 식별).
@@ -504,6 +507,98 @@ class DevAiAuthFlowTest {
             assertThat(mailbox.sentCount("olga@example.com")).as("만료 직후 재발급 허용").isEqualTo(2);
             String second = mailbox.peek("olga@example.com").orElseThrow();
             assertThat(services.verification().confirm("olga.dev", second)).isEqualTo(ConfirmOutcome.CONFIRMED);
+        });
+    }
+
+    /** 같은 이메일의 확인 실패 10회를 쓴다: 계정 상한 3회씩 3라운드(9회) + 4라운드 첫 시도(10회). 마지막 시도 뒤 코드는 살아 있다. */
+    private static void spendEmailCap(Env env, DevAiAuthServices services, String loginId, String email) {
+        var mailbox = DevMailboxes.of(services);
+        for (int round = 0; round < 3; round++) {
+            services.verification().request(loginId);
+            String code = mailbox.peek(email).orElseThrow();
+            for (int i = 0; i < 3; i++) {
+                assertThat(services.verification().confirm(loginId, wrongOf(code))).isEqualTo(ConfirmOutcome.REJECTED);
+            }
+            env.clock.now = env.clock.now.plusSeconds(901); // 계정 임시 제한(900초) 해제
+        }
+        services.verification().request(loginId);
+        String code = mailbox.peek(email).orElseThrow();
+        assertThat(services.verification().confirm(loginId, wrongOf(code))).isEqualTo(ConfirmOutcome.REJECTED);
+    }
+
+    private static String wrongOf(String code) {
+        return code.equals("000000") ? "000001" : "000000";
+    }
+
+    @Test
+    void emailCapHoldsAcrossReissueAndLockoutSoAnEleventhGuessIsNeverCheckedOrSent() {
+        Env env = new Env();
+        env.with(services -> {
+            var mailbox = DevMailboxes.of(services);
+            services.signup().signup("nora.dev", "nora@example.com", "correct-horse");
+            spendEmailCap(env, services, "nora.dev", "nora@example.com");
+            assertThat(mailbox.sentCount("nora@example.com")).isEqualTo(4);
+            String last = mailbox.peek("nora@example.com").orElseThrow();
+            // 11번째: 맞는 코드도 거부된다.
+            assertThat(services.verification().confirm("nora.dev", last)).isEqualTo(ConfirmOutcome.REJECTED);
+            // 계정 제한이 풀리고 재발급을 반복해도 새 코드가 나가지 않는다. 응답은 같다.
+            for (int i = 0; i < 3; i++) {
+                env.clock.now = env.clock.now.plusSeconds(901);
+                assertThat(services.verification().request("nora.dev")).isEqualTo(RequestResult.ACCEPTED);
+            }
+            assertThat(mailbox.sentCount("nora@example.com")).as("상한 뒤 재발급 불가").isEqualTo(4);
+            assertThat(services.verification().confirm("nora.dev", last)).isEqualTo(ConfirmOutcome.REJECTED);
+            assertThat(env.status(env.accountOf("nora.dev")).get("accountStatus").s()).isEqualTo("INACTIVE");
+        });
+    }
+
+    @Test
+    void reSignupAfterPendingExpiryInheritsTheEmailCountSoTakeoverCannotResetIt() {
+        Env env = new Env();
+        env.with(services -> {
+            var mailbox = DevMailboxes.of(services);
+            services.signup().signup("pia.dev", "pia@example.com", "correct-horse");
+            // 가입 대기 1시간 안에 9회 사용(계정 제한을 넘을 때마다 시간을 넘긴다)
+            for (int round = 0; round < 3; round++) {
+                services.verification().request("pia.dev");
+                String code = mailbox.peek("pia@example.com").orElseThrow();
+                for (int i = 0; i < 3; i++) {
+                    services.verification().confirm("pia.dev", wrongOf(code));
+                }
+                env.clock.now = env.clock.now.plusSeconds(901);
+            }
+            // 가입 대기 만료 뒤 같은 이메일로 새 로그인 ID 재가입(잠금 인수)
+            env.clock.now = env.clock.now.plusSeconds(3_600 - 3 * 901 + 1);
+            assertThat(services.signup().signup("quinn.dev", "pia@example.com", "correct-horse"))
+                    .isInstanceOf(DevAiSignupService.Created.class);
+            services.verification().request("quinn.dev");
+            assertThat(mailbox.sentCount("pia@example.com")).as("10번째 시도 전 한 번은 허용").isEqualTo(4);
+            String code = mailbox.peek("pia@example.com").orElseThrow();
+            assertThat(services.verification().confirm("quinn.dev", wrongOf(code))).isEqualTo(ConfirmOutcome.REJECTED);
+            // 이제 총량 10회째. 재가입한 계정도 맞는 코드는 거부되고, 재발급으로도 새 코드가 나가지 않는다.
+            assertThat(services.verification().confirm("quinn.dev", code)).isEqualTo(ConfirmOutcome.REJECTED);
+            env.clock.now = env.clock.now.plusSeconds(901);
+            services.verification().request("quinn.dev");
+            assertThat(mailbox.sentCount("pia@example.com")).as("재가입 뒤에도 카운터 이어짐").isEqualTo(4);
+        }, "platform.identity.dev-ai-auth.pending-window-seconds=3600");
+    }
+
+    @Test
+    void emailCapEndsAfterTwentyFourHoursAndTheNextWindowStartsFromZero() {
+        Env env = new Env();
+        env.with(services -> {
+            var mailbox = DevMailboxes.of(services);
+            services.signup().signup("rhea.dev", "rhea@example.com", "correct-horse");
+            long windowStart = env.clock.now.getEpochSecond(); // 첫 확인 시도 시각(기간 시작)과 같은 쪽으로 맞춘다
+            spendEmailCap(env, services, "rhea.dev", "rhea@example.com");
+            env.clock.now = Instant.ofEpochSecond(windowStart + 86_399);
+            services.verification().request("rhea.dev");
+            assertThat(mailbox.sentCount("rhea@example.com")).as("24시간 안에는 막힘").isEqualTo(4);
+            env.clock.now = Instant.ofEpochSecond(windowStart + 86_400); // 기간 끝
+            services.verification().request("rhea.dev");
+            assertThat(mailbox.sentCount("rhea@example.com")).as("기간이 끝나면 새 코드").isEqualTo(5);
+            String code = mailbox.peek("rhea@example.com").orElseThrow();
+            assertThat(services.verification().confirm("rhea.dev", code)).isEqualTo(ConfirmOutcome.CONFIRMED);
         });
     }
 

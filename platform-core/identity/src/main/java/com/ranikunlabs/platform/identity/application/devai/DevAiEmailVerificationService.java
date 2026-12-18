@@ -39,12 +39,28 @@ public class DevAiEmailVerificationService {
 
     public enum ConfirmOutcome { CONFIRMED, REJECTED, INVALID_INPUT }
 
-    /** @param attemptLockoutSeconds 시도 상한에 닿은 뒤 새 코드를 받을 수 없는 시간. 영구 잠금은 없다(Owner 결정: 기본 15분) */
-    public record Settings(long codeTtlSeconds, int maxAttempts, long resendCooldownSeconds, long attemptLockoutSeconds) {
+    /** 이메일 단위 확인 실패 총량 기본값(RPL-446 보강). 설정 필수값을 늘리지 않으려고 코드에 둔다(배포 변수 추가 없음). */
+    public static final int DEFAULT_EMAIL_ATTEMPT_LIMIT = 10;
+    public static final long DEFAULT_EMAIL_ATTEMPT_WINDOW_SECONDS = 86_400;
+
+    /**
+     * @param attemptLockoutSeconds 계정 코드의 시도 상한에 닿은 뒤 새 코드를 받을 수 없는 시간. 영구 잠금은 없다(Owner 결정: 기본 15분)
+     * @param emailAttemptLimit 같은 이메일의 확인 실패 총량 상한(기간 안). 재발급·잠금 해제·재가입과 무관하게 센다
+     * @param emailAttemptWindowSeconds 위 총량의 기간(기본 24시간)
+     */
+    public record Settings(long codeTtlSeconds, int maxAttempts, long resendCooldownSeconds, long attemptLockoutSeconds,
+                           int emailAttemptLimit, long emailAttemptWindowSeconds) {
         public Settings {
-            if (codeTtlSeconds < 1 || maxAttempts < 1 || resendCooldownSeconds < 1 || attemptLockoutSeconds < 1) {
+            if (codeTtlSeconds < 1 || maxAttempts < 1 || resendCooldownSeconds < 1 || attemptLockoutSeconds < 1
+                    || emailAttemptLimit < 1 || emailAttemptWindowSeconds < 1) {
                 throw new IllegalArgumentException("verification settings must be positive");
             }
+        }
+
+        /** 이메일 총량은 코드 기본값(10회·24시간)을 쓴다. */
+        public Settings(long codeTtlSeconds, int maxAttempts, long resendCooldownSeconds, long attemptLockoutSeconds) {
+            this(codeTtlSeconds, maxAttempts, resendCooldownSeconds, attemptLockoutSeconds,
+                    DEFAULT_EMAIL_ATTEMPT_LIMIT, DEFAULT_EMAIL_ATTEMPT_WINDOW_SECONDS);
         }
     }
 
@@ -107,6 +123,10 @@ public class DevAiEmailVerificationService {
         if (email.isEmpty()) {
             return RequestResult.ACCEPTED;
         }
+        // 같은 이메일의 확인 실패 총량이 상한에 닿았으면 계정 상태와 무관하게 새 코드를 내지 않는다(응답은 같다).
+        if (store.emailAttemptsExhausted(email.get(), now, settings.emailAttemptLimit(), settings.emailAttemptWindowSeconds())) {
+            return RequestResult.ACCEPTED;
+        }
         int carried = existing.map(PendingCode::attempts).orElse(0);
         long lastAttemptAt = existing.map(PendingCode::lastAttemptAt).orElse(0L);
         int written = carried;
@@ -161,6 +181,12 @@ public class DevAiEmailVerificationService {
         }
         // 비교 전에 시도를 원자적으로 예약한다. 동시 요청이 같은 attempts를 읽어도 상한 이상은 통과하지 못한다.
         if (!store.reserveAttempt(id, settings.maxAttempts(), now)) {
+            return ConfirmOutcome.REJECTED;
+        }
+        // 같은 이메일의 실패 총량을 계정 시도와 같은 시점(비교 전)에 올린다. 계정을 바꿔도(재발급·재가입) 이 총량은 이어진다.
+        Optional<String> email = directory.primaryEmail(id);
+        if (email.isEmpty() || !store.reserveEmailAttempt(email.get(), now, settings.emailAttemptLimit(),
+                settings.emailAttemptWindowSeconds())) {
             return ConfirmOutcome.REJECTED;
         }
         String presented = hasher.hash(id, code);
