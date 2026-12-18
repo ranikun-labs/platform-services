@@ -56,11 +56,12 @@ public class DevAiEmailVerificationService {
     private final DevAiEntitlementService entitlement;
     private final Clock clock;
     private final Settings settings;
+    private final ResponseTimeFloor floor;
 
     public DevAiEmailVerificationService(
             DevAiAccountDirectory directory, AccountStatusStorePort status, EmailVerificationStore store,
             VerificationCodeHasher hasher, VerificationCodeSender sender, DevAiEntitlementService entitlement,
-            Clock clock, Settings settings) {
+            Clock clock, Settings settings, ResponseTimeFloor floor) {
         this.directory = Objects.requireNonNull(directory);
         this.status = Objects.requireNonNull(status);
         this.store = Objects.requireNonNull(store);
@@ -69,9 +70,20 @@ public class DevAiEmailVerificationService {
         this.entitlement = Objects.requireNonNull(entitlement);
         this.clock = Objects.requireNonNull(clock);
         this.settings = Objects.requireNonNull(settings);
+        this.floor = Objects.requireNonNull(floor);
     }
 
+    /** 모든 분기를 같은 응답 하한 뒤에 돌려준다(RPL-446). 처리 로직은 {@link #requestBody}에 그대로 둔다. */
     public RequestResult request(String loginId) {
+        long start = floor.begin();
+        try {
+            return requestBody(loginId);
+        } finally {
+            floor.finish(start);
+        }
+    }
+
+    private RequestResult requestBody(String loginId) {
         Optional<String> normalized = DevAiLoginId.normalize(loginId);
         if (normalized.isEmpty()) {
             return RequestResult.INVALID_INPUT;
@@ -122,7 +134,17 @@ public class DevAiEmailVerificationService {
         return RequestResult.ACCEPTED;
     }
 
+    /** 확인도 같은 응답 하한을 쓴다. 잠금·시도 판정 순서는 {@link #confirmBody}에서 바꾸지 않는다. */
     public ConfirmOutcome confirm(String loginId, String code) {
+        long start = floor.begin();
+        try {
+            return confirmBody(loginId, code);
+        } finally {
+            floor.finish(start);
+        }
+    }
+
+    private ConfirmOutcome confirmBody(String loginId, String code) {
         Optional<String> normalized = DevAiLoginId.normalize(loginId);
         if (normalized.isEmpty() || code == null || !CODE.matcher(code).matches()) {
             return ConfirmOutcome.INVALID_INPUT;

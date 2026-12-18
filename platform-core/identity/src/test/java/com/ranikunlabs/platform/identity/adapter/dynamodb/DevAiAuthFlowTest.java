@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration;
+import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration.DevAiAuthServices;
 import com.ranikunlabs.platform.identity.adapter.devai.InMemorySecretFetcher;
 import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
@@ -71,6 +72,7 @@ class DevAiAuthFlowTest {
     /** 시험 하나가 쓰는 환경. */
     static final class Env {
         final MutableClock clock = new MutableClock(Instant.now());
+        final VirtualTiming timing = new VirtualTiming();
         final InMemoryDynamoDb db = new InMemoryDynamoDb(Map.of(IDENTITY, List.of("pk", "sk"), STATUS, List.of("accountId")));
         final byte[] signingKey = SecureTokenGenerator.bytes(48);
         final byte[] emailKey = SecureTokenGenerator.bytes(48);
@@ -86,6 +88,7 @@ class DevAiAuthFlowTest {
                     .withBean(DynamoDbClient.class, () -> db)
                     .withBean(PasswordEncoder.class, () -> new BCryptPasswordEncoder(4))
                     .withBean(Clock.class, () -> clock)
+                    .withBean(ResponseTimeFloor.Timing.class, () -> timing)
                     .withBean(LazySecretKeyProvider.SecretFetcher.class, () -> fetcher)
                     .withPropertyValues(BASE)
                     .withPropertyValues(extra);
@@ -555,9 +558,97 @@ class DevAiAuthFlowTest {
                 () -> new byte[48], "iss", "aud", java.time.Clock.systemUTC(), 31)).isInstanceOf(IllegalArgumentException.class);
     }
 
+    /** 최소 응답 시간 기본값(1.5초)의 나노초. */
+    static final long FLOOR_NANOS = 1_500_000_000L;
+
+    /** 가상 시계: 대기만 시간을 움직인다. 실제로 기다리지 않는다. */
+    static final class VirtualTiming implements ResponseTimeFloor.Timing {
+        long now;
+        int sleeps;
+
+        @Override
+        public long nanoTime() {
+            return now;
+        }
+
+        @Override
+        public void sleepNanos(long nanos) {
+            sleeps++;
+            now += nanos;
+        }
+    }
+
+    @Test
+    void everyVerificationRequestBranchReturnsOnlyAfterTheSameFloor() {
+        Env env = new Env();
+        env.with(services -> {
+            services.signup().signup("pia.dev", "pia@example.com", "correct-horse");
+            long start = env.timing.now;
+            services.verification().request("nobody.dev");
+            assertThat(env.timing.now - start).as("없는 ID").isEqualTo(FLOOR_NANOS);
+            start = env.timing.now;
+            services.verification().request("pia.dev");
+            assertThat(env.timing.now - start).as("INACTIVE 발송").isEqualTo(FLOOR_NANOS);
+            start = env.timing.now;
+            services.verification().request("pia.dev");
+            assertThat(env.timing.now - start).as("쿨다운 중").isEqualTo(FLOOR_NANOS);
+            String code = DevMailboxes.of(services).peek("pia@example.com").orElseThrow();
+            assertThat(services.verification().confirm("pia.dev", code)).isEqualTo(ConfirmOutcome.CONFIRMED);
+            start = env.timing.now;
+            services.verification().request("pia.dev");
+            assertThat(env.timing.now - start).as("ACTIVE").isEqualTo(FLOOR_NANOS);
+        });
+    }
+
+    @Test
+    void everyVerificationConfirmBranchReturnsOnlyAfterTheSameFloor() {
+        Env env = new Env();
+        env.with(services -> {
+            services.signup().signup("qui.dev", "qui@example.com", "correct-horse");
+            services.verification().request("qui.dev");
+            String real = DevMailboxes.of(services).peek("qui@example.com").orElseThrow();
+            String wrong = real.equals("000000") ? "000001" : "000000";
+            long start = env.timing.now;
+            services.verification().confirm("nobody.dev", wrong);
+            assertThat(env.timing.now - start).as("없는 ID").isEqualTo(FLOOR_NANOS);
+            start = env.timing.now;
+            services.verification().confirm("qui.dev", wrong);
+            assertThat(env.timing.now - start).as("틀린 코드").isEqualTo(FLOOR_NANOS);
+            start = env.timing.now;
+            services.verification().confirm("qui.dev", "not-a-code");
+            assertThat(env.timing.now - start).as("형식 오류").isEqualTo(FLOOR_NANOS);
+        });
+    }
+
+    @Test
+    void aBranchSlowerThanTheFloorIsReturnedAtOnceWithoutExtraWait() {
+        VirtualTiming timing = new VirtualTiming();
+        ResponseTimeFloor floor = new ResponseTimeFloor(1_500, timing);
+        long start = floor.begin();
+        timing.now += 2_000_000_000L; // 처리 자체가 2초 걸렸다
+        floor.finish(start);
+        assertThat(timing.sleeps).as("이미 넘었으면 더 기다리지 않는다").isZero();
+        assertThat(timing.now - start).isEqualTo(2_000_000_000L);
+    }
+
+    @Test
+    void verificationFloorDefaultsToOneAndAHalfSecondsAndIsBounded() {
+        assertThat(defaults().verificationMinResponseMillis()).isEqualTo(1_500L);
+        Env env = new Env();
+        env.runner("platform.identity.dev-ai-auth.verification-min-response-millis=0").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("verification-min-response-millis");
+        });
+        env.runner("platform.identity.dev-ai-auth.verification-min-response-millis=10001").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("verification-min-response-millis");
+        });
+        env.runner("platform.identity.dev-ai-auth.verification-min-response-millis=10000").run(context -> assertThat(context).hasNotFailed());
+    }
+
     private static com.ranikunlabs.platform.identity.DevAiAuthProperties defaults() {
         return new com.ranikunlabs.platform.identity.DevAiAuthProperties(true, "dev", "t", "i", "a", "s", "e", "k",
-                java.util.List.of("https://o"), null, "dev", null, 1L, 1L, 1, 1L, null, null, null, null);
+                java.util.List.of("https://o"), null, "dev", null, 1L, 1L, 1, 1L, null, null, null, null, null);
     }
 
     @Test

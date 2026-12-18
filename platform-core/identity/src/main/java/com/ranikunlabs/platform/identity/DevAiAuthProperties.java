@@ -24,6 +24,7 @@ import java.util.Set;
  * @param tokenClockSkewSeconds Access JWT 검증의 시계 오차 허용. 기본 10(계약 O-2, 2026-12-10 Owner 결정), 상한 30. 30을 넘거나 음수면 기동에 실패한다
  * @param loginFailureLimit  계정별 연속 로그인 실패 상한. 기본 10. 이 횟수에 닿으면 잠근다
  * @param loginLockoutSeconds 로그인 잠금 시간. 기본 900(15분, 이메일 코드 제한과 같은 값). 잠금 중에도 응답은 일반 실패와 같다
+ * @param verificationMinResponseMillis 인증 코드 요청·확인의 최소 응답 시간. 기본 1500, 1~10000. 계정 유무에 따른 처리 시간 차이를 덮는다
  */
 @ConfigurationProperties(prefix = "platform.identity.dev-ai-auth")
 public record DevAiAuthProperties(
@@ -46,7 +47,8 @@ public record DevAiAuthProperties(
         Long attemptLockoutSeconds,
         Long tokenClockSkewSeconds,
         Integer loginFailureLimit,
-        Long loginLockoutSeconds
+        Long loginLockoutSeconds,
+        Long verificationMinResponseMillis
 ) {
 
     /** 시도 상한 뒤 임시 제한 기본값(15분). */
@@ -55,6 +57,10 @@ public record DevAiAuthProperties(
     public static final int DEFAULT_LOGIN_FAILURE_LIMIT = 10;
     /** 로그인 잠금 시간 기본값(15분). 이메일 코드 제한과 같다. */
     public static final long DEFAULT_LOGIN_LOCKOUT_SECONDS = 900;
+    /** 인증 코드 요청·확인 최소 응답 시간 기본값(밀리초). 동기 SES 발송 시간을 덮는 값(DEV 측정으로 확인 필요). */
+    public static final long DEFAULT_VERIFICATION_MIN_RESPONSE_MILLIS = 1_500;
+    /** 최소 응답 시간 상한(밀리초). 이보다 크면 요청이 지나치게 느려지므로 기동을 거부한다. */
+    public static final long MAX_VERIFICATION_MIN_RESPONSE_MILLIS = 10_000;
     /** 로그인 잠금 시간 상한(1일). 실패 카운터 행의 TTL보다 길어지지 않게 한다. */
     public static final long MAX_LOGIN_LOCKOUT_SECONDS = 86_400;
     /** Access 검증 시계 오차 허용의 기본값(계약 O-2 = 10초, 2026-12-10 Owner 결정). */
@@ -81,6 +87,9 @@ public record DevAiAuthProperties(
         }
         if (loginLockoutSeconds == null) {
             loginLockoutSeconds = DEFAULT_LOGIN_LOCKOUT_SECONDS;
+        }
+        if (verificationMinResponseMillis == null) {
+            verificationMinResponseMillis = DEFAULT_VERIFICATION_MIN_RESPONSE_MILLIS;
         }
     }
 
@@ -122,6 +131,10 @@ public record DevAiAuthProperties(
             throw new IllegalStateException("platform.identity.dev-ai-auth.login-failure-limit must be positive (0 would remove the limit)");
         }
         positive(loginLockoutSeconds, "login-lockout-seconds");
+        if (verificationMinResponseMillis < 1 || verificationMinResponseMillis > MAX_VERIFICATION_MIN_RESPONSE_MILLIS) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth.verification-min-response-millis must be between 1 and "
+                    + MAX_VERIFICATION_MIN_RESPONSE_MILLIS);
+        }
         if (loginLockoutSeconds > MAX_LOGIN_LOCKOUT_SECONDS) {
             throw new IllegalStateException("platform.identity.dev-ai-auth.login-lockout-seconds must be at most "
                     + MAX_LOGIN_LOCKOUT_SECONDS + " (longer lock would outlive the failure-row TTL)");
