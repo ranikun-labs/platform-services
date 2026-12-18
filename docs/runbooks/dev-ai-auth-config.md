@@ -35,10 +35,26 @@ or ARN, and the value is fetched on first use (SnapStart must not freeze it).
 | `PLATFORM_IDENTITY_DEVAIAUTH_TOKENCLOCKSKEWSECONDS` | no (default 10 per contract O-2, max 30) | Clock skew allowed when verifying the Access JWT on the consent and disconnect routes. Above 30 or negative refuses startup |
 | `PLATFORM_IDENTITY_DEVAIAUTH_LOGINFAILURELIMIT` | no (default 10) | Consecutive wrong passwords per account before login is locked. Each login attempt is reserved with a conditional write before bcrypt, so parallel requests cannot pass the limit. A correct login resets the count. 0 is refused at startup |
 | `PLATFORM_IDENTITY_DEVAIAUTH_LOGINLOCKOUTSECONDS` | no (default 900, max 86400) | Login lock time after the limit is reached. While locked, even the right password gets the same 401 as a wrong one (one bcrypt is still run). Time is the only unlock; there is no operator unlock in this Draft. Above 86400 or 0 refuses startup |
+| `PLATFORM_IDENTITY_DEVAIAUTH_VERIFICATIONMINRESPONSEMILLIS` | no (default 1500, 1 to 10000) | Minimum response time, in milliseconds, for the email verification request and confirm endpoints. Every branch (unknown ID, active, pending, cooldown, send, wrong code) returns only after this floor, so processing time does not reveal whether an account exists. Above 10000 or below 1 refuses startup |
 
 Login failure counter keys (RPL-446). An existing account uses the row `ACCT#<accountId>` with sort key `LOGINFAIL`. A login ID that does not exist uses the row `LOGINFAIL-ANON#<hex>`. The hex is HMAC-SHA256 of `devai-loginfail-anon` + NUL + the normalized login ID, keyed with the same email index HMAC key as `PLATFORM_IDENTITY_DEVAIAUTH_EMAILKEYSECRETID`. The prefix separates this from the email index and code hash inputs, which use `email-index` and `email-code`. No new secret is needed. All instances read the same key, so an unknown ID and an existing account race and lock the same way. The key is required at startup (email key secret must be set); a random per-process key is not used. The plaintext login ID never appears in a key or a log.
 The key is read once per login attempt for every login ID, existing or not, before the password check. If the key cannot be loaded, every login returns the same storage-failure response (HTTP 503, `temporarily_unavailable`), so the key failure does not reveal whether an account exists.
 Known limit (MINOR-5): during an email-key rotation, the unknown-ID counter rows change key, so counts for unknown IDs restart. Existing accounts are unaffected because they use `ACCT#<accountId>`.
+
+Response-time floor and its limits (RPL-446, 2026-12-18 Owner instruction). The synchronous SES send in the request branch is slower than the other branches. The floor covers that gap only if the SES send finishes inside the floor. Limits:
+- A send that takes longer than the floor still shows up as a time difference. The floor does not stop it, it only hides the typical case. The overrun is logged as elapsed milliseconds, with no login ID or email.
+- The SES client is created on the first send (lazy), not at initialization. The first send after a cold start may be slower than the floor. The floor is not raised for it; the choice is to keep lazy creation and measure it in DEV.
+- The signup branch is out of scope for the floor (it has no send); its difference is only the bcrypt cost, which is the same on every branch.
+- An interrupted wait returns early. This is rare and is not fixed.
+
+DEV measurement procedure (to confirm the floor is enough; NOT_RUN until done in DEV): for each branch (unknown ID, pending account with send, cooldown, active, wrong code), take at least 30 requests each, record the response time, compare the medians and p95, and run a Mann-Whitney U test between the branches. If any pair differs significantly, raise the floor (within 10000 ms) or move the send out of the request path.
+
+Operator unlock (manual, no code change). Use only for an existing account, and only after the attacking source is blocked. Record only the accountId in the ticket; never the login ID, email, or password. Steps, run by a separate operator role with only GetItem and UpdateItem on the identity table:
+1. Read `LOGIN#<normalized loginId>` / `OWNER` with ConsistentRead and take the accountId.
+2. Read `ACCT#<accountId>` / `LOGINFAIL` and record `failCount` and `lockedUntil` (the values seen).
+3. UpdateItem `SET failCount = :zero, lockedUntil = :zero` with the condition `attribute_exists(failCount) AND failCount = :seen AND lockedUntil = :seenUntil`. Do not change `ttl`.
+4. If the condition fails, re-read once and retry once. Stop after that.
+Forbidden: DeleteItem, PutItem, the `LOGINFAIL-ANON#` rows, and any other sort key. CloudTrail data-event logging for this action: UNKNOWN (to be confirmed by the operations session).
 
 Known limit (recorded, not fixed): a locked attempt does not write the counter, while an allowed attempt does. The response is the same 401, but the timing can show that an account is locked. Only the lock state leaks in this way, not account existence, because unknown IDs follow the same rule through their shared row.
 

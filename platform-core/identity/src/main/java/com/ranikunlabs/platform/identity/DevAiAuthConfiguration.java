@@ -78,7 +78,8 @@ public class DevAiAuthConfiguration {
             ObjectProvider<DevVerificationMailbox> mailboxProvider,
             ObjectProvider<Clock> clockProvider,
             ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
-            ObjectProvider<SesV2Client> sesProvider
+            ObjectProvider<SesV2Client> sesProvider,
+            ObjectProvider<com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing> timingProvider
     ) {
         properties.requireCompleteWhenEnabled();
         accountStatus.requireCompleteWhenEnabled();
@@ -111,13 +112,17 @@ public class DevAiAuthConfiguration {
                 Duration.ofSeconds(properties.pendingWindowSeconds()), CONFLICT_RETRY_DELAY_MILLIS, hmac);
         var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder), sender);
 
+        var floor = new com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor(
+                properties.verificationMinResponseMillis(),
+                timingProvider.getIfAvailable(com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing::system));
         var verification = new DevAiEmailVerificationService(
                 new DynamoDevAiAccountDirectory(dynamo, identity, hmac), statusStore,
                 new DynamoEmailVerificationAdapter(dynamo, identity, statusTable, clock, hmac),
                 hmac, sender, entitlement, clock,
                 new DevAiEmailVerificationService.Settings(
                         properties.codeTtlSeconds(), properties.maxAttempts(), properties.resendCooldownSeconds(),
-                        properties.attemptLockoutSeconds()));
+                        properties.attemptLockoutSeconds()),
+                floor);
 
         var session = new DevAiSessionService(
                 new DynamoCredentialAdapter(dynamo, identity, passwordEncoder, clock,
