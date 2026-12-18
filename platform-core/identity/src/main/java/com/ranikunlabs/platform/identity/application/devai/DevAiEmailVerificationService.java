@@ -69,21 +69,19 @@ public class DevAiEmailVerificationService {
     private final EmailVerificationStore store;
     private final VerificationCodeHasher hasher;
     private final VerificationCodeSender sender;
-    private final DevAiEntitlementService entitlement;
     private final Clock clock;
     private final Settings settings;
     private final ResponseTimeFloor floor;
 
     public DevAiEmailVerificationService(
             DevAiAccountDirectory directory, AccountStatusStorePort status, EmailVerificationStore store,
-            VerificationCodeHasher hasher, VerificationCodeSender sender, DevAiEntitlementService entitlement,
+            VerificationCodeHasher hasher, VerificationCodeSender sender,
             Clock clock, Settings settings, ResponseTimeFloor floor) {
         this.directory = Objects.requireNonNull(directory);
         this.status = Objects.requireNonNull(status);
         this.store = Objects.requireNonNull(store);
         this.hasher = Objects.requireNonNull(hasher);
         this.sender = Objects.requireNonNull(sender);
-        this.entitlement = Objects.requireNonNull(entitlement);
         this.clock = Objects.requireNonNull(clock);
         this.settings = Objects.requireNonNull(settings);
         this.floor = Objects.requireNonNull(floor);
@@ -196,8 +194,7 @@ public class DevAiEmailVerificationService {
         if (store.confirm(id, presented, settings.maxAttempts()) != ConfirmResult.CONFIRMED) {
             return ConfirmOutcome.REJECTED;
         }
-        // 인증 응답은 부여 결과에 의존하지 않는다. 실패하면 미부여로 남고 로그인 때 복구를 1회 시도한다.
-        entitlement.ensureGranted(id);
+        // 이메일 인증은 자격을 주지 않는다(RPL-446). Beta 이용 권한은 운영자 부여 절차로만 생긴다.
         return ConfirmOutcome.CONFIRMED;
     }
 

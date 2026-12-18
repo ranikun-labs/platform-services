@@ -25,7 +25,9 @@ import java.util.UUID;
  * (codeHash·issuedAt·expiresAt·attempts·consumedAt). 원문 코드는 저장하지 않는다.
  *
  * <p>확인 Transact 항목 순서(고정): [0] 코드 소비 [1] account-status INACTIVE→ACTIVE(version+1, devAiAccess 미기록)
- * [2] EMAIL# 잠금 verifiedAt [3] GRANT_PENDING# 표식 [4] 감사. 하나라도 조건이 어긋나면 전부 쓰지 않는다.
+ * [2] EMAIL# 잠금 verifiedAt [3] 감사. 하나라도 조건이 어긋나면 전부 쓰지 않는다.
+ * 이메일 가입은 자격(Beta 이용 권한)을 자동으로 주지 않는다. 부여 표식(GRANT_PENDING#)을 쓰지 않는다(RPL-446).
+ * 권한은 운영자 부여 절차(DevAiAccessService.grant)로만 생긴다.
  */
 public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
 
@@ -218,7 +220,7 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
                         "attribute_exists(#pk) AND attribute_not_exists(#c) AND #h = :hash AND #exp > :now AND #att <= :max",
                         Map.of("#pk", "pk", "#c", "consumedAt", "#h", "codeHash", "#exp", "expiresAt", "#att", "attempts"),
                         Map.of(":now", n(now), ":hash", s(codeHash), ":max", n(maxAttempts))),
-                // devAiAccess는 쓰지 않는다(조건 f). 자격 부여는 별도 쓰기다.
+                // devAiAccess는 쓰지 않는다(조건 f). 이메일 가입은 자격을 자동 부여하지 않는다(RPL-446).
                 DynamoTransactions.update(accountStatusTable, Map.of("accountId", s(acct)),
                         "SET #s = :active, #v = :newV, #u = :now",
                         "#v = :readV AND #s = :inactive",
@@ -230,10 +232,6 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
                         "#a = :acct AND attribute_not_exists(#va)",
                         Map.of("#a", "accountId", "#va", "verifiedAt"),
                         Map.of(":now", n(now), ":acct", s(acct))),
-                DynamoTransactions.put(identityTable, Map.of(
-                                "pk", s(DynamoGrantPendingAdapter.PREFIX + acct), "sk", s(DynamoGrantPendingAdapter.SORT),
-                                "createdAt", n(now)),
-                        "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()),
                 DynamoTransactions.put(identityTable, Map.of(
                                 "pk", s("ACCT#" + acct), "sk", s("AUDIT#" + now + "#" + SecureTokenGenerator.uuidV4()),
                                 "action", s("EMAIL_VERIFIED"), "at", n(now)),

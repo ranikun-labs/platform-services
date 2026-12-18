@@ -13,7 +13,6 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusSto
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiAccountDirectory;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailVerificationAdapter;
-import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoGrantPendingAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRefreshTokenAdapter;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEntitlementService;
@@ -95,8 +94,8 @@ public class DevAiAuthConfiguration {
         var hmac = new HmacEmailIndexKeyer(emailKeys);
 
         var statusStore = new DynamoAccountStatusStoreAdapter(dynamo, statusTable, identity, clock);
-        var pending = new DynamoGrantPendingAdapter(dynamo, identity, clock);
-        var entitlement = new DevAiEntitlementService(statusStore, pending);
+        // 자동 부여 없음(RPL-446). 판정은 읽기만 한다. 부여 표식(GRANT_PENDING#)은 더 이상 쓰이지 않는다.
+        var entitlement = new DevAiEntitlementService(statusStore);
 
         VerificationCodeSender sender;
         DevVerificationMailbox mailbox = "dev".equals(properties.sender()) ? mailboxProvider.getObject() : null;
@@ -118,7 +117,7 @@ public class DevAiAuthConfiguration {
         var verification = new DevAiEmailVerificationService(
                 new DynamoDevAiAccountDirectory(dynamo, identity, hmac), statusStore,
                 new DynamoEmailVerificationAdapter(dynamo, identity, statusTable, clock, hmac),
-                hmac, sender, entitlement, clock,
+                hmac, sender, clock,
                 new DevAiEmailVerificationService.Settings(
                         properties.codeTtlSeconds(), properties.maxAttempts(), properties.resendCooldownSeconds(),
                         properties.attemptLockoutSeconds()),

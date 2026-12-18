@@ -6,8 +6,8 @@ import java.util.UUID;
 /**
  * 이메일 인증 저장소 포트(store=dynamodb). 코드는 해시만 저장한다.
  *
- * <p>{@link #confirm}은 한 Transact로 코드 소비, INACTIVE→ACTIVE(version+1), EMAIL# 잠금의 verifiedAt, GRANT_PENDING# 표식,
- * 감사를 쓴다. 이 Transact는 devAiAccess를 쓰지 않는다(조건 f). 자격 부여는 별도 쓰기다.
+ * <p>{@link #confirm}은 한 Transact로 코드 소비, INACTIVE→ACTIVE(version+1), EMAIL# 잠금의 verifiedAt, 감사를 쓴다.
+ * 이 Transact는 devAiAccess를 쓰지 않는다(조건 f). 이메일 가입은 자격을 주지 않는다(RPL-446).
  */
 public interface EmailVerificationStore {
 

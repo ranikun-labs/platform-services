@@ -114,6 +114,12 @@ class DevAiAuthFlowTest {
             return code;
         }
 
+        /** 가입·인증 뒤 운영자 부여 결과를 흉내 낸다(테스트 전용 DB 설정). 이메일 인증만으로는 자격이 생기지 않는다(RPL-446). */
+        void signupVerifyAndOperatorGrant(DevAiAuthServices services, String loginId, String email) {
+            signupAndVerify(services, loginId, email);
+            db.setAttribute(STATUS, Map.of("accountId", s(accountOf(loginId).toString())), "devAiAccess", s("GRANTED"));
+        }
+
         UUID accountOf(String loginId) {
             return UUID.fromString(db.item(IDENTITY, Map.of("pk", s("LOGIN#" + loginId), "sk", s("OWNER"))).get("accountId").s());
         }
@@ -144,7 +150,11 @@ class DevAiAuthFlowTest {
             env.signupAndVerify(services, "Alice.Dev", "Alice@Example.com");
             UUID account = env.accountOf("alice.dev");
             assertThat(env.status(account).get("accountStatus").s()).isEqualTo("ACTIVE");
-            assertThat(env.status(account).get("devAiAccess").s()).isEqualTo("GRANTED");
+            // 이메일 인증은 자격을 자동 부여하지 않는다(RPL-446). 권한 없는 ACTIVE 계정은 기존 권한 없음 응답을 받는다.
+            assertThat(env.status(account)).doesNotContainKey("devAiAccess");
+            assertThat(services.session().login("ALICE.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            // 운영자 부여 결과를 흉내 낸다(테스트 전용 DB 설정). 이 뒤에만 로그인이 열린다.
+            env.db.setAttribute(STATUS, Map.of("accountId", s(account.toString())), "devAiAccess", s("GRANTED"));
 
             var login = services.session().login("ALICE.dev", "correct-horse");
             assertThat(login).isInstanceOf(LoginSuccess.class);
@@ -167,7 +177,7 @@ class DevAiAuthFlowTest {
     void accessTokenHasOnlyTheDevAiClaimsAndLivesExactly30Minutes() {
         Env env = new Env();
         env.with(services -> {
-            env.signupAndVerify(services, "bob.dev", "bob@example.com");
+            env.signupVerifyAndOperatorGrant(services, "bob.dev", "bob@example.com");
             LoginSuccess ok = (LoginSuccess) services.session().login("bob.dev", "correct-horse");
             Claims claims = Jwts.parser().verifyWith(Keys.hmacShaKeyFor(env.signingKey)).build()
                     .parseSignedClaims(ok.access().value()).getPayload();
@@ -273,7 +283,7 @@ class DevAiAuthFlowTest {
     void reusedRefreshRevokesTheWholeFamily() {
         Env env = new Env();
         env.with(services -> {
-            env.signupAndVerify(services, "hal.dev", "hal@example.com");
+            env.signupVerifyAndOperatorGrant(services, "hal.dev", "hal@example.com");
             LoginSuccess login = (LoginSuccess) services.session().login("hal.dev", "correct-horse");
             String r2 = ((RefreshSuccess) services.session().refresh(login.refreshToken())).refreshToken();
             // 이미 소비된 r1을 다시 낸다(탈취 시나리오). Grace는 없다.
@@ -287,7 +297,7 @@ class DevAiAuthFlowTest {
     void idleExpiryAfter30DaysRejectsRefresh() {
         Env env = new Env();
         env.with(services -> {
-            env.signupAndVerify(services, "ivy.dev", "ivy@example.com");
+            env.signupVerifyAndOperatorGrant(services, "ivy.dev", "ivy@example.com");
             LoginSuccess login = (LoginSuccess) services.session().login("ivy.dev", "correct-horse");
             env.clock.now = env.clock.now.plusSeconds(30L * 86_400 + 1);
             assertThat(services.session().refresh(login.refreshToken())).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
@@ -298,7 +308,7 @@ class DevAiAuthFlowTest {
     void suspendedAccountCannotRefreshOrLogin() {
         Env env = new Env();
         env.with(services -> {
-            env.signupAndVerify(services, "jon.dev", "jon@example.com");
+            env.signupVerifyAndOperatorGrant(services, "jon.dev", "jon@example.com");
             LoginSuccess login = (LoginSuccess) services.session().login("jon.dev", "correct-horse");
             UUID account = env.accountOf("jon.dev");
             env.db.setAttribute(STATUS, Map.of("accountId", s(account.toString())), "accountStatus", s("SUSPENDED"));
@@ -323,15 +333,13 @@ class DevAiAuthFlowTest {
     // ---- 자격 복구·회수 ----------------------------------------------------------
 
     @Test
-    void revokedAccountIsNeverRegrantedEvenWithAnOpenGrantPendingMarker() {
+    void revokedAccountIsNeverRegranted() {
         Env env = new Env();
         env.with(services -> {
             env.signupAndVerify(services, "lee.dev", "lee@example.com");
             UUID account = env.accountOf("lee.dev");
             Map<String, AttributeValue> key = Map.of("accountId", s(account.toString()));
             env.db.setAttribute(STATUS, key, "devAiAccess", s("REVOKED"));
-            // 미완료 표식을 다시 열어 둔다(resolvedAt 없는 새 행).
-            env.db.putRaw(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT"), "createdAt", n(1)));
             long versionBefore = Long.parseLong(env.status(account).get("version").n());
 
             assertThat(services.session().login("lee.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
@@ -341,19 +349,20 @@ class DevAiAuthFlowTest {
     }
 
     @Test
-    void failedAutoGrantIsRecoveredOnceByLoginAndTheMarkerIsClosed() {
+    void legacyOpenGrantPendingMarkerNeverGrantsAutomatically() {
         Env env = new Env();
         env.with(services -> {
             env.signupAndVerify(services, "max.dev", "max@example.com");
             UUID account = env.accountOf("max.dev");
-            // 자동 부여가 실패했던 상태를 만든다: 값 없음 + 열린 표식. (version은 그대로 둔다.)
+            // 과거에 남은 미완료 표식이 있어도 로그인은 부여하지 않는다(RPL-446). 표식은 읽지도 닫지도 않는다.
             env.db.putRaw(STATUS, Map.of("accountId", s(account.toString()), "accountStatus", s("ACTIVE"), "version", n(5)));
             env.db.putRaw(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT"), "createdAt", n(1)));
 
-            assertThat(services.session().login("max.dev", "correct-horse")).isInstanceOf(LoginSuccess.class);
-            assertThat(env.status(account).get("devAiAccess").s()).isEqualTo("GRANTED");
-            assertThat(env.status(account).get("version").n()).isEqualTo("6");
-            assertThat(env.db.item(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT")))).containsKey("resolvedAt");
+            assertThat(services.session().login("max.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertThat(env.status(account)).doesNotContainKey("devAiAccess");
+            assertThat(env.status(account).get("version").n()).isEqualTo("5");
+            assertThat(env.db.item(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT"))))
+                    .doesNotContainKey("resolvedAt");
         });
     }
 
@@ -376,7 +385,7 @@ class DevAiAuthFlowTest {
     void openRevokePendingBlocksLoginAndRefresh() {
         Env env = new Env();
         env.with(services -> {
-            env.signupAndVerify(services, "oli.dev", "oli@example.com");
+            env.signupVerifyAndOperatorGrant(services, "oli.dev", "oli@example.com");
             LoginSuccess login = (LoginSuccess) services.session().login("oli.dev", "correct-horse");
             UUID account = env.accountOf("oli.dev");
             env.db.putRaw(IDENTITY, Map.of("pk", s("REVOKE_PENDING#" + account), "sk", s("REVOKE"), "createdAt", n(1)));
