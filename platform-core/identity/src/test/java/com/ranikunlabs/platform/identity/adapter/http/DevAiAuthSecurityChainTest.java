@@ -2,6 +2,8 @@ package com.ranikunlabs.platform.identity.adapter.http;
 
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration.DevAiAuthServices;
 import com.ranikunlabs.platform.identity.DevAiAuthProperties;
+import com.ranikunlabs.platform.identity.DevAiIpRateLimitProperties;
+import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSignupService;
@@ -39,7 +41,7 @@ class DevAiAuthSecurityChainTest {
 
     /** 기능이 켜진 상태를 흉내 낸다: 서비스 묶음 Bean과 설정. 별도 구성 클래스라 @ConditionalOnBean이 보인다. */
     @Configuration(proxyBeanMethods = false)
-    @EnableConfigurationProperties(DevAiAuthProperties.class)
+    @EnableConfigurationProperties({DevAiAuthProperties.class, DevAiIpRateLimitProperties.class})
     static class FeatureOn {
         @Bean
         DevAiAuthServices services() {
@@ -62,10 +64,15 @@ class DevAiAuthSecurityChainTest {
     }
 
     private static WebApplicationContextRunner runner(boolean on) {
+        return runner(on, DevAiIpRateLimiter.ALLOW_ALL);
+    }
+
+    private static WebApplicationContextRunner runner(boolean on, DevAiIpRateLimiter limiter) {
         WebApplicationContextRunner runner = new WebApplicationContextRunner();
         runner = on
                 ? runner.withUserConfiguration(FeatureOn.class, DevAiAuthHttpConfiguration.class, BearerLikeFallback.class)
                 : runner.withUserConfiguration(DevAiAuthHttpConfiguration.class, BearerLikeFallback.class);
+        runner = runner.withBean(DevAiIpRateLimiter.class, () -> limiter);
         return runner.withPropertyValues(
                 "platform.identity.dev-ai-auth.allowed-origins[0]=" + ORIGIN,
                 "platform.identity.dev-ai-auth.same-site=Lax");
@@ -74,6 +81,21 @@ class DevAiAuthSecurityChainTest {
     private static MockMvc mvc(org.springframework.context.ApplicationContext context) {
         return MockMvcBuilders.webAppContextSetup((WebApplicationContext) context)
                 .addFilters(context.getBean("springSecurityFilterChain", Filter.class)).build();
+    }
+
+    @Test
+    void rateLimitedLoginGets429WithRetryAfterBeforeReachingTheController() {
+        DevAiIpRateLimiter deny = (bucket, address, limit, windowSeconds) -> new DevAiIpRateLimiter.Decision(false, 7);
+        runner(true, deny).run(context -> {
+            assertThat(context).hasNotFailed();
+            mvc(context).perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                            .post("/api/v1/auth/dev-ai/session/login")
+                            .contentType(MediaType.APPLICATION_JSON).content("{}").header("Origin", ORIGIN))
+                    .andExpect(status().isTooManyRequests())
+                    .andExpect(header().string("Retry-After", "7"))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
+                            .string("{\"error\":\"RATE_LIMITED\"}"));
+        });
     }
 
     @Test

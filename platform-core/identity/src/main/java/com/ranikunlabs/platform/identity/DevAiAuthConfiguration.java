@@ -11,6 +11,8 @@ import com.ranikunlabs.platform.identity.adapter.devai.SesVerificationCodeSender
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountRegistrationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusStoreAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiIpRateLimiter;
+import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiAccountDirectory;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailVerificationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRefreshTokenAdapter;
@@ -55,7 +57,7 @@ import java.util.List;
 @Configuration(proxyBeanMethods = false)
 @Conditional(IdentityStore.DynamoCondition.class)
 @ConditionalOnProperty(prefix = "platform.identity.dev-ai-auth", name = "enabled", havingValue = "true")
-@EnableConfigurationProperties({DevAiAuthProperties.class, IdentityAccountStatusProperties.class})
+@EnableConfigurationProperties({DevAiAuthProperties.class, IdentityAccountStatusProperties.class, DevAiIpRateLimitProperties.class})
 public class DevAiAuthConfiguration {
 
     private static final long CONFLICT_RETRY_DELAY_MILLIS = 40;
@@ -137,6 +139,22 @@ public class DevAiAuthConfiguration {
                 new DynamoRefreshTokenAdapter(dynamo, identity, statusTable, clock, CONFLICT_RETRY_DELAY_MILLIS),
                 new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock), clock);
         return new DevAiAuthServices(signup, verification, session, signingKeys);
+    }
+
+    /**
+     * Dev AI IP 단위 제한 저장소(RPL-450). 기존 identity 테이블을 쓰고, 주소 HMAC 키는 이메일 키 Secret을 재사용한다(도메인 접두로 분리).
+     * 제한이 꺼져 있으면 항상 허용한다. 이 경우 Secret을 읽지 않는다.
+     */
+    @Bean
+    DevAiIpRateLimiter devAiIpRateLimiter(DevAiAuthProperties properties, DevAiIpRateLimitProperties rateLimit,
+                                          DynamoDbClient dynamo, ObjectProvider<Clock> clockProvider,
+                                          ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider) {
+        if (!rateLimit.enabled()) {
+            return DevAiIpRateLimiter.ALLOW_ALL;
+        }
+        LazySecretKeyProvider.SecretFetcher secrets = fetcherProvider.getIfAvailable(SecretsManagerSecretFetcher::new);
+        var keys = LazySecretKeyProvider.forEmailIndex(properties.emailKeySecretId(), properties.emailKeyId(), secrets);
+        return new DynamoDevAiIpRateLimiter(dynamo, properties.identityTable(), clockProvider.getIfAvailable(Clock::systemUTC), keys);
     }
 
     /**
