@@ -2,6 +2,8 @@ package com.ranikunlabs.platform.identity.adapter.http;
 
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration;
 import com.ranikunlabs.platform.identity.DevAiAuthProperties;
+import com.ranikunlabs.platform.identity.DevAiIpRateLimitProperties;
+import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -20,6 +22,7 @@ import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import org.springframework.web.filter.CorsFilter;
 
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -56,7 +59,8 @@ public class DevAiAuthHttpConfiguration {
 
     @Bean
     @Order(1)
-    SecurityFilterChain devAiAuthSecurityFilterChain(HttpSecurity http, DevAiAuthProperties properties) throws Exception {
+    SecurityFilterChain devAiAuthSecurityFilterChain(HttpSecurity http, DevAiAuthProperties properties,
+                                                     DevAiIpRateLimiter limiter, DevAiIpRateLimitProperties rateLimit) throws Exception {
         CorsConfigurationSource corsSource = corsSource(properties.allowedOrigins(), PATHS);
         http
                 // 6개 경로는 메서드와 무관하게 이 체인이 잡는다(브라우저 preflight OPTIONS가 인증 없이 통과해야 한다).
@@ -64,10 +68,29 @@ public class DevAiAuthHttpConfiguration {
                 // CORS는 인프라(API Gateway)가 아니라 여기서만 둔다. 둘 다 두면 헤더가 중복된다.
                 .cors(cors -> cors.configurationSource(corsSource))
                 .addFilterAfter(new DevAiRequestBodyLimitFilter(), CorsFilter.class)
+                .addFilterAfter(new DevAiIpRateLimitFilter(authRateLimitBuckets(rateLimit), limiter), CorsFilter.class)
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(authorize -> authorize.anyRequest().permitAll());
         return http.build();
+    }
+
+    /**
+     * 경로별 IP 제한 버킷(RPL-450). logout은 이미 유효한 세션의 정리 호출이라 제외한다. Google callback은 Google이 돌려보내는
+     * redirect이고 state 검증으로 막히므로 제외한다. 두 경로 모두 근거는 여기 적는다.
+     */
+    static Map<String, DevAiIpRateLimitFilter.Bucket> authRateLimitBuckets(DevAiIpRateLimitProperties rateLimit) {
+        return Map.of(
+                DevAiAuthController.SIGNUP, bucket("signup", rateLimit.signup()),
+                DevAiAuthController.VERIFY_REQUEST, bucket("verify-request", rateLimit.verifyRequest()),
+                DevAiAuthController.VERIFY_CONFIRM, bucket("verify-confirm", rateLimit.verifyConfirm()),
+                DevAiAuthController.LOGIN, bucket("login", rateLimit.login()),
+                DevAiAuthController.REFRESH, bucket("refresh", rateLimit.refresh()),
+                DevAiGoogleController.START, bucket("google-start", rateLimit.googleStart()));
+    }
+
+    static DevAiIpRateLimitFilter.Bucket bucket(String name, DevAiIpRateLimitProperties.Limit limit) {
+        return new DevAiIpRateLimitFilter.Bucket(name, limit.limit(), limit.windowSeconds());
     }
 
     /**

@@ -1,0 +1,111 @@
+package com.ranikunlabs.platform.identity.adapter.http;
+
+import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
+import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockFilterChain;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class DevAiIpRateLimitFilterTest {
+
+    private static final String LOGIN = DevAiAuthController.LOGIN;
+    private static final DevAiIpRateLimitFilter.Bucket LOGIN_BUCKET = new DevAiIpRateLimitFilter.Bucket("login", 2, 60);
+
+    /** 호출 인자를 기록하는 제한기. 결과는 고정 값을 돌려준다. */
+    private static final class RecordingLimiter implements DevAiIpRateLimiter {
+        final List<String> addresses = new ArrayList<>();
+        DevAiIpRateLimiter.Decision next = Decision.ALLOWED;
+        RuntimeException failure;
+
+        @Override
+        public Decision check(String bucket, String clientAddress, int limit, long windowSeconds) {
+            addresses.add(clientAddress);
+            if (failure != null) {
+                throw failure;
+            }
+            return next;
+        }
+    }
+
+    private static MockHttpServletRequest post(String uri, String remoteAddr) {
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", uri);
+        request.setRemoteAddr(remoteAddr);
+        return request;
+    }
+
+    @Test
+    void rejectedRequestGets429WithRetryAfterAndFixedBodyAndDoesNotReachController() throws Exception {
+        RecordingLimiter limiter = new RecordingLimiter();
+        limiter.next = new DevAiIpRateLimiter.Decision(false, 42);
+        DevAiIpRateLimitFilter filter = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET), limiter);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        MockFilterChain chain = new MockFilterChain();
+
+        filter.doFilter(post(LOGIN, "203.0.113.7"), response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(429);
+        assertThat(response.getHeader("Retry-After")).isEqualTo("42");
+        assertThat(response.getContentAsString()).isEqualTo(DevAiIpRateLimitFilter.RATE_LIMITED_BODY);
+        assertThat(response.getContentAsString()).doesNotContain("203.0.113.7", "login", "exists");
+        assertThat(chain.getRequest()).isNull();
+    }
+
+    @Test
+    void allowedRequestPassesThrough() throws Exception {
+        DevAiIpRateLimitFilter filter = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET), new RecordingLimiter());
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        MockFilterChain chain = new MockFilterChain();
+
+        filter.doFilter(post(LOGIN, "203.0.113.7"), response, chain);
+
+        assertThat(chain.getRequest()).isNotNull();
+        assertThat(response.getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    void forgedForwardedForHeaderIsIgnored() throws Exception {
+        RecordingLimiter limiter = new RecordingLimiter();
+        DevAiIpRateLimitFilter filter = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET), limiter);
+        MockHttpServletRequest request = post(LOGIN, "203.0.113.7");
+        request.addHeader("X-Forwarded-For", "198.51.100.99");
+        request.addHeader("X-Real-IP", "198.51.100.98");
+
+        filter.doFilter(request, new MockHttpServletResponse(), new MockFilterChain());
+
+        assertThat(limiter.addresses).containsExactly("203.0.113.7");
+    }
+
+    @Test
+    void storageFailureFailsClosedWith503() throws Exception {
+        RecordingLimiter limiter = new RecordingLimiter();
+        limiter.failure = new IllegalStateException("dynamo timeout");
+        DevAiIpRateLimitFilter filter = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET), limiter);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        MockFilterChain chain = new MockFilterChain();
+
+        filter.doFilter(post(LOGIN, "203.0.113.7"), response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(503);
+        assertThat(response.getContentAsString()).isEqualTo(DevAiIpRateLimitFilter.UNAVAILABLE_BODY);
+        assertThat(chain.getRequest()).isNull();
+    }
+
+    @Test
+    void optionsPreflightAndUnlistedPathsAreNotCounted() throws Exception {
+        RecordingLimiter limiter = new RecordingLimiter();
+        DevAiIpRateLimitFilter filter = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET), limiter);
+
+        MockHttpServletRequest preflight = new MockHttpServletRequest("OPTIONS", LOGIN);
+        preflight.setRemoteAddr("203.0.113.7");
+        filter.doFilter(preflight, new MockHttpServletResponse(), new MockFilterChain());
+        filter.doFilter(post(DevAiAuthController.LOGOUT, "203.0.113.7"), new MockHttpServletResponse(), new MockFilterChain());
+
+        assertThat(limiter.addresses).isEmpty();
+    }
+}
