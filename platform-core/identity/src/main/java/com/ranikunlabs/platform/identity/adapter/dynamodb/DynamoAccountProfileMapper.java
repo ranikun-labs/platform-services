@@ -3,7 +3,6 @@ package com.ranikunlabs.platform.identity.adapter.dynamodb;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 
 import java.time.Instant;
-import java.time.format.DateTimeParseException;
 import java.util.Map;
 import java.util.Objects;
 import java.util.regex.Pattern;
@@ -58,7 +57,7 @@ public final class DynamoAccountProfileMapper {
                 PK, AttributeValue.builder().s(PK_PREFIX + profile.accountId()).build(),
                 SK, AttributeValue.builder().s(PROFILE_SK).build(),
                 PRIMARY_EMAIL, AttributeValue.builder().s(profile.primaryEmail()).build(),
-                CREATED_AT, AttributeValue.builder().s(profile.createdAt().toString()).build(),
+                CREATED_AT, AttributeValue.builder().n(Long.toString(profile.createdAt().getEpochSecond())).build(),
                 SCHEMA_VERSION, AttributeValue.builder().n(Integer.toString(SUPPORTED_SCHEMA_VERSION)).build());
     }
 
@@ -72,7 +71,7 @@ public final class DynamoAccountProfileMapper {
             throw new IllegalStateException("account profile item has an unexpected sort key");
         }
         requireSupportedSchemaVersion(item);
-        Instant createdAt = parseCreatedAt(requiredString(item, CREATED_AT));
+        Instant createdAt = Instant.ofEpochSecond(requiredNumber(item, CREATED_AT));
         try {
             return new AccountProfile(
                     pk.substring(PK_PREFIX.length()),
@@ -81,14 +80,6 @@ public final class DynamoAccountProfileMapper {
         } catch (IllegalArgumentException invalid) {
             // Stored data is untrusted input here, so a violated domain rule is a fail-closed read error.
             throw new IllegalStateException("account profile item violates a domain rule", invalid);
-        }
-    }
-
-    private static Instant parseCreatedAt(String value) {
-        try {
-            return Instant.parse(value);
-        } catch (DateTimeParseException e) {
-            throw new IllegalStateException("account profile item has an unparseable createdAt", e);
         }
     }
 
@@ -105,6 +96,19 @@ public final class DynamoAccountProfileMapper {
         }
         if (version != SUPPORTED_SCHEMA_VERSION) {
             throw new IllegalStateException("unsupported account profile schemaVersion: " + version);
+        }
+    }
+
+    /** createdAt is epoch seconds (Number), the same layout as every other write path in this table (O-14). */
+    private static long requiredNumber(Map<String, AttributeValue> item, String name) {
+        AttributeValue value = item.get(name);
+        if (value == null || value.n() == null) {
+            throw new IllegalStateException("account profile item is missing numeric attribute " + name);
+        }
+        try {
+            return Long.parseLong(value.n());
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException("account profile item has a non-integer " + name, e);
         }
     }
 

@@ -93,9 +93,17 @@ class DynamoAccountProfileMapperTest {
     }
 
     @Test
-    void unparseableCreatedAtFailsClosedAsAnIllegalStateException() {
+    void writesCreatedAtAsEpochSecondsNumberNotIsoString() {
+        Map<String, AttributeValue> item = mapper.toItem(profile);
+
+        assertThat(item.get("createdAt").n()).isEqualTo("1797465600");
+        assertThat(item.get("createdAt").s()).isNull();
+    }
+
+    @Test
+    void isoStringCreatedAtFailsClosedAsAnIllegalStateException() {
         Map<String, AttributeValue> item = new HashMap<>(mapper.toItem(profile));
-        item.put("createdAt", AttributeValue.builder().s("2026-13-99").build());
+        item.put("createdAt", AttributeValue.builder().s("2026-12-17T00:00:00Z").build());
         assertThatThrownBy(() -> mapper.fromItem(item))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("createdAt");
