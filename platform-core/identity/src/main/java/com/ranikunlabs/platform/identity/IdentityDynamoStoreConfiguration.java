@@ -1,5 +1,8 @@
 package com.ranikunlabs.platform.identity;
 
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusPortAdapter;
+import com.ranikunlabs.platform.identity.application.port.AccountStatusPort;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
@@ -10,13 +13,17 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Wiring slot for {@code platform.identity.store=dynamodb}.
+ * Wiring for {@code platform.identity.store=dynamodb} (RPL-561, RPL-559 단계 2 T-01·T-02·T-10).
  *
- * <p>No DynamoDB system-of-record adapter is registered here yet. The login, registration, and refresh
- * adapters are still unimplemented, so no bean is created for those ports and no JPA bean is created either.
- * The readiness bean fails fast in two cases: the DynamoDB store is selected without its prerequisite
- * (account-status enabled with complete settings), or a relational-only composition is also switched on. Either
- * would otherwise start silently against a store that cannot serve it.
+ * <p>Exposes the general-path ports that have a DynamoDB adapter today. The account-status read port
+ * ({@link AccountStatusPort}) is bound here, backed by the account-status mirror. Registration and credential
+ * ports are still NOT bound: their adapters need settings that are not decided yet (pending window, email keyer),
+ * so they stay absent and the Dynamo store does not start them.
+ *
+ * <p>No JPA bean is created in this mode, and no DataSource either. The readiness bean fails fast in two cases:
+ * the DynamoDB store is selected without its prerequisite (account-status enabled with complete settings), or a
+ * relational-only composition is also switched on. Either would otherwise start silently against a store that
+ * cannot serve it.
  */
 @Configuration(proxyBeanMethods = false)
 @Conditional(IdentityStore.DynamoCondition.class)
@@ -50,6 +57,13 @@ public class IdentityDynamoStoreConfiguration {
                             + String.join(", ", enabled) + " must be false");
         }
         return new IdentityDynamoStoreReadiness();
+    }
+
+    /** Account-status read port for the general path. Reads go through the mirror, which is ConsistentRead. */
+    @Bean
+    AccountStatusPort accountStatusPort(AccountStatusMirrorPort mirror, IdentityAccountStatusProperties properties) {
+        properties.requireCompleteWhenEnabled();
+        return new DynamoAccountStatusPortAdapter(mirror);
     }
 
     /** Marker bean: the DynamoDB store prerequisites passed. */

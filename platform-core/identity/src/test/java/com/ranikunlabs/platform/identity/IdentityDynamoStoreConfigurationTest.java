@@ -18,7 +18,9 @@ class IdentityDynamoStoreConfigurationTest {
     };
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
-            .withUserConfiguration(IdentityDynamoStoreConfiguration.class);
+            // The Dynamo store now binds AccountStatusPort, which needs the account-status mirror from the
+            // account-status composition. Without it the port bean cannot be created.
+            .withUserConfiguration(IdentityDynamoStoreConfiguration.class, IdentityAccountStatusConfiguration.class);
 
     @Test
     void startsWhenOnlyTheDynamoPrerequisitesAreSet() {
