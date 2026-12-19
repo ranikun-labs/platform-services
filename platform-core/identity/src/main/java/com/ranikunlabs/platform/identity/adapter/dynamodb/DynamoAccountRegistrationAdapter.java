@@ -82,7 +82,7 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
         String emailKey = normalizeEmail(account.email());
         String accountKey = "ACCT#" + accountId;
         long now = clock.instant().getEpochSecond();
-        String auditSk = "AUDIT#" + clock.instant() + "#" + SecureTokenGenerator.uuidV4();
+        String auditSk = DynamoAuditKeys.sk(now);
 
         List<TransactWriteItem> items = List.of(
                 // [0] 이메일 잠금: 없거나, 인증 전이고 pending이 만료된 경우에만 인수한다.

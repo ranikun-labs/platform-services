@@ -110,10 +110,9 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
         String condition = "#v = :readV AND " + markerCondition("#ra", ":readRA", expected.revokedAfter(), values)
                 + " AND " + markerCondition("#mra", ":readMRA", expected.mcpRevokedAfter(), values);
 
-        String auditId = SecureTokenGenerator.uuidV4().toString();
         Map<String, AttributeValue> auditItem = new HashMap<>();
         auditItem.put("pk", s(ACCOUNT_PREFIX + accountId));
-        auditItem.put("sk", s("AUDIT#" + audit.at() + "#" + auditId));
+        auditItem.put("sk", s(DynamoAuditKeys.sk(audit.at().getEpochSecond())));
         auditItem.put("action", s(audit.action()));
         auditItem.put("at", n(audit.at().getEpochSecond()));
 
@@ -208,7 +207,7 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
         String condition = "#v = :readV AND #s = :active AND (attribute_not_exists(#d) OR #d = :revoked)";
         Map<String, AttributeValue> auditItem = new HashMap<>();
         auditItem.put("pk", s(ACCOUNT_PREFIX + accountId));
-        auditItem.put("sk", s("AUDIT#" + audit.at() + "#" + SecureTokenGenerator.uuidV4()));
+        auditItem.put("sk", s(DynamoAuditKeys.sk(audit.at().getEpochSecond())));
         auditItem.put("action", s(audit.action()));
         auditItem.put("at", n(audit.at().getEpochSecond()));
         List<TransactWriteItem> items = List.of(
