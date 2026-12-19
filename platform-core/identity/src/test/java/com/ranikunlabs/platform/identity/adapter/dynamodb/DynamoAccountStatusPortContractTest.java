@@ -9,7 +9,11 @@ import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountS
 import com.ranikunlabs.platform.identity.contract.IdentityPortContractTest;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -21,7 +25,9 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -99,7 +105,7 @@ class DynamoAccountStatusPortContractTest extends IdentityPortContractTest<Accou
     }
 
     @Test
-    void readsAreConsistentAfterAWriteToTheSameRow() throws Exception {
+    void readReflectsTheLatestWriteToTheRow() throws Exception {
         UUID account = UUID.randomUUID();
         AccountStatusPort port = createPort();
         seedStatus(account, "ACTIVE");
@@ -109,4 +115,20 @@ class DynamoAccountStatusPortContractTest extends IdentityPortContractTest<Accou
 
         assertThat(port.findStatus(account)).contains(AccountStatus.SUSPENDED);
     }
+
+    /** Proves the ConsistentRead flag on the request itself, not just the observed value. */
+    @Test
+    void readIssuesAConsistentReadRequest() {
+        DynamoDbClient dynamo = mock(DynamoDbClient.class);
+        when(dynamo.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().build());
+        AccountStatusPort port = new DynamoAccountStatusPortAdapter(
+                new DynamoAccountStatusMirrorAdapter(dynamo, TABLE, CLOCK));
+
+        assertThat(port.findStatus(UUID.randomUUID())).isEmpty();
+
+        ArgumentCaptor<GetItemRequest> request = ArgumentCaptor.forClass(GetItemRequest.class);
+        verify(dynamo).getItem(request.capture());
+        assertThat(request.getValue().consistentRead()).isTrue();
+    }
 }
+

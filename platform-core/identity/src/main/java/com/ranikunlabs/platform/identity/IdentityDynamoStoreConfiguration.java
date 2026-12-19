@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity;
 
+import com.ranikunlabs.platform.identity.DevAiAuthProperties;
 import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
 import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
 import com.ranikunlabs.platform.identity.adapter.devai.SecretsManagerSecretFetcher;
@@ -13,6 +14,7 @@ import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountS
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
@@ -90,63 +92,6 @@ public class IdentityDynamoStoreConfiguration {
         return new IdentityDynamoStoreReadiness();
     }
 
-    /** Account-status read port for the general path. Reads go through the mirror, which is ConsistentRead. */
-    @Bean
-    AccountStatusPort accountStatusPort(
-            IdentityDynamoStoreReadiness readiness, AccountStatusMirrorPort mirror,
-            IdentityAccountStatusProperties properties) {
-        properties.requireCompleteWhenEnabled();
-        return new DynamoAccountStatusPortAdapter(mirror);
-    }
-
-    /** Email index key provider: the Dev AI key (secret id and keyId), fetched lazily. */
-    @Bean
-    EmailIndexKeyProvider identityEmailIndexKeyProvider(
-            IdentityDynamoStoreReadiness readiness, Environment environment,
-            ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetchers) {
-        return LazySecretKeyProvider.forEmailIndex(
-                requiredProperty(environment, EMAIL_KEY_SECRET_ID),
-                requiredProperty(environment, EMAIL_KEY_ID),
-                fetchers.getIfAvailable(SecretsManagerSecretFetcher::new));
-    }
-
-    /** The same HMAC keyer implementation Dev AI uses, over the same key provider. */
-    @Bean
-    EmailIndexKeyer identityEmailIndexKeyer(
-            IdentityDynamoStoreReadiness readiness, EmailIndexKeyProvider keys) {
-        return new HmacEmailIndexKeyer(keys);
-    }
-
-    @Bean
-    AccountRegistrationPort accountRegistrationPort(
-            IdentityDynamoStoreReadiness readiness, DynamoDbClient dynamo,
-            IdentityAccountStatusProperties properties, EmailIndexKeyer keyer, Environment environment) {
-        properties.requireCompleteWhenEnabled();
-        return new DynamoAccountRegistrationAdapter(
-                dynamo,
-                requiredProperty(environment, IDENTITY_TABLE),
-                properties.accountStatusTable(),
-                Clock.systemUTC(),
-                Duration.ofSeconds(pendingWindowSeconds(environment)),
-                CONFLICT_RETRY_DELAY_MILLIS,
-                keyer);
-    }
-
-    @Bean
-    CredentialPort credentialPort(
-            IdentityDynamoStoreReadiness readiness, DynamoDbClient dynamo, PasswordEncoder passwordEncoder,
-            EmailIndexKeyProvider keys, IdentityAccountStatusProperties properties, Environment environment) {
-        properties.requireCompleteWhenEnabled();
-        return new DynamoCredentialAdapter(
-                dynamo,
-                requiredProperty(environment, IDENTITY_TABLE),
-                passwordEncoder,
-                Clock.systemUTC(),
-                com.ranikunlabs.platform.identity.DevAiAuthProperties.DEFAULT_LOGIN_FAILURE_LIMIT,
-                com.ranikunlabs.platform.identity.DevAiAuthProperties.DEFAULT_LOGIN_LOCKOUT_SECONDS,
-                keys);
-    }
-
     /** General-path override first, then the Dev AI value. Neither set fails startup; no default is invented. */
     static long pendingWindowSeconds(Environment environment) {
         Long value = environment.getProperty(REGISTRATION_PENDING_WINDOW_OVERRIDE, Long.class);
@@ -166,6 +111,75 @@ public class IdentityDynamoStoreConfiguration {
             throw new IllegalStateException("platform.identity.store=dynamodb requires " + name);
         }
         return value;
+    }
+
+    /**
+     * General-path ports (RPL-561 R1). Off by default ({@code platform.identity.general-path.enabled=false}), so
+     * store=dynamodb without this flag starts exactly as before (the Lambda runtime does not set it). When ON, the Dev AI
+     * key and pending settings are required and a missing value fails startup (fail-closed).
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnProperty(prefix = "platform.identity.general-path", name = "enabled", havingValue = "true")
+    static class GeneralPathPortConfiguration {
+
+        /** Account-status read port for the general path. Reads go through the mirror, which is ConsistentRead. */
+        @Bean
+        AccountStatusPort accountStatusPort(
+                IdentityDynamoStoreReadiness readiness, AccountStatusMirrorPort mirror,
+                IdentityAccountStatusProperties properties) {
+            properties.requireCompleteWhenEnabled();
+            return new DynamoAccountStatusPortAdapter(mirror);
+        }
+
+        /** Email index key provider: the Dev AI key (secret id and keyId), fetched lazily. */
+        @Bean
+        EmailIndexKeyProvider identityEmailIndexKeyProvider(
+                IdentityDynamoStoreReadiness readiness, Environment environment,
+                ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetchers) {
+            return LazySecretKeyProvider.forEmailIndex(
+                    requiredProperty(environment, EMAIL_KEY_SECRET_ID),
+                    requiredProperty(environment, EMAIL_KEY_ID),
+                    fetchers.getIfAvailable(SecretsManagerSecretFetcher::new));
+        }
+
+        /** The same HMAC keyer implementation Dev AI uses, over the same key provider. */
+        @Bean
+        EmailIndexKeyer identityEmailIndexKeyer(
+                IdentityDynamoStoreReadiness readiness, EmailIndexKeyProvider keys) {
+            return new HmacEmailIndexKeyer(keys);
+        }
+
+        @Bean
+        AccountRegistrationPort accountRegistrationPort(
+                IdentityDynamoStoreReadiness readiness, DynamoDbClient dynamo,
+                IdentityAccountStatusProperties properties, EmailIndexKeyer keyer, Environment environment) {
+            properties.requireCompleteWhenEnabled();
+            return new DynamoAccountRegistrationAdapter(
+                    dynamo,
+                    requiredProperty(environment, IDENTITY_TABLE),
+                    properties.accountStatusTable(),
+                    Clock.systemUTC(),
+                    Duration.ofSeconds(pendingWindowSeconds(environment)),
+                    CONFLICT_RETRY_DELAY_MILLIS,
+                    keyer);
+        }
+
+        @Bean
+        CredentialPort credentialPort(
+                IdentityDynamoStoreReadiness readiness, DynamoDbClient dynamo, PasswordEncoder passwordEncoder,
+                EmailIndexKeyProvider keys, IdentityAccountStatusProperties properties, Environment environment) {
+            properties.requireCompleteWhenEnabled();
+            return new DynamoCredentialAdapter(
+                    dynamo,
+                    requiredProperty(environment, IDENTITY_TABLE),
+                    passwordEncoder,
+                    Clock.systemUTC(),
+                    environment.getProperty("platform.identity.dev-ai-auth.login-failure-limit", Integer.class,
+                            DevAiAuthProperties.DEFAULT_LOGIN_FAILURE_LIMIT),
+                    environment.getProperty("platform.identity.dev-ai-auth.login-lockout-seconds", Long.class,
+                            DevAiAuthProperties.DEFAULT_LOGIN_LOCKOUT_SECONDS),
+                    keys);
+        }
     }
 
     /** Marker bean: the DynamoDB store prerequisites passed. */
