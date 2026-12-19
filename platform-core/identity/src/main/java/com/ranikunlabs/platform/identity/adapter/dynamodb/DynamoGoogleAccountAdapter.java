@@ -87,7 +87,7 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
      */
     private Resolution tryCreate(String sub, String email, String emailPk, UUID accountId, long now, String pendingOwner) {
         String acct = accountId.toString();
-        String auditSk = "AUDIT#" + clock.instant() + "#" + SecureTokenGenerator.uuidV4();
+        String auditSk = DynamoAuditKeys.sk(now);
         List<TransactWriteItem> items = new java.util.ArrayList<>(List.of(
                 // [0] 잠금이 없을 때는 아무도 새로 만들지 않았어야 하고, pending일 때는 읽은 소유자 그대로여야 한다.
                 DynamoTransactions.put(identityTable, Map.of(
@@ -130,7 +130,7 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
         if (pendingOwner != null) {
             // [6] 인수당한 pending 계정 쪽 감사(계약 L.8). 같은 Transact라서 인수와 감사가 함께 성공하거나 함께 실패한다.
             items.add(DynamoTransactions.put(identityTable, Map.of(
-                            "pk", s("ACCT#" + pendingOwner), "sk", s("AUDIT#" + now + "#" + SecureTokenGenerator.uuidV4()),
+                            "pk", s("ACCT#" + pendingOwner), "sk", s(DynamoAuditKeys.sk(now)),
                             "action", s("DEV_AI_GOOGLE_PENDING_TAKEOVER"), "at", n(now),
                             "takenOverBy", s(acct)),
                     "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));

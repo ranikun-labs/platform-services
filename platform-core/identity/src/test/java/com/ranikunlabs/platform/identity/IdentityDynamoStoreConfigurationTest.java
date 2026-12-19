@@ -2,6 +2,8 @@ package com.ranikunlabs.platform.identity;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -14,11 +16,18 @@ class IdentityDynamoStoreConfigurationTest {
             "platform.identity.account-status.account-status-table=test-account-status",
             "platform.identity.account-status.handoff-table=test-handoff",
             "platform.identity.account-status.clock-skew-seconds=30",
-            "platform.identity.account-status.endpoint-override=http://127.0.0.1:9"
+            "platform.identity.account-status.endpoint-override=http://127.0.0.1:9",
+            "platform.identity.dev-ai-auth.identity-table=test-identity",
+            "platform.identity.dev-ai-auth.email-key-secret-id=test-email-key-secret",
+            "platform.identity.dev-ai-auth.email-key-id=k1",
+            "platform.identity.dev-ai-auth.pending-window-seconds=600"
     };
 
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
-            .withUserConfiguration(IdentityDynamoStoreConfiguration.class);
+            // The Dynamo store now binds AccountStatusPort, which needs the account-status mirror from the
+            // account-status composition. Without it the port bean cannot be created.
+            .withUserConfiguration(IdentityDynamoStoreConfiguration.class, IdentityAccountStatusConfiguration.class)
+                    .withBean(PasswordEncoder.class, BCryptPasswordEncoder::new);
 
     @Test
     void startsWhenOnlyTheDynamoPrerequisitesAreSet() {

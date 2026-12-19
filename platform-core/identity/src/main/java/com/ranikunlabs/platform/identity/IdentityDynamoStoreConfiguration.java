@@ -1,22 +1,53 @@
 package com.ranikunlabs.platform.identity;
 
+import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
+import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
+import com.ranikunlabs.platform.identity.adapter.devai.SecretsManagerSecretFetcher;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountRegistrationAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusPortAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
+import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
+import com.ranikunlabs.platform.identity.application.port.AccountStatusPort;
+import com.ranikunlabs.platform.identity.application.port.CredentialPort;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Wiring slot for {@code platform.identity.store=dynamodb}.
+ * Wiring for {@code platform.identity.store=dynamodb} (RPL-561, RPL-559 단계 2 T-01·T-02·T-10).
  *
- * <p>No DynamoDB system-of-record adapter is registered here yet. The login, registration, and refresh
- * adapters are still unimplemented, so no bean is created for those ports and no JPA bean is created either.
- * The readiness bean fails fast in two cases: the DynamoDB store is selected without its prerequisite
- * (account-status enabled with complete settings), or a relational-only composition is also switched on. Either
- * would otherwise start silently against a store that cannot serve it.
+ * <p>Exposes the general-path ports that have a DynamoDB adapter: account status ({@link AccountStatusPort}),
+ * registration ({@link AccountRegistrationPort}), and credentials ({@link CredentialPort}). All of them are
+ * gated by {@link IdentityStore.DynamoCondition}, so {@code store=jpa} creates none of them.
+ *
+ * <p>Key and setting reuse (no new defaults, one key space for the shared Identity table):
+ * <ul>
+ *   <li>The email index key is the Dev AI one: {@code platform.identity.dev-ai-auth.email-key-secret-id} and
+ *       {@code email-key-id}, with the same {@link HmacEmailIndexKeyer} implementation. Two keys would split the
+ *       email uniqueness space on the shared table, so there is no separate general-path key.</li>
+ *   <li>The pending window is Dev AI's {@code platform.identity.dev-ai-auth.pending-window-seconds}. The general
+ *       path may override it with {@code platform.identity.registration.pending-window-seconds}. If neither is set,
+ *       startup fails. Dev AI has no code default for this value, so none is added here.</li>
+ *   <li>Login failure limit and lockout use the Dev AI defaults ({@link DevAiAuthProperties}).</li>
+ * </ul>
+ * Keys are read lazily on first use (the same fetcher as Dev AI), so cold start reads no secret.
+ *
+ * <p>The readiness bean fails fast in two cases: the DynamoDB store is selected without its prerequisite
+ * (account-status enabled with complete settings), or a relational-only composition is also switched on. Every
+ * port bean takes the readiness bean as a parameter, so the check runs before any port is created.
  */
 @Configuration(proxyBeanMethods = false)
 @Conditional(IdentityStore.DynamoCondition.class)
@@ -29,6 +60,13 @@ public class IdentityDynamoStoreConfiguration {
             "platform.identity.carelog-registration.enabled",
             "platform.identity.finance-reference.enabled",
             "platform.identity.shared-signup.enabled");
+
+    static final String IDENTITY_TABLE = "platform.identity.dev-ai-auth.identity-table";
+    static final String EMAIL_KEY_SECRET_ID = "platform.identity.dev-ai-auth.email-key-secret-id";
+    static final String EMAIL_KEY_ID = "platform.identity.dev-ai-auth.email-key-id";
+    static final String DEV_AI_PENDING_WINDOW = "platform.identity.dev-ai-auth.pending-window-seconds";
+    static final String REGISTRATION_PENDING_WINDOW_OVERRIDE = "platform.identity.registration.pending-window-seconds";
+    private static final long CONFLICT_RETRY_DELAY_MILLIS = 40;
 
     @Bean
     IdentityDynamoStoreReadiness identityDynamoStoreReadiness(
@@ -50,6 +88,84 @@ public class IdentityDynamoStoreConfiguration {
                             + String.join(", ", enabled) + " must be false");
         }
         return new IdentityDynamoStoreReadiness();
+    }
+
+    /** Account-status read port for the general path. Reads go through the mirror, which is ConsistentRead. */
+    @Bean
+    AccountStatusPort accountStatusPort(
+            IdentityDynamoStoreReadiness readiness, AccountStatusMirrorPort mirror,
+            IdentityAccountStatusProperties properties) {
+        properties.requireCompleteWhenEnabled();
+        return new DynamoAccountStatusPortAdapter(mirror);
+    }
+
+    /** Email index key provider: the Dev AI key (secret id and keyId), fetched lazily. */
+    @Bean
+    EmailIndexKeyProvider identityEmailIndexKeyProvider(
+            IdentityDynamoStoreReadiness readiness, Environment environment,
+            ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetchers) {
+        return LazySecretKeyProvider.forEmailIndex(
+                requiredProperty(environment, EMAIL_KEY_SECRET_ID),
+                requiredProperty(environment, EMAIL_KEY_ID),
+                fetchers.getIfAvailable(SecretsManagerSecretFetcher::new));
+    }
+
+    /** The same HMAC keyer implementation Dev AI uses, over the same key provider. */
+    @Bean
+    EmailIndexKeyer identityEmailIndexKeyer(
+            IdentityDynamoStoreReadiness readiness, EmailIndexKeyProvider keys) {
+        return new HmacEmailIndexKeyer(keys);
+    }
+
+    @Bean
+    AccountRegistrationPort accountRegistrationPort(
+            IdentityDynamoStoreReadiness readiness, DynamoDbClient dynamo,
+            IdentityAccountStatusProperties properties, EmailIndexKeyer keyer, Environment environment) {
+        properties.requireCompleteWhenEnabled();
+        return new DynamoAccountRegistrationAdapter(
+                dynamo,
+                requiredProperty(environment, IDENTITY_TABLE),
+                properties.accountStatusTable(),
+                Clock.systemUTC(),
+                Duration.ofSeconds(pendingWindowSeconds(environment)),
+                CONFLICT_RETRY_DELAY_MILLIS,
+                keyer);
+    }
+
+    @Bean
+    CredentialPort credentialPort(
+            IdentityDynamoStoreReadiness readiness, DynamoDbClient dynamo, PasswordEncoder passwordEncoder,
+            EmailIndexKeyProvider keys, IdentityAccountStatusProperties properties, Environment environment) {
+        properties.requireCompleteWhenEnabled();
+        return new DynamoCredentialAdapter(
+                dynamo,
+                requiredProperty(environment, IDENTITY_TABLE),
+                passwordEncoder,
+                Clock.systemUTC(),
+                com.ranikunlabs.platform.identity.DevAiAuthProperties.DEFAULT_LOGIN_FAILURE_LIMIT,
+                com.ranikunlabs.platform.identity.DevAiAuthProperties.DEFAULT_LOGIN_LOCKOUT_SECONDS,
+                keys);
+    }
+
+    /** General-path override first, then the Dev AI value. Neither set fails startup; no default is invented. */
+    static long pendingWindowSeconds(Environment environment) {
+        Long value = environment.getProperty(REGISTRATION_PENDING_WINDOW_OVERRIDE, Long.class);
+        if (value == null) {
+            value = environment.getProperty(DEV_AI_PENDING_WINDOW, Long.class);
+        }
+        if (value == null || value < 1) {
+            throw new IllegalStateException("platform.identity.store=dynamodb requires " + REGISTRATION_PENDING_WINDOW_OVERRIDE
+                    + " or " + DEV_AI_PENDING_WINDOW + " (a positive number of seconds)");
+        }
+        return value;
+    }
+
+    static String requiredProperty(Environment environment, String name) {
+        String value = environment.getProperty(name);
+        if (value == null || value.isBlank()) {
+            throw new IllegalStateException("platform.identity.store=dynamodb requires " + name);
+        }
+        return value;
     }
 
     /** Marker bean: the DynamoDB store prerequisites passed. */

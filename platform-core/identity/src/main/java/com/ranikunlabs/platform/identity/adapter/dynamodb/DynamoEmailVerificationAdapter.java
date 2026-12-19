@@ -233,7 +233,7 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
                         Map.of("#a", "accountId", "#va", "verifiedAt"),
                         Map.of(":now", n(now), ":acct", s(acct))),
                 DynamoTransactions.put(identityTable, Map.of(
-                                "pk", s("ACCT#" + acct), "sk", s("AUDIT#" + now + "#" + SecureTokenGenerator.uuidV4()),
+                                "pk", s("ACCT#" + acct), "sk", s(DynamoAuditKeys.sk(now)),
                                 "action", s("EMAIL_VERIFIED"), "at", n(now)),
                         "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
         return switch (transactions.executeWithRetry(items, SecureTokenGenerator.uuidV4().toString())) {

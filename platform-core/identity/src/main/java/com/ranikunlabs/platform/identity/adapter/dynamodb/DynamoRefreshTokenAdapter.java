@@ -253,7 +253,7 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
                         Map.of(":now", n(now), ":reason", s(reason))),
                 DynamoTransactions.put(identityTable,
                         Map.of(PK, s(ACCOUNT_PREFIX + accountId),
-                                SK, s("AUDIT#" + now + "#" + SecureTokenGenerator.uuidV4()),
+                                SK, s(DynamoAuditKeys.sk(now)),
                                 "action", s(reason), "familyId", s(familyId), "at", n(now)),
                         NOT_EXISTS_PK, NAMES_PK, Map.of()));
         DynamoTransactions.Outcome outcome;
