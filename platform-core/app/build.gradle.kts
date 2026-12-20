@@ -66,6 +66,9 @@ dependencies {
     // springboot4 container 3.0.6 is built against Spring Boot 4.0.8; this repo uses 4.1.1 (see docs/runbooks).
     lambdaImplementation("com.amazonaws.serverless:aws-serverless-java-container-springboot4:3.0.6")
     lambdaImplementation("com.amazonaws:aws-lambda-java-core:1.4.1")
+    // Test-only: the lambda test stubs the DynamoDB client type (identity declares it as implementation, so it is not inherited).
+    lambdaTestImplementation(platform("software.amazon.awssdk:bom:2.60.3"))
+    lambdaTestImplementation("software.amazon.awssdk:dynamodb")
 }
 
 tasks.withType<Test>().configureEach {
