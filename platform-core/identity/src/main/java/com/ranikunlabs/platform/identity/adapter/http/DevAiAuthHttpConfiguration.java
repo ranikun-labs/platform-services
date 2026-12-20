@@ -68,7 +68,8 @@ public class DevAiAuthHttpConfiguration {
                 // CORS는 인프라(API Gateway)가 아니라 여기서만 둔다. 둘 다 두면 헤더가 중복된다.
                 .cors(cors -> cors.configurationSource(corsSource))
                 .addFilterAfter(new DevAiRequestBodyLimitFilter(), CorsFilter.class)
-                .addFilterAfter(new DevAiIpRateLimitFilter(authRateLimitBuckets(rateLimit), limiter), CorsFilter.class)
+                .addFilterAfter(new DevAiIpRateLimitFilter(authRateLimitBuckets(rateLimit),
+                        Set.of(DevAiAuthController.LOGOUT, DevAiGoogleController.CALLBACK), limiter), CorsFilter.class)
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(authorize -> authorize.anyRequest().permitAll());

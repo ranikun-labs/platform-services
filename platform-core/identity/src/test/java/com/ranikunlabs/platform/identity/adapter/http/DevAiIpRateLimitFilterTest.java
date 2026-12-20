@@ -9,6 +9,7 @@ import org.springframework.mock.web.MockHttpServletResponse;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -104,8 +105,45 @@ class DevAiIpRateLimitFilterTest {
         MockHttpServletRequest preflight = new MockHttpServletRequest("OPTIONS", LOGIN);
         preflight.setRemoteAddr("203.0.113.7");
         filter.doFilter(preflight, new MockHttpServletResponse(), new MockFilterChain());
-        filter.doFilter(post(DevAiAuthController.LOGOUT, "203.0.113.7"), new MockHttpServletResponse(), new MockFilterChain());
+        DevAiIpRateLimitFilter withExclusion = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET),
+                Set.of(DevAiAuthController.LOGOUT), limiter);
+        MockFilterChain logoutChain = new MockFilterChain();
+        withExclusion.doFilter(post(DevAiAuthController.LOGOUT, "203.0.113.7"), new MockHttpServletResponse(), logoutChain);
 
+        assertThat(limiter.addresses).isEmpty();
+        assertThat(logoutChain.getRequest()).isNotNull();
+    }
+
+    /** MAJOR-1 회귀: 인코딩 변형도 디스패처와 같은 경로로 판정해 한도를 건너뛸 수 없다. */
+    @Test
+    void percentEncodedVariantsOfLimitedPathsAreStillRateLimited() throws Exception {
+        RecordingLimiter limiter = new RecordingLimiter();
+        limiter.next = new DevAiIpRateLimiter.Decision(false, 9);
+        DevAiIpRateLimitFilter filter = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET), limiter);
+        for (String uri : List.of("/api/v1/auth/dev-ai/session/%6Cogin", "/api/v1/auth/dev-ai/session/login")) {
+            MockHttpServletResponse response = new MockHttpServletResponse();
+            MockFilterChain chain = new MockFilterChain();
+            filter.doFilter(post(uri, "203.0.113.7"), response, chain);
+            assertThat(response.getStatus()).as(uri).isEqualTo(429);
+            assertThat(chain.getRequest()).as(uri).isNull();
+        }
+        assertThat(limiter.addresses).hasSize(2);
+    }
+
+    /** 체인에 들어왔지만 버킷도 제외도 아닌 판정 불가 변형은 핸들러에 닿기 전에 거부한다. */
+    @Test
+    void undeterminableChainVariantIsRejectedBeforeTheHandler() throws Exception {
+        RecordingLimiter limiter = new RecordingLimiter();
+        DevAiIpRateLimitFilter filter = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET),
+                Set.of(DevAiAuthController.LOGOUT), limiter);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        MockFilterChain chain = new MockFilterChain();
+
+        filter.doFilter(post("/api/v1/auth/dev-ai/session/logIn", "203.0.113.7"), response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(400);
+        assertThat(response.getContentAsString()).isEqualTo(DevAiIpRateLimitFilter.INVALID_PATH_BODY);
+        assertThat(chain.getRequest()).isNull();
         assertThat(limiter.addresses).isEmpty();
     }
 }
