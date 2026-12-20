@@ -53,6 +53,8 @@ dependencies {
     testImplementation("com.tngtech.archunit:archunit-junit5:1.3.0")
     testImplementation("org.testcontainers:testcontainers:1.21.4")
     testImplementation("org.testcontainers:postgresql:1.21.4")
+    // 실제 DynamoDB 엔진 검증(RPL-450 MINOR-2). Docker 없이 인메모리로 돈다.
+    testImplementation("com.amazonaws:DynamoDBLocal:2.6.1")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
