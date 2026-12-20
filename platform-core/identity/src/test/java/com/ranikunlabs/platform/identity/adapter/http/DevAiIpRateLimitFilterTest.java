@@ -146,4 +146,65 @@ class DevAiIpRateLimitFilterTest {
         assertThat(chain.getRequest()).isNull();
         assertThat(limiter.addresses).isEmpty();
     }
+
+    /** RPL-450: Lambda에서 루프백·주소 없음이면 계수하지 않고 503으로 거부한다(저장소 장애와 같은 응답 형식). */
+    @Test
+    void requireClientIpRejectsLoopbackOrMissingAddressWith503WithoutCounting() throws Exception {
+        for (String address : new String[] {"127.0.0.1", "127.0.0.2", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1",
+                "0.0.0.0", "::", "", "   ", "not-an-ip", "example.com", "999.1.1.1", "203.0.113.7%eth0", null}) {
+            RecordingLimiter limiter = new RecordingLimiter();
+            DevAiIpRateLimitFilter filter = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET), Set.of(),
+                    limiter, true);
+            MockHttpServletResponse response = new MockHttpServletResponse();
+            MockFilterChain chain = new MockFilterChain();
+
+            filter.doFilter(post(LOGIN, address), response, chain);
+
+            assertThat(response.getStatus()).as(address).isEqualTo(503);
+            assertThat(response.getContentAsString()).as(address).isEqualTo(DevAiIpRateLimitFilter.UNAVAILABLE_BODY);
+            assertThat(response.getHeader("Retry-After")).as(address).isNull();
+            assertThat(chain.getRequest()).as(address).isNull();
+            assertThat(limiter.addresses).as(address).isEmpty();
+        }
+    }
+
+    @Test
+    void requireClientIpStillCountsRealClientAddresses() throws Exception {
+        RecordingLimiter limiter = new RecordingLimiter();
+        DevAiIpRateLimitFilter filter = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET), Set.of(), limiter, true);
+        MockFilterChain chain = new MockFilterChain();
+
+        filter.doFilter(post(LOGIN, "203.0.113.7"), new MockHttpServletResponse(), chain);
+        filter.doFilter(post(LOGIN, "2001:db8::42"), new MockHttpServletResponse(), new MockFilterChain());
+
+        assertThat(limiter.addresses).containsExactly("203.0.113.7", "2001:db8::42");
+        assertThat(chain.getRequest()).isNotNull();
+    }
+
+    /** 플래그가 꺼진 로컬·ECS 경로는 기존 동작을 그대로 쓴다(루프백도 계수한다). */
+    @Test
+    void flagOffKeepsExistingBehaviourForLoopbackAddress() throws Exception {
+        RecordingLimiter limiter = new RecordingLimiter();
+        DevAiIpRateLimitFilter filter = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET), Set.of(), limiter, false);
+        MockFilterChain chain = new MockFilterChain();
+
+        filter.doFilter(post(LOGIN, "127.0.0.1"), new MockHttpServletResponse(), chain);
+
+        assertThat(limiter.addresses).containsExactly("127.0.0.1");
+        assertThat(chain.getRequest()).isNotNull();
+    }
+
+    /** 제외 경로(logout)는 버킷이 없으므로 플래그와 무관하게 세지 않고 통과한다. */
+    @Test
+    void requireClientIpDoesNotAffectExcludedPaths() throws Exception {
+        RecordingLimiter limiter = new RecordingLimiter();
+        DevAiIpRateLimitFilter filter = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET),
+                Set.of(DevAiAuthController.LOGOUT), limiter, true);
+        MockFilterChain chain = new MockFilterChain();
+
+        filter.doFilter(post(DevAiAuthController.LOGOUT, "127.0.0.1"), new MockHttpServletResponse(), chain);
+
+        assertThat(chain.getRequest()).isNotNull();
+        assertThat(limiter.addresses).isEmpty();
+    }
 }

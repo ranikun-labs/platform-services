@@ -9,7 +9,7 @@ class DevAiIpRateLimitPropertiesTest {
 
     @Test
     void defaultsAreOnWithContractCodeDefaults() {
-        DevAiIpRateLimitProperties p = new DevAiIpRateLimitProperties(null, null, null, null, null, null, null, null);
+        DevAiIpRateLimitProperties p = new DevAiIpRateLimitProperties(null, null, null, null, null, null, null, null, null);
 
         assertThat(p.enabled()).isTrue();
         assertThat(p.login().limit()).isEqualTo(20);
@@ -19,12 +19,13 @@ class DevAiIpRateLimitPropertiesTest {
         assertThat(p.verifyRequest().windowSeconds()).isEqualTo(600L);
         assertThat(p.consent().limit()).isEqualTo(30);
         assertThat(p.refresh().limit()).isEqualTo(60);
+        assertThat(p.requireClientIp()).isFalse();
     }
 
     @Test
     void partialOverrideKeepsDefaultWindow() {
         DevAiIpRateLimitProperties p = new DevAiIpRateLimitProperties(false,
-                new DevAiIpRateLimitProperties.Limit(7, null), null, null, null, null, null, null);
+                new DevAiIpRateLimitProperties.Limit(7, null), null, null, null, null, null, null, null);
 
         assertThat(p.enabled()).isFalse();
         assertThat(p.login().limit()).isEqualTo(7);
@@ -34,10 +35,10 @@ class DevAiIpRateLimitPropertiesTest {
     @Test
     void zeroLimitOrWindowIsRejectedBecauseItWouldRemoveTheLimit() {
         assertThatThrownBy(() -> new DevAiIpRateLimitProperties(true,
-                new DevAiIpRateLimitProperties.Limit(0, 60L), null, null, null, null, null, null))
+                new DevAiIpRateLimitProperties.Limit(0, 60L), null, null, null, null, null, null, null))
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> new DevAiIpRateLimitProperties(true,
-                new DevAiIpRateLimitProperties.Limit(5, 0L), null, null, null, null, null, null))
+                new DevAiIpRateLimitProperties.Limit(5, 0L), null, null, null, null, null, null, null))
                 .isInstanceOf(IllegalStateException.class);
     }
 }

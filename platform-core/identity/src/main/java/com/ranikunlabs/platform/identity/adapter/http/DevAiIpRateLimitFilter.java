@@ -13,10 +13,13 @@ import org.springframework.web.util.pattern.PathPattern;
 import org.springframework.web.util.pattern.PathPatternParser;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Dev AI 비인증·남용 가능 경로의 IP 단위 제한(RPL-450). 경로별 버킷과 한도를 받아 한도를 넘으면 429와 Retry-After를 준다.
@@ -32,6 +35,8 @@ import java.util.Set;
  *       프록시를 거치면 sourceIp가 프록시 주소가 되어 모든 사용자가 한 버킷을 공유한다. 이 구현은 그 경우를 막지 못한다.</li>
  *   <li>OPTIONS(CORS preflight)는 세지 않는다. 제외 목록(logout, Google callback)은 세지 않고 통과시킨다.</li>
  *   <li>저장소 장애는 503으로 거부한다(fail-closed).</li>
+ *   <li>{@code requireClientIp}가 켜져 있으면(Lambda 프로필) 클라이언트 주소가 없거나 루프백·미지정·해석 불가일 때
+ *       계수하지 않고 503으로 거부한다. 주소가 없는 요청이 전원 한 버킷을 공유하는 것을 막는다(RPL-450).</li>
  *   <li>응답 본문은 고정 오류 코드만 쓴다. 계정 존재 여부·IP·한도 값은 싣지 않는다. 로그에는 버킷 이름과 예외 종류만 남긴다.</li>
  * </ul>
  */
@@ -46,21 +51,36 @@ final class DevAiIpRateLimitFilter extends OncePerRequestFilter {
     record Bucket(String name, int limit, long windowSeconds) {
     }
 
+    /** IP 리터럴만 허용한다. 호스트 이름은 InetAddress 조회가 DNS를 타므로 형식으로 먼저 걸러낸다. */
+    private static final Pattern IP_LITERAL = Pattern.compile(
+            "(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)){3})"
+                    + "|(?=.*:)[0-9A-Fa-f:.]+");
+
     private static final PathPatternParser PATTERNS = PathPatternParser.defaultInstance;
     private final Map<PathPattern, Bucket> bucketsByPattern;
     private final Set<PathPattern> excludedPatterns;
     private final DevAiIpRateLimiter limiter;
+    private final boolean requireClientIp;
 
     /**
      * @param bucketsByPath 제한할 리터럴 경로와 버킷
      * @param excluded      세지 않고 통과시킬 리터럴 경로(logout, Google callback). 체인 경로 중 여기도 버킷도 아닌 변형은 거부한다.
      */
     DevAiIpRateLimitFilter(Map<String, Bucket> bucketsByPath, Set<String> excluded, DevAiIpRateLimiter limiter) {
+        this(bucketsByPath, excluded, limiter, false);
+    }
+
+    /**
+     * @param requireClientIp true면 사용할 수 없는 클라이언트 주소를 503으로 거부한다(Lambda 프로필에서만 켠다).
+     */
+    DevAiIpRateLimitFilter(Map<String, Bucket> bucketsByPath, Set<String> excluded, DevAiIpRateLimiter limiter,
+                           boolean requireClientIp) {
         Map<PathPattern, Bucket> compiled = new LinkedHashMap<>();
         Objects.requireNonNull(bucketsByPath).forEach((path, bucket) -> compiled.put(PATTERNS.parse(path), bucket));
         this.bucketsByPattern = Map.copyOf(compiled);
         this.excludedPatterns = Set.copyOf(excluded.stream().map(PATTERNS::parse).toList());
         this.limiter = Objects.requireNonNull(limiter);
+        this.requireClientIp = requireClientIp;
     }
 
     DevAiIpRateLimitFilter(Map<String, Bucket> bucketsByPath, DevAiIpRateLimiter limiter) {
@@ -115,9 +135,16 @@ final class DevAiIpRateLimitFilter extends OncePerRequestFilter {
             chain.doFilter(request, response);
             return;
         }
+        String clientAddress = request.getRemoteAddr();
+        if (requireClientIp && !isUsableClientAddress(clientAddress)) {
+            // 주소 원문은 로그에 남기지 않는다. 버킷 이름만 남긴다.
+            log.warn("dev-ai ip rate limit client address unusable: bucket={}", bucket.name());
+            writeError(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, UNAVAILABLE_BODY);
+            return;
+        }
         DevAiIpRateLimiter.Decision decision;
         try {
-            decision = limiter.check(bucket.name(), request.getRemoteAddr(), bucket.limit(), bucket.windowSeconds());
+            decision = limiter.check(bucket.name(), clientAddress, bucket.limit(), bucket.windowSeconds());
         } catch (RuntimeException storageFailure) {
             log.warn("dev-ai ip rate limit unavailable: bucket={} cause={}", bucket.name(),
                     storageFailure.getClass().getSimpleName());
@@ -130,6 +157,23 @@ final class DevAiIpRateLimitFilter extends OncePerRequestFilter {
             return;
         }
         chain.doFilter(request, response);
+    }
+
+    /**
+     * 계수에 쓸 수 있는 원격 주소인지 판정한다. null·빈 값·IP 리터럴이 아닌 값·루프백(127.0.0.0/8, ::1, ::ffff:127.x)·
+     * 미지정(0.0.0.0, ::)은 거부한다. 루프백은 identity 없는 이벤트(payload 2.0, Function URL)에서 나오는 값이다.
+     */
+    static boolean isUsableClientAddress(String address) {
+        if (address == null || address.isBlank() || !IP_LITERAL.matcher(address).matches()) {
+            return false;
+        }
+        try {
+            // IP 리터럴이므로 DNS 조회 없이 파싱된다.
+            InetAddress parsed = InetAddress.getByName(address);
+            return !parsed.isLoopbackAddress() && !parsed.isAnyLocalAddress();
+        } catch (UnknownHostException invalid) {
+            return false;
+        }
     }
 
     private static void writeError(HttpServletResponse response, int status, String body) throws IOException {
