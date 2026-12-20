@@ -37,6 +37,6 @@ platform:
       region: ${PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION:}
       account-status-table: ${PLATFORM_IDENTITY_ACCOUNT_STATUS_TABLE:}
       handoff-table: ${PLATFORM_IDENTITY_HANDOFF_TABLE:}
-      # O-2 has no default. Startup fails when it is unset.
-      clock-skew-seconds: ${PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS}
+      # O-2: contract default 10s (range 0..30, enforced in IdentityAccountStatusProperties). Unset falls back to 10.
+      clock-skew-seconds: ${PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS:10}
       endpoint-override: ${PLATFORM_IDENTITY_ACCOUNT_STATUS_ENDPOINT_OVERRIDE:}
