@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.accountstatus;
 import com.ranikunlabs.platform.identity.IdentityAccountStatusConfiguration;
 import com.ranikunlabs.platform.identity.IdentityAccountStatusProperties;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 
@@ -25,12 +26,28 @@ class IdentityAccountStatusConfigurationTest {
     }
 
     @Test
-    void enabledWithoutClockSkewFailsStartupBecauseItHasNoDefault() {
+    void enabledWithoutClockSkewBindsContractDefaultTenSeconds() {
+        new ApplicationContextRunner()
+                .withUserConfiguration(PropertiesOnly.class)
+                .withPropertyValues(
+                        "platform.identity.account-status.enabled=true",
+                        "platform.identity.account-status.region=ap-northeast-2",
+                        "platform.identity.account-status.account-status-table=test-account-status",
+                        "platform.identity.account-status.handoff-table=test-handoff")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(IdentityAccountStatusProperties.class).clockSkewSeconds()).isEqualTo(10L);
+                });
+    }
+
+    @Test
+    void clockSkewAboveContractMaximumFailsStartup() {
         runner.withPropertyValues(
                 "platform.identity.account-status.enabled=true",
                 "platform.identity.account-status.region=ap-northeast-2",
                 "platform.identity.account-status.account-status-table=test-account-status",
-                "platform.identity.account-status.handoff-table=test-handoff")
+                "platform.identity.account-status.handoff-table=test-handoff",
+                "platform.identity.account-status.clock-skew-seconds=31")
                 .run(context -> {
                     assertThat(context).hasFailed();
                     assertThat(context.getStartupFailure()).hasStackTraceContaining("clock-skew-seconds");
@@ -53,5 +70,22 @@ class IdentityAccountStatusConfigurationTest {
         assertThatThrownBy(() -> new IdentityAccountStatusProperties(
                 true, "ap-northeast-2", "a", "b", -1L, null).requireCompleteWhenEnabled())
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void nullClockSkewDefaultsToTenAndRangeIsZeroToThirtyInclusive() {
+        assertThat(new IdentityAccountStatusProperties(true, "ap-northeast-2", "a", "b", null, null).clockSkewSeconds())
+                .isEqualTo(IdentityAccountStatusProperties.DEFAULT_CLOCK_SKEW_SECONDS)
+                .isEqualTo(10L);
+        new IdentityAccountStatusProperties(true, "ap-northeast-2", "a", "b", 0L, null).requireCompleteWhenEnabled();
+        new IdentityAccountStatusProperties(true, "ap-northeast-2", "a", "b", 30L, null).requireCompleteWhenEnabled();
+
+        assertThatThrownBy(() -> new IdentityAccountStatusProperties(
+                true, "ap-northeast-2", "a", "b", 31L, null).requireCompleteWhenEnabled())
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @EnableConfigurationProperties(IdentityAccountStatusProperties.class)
+    static class PropertiesOnly {
     }
 }
