@@ -203,9 +203,9 @@ public final class IdentityItemConverter {
                 new MigratedItem(Table.IDENTITY, ownerPk, "OWNER", Map.of(
                         "accountId", id,
                         "createdAt", floorSeconds(external.createdAtMicros()))),
+                // 역참조는 런타임 형태(linkedAt만)를 따른다. DynamoGoogleAccountAdapter [3]과 같다.
+                // 계정은 키(ACCT#<id>)로 식별한다. Aurora에는 linkedAt이 없어 created_at을 쓴다(추천, 매핑 명세 §1.2의 Owner 결정 전).
                 new MigratedItem(Table.IDENTITY, "ACCT#" + id, ownerPk, Map.of(
-                        "accountId", id,
-                        // Aurora에는 linkedAt이 없어 created_at을 쓴다(추천, 매핑 명세 §1.2의 Owner 결정 전).
                         "linkedAt", floorSeconds(external.createdAtMicros()))));
     }
 
