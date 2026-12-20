@@ -177,6 +177,18 @@ class IdentityMigrationVerifierTest {
     }
 
     @Test
+    void 런타임_형태의_역참조_항목은_accountId_없이도_통과한다() {
+        // DynamoGoogleAccountAdapter가 쓰는 역참조는 linkedAt만 가진다. 키(ACCT#<id>/EXT#...)로 계정을 식별한다.
+        Snapshot snapshot = sample();
+        List<MigratedItem> items = mutate(convert(snapshot).items(),
+                i -> i.table() == Table.IDENTITY && i.pk().equals("ACCT#" + ANN) && i.sk().startsWith("EXT#"),
+                i -> i.without("accountId"));
+
+        VerificationReport report = verifyWith(snapshot, items);
+        assertThat(report.passed()).as(report.toString()).isTrue();
+    }
+
+    @Test
     void 마이크로초_시각을_그대로_쓰면_검출한다() {
         Snapshot snapshot = sample();
         List<MigratedItem> items = mutate(convert(snapshot).items(), profileOf(ANN),

@@ -173,7 +173,8 @@ public final class IdentityMigrationVerifier {
         if (back == null) {
             out.add(Issue.of(Code.MISSING_ITEM, "EXT# back-reference", owner));
         } else {
-            if (!owner.equals(back.attribute("accountId"))) {
+            // 계정 식별은 키가 한다. accountId 속성은 있을 때만 값을 비교한다(런타임 역참조는 linkedAt만 쓴다).
+            if (back.has("accountId") && !owner.equals(back.attribute("accountId"))) {
                 out.add(Issue.of(Code.EXT_BACKREF_MISMATCH, "accountId", owner));
             }
             checkTime(out, owner, back, "linkedAt", IdentityItemConverter.floorSeconds(external.createdAtMicros()));
