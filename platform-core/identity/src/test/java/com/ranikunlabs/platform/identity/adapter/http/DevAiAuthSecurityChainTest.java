@@ -98,6 +98,61 @@ class DevAiAuthSecurityChainTest {
         });
     }
 
+    /**
+     * 실제 체인 회귀(RPL-450 MAJOR-1, MINOR-3). URI.create로 원시 경로를 그대로 보낸다(post(String)는 템플릿 확장으로
+     * %를 한 번 더 인코딩한다). 인코딩 변형은 디스패처가 실제로 여는 핸들러에 맞춰 제한되고, 판정 불가 변형은 핸들러 전에 거부된다.
+     */
+    @Test
+    void chainRateLimitsEncodedVariantsAndRejectsUndeterminableOnes() {
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        DevAiIpRateLimiter deny = (bucket, address, limit, windowSeconds) -> {
+            calls.incrementAndGet();
+            return new DevAiIpRateLimiter.Decision(false, 7);
+        };
+        runner(true, deny).run(context -> {
+            assertThat(context).hasNotFailed();
+            for (String raw : List.of("/api/v1/auth/dev-ai/session/%6Cogin", "/api/v1/auth/dev-ai/%73ignup",
+                    "/api/v1/auth/dev-ai/email-verification/%72equest")) {
+                calls.set(0);
+                var response = mvc(context).perform(post(java.net.URI.create(raw))
+                                .contentType(MediaType.APPLICATION_JSON).content("{}").header("Origin", ORIGIN))
+                        .andReturn().getResponse();
+                assertThat(response.getStatus()).as(raw).isEqualTo(429);
+                assertThat(response.getHeader("Retry-After")).as(raw).isEqualTo("7");
+                assertThat(calls.get()).as(raw).isEqualTo(1);
+            }
+            for (String raw : List.of("/api/v1/auth/dev-ai/session/login;x=1", "//api/v1/auth/dev-ai/session/login",
+                    "/api/v1/auth/dev-ai/session%2Flogin", "/api/v1/auth/dev-ai/session/./login")) {
+                calls.set(0);
+                var result = mvc(context).perform(post(java.net.URI.create(raw))
+                                .contentType(MediaType.APPLICATION_JSON).content("{}").header("Origin", ORIGIN))
+                        .andReturn();
+                // 방화벽 거부는 400 또는 403으로 끝난다('//'는 403). 핵심은 핸들러 미도달·제한기 미호출이다.
+                assertThat(result.getResponse().getStatus()).as(raw).isIn(400, 403);
+                assertThat(result.getHandler()).as(raw).isNull();
+                assertThat(calls.get()).as(raw).isZero();
+            }
+        });
+    }
+
+    /** logout은 제한 대상이 아니다: 제한기를 거치지 않고 핸들러에 도달한다. */
+    @Test
+    void logoutReachesTheHandlerWithoutBeingCounted() {
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        DevAiIpRateLimiter deny = (bucket, address, limit, windowSeconds) -> {
+            calls.incrementAndGet();
+            return new DevAiIpRateLimiter.Decision(false, 7);
+        };
+        runner(true, deny).run(context -> {
+            var result = mvc(context).perform(post(java.net.URI.create("/api/v1/auth/dev-ai/session/logout"))
+                            .contentType(MediaType.APPLICATION_JSON).content("{}").header("Origin", ORIGIN))
+                    .andReturn();
+            assertThat(result.getResponse().getStatus()).isNotEqualTo(429);
+            assertThat(result.getHandler()).isNotNull();
+            assertThat(calls.get()).isZero();
+        });
+    }
+
     @Test
     void approvedOriginPreflightPassesWithoutAuthAndCarriesCredentialsAndVary() {
         runner(true).run(context -> {
