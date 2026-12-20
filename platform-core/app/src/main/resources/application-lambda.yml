@@ -32,6 +32,11 @@ management:
 platform:
   identity:
     store: dynamodb
+    dev-ai-auth:
+      ip-rate-limit:
+        # Lambda only: API Gateway sets the client IP in requestContext.identity.sourceIp (payload 1.0). Without it the
+        # remote address is 127.0.0.1 or missing, which would put every caller in one bucket. Reject those requests.
+        require-client-ip: true
     account-status:
       enabled: true
       region: ${PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION:}

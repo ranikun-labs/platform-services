@@ -69,7 +69,8 @@ public class DevAiAuthHttpConfiguration {
                 .cors(cors -> cors.configurationSource(corsSource))
                 .addFilterAfter(new DevAiRequestBodyLimitFilter(), CorsFilter.class)
                 .addFilterAfter(new DevAiIpRateLimitFilter(authRateLimitBuckets(rateLimit),
-                        Set.of(DevAiAuthController.LOGOUT, DevAiGoogleController.CALLBACK), limiter), CorsFilter.class)
+                        Set.of(DevAiAuthController.LOGOUT, DevAiGoogleController.CALLBACK), limiter,
+                        rateLimit.requireClientIp()), CorsFilter.class)
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(authorize -> authorize.anyRequest().permitAll());

@@ -88,7 +88,7 @@ public class DevAiConsentHttpConfiguration {
                 .addFilterAfter(new DevAiIpRateLimitFilter(Map.of(
                         DevAiConsentTokenController.PATH, DevAiAuthHttpConfiguration.bucket("consent", rateLimit.consent()),
                         DevAiConsentConfirmController.PATH, DevAiAuthHttpConfiguration.bucket("consent", rateLimit.consent())),
-                        limiter), CorsFilter.class)
+                        Set.of(), limiter, rateLimit.requireClientIp()), CorsFilter.class)
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(authorize -> authorize
