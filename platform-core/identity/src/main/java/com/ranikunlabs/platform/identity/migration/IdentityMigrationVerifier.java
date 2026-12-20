@@ -15,9 +15,11 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Verifi
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
@@ -64,6 +66,27 @@ public final class IdentityMigrationVerifier {
             credentials.putIfAbsent(credential.accountId(), credential);
         }
 
+        // 거짓 성공 방지: 결과가 원천 계정을 조용히 빠뜨리거나 원천에 없는 계정을 수락하면 실패한다.
+        Set<UUID> sourceIds = new HashSet<>();
+        for (AccountRow account : source.accounts()) {
+            sourceIds.add(account.id());
+        }
+        Set<String> reportedIds = new HashSet<>();
+        for (Issue issue : result.issues()) {
+            reportedIds.addAll(issue.accountIds());
+        }
+        for (UUID accepted : result.acceptedAccountIds()) {
+            if (!sourceIds.contains(accepted)) {
+                out.add(Issue.of(Code.ORPHAN_REFERENCE, "acceptedAccountIds", accepted.toString()));
+            }
+        }
+        for (AccountRow account : source.accounts()) {
+            String id = account.id().toString();
+            if (!result.acceptedAccountIds().contains(account.id()) && !reportedIds.contains(id)) {
+                out.add(Issue.of(Code.MISSING_ITEM, "account", id));
+            }
+        }
+
         int acceptedCount = 0;
         for (AccountRow account : source.accounts()) {
             if (!result.acceptedAccountIds().contains(account.id())) {
@@ -75,7 +98,16 @@ public final class IdentityMigrationVerifier {
 
         int usableExternal = 0;
         for (ExternalRow external : source.externals()) {
-            if (!result.acceptedAccountIds().contains(external.accountId()) || !IdentityItemConverter.isUsableExternal(external)) {
+            if (!result.acceptedAccountIds().contains(external.accountId())) {
+                continue;
+            }
+            // 수락 계정의 외부 계정은 검증기가 provider·subject를 다시 판정한다(변환기 판정을 그대로 믿지 않는다).
+            if (!IdentityItemConverter.SUPPORTED_PROVIDER.equals(external.provider())) {
+                out.add(Issue.of(Code.UNKNOWN_ENUM, "provider", external.accountId().toString()));
+                continue;
+            }
+            if (external.providerSubject() == null || external.providerSubject().isBlank()) {
+                out.add(Issue.of(Code.MISSING_VALUE, "provider_subject", external.accountId().toString()));
                 continue;
             }
             usableExternal++;
@@ -97,6 +129,12 @@ public final class IdentityMigrationVerifier {
         if (credential == null) {
             out.add(Issue.of(Code.MISSING_ITEM, "password_credentials", id));
             return;
+        }
+        // 수락 계정의 상태는 검증기가 다시 판정한다. 미매핑 상태(WITHDRAWN 등)는 결과가 수락해도 실패다.
+        if (account.status() == null) {
+            out.add(Issue.of(Code.MISSING_VALUE, "status", id));
+        } else if (!IdentityItemConverter.MAPPED_STATUSES.contains(account.status())) {
+            out.add(Issue.of(Code.UNKNOWN_ENUM, "status", id));
         }
 
         MigratedItem profile = find(byKey, Table.IDENTITY, "ACCT#" + id, "PROFILE");
@@ -199,7 +237,8 @@ public final class IdentityMigrationVerifier {
                 TreeSet<String> ids = new TreeSet<>();
                 for (MigratedItem item : items) {
                     Object accountId = item.attribute("accountId");
-                    ids.add(accountId == null ? item.pk() : String.valueOf(accountId));
+                    // 키 값(pk)은 EXT subject·HMAC을 담을 수 있어 보고하지 않는다. 종류 접두만 쓴다.
+                    ids.add(accountId == null ? prefixOf(item) : String.valueOf(accountId));
                 }
                 out.add(new Issue(Code.DUPLICATE_KEY, new ArrayList<>(ids), prefixOf(items.get(0))));
             }

@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
@@ -351,5 +352,106 @@ class IdentityMigrationVerifierTest {
                 + snapshot.accounts() + snapshot.credentials() + snapshot.externals();
         assertThat(rendered).doesNotContain(ANN_EMAIL).doesNotContain(ANN_HASH).doesNotContain("synthetic-sub-1");
         assertThat(rendered).doesNotContain("Bob@Example").doesNotContain("SYNTHETIC-HASH-BOB");
+    }
+
+    @Test
+    void 결과가_비어_있으면_모든_원천_계정이_빠졌다고_실패한다() {
+        // 수정 전에는 수락 집합만 봐서 빈 결과가 PASS였다(거짓 성공).
+        Snapshot snapshot = sample();
+        VerificationReport report = verify(snapshot, new ConversionResult(List.of(), List.of(), Set.of()));
+
+        assertThat(report.passed()).isFalse();
+        assertThat(report.violations()).anySatisfy(v -> {
+            assertThat(v.code()).isEqualTo(Code.MISSING_ITEM);
+            assertThat(v.accountIds()).containsExactly(ANN.toString());
+        });
+        assertThat(report.violations()).anySatisfy(v -> {
+            assertThat(v.code()).isEqualTo(Code.MISSING_ITEM);
+            assertThat(v.accountIds()).containsExactly(BOB.toString());
+        });
+    }
+
+    @Test
+    void 일부_계정이_결과에서_빠지면_누락으로_실패한다() {
+        // BOB을 수락 집합과 항목 모두에서 뺀 결과. 수정 전에는 BOB이 조용히 건너뛰어져 PASS였다.
+        Snapshot snapshot = sample();
+        Snapshot annOnly = new Snapshot(List.of(snapshot.accounts().get(0)), List.of(snapshot.credentials().get(0)),
+                List.of(snapshot.externals().get(0)));
+        VerificationReport report = verify(snapshot, convert(annOnly));
+
+        assertThat(report.violations()).anySatisfy(v -> {
+            assertThat(v.code()).isEqualTo(Code.MISSING_ITEM);
+            assertThat(v.accountIds()).containsExactly(BOB.toString());
+        });
+    }
+
+    @Test
+    void 원천에_없는_계정을_수락하면_고아로_실패한다() {
+        Snapshot snapshot = sample();
+        UUID ghost = UUID.fromString("44444444-4444-4444-8444-444444444444");
+        VerificationReport report = verify(snapshot, new ConversionResult(List.of(), List.of(), Set.of(ghost)));
+
+        assertThat(report.has(Code.ORPHAN_REFERENCE)).isTrue();
+    }
+
+    @Test
+    void 수락된_WITHDRAWN_계정은_결과가_수락해도_검증기가_거부한다() {
+        // 원천 상태는 WITHDRAWN이고 결과는 이를 ACTIVE 계열처럼 수락·기록한 위조 결과다. 수정 전에는 PASS였다.
+        Snapshot base = sample();
+        Snapshot withdrawnSource = new Snapshot(
+                List.of(base.accounts().get(0), new AccountRow(BOB, "WITHDRAWN", BOB_EMAIL, 1L, 1L, 0L, null)),
+                base.credentials(), List.of(base.externals().get(0)));
+        List<MigratedItem> forged = mutate(convert(sample()).items(),
+                i -> i.table() == Table.ACCOUNT_STATUS && BOB.toString().equals(i.pk()),
+                i -> i.with("accountStatus", "WITHDRAWN"));
+        VerificationReport report = verify(withdrawnSource,
+                new ConversionResult(forged, List.of(), Set.of(ANN, BOB)));
+
+        assertThat(report.violations()).anySatisfy(v -> {
+            assertThat(v.code()).isEqualTo(Code.UNKNOWN_ENUM);
+            assertThat(v.attribute()).isEqualTo("status");
+        });
+    }
+
+    @Test
+    void 수락된_계정의_외부_계정_provider가_google이_아니면_실패한다() {
+        Snapshot base = sample();
+        Snapshot githubSource = new Snapshot(base.accounts(), base.credentials(),
+                List.of(new ExternalRow(ANN, "github", "synthetic-sub-1", 1_700_000_300_500_000L)));
+        VerificationReport report = verify(githubSource, convert(sample()));
+
+        assertThat(report.has(Code.UNKNOWN_ENUM)).isTrue();
+    }
+
+    @Test
+    void 중복_키_보고에_키_원문이_없다() {
+        // accountId 없는 중복 항목의 pk에 외부 subject가 들어 있다. 수정 전에는 pk 원문이 보고에 들어갔다.
+        List<MigratedItem> items = new ArrayList<>(convert(sample()).items());
+        MigratedItem secret = new MigratedItem(Table.IDENTITY, "EXT#google#secret-sub-xyz", "OWNER",
+                java.util.Map.of("createdAt", 1L));
+        items.add(secret);
+        items.add(secret);
+        VerificationReport report = verifyWith(sample(), items);
+
+        assertThat(report.has(Code.DUPLICATE_KEY)).isTrue();
+        assertThat(report.violations()).anySatisfy(v -> {
+            assertThat(v.code()).isEqualTo(Code.DUPLICATE_KEY);
+            assertThat(v.accountIds()).containsExactly("EXT#");
+        });
+        assertThat(report.toString()).doesNotContain("secret-sub-xyz");
+    }
+
+    @Test
+    void 런타임_HMAC_형식이_아닌_이메일_키_함수는_검증기와_변환기에서_거부한다() {
+        // 참조 동일성만 보던 시절에는 항등 람다가 통과했다. 샘플 출력 형식으로 거부해야 한다.
+        EmailIndexKeyer identity = s -> s;
+        EmailIndexKeyer constant = s -> "synthetic-key-1#not-hex";
+
+        assertThatThrownBy(() -> new IdentityMigrationVerifier(identity))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new IdentityItemConverter(identity))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new IdentityMigrationVerifier(constant))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

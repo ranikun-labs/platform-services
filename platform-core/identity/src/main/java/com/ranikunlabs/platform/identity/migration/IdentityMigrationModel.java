@@ -113,7 +113,10 @@ public final class IdentityMigrationModel {
         MISSING_ITEM,
         /** 이메일 잠금 키가 런타임 규칙(정규화 + HMAC)과 다르다. */
         EMAIL_KEY_MISMATCH,
-        /** 이메일 잠금에 legacyUnverified 표식이 없다(인수 가능 상태). */
+        /**
+         * 이메일 잠금에 legacyUnverified 표식이 없다. 런타임 코드는 이 표식을 읽지 않으므로 표식 유무가
+         * 인수를 막거나 허용하지 않는다. Google 경로의 인수 허용 정책은 별도 결정 사항이다.
+         */
         LOCK_MARKER_MISSING,
         /** 이메일 잠금에 verifiedAt 또는 pendingExpiresAt이 있다(§1.3a 위반). */
         LOCK_HAS_VERIFIED_OR_PENDING,
