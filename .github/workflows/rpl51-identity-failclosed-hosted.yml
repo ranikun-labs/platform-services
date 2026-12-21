@@ -64,6 +64,8 @@ jobs:
           --tests '*IdentityLegacySchemaGuard*'
           --tests '*IdentityFlywayConnectRetriesBindingTest'
           --tests '*IdentityDatasourceInitializationFailTimeoutTest'
+          --tests com.ranikunlabs.platform.identity.adapter.persistence.JpaAccountStatusLedgerPortContractTest
+          --tests com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusLedgerPortContractTest
 
       - name: Summarize executed Identity test counts
         if: always()
