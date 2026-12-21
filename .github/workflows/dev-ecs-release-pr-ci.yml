@@ -61,7 +61,7 @@ jobs:
         run: ./gradlew -p gateway-app test --no-daemon --stacktrace --console=plain
       - name: Test Core
         if: matrix.service == 'core'
-        run: ./gradlew -p platform-core test --no-daemon --stacktrace --console=plain
+        run: ./gradlew -p platform-core test verifyModuleBoundaries --no-daemon --stacktrace --console=plain
 
   # Added job only. The existing check names and the container release path are unchanged. The Lambda handler tests
   # (actuator exposure, lambda profile boot) run in their own job because `test` does not include them.
