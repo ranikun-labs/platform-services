@@ -34,7 +34,13 @@ val verifyModuleBoundaries by tasks.registering {
         // Operator-only tools are separate executables. They are not composed by app, have no bootJar, and are
         // checked below with their own rules. Only the allowlisted paths are exempt from the feature checks.
         val operatorToolPaths = setOf(":dev-ai-grant-cli")
-        val featureProjects = subprojects.filter { it != appProject && it.path !in operatorToolPaths }
+        // Foundation modules (":foundation-*") are reusable libraries shared by features. They are not composed
+        // by app and are not features, so they are excluded from the feature set below.
+        val foundationProjects = subprojects.filter { it.path.startsWith(":foundation-") }
+        val foundationProjectPaths = foundationProjects.map { it.path }.toSet()
+        val featureProjects = subprojects.filter {
+            it != appProject && it.path !in operatorToolPaths && it.path !in foundationProjectPaths
+        }
         val featureProjectPaths = featureProjects.map { it.path }.toSet()
         val appProjectDependencies = appProject.declarableProjectDependencies()
                 .values
@@ -71,8 +77,24 @@ val verifyModuleBoundaries by tasks.registering {
             check(featureProject.tasks.findByName("bootJar") == null) {
                 "${featureProject.path} must not expose an executable bootJar deploy unit."
             }
-            check(featureDependencies.isEmpty()) {
-                "${featureProject.path} must not depend on another Platform Core project; found $featureDependencies."
+            // Feature modules may depend on foundation modules only. Feature-to-feature and feature-to-app edges fail.
+            val featureProjectDependencies = featureDependencies.values.flatten().toSet()
+            check(featureProjectDependencies.all { it in foundationProjectPaths }) {
+                "${featureProject.path} may depend on Platform Core projects only through foundation modules " +
+                        "$foundationProjectPaths; found $featureProjectDependencies."
+            }
+        }
+        foundationProjects.forEach { foundationProject ->
+            check(!foundationProject.plugins.hasPlugin("org.springframework.boot")) {
+                "${foundationProject.path} must remain a library and must not apply the Spring Boot plugin."
+            }
+            check(foundationProject.tasks.findByName("bootJar") == null) {
+                "${foundationProject.path} must not expose an executable bootJar deploy unit."
+            }
+            // Foundation must not depend on features or app; it may depend on other foundation modules only.
+            val foundationDependencies = foundationProject.declarableProjectDependencies().values.flatten().toSet()
+            check(foundationDependencies.all { it in foundationProjectPaths }) {
+                "${foundationProject.path} must depend only on foundation modules; found $foundationDependencies."
             }
         }
         check(platformCoreMainClasses.map { it.relativeTo(rootDir).invariantSeparatorsPath }.toSet() ==
