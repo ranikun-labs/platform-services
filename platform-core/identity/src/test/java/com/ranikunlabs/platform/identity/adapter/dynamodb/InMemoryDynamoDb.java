@@ -6,6 +6,8 @@ import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
 import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
+import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.DeleteItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
@@ -187,6 +189,21 @@ final class InMemoryDynamoDb implements DynamoDbClient {
     }
 
     @Override
+    public synchronized DeleteItemResponse deleteItem(DeleteItemRequest request) {
+        rejectEmptyExpressionMaps(request.hasExpressionAttributeNames(), request.expressionAttributeNames(),
+                request.hasExpressionAttributeValues(), request.expressionAttributeValues());
+        String table = request.tableName();
+        String key = keyString(table, request.key());
+        Map<String, AttributeValue> current = tables.getOrDefault(table, Map.of()).get(key);
+        if (request.conditionExpression() != null && !new Evaluator(request.expressionAttributeNames(),
+                request.expressionAttributeValues()).condition(request.conditionExpression(), current)) {
+            throw ConditionalCheckFailedException.builder().message("condition failed").build();
+        }
+        tables.getOrDefault(table, new HashMap<>()).remove(key);
+        return DeleteItemResponse.builder().build();
+    }
+
+    @Override
     public synchronized TransactWriteItemsResponse transactWriteItems(TransactWriteItemsRequest request) {
         transactCalls++;
         Fault fault = faults.poll();
@@ -241,6 +258,9 @@ final class InMemoryDynamoDb implements DynamoDbClient {
                     write.put().hasExpressionAttributeValues(), write.put().expressionAttributeValues());
             var put = write.put();
             Map<String, AttributeValue> current = find(put.tableName(), put.item());
+            if (put.conditionExpression() == null) {
+                return true;
+            }
             return new Evaluator(put.expressionAttributeNames(), put.expressionAttributeValues())
                     .condition(put.conditionExpression(), current);
         }
