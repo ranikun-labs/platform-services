@@ -246,6 +246,11 @@ public class DynamoTokenSessionAdapter implements TokenSessionPort {
             if (version < 1 || version > CURRENT_SCHEMA_VERSION) {
                 throw new TokenSessionStoreException("unsupported session row schemaVersion");
             }
+            // 해시가 없거나 비어 있으면 비교할 수 없다. NPE 대신 fail-closed로 끝낸다.
+            AttributeValue hash = row.get(TOKEN_HASH);
+            if (hash == null || hash.s() == null || hash.s().isBlank()) {
+                throw new TokenSessionStoreException("session row tokenHash is missing or blank");
+            }
         }
         return row;
     }

@@ -4,7 +4,9 @@ import com.ranikunlabs.platform.identity.adapter.audit.Slf4jDevAiAuditAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusLedgerAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusStoreAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCommittedGrantMirror;
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusTransitionService;
 import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessService;
+import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusLedgerPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -60,5 +62,27 @@ public class IdentityAccountStatusDynamoLedgerConfiguration {
         return new DevAiAccessService(
                 ledger, new DynamoCommittedGrantMirror(mirror), Clock.systemUTC(),
                 properties.clockSkewSeconds(), new Slf4jDevAiAuditAdapter());
+    }
+
+    /**
+     * 차단·정지 시 세션 폐기(RPL-563). 일반 경로 플래그가 켜져 {@link TokenSessionPort}가 DynamoDB 구현으로 있을 때만 만든다.
+     * 차단 서비스는 계정 상태 기록 뒤 같은 포트로 refresh 세션을 지운다. Aurora(JPA) 구성은 쓰지 않는다.
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnProperty(prefix = "platform.identity.general-path", name = "enabled", havingValue = "true")
+    static class TransitionConfiguration {
+
+        @Bean
+        AccountStatusTransitionService accountStatusTransitionService(
+                AccountStatusMirrorPort mirror,
+                DynamoAccountStatusStoreAdapter store,
+                TokenSessionPort tokenSessions,
+                IdentityAccountStatusProperties properties
+        ) {
+            properties.requireCompleteWhenEnabled();
+            // 이 서비스 전용 원장: DynamoDB 저장소에서는 미러 쓰기가 곧 커밋이므로 전이 기록을 받아들이되 쓰지 않는다.
+            return new AccountStatusTransitionService(
+                    new DynamoAccountStatusLedgerAdapter(store, Clock.systemUTC(), true), mirror, tokenSessions, Clock.systemUTC(), properties.clockSkewSeconds());
+        }
     }
 }

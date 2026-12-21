@@ -28,10 +28,22 @@ public class DynamoAccountStatusLedgerAdapter implements AccountStatusLedgerPort
 
     private final DynamoAccountStatusStoreAdapter store;
     private final Clock clock;
+    private final boolean mirrorCommitsTransitions;
 
+    /** 운영자 부여 전용 원장. 상태 전이는 지원하지 않는다. */
     public DynamoAccountStatusLedgerAdapter(DynamoAccountStatusStoreAdapter store, Clock clock) {
+        this(store, clock, false);
+    }
+
+    /**
+     * @param mirrorCommitsTransitions true면 상태 전이({@code recordTransition})를 받아들이되 쓰지 않는다. DynamoDB 저장소에서는
+     *        전이 서비스가 먼저 쓰는 미러(상태·버전·회수 마커를 한 조건부 쓰기로 기록)가 곧 원본이므로 Aurora 커밋에 해당하는 별도
+     *        쓰기가 없다(RPL-563). false면 기존대로 거부한다.
+     */
+    public DynamoAccountStatusLedgerAdapter(DynamoAccountStatusStoreAdapter store, Clock clock, boolean mirrorCommitsTransitions) {
         this.store = Objects.requireNonNull(store);
         this.clock = Objects.requireNonNull(clock);
+        this.mirrorCommitsTransitions = mirrorCommitsTransitions;
     }
 
     @Override
@@ -39,7 +51,7 @@ public class DynamoAccountStatusLedgerAdapter implements AccountStatusLedgerPort
         Objects.requireNonNull(accountId);
         Objects.requireNonNull(work);
         AccountStatusMirror current = store.read(accountId).orElseThrow(AccountStatusNotFoundException::new);
-        Working working = new Working(current);
+        Working working = new Working(current, mirrorCommitsTransitions);
         T result = work.apply(working);
         if (working.pendingVersion != null) {
             AccountStatusStorePort.WriteResult written = store.commitOperatorGrant(
@@ -58,8 +70,11 @@ public class DynamoAccountStatusLedgerAdapter implements AccountStatusLedgerPort
         private final AccountStatusMirror current;
         private Long pendingVersion;
 
-        private Working(AccountStatusMirror current) {
+        private final boolean mirrorCommitsTransitions;
+
+        private Working(AccountStatusMirror current, boolean mirrorCommitsTransitions) {
             this.current = current;
+            this.mirrorCommitsTransitions = mirrorCommitsTransitions;
         }
 
         @Override
@@ -79,6 +94,9 @@ public class DynamoAccountStatusLedgerAdapter implements AccountStatusLedgerPort
 
         @Override
         public void recordTransition(AccountStatus nextStatus, long nextVersion) {
+            if (mirrorCommitsTransitions) {
+                return;
+            }
             throw new UnsupportedOperationException("DynamoDB ledger supports only the operator grant");
         }
 
