@@ -76,6 +76,24 @@ class IdentityDynamoGeneralPathStartupTest {
     }
 
     @Test
+    void blockServiceUsesTheDynamoSessionPortWhenGeneralPathAndLedgerAreOn() {
+        runner.withPropertyValues(concat(VALID_DYNAMO, GENERAL_PATH_KEYS,
+                new String[] {GENERAL_PATH_ON, "platform.identity.dev-ai-grant.dynamodb-ledger=true"})).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context).hasSingleBean(com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusTransitionService.class);
+        });
+    }
+
+    @Test
+    void blockServiceIsAbsentWhenGeneralPathIsOff() {
+        runner.withPropertyValues(concat(VALID_DYNAMO, GENERAL_PATH_KEYS,
+                new String[] {"platform.identity.dev-ai-grant.dynamodb-ledger=true"})).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context).doesNotHaveBean(com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusTransitionService.class);
+        });
+    }
+
+    @Test
     void flagOnFailsWhenTheDevAiEmailKeyIsMissing() {
         String[] withoutKey = java.util.Arrays.stream(GENERAL_PATH_KEYS)
                 .filter(line -> !line.startsWith("platform.identity.dev-ai-auth.email-key-secret-id"))
