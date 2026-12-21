@@ -29,7 +29,9 @@ import java.util.regex.Pattern;
  * 외부 계정 항목(EXT 정방향·역참조)이 모두 있어야 계정을 복원한다. 짝이 하나라도 없거나 값이 형식에 맞지 않으면
  * 그 계정은 복원하지 않고 {@link Issue}로 계정 UUID를 보고한다(fail-closed).
  *
- * <p>손실: 정방향은 시각을 초 단위로 내리므로 복원 시각은 초 × 1,000,000 마이크로초다. 원래 마이크로초는 복원되지 않는다.
+ * <p>시각: 정방향이 쓴 마이크로초 보조 속성({@code <속성>Micros})을 읽어 원천 마이크로초를 복원한다(RPL-565).
+ * 보조 속성이 없는 항목(구 형식, 또는 런타임 UpdateItem이 초 속성만 갱신하고 보조 속성을 REMOVE한 뒤의 항목)은
+ * 복원할 수 없는 마이크로초를 되살리지 않고 초 × 1,000,000 마이크로초로 읽는다. 이 값은 원천 정밀도가 아니다.
  * 이메일은 정방향 정규화(trim·NFC·소문자)된 값만 받아들인다. 복원 값은 항목에 쓰인 값 그대로다.
  *
  * <p>읽기만 한다. DB·AWS에 접근하지 않으며 Spring Bean으로 등록하지 않는다. 보고에는 계정 UUID와 속성 이름·키 종류만 담는다.
@@ -299,7 +301,13 @@ public final class IdentityReverseItemConverter {
         return number;
     }
 
-    /** 정방향이 쓴 초 단위 시각(Long)을 마이크로초로 바꾼다. 문자열·Integer 등 다른 형식은 TIME_MISMATCH다. */
+    /**
+     * 시각 속성을 마이크로초로 읽는다(RPL-565).
+     *
+     * <p>마이크로초 보조 속성({@code <attr>Micros})이 있으면 그 값을 쓰되, 초 속성의 floor와 같아야 한다(불일치 TIME_MISMATCH).
+     * 보조 속성이 없으면 구 형식 항목이다. 손실된 마이크로초는 복원할 수 없으므로 초 × 10^6으로 읽는다(하위 호환).
+     * 문자열·Integer 등 다른 형식과 곱셈 overflow는 각각 TIME_MISMATCH·INVALID_VALUE다.
+     */
     private static Long microsAttr(MigratedItem item, String attr, String id, List<Issue> own) {
         Object value = item.attribute(attr);
         if (value == null) {
@@ -309,6 +317,15 @@ public final class IdentityReverseItemConverter {
         if (!(value instanceof Long seconds)) {
             own.add(Issue.of(Code.TIME_MISMATCH, attr, id));
             return null;
+        }
+        Object precise = item.attribute(attr + IdentityItemConverter.MICROS_SUFFIX);
+        if (precise != null) {
+            if (!(precise instanceof Long micros)
+                    || Math.floorDiv(micros, IdentityItemConverter.MICROS_PER_SECOND) != seconds) {
+                own.add(Issue.of(Code.TIME_MISMATCH, attr, id));
+                return null;
+            }
+            return micros;
         }
         try {
             return Math.multiplyExact(seconds, IdentityItemConverter.MICROS_PER_SECOND);

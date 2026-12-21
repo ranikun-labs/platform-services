@@ -97,7 +97,7 @@ class DynamoAccountStatusStoreAdapterTest {
 
         var update = items.get(0).update();
         assertThat(update.tableName()).isEqualTo("acct-status");
-        assertThat(update.updateExpression()).isEqualTo("SET #s = :st, #v = :newV, #ra = :ra, #mra = :mra, #u = :now");
+        assertThat(update.updateExpression()).isEqualTo("REMOVE #um SET #s = :st, #v = :newV, #ra = :ra, #mra = :mra, #u = :now");
         assertThat(update.conditionExpression()).isEqualTo(
                 "#v = :readV AND attribute_not_exists(#ra) AND (attribute_not_exists(#mra) OR #mra = :readMRA)");
         assertThat(update.expressionAttributeValues()).containsKeys(":readMRA", ":newV", ":readV");
@@ -129,7 +129,7 @@ class DynamoAccountStatusStoreAdapterTest {
         ArgumentCaptor<UpdateItemRequest> captor = ArgumentCaptor.forClass(UpdateItemRequest.class);
         verify(dynamo).updateItem(captor.capture());
         UpdateItemRequest request = captor.getValue();
-        assertThat(request.updateExpression()).isEqualTo("SET #d = :revoked, #v = :newV, #mra = :newMRA, #u = :now");
+        assertThat(request.updateExpression()).isEqualTo("REMOVE #um SET #d = :revoked, #v = :newV, #mra = :newMRA, #u = :now");
         assertThat(request.conditionExpression())
                 .isEqualTo("#v = :readV AND (attribute_not_exists(#mra) OR #mra = :readMRA)");
         assertThat(request.updateExpression()).doesNotContain("accountStatus").doesNotContain("revokedAfter");
@@ -156,7 +156,7 @@ class DynamoAccountStatusStoreAdapterTest {
         List<TransactWriteItem> items = captor.getValue().transactItems();
         assertThat(items.get(0).update().conditionExpression())
                 .isEqualTo("#v = :readV AND #s = :active AND attribute_not_exists(#d)");
-        assertThat(items.get(0).update().updateExpression()).isEqualTo("SET #d = :granted, #v = :newV, #u = :now");
+        assertThat(items.get(0).update().updateExpression()).isEqualTo("REMOVE #um SET #d = :granted, #v = :newV, #u = :now");
         var pending = items.get(1).conditionCheck();
         assertThat(pending.tableName()).isEqualTo("identity");
         assertThat(pending.key().get("pk").s()).isEqualTo("REVOKE_PENDING#" + account);

@@ -38,6 +38,8 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
     static final String MCP_REVOKED_AFTER = "mcpRevokedAfter";
     static final String DEV_AI_ACCESS = "devAiAccess";
     static final String UPDATED_AT = "updatedAt";
+    /** 마이크로초 보조 속성(RPL-565). 런타임이 초를 갱신하면 REMOVE해 역변환이 낡은 값을 쓰지 않게 한다. */
+    static final String UPDATED_AT_MICROS = "updatedAtMicros";
     static final String PENDING_PREFIX = "REVOKE_PENDING#";
     static final String PENDING_SK = "REVOKE";
     static final String RESOLVED_AT = "resolvedAt";
@@ -99,14 +101,14 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
     ) {
         Map<String, AttributeValue> values = new HashMap<>();
         Map<String, String> names = Map.of(
-                "#s", STATUS, "#v", VERSION, "#ra", REVOKED_AFTER, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT);
+                "#s", STATUS, "#v", VERSION, "#ra", REVOKED_AFTER, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT, "#um", UPDATED_AT_MICROS);
         values.put(":st", s(next.name()));
         values.put(":newV", n(newVersion));
         values.put(":ra", n(newRevokedAfter));
         values.put(":mra", n(newMcpRevokedAfter));
         values.put(":now", n(clock.instant().getEpochSecond()));
         values.put(":readV", n(expected.version()));
-        String update = "SET #s = :st, #v = :newV, #ra = :ra, #mra = :mra, #u = :now";
+        String update = "REMOVE #um SET #s = :st, #v = :newV, #ra = :ra, #mra = :mra, #u = :now";
         String condition = "#v = :readV AND " + markerCondition("#ra", ":readRA", expected.revokedAfter(), values)
                 + " AND " + markerCondition("#mra", ":readMRA", expected.mcpRevokedAfter(), values);
 
@@ -127,13 +129,14 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
     @Override
     public WriteResult revokeDevAi(UUID accountId, AccountStatusMirror expected, long newVersion, long newMcpRevokedAfter) {
         Map<String, AttributeValue> values = new HashMap<>();
-        Map<String, String> names = Map.of("#d", DEV_AI_ACCESS, "#v", VERSION, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT);
+        Map<String, String> names = Map.of("#d", DEV_AI_ACCESS, "#v", VERSION, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT,
+                "#um", UPDATED_AT_MICROS);
         values.put(":revoked", s("REVOKED"));
         values.put(":newV", n(newVersion));
         values.put(":newMRA", n(newMcpRevokedAfter));
         values.put(":now", n(clock.instant().getEpochSecond()));
         values.put(":readV", n(expected.version()));
-        String update = "SET #d = :revoked, #v = :newV, #mra = :newMRA, #u = :now";
+        String update = "REMOVE #um SET #d = :revoked, #v = :newV, #mra = :newMRA, #u = :now";
         String condition = "#v = :readV AND " + markerCondition("#mra", ":readMRA", expected.mcpRevokedAfter(), values);
         DynamoTransactions.requireMatchingPlaceholders(names, values, update, condition);
         try {
@@ -157,13 +160,14 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
     public WriteResult grantDevAi(UUID accountId, long readVersion, long newVersion, GrantMode mode) {
         Objects.requireNonNull(mode);
         Map<String, AttributeValue> values = new HashMap<>();
-        Map<String, String> names = Map.of("#d", DEV_AI_ACCESS, "#v", VERSION, "#s", STATUS, "#u", UPDATED_AT);
+        Map<String, String> names = Map.of("#d", DEV_AI_ACCESS, "#v", VERSION, "#s", STATUS, "#u", UPDATED_AT,
+                "#um", UPDATED_AT_MICROS);
         values.put(":granted", s("GRANTED"));
         values.put(":newV", n(newVersion));
         values.put(":now", n(clock.instant().getEpochSecond()));
         values.put(":readV", n(readVersion));
         values.put(":active", s(AccountStatus.ACTIVE.name()));
-        String update = "SET #d = :granted, #v = :newV, #u = :now";
+        String update = "REMOVE #um SET #d = :granted, #v = :newV, #u = :now";
         // 자동 부여는 REVOKED를 되살리지 않는다(attribute_not_exists). 운영자 재부여는 REVOKED에서만 한다.
         String modeCondition;
         if (mode == GrantMode.AUTOMATIC) {
@@ -194,7 +198,8 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
      */
     public WriteResult commitOperatorGrant(UUID accountId, long readVersion, long newVersion, Audit audit) {
         Objects.requireNonNull(audit);
-        Map<String, String> names = Map.of("#d", DEV_AI_ACCESS, "#v", VERSION, "#s", STATUS, "#u", UPDATED_AT);
+        Map<String, String> names = Map.of("#d", DEV_AI_ACCESS, "#v", VERSION, "#s", STATUS, "#u", UPDATED_AT,
+                "#um", UPDATED_AT_MICROS);
         Map<String, AttributeValue> values = Map.of(
                 ":granted", s("GRANTED"),
                 ":revoked", s("REVOKED"),
@@ -202,7 +207,7 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
                 ":now", n(clock.instant().getEpochSecond()),
                 ":readV", n(readVersion),
                 ":active", s(AccountStatus.ACTIVE.name()));
-        String update = "SET #d = :granted, #v = :newV, #u = :now";
+        String update = "REMOVE #um SET #d = :granted, #v = :newV, #u = :now";
         // 값이 없거나 REVOKED일 때만 쓴다. 이미 GRANTED이거나 알 수 없는 값이면 쓰지 않는다(fail-closed).
         String condition = "#v = :readV AND #s = :active AND (attribute_not_exists(#d) OR #d = :revoked)";
         Map<String, AttributeValue> auditItem = new HashMap<>();

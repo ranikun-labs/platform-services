@@ -203,6 +203,29 @@ class IdentityMigrationVerifierTest {
     }
 
     @Test
+    void 마이크로초_보조_속성이_없으면_검출한다() {
+        // RPL-565: 정방향은 createdAtMicros를 함께 쓴다. 빠지면 정밀도 손실이 조용히 통과하므로 검출한다.
+        Snapshot snapshot = sample();
+        List<MigratedItem> items = mutate(convert(snapshot).items(), profileOf(ANN),
+                i -> i.without("createdAtMicros"));
+
+        VerificationReport report = verifyWith(snapshot, items);
+        assertThat(report.violations()).anySatisfy(v -> {
+            assertThat(v.code()).isEqualTo(Code.MISSING_VALUE);
+            assertThat(v.attribute()).isEqualTo("createdAtMicros");
+        });
+    }
+
+    @Test
+    void 마이크로초_보조_속성이_원천과_다르면_검출한다() {
+        Snapshot snapshot = sample();
+        List<MigratedItem> items = mutate(convert(snapshot).items(), profileOf(BOB),
+                i -> i.with("createdAtMicros", 1_700_000_200_000_000L));
+
+        assertThat(verifyWith(snapshot, items).has(Code.TIME_MISMATCH)).isTrue();
+    }
+
+    @Test
     void 반올림한_시각은_초_내림과_달라_검출한다() {
         // BOB의 createdAt은 1_700_000_200.999999초다. floor는 ...200, round는 ...201이다.
         Snapshot snapshot = sample();
