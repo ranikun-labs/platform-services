@@ -213,6 +213,7 @@ public final class IdentityItemConverter {
                         "createdAtMicros", external.createdAtMicros())),
                 // 역참조는 런타임 형태(linkedAt만)를 따른다. DynamoGoogleAccountAdapter [3]과 같다.
                 // 계정은 키(ACCT#<id>)로 식별한다. Aurora에는 linkedAt이 없어 created_at을 쓴다(추천, 매핑 명세 §1.2의 Owner 결정 전).
+                // linkedAtMicros는 검증기가 원천과 대조하기 위해서만 쓴다. 역변환은 linkedAt을 읽지 않고 외부 계정 createdAt만 읽는다.
                 new MigratedItem(Table.IDENTITY, "ACCT#" + id, ownerPk, Map.of(
                         "linkedAt", floorSeconds(external.createdAtMicros()),
                         "linkedAtMicros", external.createdAtMicros())));

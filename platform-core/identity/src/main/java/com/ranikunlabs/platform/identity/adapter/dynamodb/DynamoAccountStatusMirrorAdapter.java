@@ -105,7 +105,8 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
     @Override
     public boolean replaceIfUnchanged(UUID accountId, AccountStatusMirror expected, AccountStatusMirror next) {
         Map<String, String> names = new HashMap<>(Map.of(
-                "#s", STATUS, "#v", VERSION, "#ra", REVOKED_AFTER, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT));
+                "#s", STATUS, "#v", VERSION, "#ra", REVOKED_AFTER, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT,
+                "#um", DynamoAccountStatusStoreAdapter.UPDATED_AT_MICROS));
         Map<String, AttributeValue> values = new HashMap<>();
         values.put(":status", AttributeValue.builder().s(next.status().name()).build());
         values.put(":newV", n(next.version()));
@@ -116,7 +117,7 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
 
         String condition = "#v = :readV AND " + markerCondition("#ra", ":readRA", expected.revokedAfter(), values)
                 + " AND " + markerCondition("#mra", ":readMRA", expected.mcpRevokedAfter(), values);
-        String update = "SET #s = :status, #v = :newV, #ra = :newRA, #mra = :newMRA, #u = :now";
+        String update = "REMOVE #um SET #s = :status, #v = :newV, #ra = :newRA, #mra = :newMRA, #u = :now";
         if (next.devAiAccess() != null) {
             // Written in the same single conditional UpdateItem only when the writer sets it (O-6 (c): REVOKED).
             names.put("#d", DEV_AI_ACCESS);
@@ -147,9 +148,9 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
             dynamo.updateItem(UpdateItemRequest.builder()
                     .tableName(tableName)
                     .key(Map.of(KEY, s(accountId)))
-                    .updateExpression("SET #s = :active, #v = :nextV, #u = :now")
+                    .updateExpression("REMOVE #um SET #s = :active, #v = :nextV, #u = :now")
                     .conditionExpression("#s = :suspended AND #v = :readV")
-                    .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(Map.of("#s", STATUS, "#v", VERSION, "#u", UPDATED_AT)))
+                    .expressionAttributeNames(DynamoRequestMaps.nullIfEmpty(Map.of("#s", STATUS, "#v", VERSION, "#u", UPDATED_AT, "#um", DynamoAccountStatusStoreAdapter.UPDATED_AT_MICROS)))
                     .expressionAttributeValues(DynamoRequestMaps.nullIfEmpty(Map.of(
                             ":active", AttributeValue.builder().s(AccountStatus.ACTIVE.name()).build(),
                             ":suspended", AttributeValue.builder().s(AccountStatus.SUSPENDED.name()).build(),
@@ -175,7 +176,8 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
     ) {
         Map<String, String> names = new HashMap<>(Map.of(
                 "#d", DEV_AI_ACCESS, "#v", VERSION, "#s", STATUS,
-                "#ra", REVOKED_AFTER, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT));
+                "#ra", REVOKED_AFTER, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT,
+                "#um", DynamoAccountStatusStoreAdapter.UPDATED_AT_MICROS));
         Map<String, AttributeValue> values = new HashMap<>();
         values.put(":dev", AttributeValue.builder().s(nextDevAiAccess).build());
         values.put(":newV", n(nextVersion));
@@ -183,7 +185,7 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
         values.put(":readV", n(expected.version()));
         values.put(":now", n(clock.instant().getEpochSecond()));
 
-        String update = "SET #d = :dev, #v = :newV, #u = :now";
+        String update = "REMOVE #um SET #d = :dev, #v = :newV, #u = :now";
         if (nextMcpRevokedAfter != null) {
             values.put(":newMRA", n(nextMcpRevokedAfter));
             update += ", #mra = :newMRA";

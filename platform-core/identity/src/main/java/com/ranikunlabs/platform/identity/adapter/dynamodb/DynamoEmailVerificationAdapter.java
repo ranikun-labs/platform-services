@@ -222,9 +222,10 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
                         Map.of(":now", n(now), ":hash", s(codeHash), ":max", n(maxAttempts))),
                 // devAiAccess는 쓰지 않는다(조건 f). 이메일 가입은 자격을 자동 부여하지 않는다(RPL-446).
                 DynamoTransactions.update(accountStatusTable, Map.of("accountId", s(acct)),
-                        "SET #s = :active, #v = :newV, #u = :now",
+                        "REMOVE #um SET #s = :active, #v = :newV, #u = :now",
                         "#v = :readV AND #s = :inactive",
-                        Map.of("#s", "accountStatus", "#v", "version", "#u", "updatedAt"),
+                        Map.of("#s", "accountStatus", "#v", "version", "#u", "updatedAt",
+                                "#um", DynamoAccountStatusStoreAdapter.UPDATED_AT_MICROS),
                         Map.of(":active", s("ACTIVE"), ":inactive", s("INACTIVE"), ":newV", n(readVersion + 1),
                                 ":readV", n(readVersion), ":now", n(now))),
                 DynamoTransactions.update(identityTable, Map.of("pk", s(emailPk), "sk", s("OWNER")),

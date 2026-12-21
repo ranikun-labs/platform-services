@@ -191,6 +191,97 @@ class IdentityRoundTripTest {
     }
 
     @Test
+    void 런타임_updatedAt_갱신처럼_초만_바뀌고_Micros가_REMOVE되면_구_형식으로_정직하게_읽는다() {
+        // RPL-565 MAJOR-1 회귀: 런타임 UpdateItem은 updatedAt(초)만 SET하고 updatedAtMicros를 REMOVE한다.
+        // 낡은 Micros를 채택하지 않고 초 × 10^6으로 떨어져야 한다.
+        ReverseResult rev = reverse(afterRuntimeUpdate(withUpdatedAt(sample(), ANN, 1_700_000_100_123_456L),
+                ANN, 1_700_000_500L, true));
+
+        assertThat(rev.passed()).as(rev.toString()).isTrue();
+        AccountRow ann = rev.snapshot().accounts().stream().filter(a -> a.id().equals(ANN)).findFirst().orElseThrow();
+        assertThat(ann.updatedAtMicros()).isEqualTo(1_700_000_500_000_000L);
+    }
+
+    @Test
+    void 같은_초로_갱신되어도_REMOVE가_있으면_낡은_Micros를_채택하지_않는다() {
+        ReverseResult rev = reverse(afterRuntimeUpdate(withUpdatedAt(sample(), ANN, 1_700_000_100_123_456L),
+                ANN, 1_700_000_100L, true));
+
+        assertThat(rev.passed()).as(rev.toString()).isTrue();
+        AccountRow ann = rev.snapshot().accounts().stream().filter(a -> a.id().equals(ANN)).findFirst().orElseThrow();
+        assertThat(ann.updatedAtMicros()).isEqualTo(1_700_000_100_000_000L).isNotEqualTo(1_700_000_100_123_456L);
+    }
+
+    @Test
+    void 런타임이_초만_바꾸고_Micros를_REMOVE하지_않으면_TIME_MISMATCH로_계정을_뺀다() {
+        // REMOVE 누락 시 나타나는 실패: 정상 계정이 롤백에서 빠지는 것을 시험으로 고정한다.
+        ReverseResult rev = reverse(afterRuntimeUpdate(withUpdatedAt(sample(), ANN, 1_700_000_100_123_456L),
+                ANN, 1_700_000_500L, false));
+
+        assertThat(rev.passed()).isFalse();
+        assertThat(rev.issues()).anySatisfy(issue -> assertThat(issue.code()).isEqualTo(Code.TIME_MISMATCH));
+        assertThat(rev.snapshot().accounts()).noneMatch(a -> a.id().equals(ANN));
+    }
+
+    @Test
+    void 음수_epoch의_소수_마이크로초도_왕복에서_그대로_보존한다() {
+        // 음수 초에서 floor 나눗셈이 틀리면 1초 어긋난다. -1.5초는 floor로 -2초, 마이크로초는 -1_500_000이다.
+        Snapshot source = new Snapshot(
+                List.of(new AccountRow(ANN, "ACTIVE", ANN_EMAIL, -1_500_000L, -1_000_001L, 0L, null)),
+                List.of(new CredentialRow(ANN, "ann-login", ANN_HASH, 0L)),
+                List.of());
+        ConversionResult fwd = forward(source);
+        ReverseResult rev = reverse(fwd.items());
+
+        assertThat(rev.passed()).as(rev.toString()).isTrue();
+        assertThat(rev.snapshot().accounts().get(0).createdAtMicros()).isEqualTo(-1_500_000L);
+        assertThat(rev.snapshot().accounts().get(0).updatedAtMicros()).isEqualTo(-1_000_001L);
+        assertThat(forward(rev.snapshot()).items()).containsExactlyInAnyOrderElementsOf(fwd.items());
+    }
+
+    @Test
+    void 마이크로초_보조_속성이_Long이_아니면_TIME_MISMATCH로_보고한다() {
+        Snapshot snapshot = sample();
+        List<MigratedItem> items = mutate(forward(snapshot).items(), profileOf(ANN),
+                i -> i.with("createdAtMicros", "1700000000123456"));
+
+        ReverseResult rev = reverse(items);
+
+        assertThat(rev.passed()).isFalse();
+        assertThat(rev.issues()).anySatisfy(issue -> assertThat(issue.code()).isEqualTo(Code.TIME_MISMATCH));
+        assertThat(rev.snapshot().accounts()).noneMatch(a -> a.id().equals(ANN));
+    }
+
+    /** 원천의 한 계정 updatedAt만 바꾼 스냅샷. */
+    private static Snapshot withUpdatedAt(Snapshot base, UUID id, long updatedAtMicros) {
+        List<AccountRow> accounts = base.accounts().stream()
+                .map(a -> a.id().equals(id)
+                        ? new AccountRow(a.id(), a.status(), a.primaryEmail(), a.createdAtMicros(), updatedAtMicros,
+                                a.version(), a.devAiAccess())
+                        : a)
+                .toList();
+        return new Snapshot(accounts, base.credentials(), base.externals());
+    }
+
+    /** 런타임 UpdateItem을 흉내 낸다: 상태 항목의 updatedAt(초)을 바꾸고, Micros는 REMOVE하거나 그대로 둔다. */
+    private static List<MigratedItem> afterRuntimeUpdate(Snapshot source, UUID id, long newSeconds, boolean removeMicros) {
+        List<MigratedItem> out = new ArrayList<>();
+        for (MigratedItem item : forward(source).items()) {
+            if (item.table() == Table.ACCOUNT_STATUS && id.toString().equals(item.pk())) {
+                Map<String, Object> attrs = new java.util.HashMap<>(item.attributes());
+                attrs.put("updatedAt", newSeconds);
+                if (removeMicros) {
+                    attrs.remove("updatedAtMicros");
+                }
+                out.add(new MigratedItem(item.table(), item.pk(), item.sk(), attrs));
+            } else {
+                out.add(item);
+            }
+        }
+        return out;
+    }
+
+    @Test
     void 마이크로초_보조_속성이_초_속성과_어긋나면_TIME_MISMATCH로_보고한다() {
         Snapshot source = sample();
         List<MigratedItem> items = mutate(forward(source).items(), profileOf(ANN),
