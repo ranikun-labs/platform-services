@@ -157,6 +157,37 @@ class DynamoTransactionsTest {
         verify(dynamo, times(2)).transactWriteItems(any(TransactWriteItemsRequest.class));
     }
 
+    /**
+     * README 보장: 조건 실패와 충돌이 한 요청에 함께 있으면 조건 실패가 우선한다. 충돌이라고 재시도하면
+     * 이미 확정된 조건 실패를 다시 보내게 되므로, 한 번만 보내고 ConditionFailed(인덱스)로 끝나야 한다.
+     */
+    @Test
+    void conditionFailureWinsOverConflictAndIsNotRetried() {
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenThrow(canceled("TransactionConflict", "ConditionalCheckFailed"));
+
+        DynamoTransactions.Outcome outcome = transactions.executeWithRetry(
+                List.of(okPut(), okPut()), "tok");
+
+        assertThat(outcome).isEqualTo(new DynamoTransactions.ConditionFailed(1));
+        verify(dynamo, times(1)).transactWriteItems(any(TransactWriteItemsRequest.class));
+    }
+
+    /**
+     * 결과 불명(unknown outcome) 경로: 첫 시도가 충돌로 거부된 뒤 재시도 중 SDK 실패(예: 시간 초과)가 나면
+     * 커밋 여부를 알 수 없다. 이때 다시 보내지 않고 TransactionStoreException으로 끝나야 한다(fail-closed).
+     */
+    @Test
+    void sdkFailureDuringRetryIsNotRetriedAgain() {
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenThrow(TransactionConflictException.builder().message("busy").build())
+                .thenThrow(SdkException.builder().message("timeout").build());
+
+        assertThatThrownBy(() -> transactions.executeWithRetry(List.of(okPut()), "same-token"))
+                .isInstanceOf(TransactionStoreException.class);
+        verify(dynamo, times(2)).transactWriteItems(argThatHasToken("same-token"));
+    }
+
     private static TransactWriteItemsRequest argThatHasToken(String token) {
         return org.mockito.ArgumentMatchers.argThat(request -> request != null && token.equals(request.clientRequestToken()));
     }
