@@ -34,10 +34,20 @@ val verifyModuleBoundaries by tasks.registering {
         // Operator-only tools are separate executables. They are not composed by app, have no bootJar, and are
         // checked below with their own rules. Only the allowlisted paths are exempt from the feature checks.
         val operatorToolPaths = setOf(":dev-ai-grant-cli")
-        // Foundation modules (":foundation-*") are reusable libraries shared by features. They are not composed
-        // by app and are not features, so they are excluded from the feature set below.
-        val foundationProjects = subprojects.filter { it.path.startsWith(":foundation-") }
-        val foundationProjectPaths = foundationProjects.map { it.path }.toSet()
+        // Foundation modules are reusable libraries shared by features. They are not composed by app and are not
+        // features, so they are excluded from the feature set below. Classification is explicit: a module is
+        // foundation only when listed here. A ":foundation-*" name alone is not enough, and an unlisted one fails.
+        val foundationModulePaths = setOf(":foundation-dynamo")
+        val foundationNamedPaths = subprojects.map { it.path }.filter { it.startsWith(":foundation-") }.toSet()
+        check(foundationNamedPaths.all { it in foundationModulePaths }) {
+            "Modules named ':foundation-*' must be listed in foundationModulePaths $foundationModulePaths; " +
+                    "found $foundationNamedPaths."
+        }
+        check(foundationModulePaths.all { findProject(it) != null }) {
+            "foundationModulePaths entries must exist as subprojects; found $foundationModulePaths."
+        }
+        val foundationProjects = foundationModulePaths.map { project(it) }
+        val foundationProjectPaths = foundationModulePaths
         val featureProjects = subprojects.filter {
             it != appProject && it.path !in operatorToolPaths && it.path !in foundationProjectPaths
         }
