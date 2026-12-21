@@ -3,17 +3,16 @@ package com.ranikunlabs.platform.identity.adapter.dynamodb;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.core.DevAiEmail;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 
-import java.text.Normalizer;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -79,7 +78,7 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
     public RegistrationResult register(NewPasswordAccount account) {
         Objects.requireNonNull(account);
         UUID accountId = account.accountId();
-        String emailKey = normalizeEmail(account.email());
+        String emailKey = normalizeEmail(account.email());  // 쓰기 전에 거부한다(fail-closed)
         String accountKey = "ACCT#" + accountId;
         long now = clock.instant().getEpochSecond();
         String auditSk = DynamoAuditKeys.sk(now);
@@ -143,9 +142,10 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
         };
     }
 
-    /** trim, NFC, 소문자(Locale.ROOT). Gmail 점 제거 같은 공급자별 규칙은 적용하지 않는다. */
+    /** 공통 규칙({@link DevAiEmail#normalize}, RPL-562)을 쓴다. 쓸 수 없는 이메일이면 어떤 쓰기도 하기 전에 거부한다. */
     static String normalizeEmail(String email) {
-        return Normalizer.normalize(email.trim(), Normalizer.Form.NFC).toLowerCase(Locale.ROOT);
+        return DevAiEmail.normalize(email).orElseThrow(
+                () -> new IllegalArgumentException("email is not a usable address"));
     }
 
     private static AttributeValue s(String value) {

@@ -131,6 +131,24 @@ class DynamoAccountRegistrationAdapterTest {
     }
 
     @Test
+    void emailLockKeyUsesTheSharedNormalizationRule() {
+        // DevAiEmail 단일 규칙과 같은 결과여야 한다(RPL-562). JPA 가입 판정도 같은 입력 규칙을 쓴다.
+        assertThat(DynamoAccountRegistrationAdapter.normalizeEmail("  José@Example.COM "))
+                .isEqualTo("josé@example.com");
+        assertThat(DynamoAccountRegistrationAdapter.normalizeEmail(
+                java.text.Normalizer.normalize("José@Example.com", java.text.Normalizer.Form.NFD)))
+                .isEqualTo(DynamoAccountRegistrationAdapter.normalizeEmail("josé@example.com"));
+    }
+
+    @Test
+    void compatibilityCharacterEmailIsRejectedBeforeAnyWrite() {
+        assertThatThrownBy(() -> adapter.register(account(accountId, "ｕｓｅｒ@example.com", "x")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> DynamoAccountRegistrationAdapter.normalizeEmail("ｕｓｅｒ@example.com"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void blankRegistrationFieldsAreRejectedBeforeAnyWrite() {
         assertThatThrownBy(() -> account(accountId, " ", "x")).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> account(accountId, "a@b.c", "")).isInstanceOf(IllegalArgumentException.class);

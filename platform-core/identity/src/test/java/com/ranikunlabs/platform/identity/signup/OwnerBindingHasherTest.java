@@ -50,6 +50,17 @@ class OwnerBindingHasherTest {
     }
 
     @Test
+    void ownerBindingUsesTheSameNormalizationAsTheDynamoEmailLock() {
+        OwnerBindingHasher hasher = OwnerBindingHasher.fromText(KEY_A);
+        // NFD 입력은 NFC 입력과 같은 결합값이어야 한다(RPL-562). 예전 NFKC 규칙과 갈라지던 경로다.
+        String decomposed = java.text.Normalizer.normalize("José@Example.test", java.text.Normalizer.Form.NFD);
+        assertThat(hasher.bind(decomposed)).isEqualTo(hasher.bind("josé@example.test"));
+        // NFKC 와 NFC 가 다른 전각 입력은 결합하지 않는다.
+        assertThat(hasher.bind("ｕｓｅｒ@example.test")).isNull();
+        assertThat(OwnerBindingHasher.normalizeEmail("  User@Example.TEST ")).isEqualTo("user@example.test");
+    }
+
+    @Test
     void toStringNeverContainsTheKeyOrAValue() {
         OwnerBindingHasher hasher = new OwnerBindingHasher(KEY_A.getBytes(StandardCharsets.UTF_8));
         assertThat(hasher.toString()).doesNotContain(KEY_A).doesNotContain(hasher.bind("user@example.test"));

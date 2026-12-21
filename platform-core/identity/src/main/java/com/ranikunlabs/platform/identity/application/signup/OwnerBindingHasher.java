@@ -4,9 +4,9 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
-import java.text.Normalizer;
+import com.ranikunlabs.platform.identity.core.DevAiEmail;
+
 import java.util.HexFormat;
-import java.util.Locale;
 import java.util.Objects;
 
 /**
@@ -19,7 +19,6 @@ public final class OwnerBindingHasher {
 
     private static final String ALGORITHM = "HmacSHA256";
     private static final int MIN_KEY_BYTES = 32;
-    private static final int MAX_EMAIL_LENGTH = 254;
 
     private final byte[] key;
 
@@ -43,18 +42,9 @@ public final class OwnerBindingHasher {
         return new OwnerBindingHasher(bytes);
     }
 
-    /** Trim, Unicode NFKC, lowercase. Returns null when the value cannot be a usable email. */
+    /** 정규화는 {@link DevAiEmail#normalize} 한 곳에서만 한다(RPL-562). 쓸 수 없는 이메일이면 null. */
     public static String normalizeEmail(String email) {
-        if (email == null) {
-            return null;
-        }
-        String normalized = Normalizer.normalize(email.strip(), Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
-        if (normalized.length() < 3 || normalized.length() > MAX_EMAIL_LENGTH
-                || normalized.indexOf('@') <= 0 || normalized.indexOf('@') == normalized.length() - 1
-                || normalized.codePoints().anyMatch(cp -> Character.isISOControl(cp) || Character.isWhitespace(cp))) {
-            return null;
-        }
-        return normalized;
+        return DevAiEmail.normalize(email).orElse(null);
     }
 
     /** @return lowercase hex, or null when the email cannot be normalized */
