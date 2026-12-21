@@ -41,6 +41,15 @@ public class DevAiAuthHttpConfiguration {
             DevAiAuthController.LOGIN, DevAiAuthController.REFRESH, DevAiAuthController.LOGOUT,
             DevAiGoogleController.START, DevAiGoogleController.CALLBACK);
 
+    /** refresh 쿠키를 주고받는 session 3경로만 credentials를 허용한다(계약 J.1, RPL-450). */
+    private static final Set<String> CREDENTIAL_PATHS = Set.of(
+            DevAiAuthController.LOGIN, DevAiAuthController.REFRESH, DevAiAuthController.LOGOUT);
+
+    /** 쿠키를 쓰지 않는 경로: 가입·인증 메일 경로와 Google 최상위 이동(GET)은 credentials를 열지 않는다. */
+    private static final Set<String> NO_CREDENTIAL_PATHS = Set.of(
+            DevAiAuthController.SIGNUP, DevAiAuthController.VERIFY_REQUEST, DevAiAuthController.VERIFY_CONFIRM,
+            DevAiGoogleController.START, DevAiGoogleController.CALLBACK);
+
     @Bean
     DevAiAuthController devAiAuthController(DevAiAuthConfiguration.DevAiAuthServices services, DevAiAuthProperties properties) {
         return new DevAiAuthController(services.signup(), services.verification(), services.session(),
@@ -61,7 +70,8 @@ public class DevAiAuthHttpConfiguration {
     @Order(1)
     SecurityFilterChain devAiAuthSecurityFilterChain(HttpSecurity http, DevAiAuthProperties properties,
                                                      DevAiIpRateLimiter limiter, DevAiIpRateLimitProperties rateLimit) throws Exception {
-        CorsConfigurationSource corsSource = corsSource(properties.allowedOrigins(), PATHS);
+        CorsConfigurationSource corsSource = corsSourceByCredentials(properties.allowedOrigins(),
+                CREDENTIAL_PATHS, NO_CREDENTIAL_PATHS);
         http
                 // 6개 경로는 메서드와 무관하게 이 체인이 잡는다(브라우저 preflight OPTIONS가 인증 없이 통과해야 한다).
                 .securityMatcher(PATHS.toArray(String[]::new))
@@ -96,26 +106,36 @@ public class DevAiAuthHttpConfiguration {
     }
 
     /**
-     * 설정 allowed-origins와 정확히 일치하는 Origin만 허용한다(와일드카드 없음). 쿠키(refresh)를 쓰므로 credentials=true이고,
-     * 메서드는 POST·OPTIONS, 요청 헤더는 Content-Type·Authorization만 허용한다. 응답에는 Vary: Origin이 붙는다.
-     * 승인되지 않은 Origin에는 CORS 헤더를 주지 않는다. gateway-app의 DevAiCorsConfiguration(credentials=false)과는 별개다.
+     * 설정 allowed-origins와 정확히 일치하는 Origin만 허용한다(와일드카드 없음). 메서드는 POST·OPTIONS, 요청 헤더는
+     * Content-Type·Authorization만 허용한다. 응답에는 Vary: Origin이 붙는다. 승인되지 않은 Origin에는 CORS 헤더를 주지 않는다.
+     * gateway-app의 DevAiCorsConfiguration(credentials=false)과는 별개다.
+     * credentials는 경로 묶음별로 정한다: session 3경로만 true(계약 J.1), 나머지는 헤더 자체를 주지 않는다(RPL-450).
      */
-    static CorsConfigurationSource corsSource(java.util.List<String> allowedOrigins, Set<String> paths) {
-        return corsSource(allowedOrigins, paths, true);
+    static CorsConfigurationSource corsSourceByCredentials(java.util.List<String> allowedOrigins,
+                                                           Set<String> withCredentials, Set<String> withoutCredentials) {
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        registerCors(source, allowedOrigins, withCredentials, true);
+        registerCors(source, allowedOrigins, withoutCredentials, false);
+        return source;
     }
 
-    /** credentials 여부를 경로 묶음별로 정한다. 쿠키를 쓰지 않는 경로(해제 핸드오프)는 false다(계약 2026-12-15 CORS 형태: credentials 없음). */
+    /** 쿠키를 쓰지 않는 경로 묶음(해제 핸드오프·Consent 등)용 단일 credentials 설정. 계약 2026-12-15 CORS 형태는 credentials 없음이다. */
     static CorsConfigurationSource corsSource(java.util.List<String> allowedOrigins, Set<String> paths, boolean credentials) {
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        registerCors(source, allowedOrigins, paths, credentials);
+        return source;
+    }
+
+    private static void registerCors(UrlBasedCorsConfigurationSource source, java.util.List<String> allowedOrigins,
+                                     Set<String> paths, boolean credentials) {
         CorsConfiguration cors = new CorsConfiguration();
         cors.setAllowedOrigins(allowedOrigins.stream().filter(o -> !o.contains("*")).toList());
         cors.setAllowedMethods(java.util.List.of("POST", "OPTIONS"));
         cors.setAllowedHeaders(java.util.List.of("Content-Type", "Authorization"));
         cors.setAllowCredentials(credentials);
         cors.setMaxAge(600L);
-        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         for (String path : paths) {
             source.registerCorsConfiguration(path, cors);
         }
-        return source;
     }
 }

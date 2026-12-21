@@ -153,11 +153,12 @@ class DevAiAuthSecurityChainTest {
         });
     }
 
+    /** session 3경로(login·refresh·logout)만 credentials=true다(계약 J.1). */
     @Test
-    void approvedOriginPreflightPassesWithoutAuthAndCarriesCredentialsAndVary() {
+    void sessionPathPreflightPassesWithoutAuthAndCarriesCredentialsAndVary() {
         runner(true).run(context -> {
             assertThat(context).hasNotFailed();
-            for (String path : List.of("/api/v1/auth/dev-ai/signup", "/api/v1/auth/dev-ai/session/login",
+            for (String path : List.of("/api/v1/auth/dev-ai/session/login",
                     "/api/v1/auth/dev-ai/session/refresh", "/api/v1/auth/dev-ai/session/logout")) {
                 mvc(context).perform(options(path).header("Origin", ORIGIN)
                                 .header("Access-Control-Request-Method", "POST")
@@ -167,6 +168,31 @@ class DevAiAuthSecurityChainTest {
                         .andExpect(header().string("Access-Control-Allow-Credentials", "true"))
                         .andExpect(header().string("Access-Control-Allow-Methods", "POST,OPTIONS"))
                         .andExpect(header().stringValues("Vary", org.hamcrest.Matchers.hasItem("Origin")));
+            }
+        });
+    }
+
+    /**
+     * 가입·인증 메일·Google 경로는 credentials 헤더가 없어야 한다(RPL-450 결함 수정). ACAO는 승인 Origin과 정확히 일치해야 하고
+     * wildcard면 안 된다. preflight 자체는 인증 없이 통과한다.
+     */
+    @Test
+    void nonSessionPathPreflightHasNoCredentialsHeaderButKeepsExactOrigin() {
+        runner(true).run(context -> {
+            assertThat(context).hasNotFailed();
+            for (String path : List.of("/api/v1/auth/dev-ai/signup",
+                    "/api/v1/auth/dev-ai/email-verification/request", "/api/v1/auth/dev-ai/email-verification/confirm",
+                    "/api/v1/auth/dev-ai/google/start", "/api/v1/auth/dev-ai/google/callback")) {
+                var response = mvc(context).perform(options(path).header("Origin", ORIGIN)
+                                .header("Access-Control-Request-Method", "POST")
+                                .header("Access-Control-Request-Headers", "content-type,authorization"))
+                        .andReturn().getResponse();
+                assertThat(response.getStatus()).as(path).isEqualTo(200);
+                assertThat(response.getHeader("Access-Control-Allow-Origin")).as(path).isEqualTo(ORIGIN);
+                assertThat(response.getHeader("Access-Control-Allow-Origin")).as(path).isNotEqualTo("*");
+                assertThat(response.getHeader("Access-Control-Allow-Credentials")).as(path).isNull();
+                assertThat(response.getHeader("Access-Control-Allow-Methods")).as(path).isEqualTo("POST,OPTIONS");
+                assertThat(response.getHeaders("Vary")).as(path).contains("Origin");
             }
         });
     }
