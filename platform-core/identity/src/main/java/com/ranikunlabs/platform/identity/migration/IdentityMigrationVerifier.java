@@ -142,7 +142,7 @@ public final class IdentityMigrationVerifier {
             out.add(Issue.of(Code.MISSING_ITEM, "PROFILE", id));
         } else {
             checkEquals(out, id, profile, "primaryEmail", email);
-            checkTime(out, id, profile, "createdAt", IdentityItemConverter.floorSeconds(account.createdAtMicros()));
+            checkTime(out, id, profile, "createdAt", account.createdAtMicros());
         }
 
         // 이메일 잠금: 키가 런타임 규칙(정규화 + HMAC)과 같고, 표식이 §1.3a를 따르는지 본다.
@@ -184,7 +184,7 @@ public final class IdentityMigrationVerifier {
         } else {
             checkEquals(out, id, status, "accountStatus", account.status());
             checkEquals(out, id, status, "version", account.version());
-            checkTime(out, id, status, "updatedAt", IdentityItemConverter.floorSeconds(account.updatedAtMicros()));
+            checkTime(out, id, status, "updatedAt", account.updatedAtMicros());
             if (account.devAiAccess() == null) {
                 if (status.has("devAiAccess")) {
                     out.add(Issue.of(Code.ATTRIBUTE_MISMATCH, "devAiAccess", id));
@@ -205,7 +205,7 @@ public final class IdentityMigrationVerifier {
             if (!owner.equals(ownerItem.attribute("accountId"))) {
                 out.add(Issue.of(Code.EXT_BACKREF_MISMATCH, "accountId", owner));
             }
-            checkTime(out, owner, ownerItem, "createdAt", IdentityItemConverter.floorSeconds(external.createdAtMicros()));
+            checkTime(out, owner, ownerItem, "createdAt", external.createdAtMicros());
         }
         MigratedItem back = find(byKey, Table.IDENTITY, "ACCT#" + owner, sk);
         if (back == null) {
@@ -215,7 +215,7 @@ public final class IdentityMigrationVerifier {
             if (back.has("accountId") && !owner.equals(back.attribute("accountId"))) {
                 out.add(Issue.of(Code.EXT_BACKREF_MISMATCH, "accountId", owner));
             }
-            checkTime(out, owner, back, "linkedAt", IdentityItemConverter.floorSeconds(external.createdAtMicros()));
+            checkTime(out, owner, back, "linkedAt", external.createdAtMicros());
         }
     }
 
@@ -251,13 +251,24 @@ public final class IdentityMigrationVerifier {
         }
     }
 
-    /** 시각은 Long이고 floor(epoch 초)와 같아야 한다. 마이크로초·반올림·문자열 값은 모두 거부한다. */
-    private static void checkTime(List<Issue> out, String id, MigratedItem item, String attribute, long expectedSeconds) {
+    /**
+     * 초 속성은 floor(epoch 초)와 같아야 하고, 마이크로초 보조 속성은 원천 마이크로초와 같아야 한다(RPL-565).
+     * 초 속성에 마이크로초를 넣거나 반올림·문자열 값을 쓰면 여전히 거부한다.
+     */
+    private static void checkTime(List<Issue> out, String id, MigratedItem item, String attribute, long expectedMicros) {
+        long expectedSeconds = IdentityItemConverter.floorSeconds(expectedMicros);
         Object value = item.attribute(attribute);
         if (value == null) {
             out.add(Issue.of(Code.MISSING_VALUE, attribute, id));
         } else if (!(value instanceof Long seconds) || seconds != expectedSeconds) {
             out.add(Issue.of(Code.TIME_MISMATCH, attribute, id));
+        }
+        String preciseName = attribute + IdentityItemConverter.MICROS_SUFFIX;
+        Object precise = item.attribute(preciseName);
+        if (precise == null) {
+            out.add(Issue.of(Code.MISSING_VALUE, preciseName, id));
+        } else if (!(precise instanceof Long micros) || micros != expectedMicros) {
+            out.add(Issue.of(Code.TIME_MISMATCH, preciseName, id));
         }
     }
 

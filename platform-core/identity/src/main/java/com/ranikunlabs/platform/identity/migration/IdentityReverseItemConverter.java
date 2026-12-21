@@ -299,7 +299,13 @@ public final class IdentityReverseItemConverter {
         return number;
     }
 
-    /** 정방향이 쓴 초 단위 시각(Long)을 마이크로초로 바꾼다. 문자열·Integer 등 다른 형식은 TIME_MISMATCH다. */
+    /**
+     * 시각 속성을 마이크로초로 읽는다(RPL-565).
+     *
+     * <p>마이크로초 보조 속성({@code <attr>Micros})이 있으면 그 값을 쓰되, 초 속성의 floor와 같아야 한다(불일치 TIME_MISMATCH).
+     * 보조 속성이 없으면 구 형식 항목이다. 손실된 마이크로초는 복원할 수 없으므로 초 × 10^6으로 읽는다(하위 호환).
+     * 문자열·Integer 등 다른 형식과 곱셈 overflow는 각각 TIME_MISMATCH·INVALID_VALUE다.
+     */
     private static Long microsAttr(MigratedItem item, String attr, String id, List<Issue> own) {
         Object value = item.attribute(attr);
         if (value == null) {
@@ -309,6 +315,15 @@ public final class IdentityReverseItemConverter {
         if (!(value instanceof Long seconds)) {
             own.add(Issue.of(Code.TIME_MISMATCH, attr, id));
             return null;
+        }
+        Object precise = item.attribute(attr + IdentityItemConverter.MICROS_SUFFIX);
+        if (precise != null) {
+            if (!(precise instanceof Long micros)
+                    || Math.floorDiv(micros, IdentityItemConverter.MICROS_PER_SECOND) != seconds) {
+                own.add(Issue.of(Code.TIME_MISMATCH, attr, id));
+                return null;
+            }
+            return micros;
         }
         try {
             return Math.multiplyExact(seconds, IdentityItemConverter.MICROS_PER_SECOND);

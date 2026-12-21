@@ -36,6 +36,11 @@ public final class IdentityItemConverter {
     /** 런타임 쓰기 값과 같은 스키마 버전({@code DynamoAccountRegistrationAdapter.SCHEMA_VERSION}). */
     static final long SCHEMA_VERSION = 1L;
     static final long MICROS_PER_SECOND = 1_000_000L;
+    /**
+     * 시각 속성의 마이크로초 보조 속성 접미사. 기존 속성(epoch 초, Number)은 런타임 판독기가 쓰므로 그대로 두고,
+     * 손실되던 마이크로초는 {@code <속성>Micros}(epoch 마이크로초, Number)에 따로 쓴다(RPL-565, 설계 §7.2 원본 보존).
+     */
+    static final String MICROS_SUFFIX = "Micros";
     /** 구글 외 provider는 Dynamo 쪽 키 접두가 확정되지 않았으므로 거부한다(매핑 명세 UNK-H, 1.2절). */
     static final String SUPPORTED_PROVIDER = "google";
     /** WITHDRAWN은 Dynamo 대응이 확정되지 않았으므로 추정 매핑하지 않는다(매핑 명세 UNK-E). */
@@ -172,6 +177,7 @@ public final class IdentityItemConverter {
         out.add(new MigratedItem(Table.IDENTITY, accountPk, "PROFILE", Map.of(
                 "primaryEmail", email,
                 "createdAt", floorSeconds(account.createdAtMicros()),
+                "createdAtMicros", account.createdAtMicros(),
                 "schemaVersion", SCHEMA_VERSION)));
         // §1.3a: PG에는 인증 여부 열이 없다. 근거 없는 이전 잠금은 표식만 쓰고 verifiedAt·pendingExpiresAt은 쓰지 않는다.
         out.add(new MigratedItem(Table.IDENTITY, emailLockPk(emailKeyer, email), "OWNER", Map.of(
@@ -189,6 +195,7 @@ public final class IdentityItemConverter {
         status.put("accountStatus", account.status());
         status.put("version", account.version());
         status.put("updatedAt", floorSeconds(account.updatedAtMicros()));
+        status.put("updatedAtMicros", account.updatedAtMicros());
         if (account.devAiAccess() != null) {
             status.put("devAiAccess", account.devAiAccess());
         }
@@ -202,11 +209,13 @@ public final class IdentityItemConverter {
         return List.of(
                 new MigratedItem(Table.IDENTITY, ownerPk, "OWNER", Map.of(
                         "accountId", id,
-                        "createdAt", floorSeconds(external.createdAtMicros()))),
+                        "createdAt", floorSeconds(external.createdAtMicros()),
+                        "createdAtMicros", external.createdAtMicros())),
                 // 역참조는 런타임 형태(linkedAt만)를 따른다. DynamoGoogleAccountAdapter [3]과 같다.
                 // 계정은 키(ACCT#<id>)로 식별한다. Aurora에는 linkedAt이 없어 created_at을 쓴다(추천, 매핑 명세 §1.2의 Owner 결정 전).
                 new MigratedItem(Table.IDENTITY, "ACCT#" + id, ownerPk, Map.of(
-                        "linkedAt", floorSeconds(external.createdAtMicros()))));
+                        "linkedAt", floorSeconds(external.createdAtMicros()),
+                        "linkedAtMicros", external.createdAtMicros())));
     }
 
     private static String id(UUID accountId) {
