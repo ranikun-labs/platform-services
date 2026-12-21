@@ -7,9 +7,11 @@ import com.ranikunlabs.platform.identity.adapter.devai.SecretsManagerSecretFetch
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountRegistrationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusPortAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoTokenSessionAdapter;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.AccountStatusPort;
 import com.ranikunlabs.platform.identity.application.port.CredentialPort;
+import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
@@ -32,7 +34,7 @@ import java.util.List;
  * Wiring for {@code platform.identity.store=dynamodb} (RPL-561, RPL-559 단계 2 T-01·T-02·T-10).
  *
  * <p>Exposes the general-path ports that have a DynamoDB adapter: account status ({@link AccountStatusPort}),
- * registration ({@link AccountRegistrationPort}), and credentials ({@link CredentialPort}). All of them are
+ * registration ({@link AccountRegistrationPort}), and credentials ({@link CredentialPort}), and refresh sessions ({@link TokenSessionPort}, RPL-563). All of them are
  * gated by {@link IdentityStore.DynamoCondition}, so {@code store=jpa} creates none of them.
  *
  * <p>Key and setting reuse (no new defaults, one key space for the shared Identity table):
@@ -162,6 +164,23 @@ public class IdentityDynamoStoreConfiguration {
                     Duration.ofSeconds(pendingWindowSeconds(environment)),
                     CONFLICT_RETRY_DELAY_MILLIS,
                     keyer);
+        }
+
+        /**
+         * Refresh-session store (RPL-563, T-03·T-06): login replace, rotation, logout and block revoke without Aurora.
+         * Uses the identity table for sessions and the account-status table for the ACTIVE check at login.
+         */
+        @Bean
+        TokenSessionPort tokenSessionPort(
+                IdentityDynamoStoreReadiness readiness, DynamoDbClient dynamo,
+                IdentityAccountStatusProperties properties, Environment environment) {
+            properties.requireCompleteWhenEnabled();
+            return new DynamoTokenSessionAdapter(
+                    dynamo,
+                    requiredProperty(environment, IDENTITY_TABLE),
+                    properties.accountStatusTable(),
+                    Clock.systemUTC(),
+                    CONFLICT_RETRY_DELAY_MILLIS);
         }
 
         @Bean
