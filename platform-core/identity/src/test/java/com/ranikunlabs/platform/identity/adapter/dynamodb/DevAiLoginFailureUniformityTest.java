@@ -67,7 +67,7 @@ class DevAiLoginFailureUniformityTest {
     }
 
     /** 밖에서 보이는 응답 전체. */
-    private record Seen(int status, String body, Map<String, List<Object>> headers) {
+    record Seen(int status, String body, Map<String, List<Object>> headers) {
     }
 
     private interface Body {
@@ -120,7 +120,7 @@ class DevAiLoginFailureUniformityTest {
                 });
     }
 
-    private static MockHttpServletResponse send(MockMvc mvc, String path, String json) throws Exception {
+    static MockHttpServletResponse send(MockMvc mvc, String path, String json) throws Exception {
         return mvc.perform(post(path).header("Origin", ORIGIN).contentType(MediaType.APPLICATION_JSON).content(json))
                 .andReturn().getResponse();
     }
@@ -130,7 +130,7 @@ class DevAiLoginFailureUniformityTest {
                 "{\"loginId\":\"" + loginId + "\",\"password\":\"" + password + "\"}"));
     }
 
-    private static Seen seen(MockHttpServletResponse response) throws Exception {
+    static Seen seen(MockHttpServletResponse response) throws Exception {
         Map<String, List<Object>> headers = new TreeMap<>();
         for (String name : response.getHeaderNames()) {
             headers.put(name, List.copyOf(response.getHeaderValues(name)));
