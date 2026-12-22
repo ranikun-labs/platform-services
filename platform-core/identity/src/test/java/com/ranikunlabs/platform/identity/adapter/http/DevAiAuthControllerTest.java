@@ -85,7 +85,7 @@ class DevAiAuthControllerTest {
         when(session.login(any(), any())).thenReturn(new DevAiSessionService.LoginUnauthenticated());
         login().andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error").value("UNAUTHENTICATED"));
         when(session.login(any(), any())).thenReturn(new DevAiSessionService.LoginNotGranted());
-        login().andExpect(status().isForbidden()).andExpect(jsonPath("$.error").value("DEV_AI_NOT_GRANTED"));
+        login().andExpect(status().isUnauthorized()).andExpect(jsonPath("$.error").value("UNAUTHENTICATED"));
         when(session.login(any(), any())).thenReturn(new DevAiSessionService.LoginUnavailable());
         login().andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.error").value("temporarily_unavailable"));
         when(session.refresh("c")).thenReturn(new DevAiSessionService.RefreshInvalidGrant());

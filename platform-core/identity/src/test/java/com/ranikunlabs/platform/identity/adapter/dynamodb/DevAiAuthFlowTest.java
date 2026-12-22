@@ -45,7 +45,7 @@ class DevAiAuthFlowTest {
     static final String ISSUER = "urn:test:issuer";
     static final String AUDIENCE = "test-audience";
 
-    private static final String[] BASE = {
+    static final String[] BASE = {
             "platform.identity.store=dynamodb",
             "platform.identity.account-status.enabled=true",
             "platform.identity.account-status.region=ap-northeast-2",
@@ -133,6 +133,12 @@ class DevAiAuthFlowTest {
 
     static AttributeValue n(long v) {
         return AttributeValue.builder().n(Long.toString(v)).build();
+    }
+
+    /** 비밀번호 로그인은 통일된 실패로 끝나고, 그 이유가 자격 거부임은 세션 열기로 따로 확인한다(RPL-627). */
+    static void assertLoginDenied(DevAiAuthServices services, UUID account, String loginId) {
+        assertThat(services.session().login(loginId, "correct-horse")).isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
+        assertThat(services.session().openSession(account)).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
     }
 
     // ---- 정상 흐름 ---------------------------------------------------------------
@@ -250,7 +256,7 @@ class DevAiAuthFlowTest {
             assertThat(services.verification().confirm("fay.dev", right)).isEqualTo(ConfirmOutcome.REJECTED);
             assertThat(env.status(env.accountOf("fay.dev")).get("accountStatus").s()).isEqualTo("INACTIVE");
             // 인증 전에는 로그인도 거부된다.
-            assertThat(services.session().login("fay.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertLoginDenied(services, env.accountOf("fay.dev"), "fay.dev");
         });
     }
 
@@ -304,7 +310,7 @@ class DevAiAuthFlowTest {
             UUID account = env.accountOf("jon.dev");
             env.db.setAttribute(STATUS, Map.of("accountId", s(account.toString())), "accountStatus", s("SUSPENDED"));
             assertThat(services.session().refresh(login.refreshToken())).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
-            assertThat(services.session().login("jon.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertLoginDenied(services, env.accountOf("jon.dev"), "jon.dev");
         });
     }
 
@@ -333,7 +339,7 @@ class DevAiAuthFlowTest {
             env.db.setAttribute(STATUS, key, "devAiAccess", s("REVOKED"));
             long versionBefore = Long.parseLong(env.status(account).get("version").n());
 
-            assertThat(services.session().login("lee.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertLoginDenied(services, env.accountOf("lee.dev"), "lee.dev");
             assertThat(env.status(account).get("devAiAccess").s()).isEqualTo("REVOKED");
             assertThat(Long.parseLong(env.status(account).get("version").n())).isEqualTo(versionBefore);
         });
@@ -349,7 +355,7 @@ class DevAiAuthFlowTest {
             env.db.putRaw(STATUS, Map.of("accountId", s(account.toString()), "accountStatus", s("ACTIVE"), "version", n(5)));
             env.db.putRaw(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT"), "createdAt", n(1)));
 
-            assertThat(services.session().login("max.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertLoginDenied(services, env.accountOf("max.dev"), "max.dev");
             assertThat(env.status(account)).doesNotContainKey("devAiAccess");
             assertThat(env.status(account).get("version").n()).isEqualTo("5");
             assertThat(env.db.item(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT"))))
@@ -367,7 +373,7 @@ class DevAiAuthFlowTest {
             env.db.putRaw(STATUS, Map.of("accountId", s(account.toString()), "accountStatus", s("ACTIVE"), "version", n(5)));
             env.db.remove(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT")));
 
-            assertThat(services.session().login("nan.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertLoginDenied(services, env.accountOf("nan.dev"), "nan.dev");
             assertThat(env.status(account)).doesNotContainKey("devAiAccess");
         });
     }
@@ -381,7 +387,7 @@ class DevAiAuthFlowTest {
             UUID account = env.accountOf("oli.dev");
             env.db.putRaw(IDENTITY, Map.of("pk", s("REVOKE_PENDING#" + account), "sk", s("REVOKE"), "createdAt", n(1)));
             assertThat(services.session().refresh(login.refreshToken())).isInstanceOf(DevAiSessionService.RefreshNotGranted.class);
-            assertThat(services.session().login("oli.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertLoginDenied(services, env.accountOf("oli.dev"), "oli.dev");
         });
     }
 
