@@ -100,6 +100,9 @@ public class DevAiAuthController {
 
     /**
      * 가입 스위치가 꺼졌을 때의 응답. 기존 오류 코드를 재사용한다(temporarily_unavailable). 계정이 있는지 없는지, 가입이 막힌 이유를 드러내지 않는다.
+     *
+     * <p>가입 전 미인증 사용자의 코드 재발송도 함께 막힌다. 의도된 동작이다. 스위치는 새 유입을 닫는 장치이고, 이미 발송된 코드는
+     * 수명(코드 TTL) 안에서 확인 요청으로 끝낼 수 있다. 재발송을 살리면 닫힌 동안에도 메일 발송이 계속된다.
      */
     private static ResponseEntity<Object> signupClosed() {
         return error(HttpStatus.SERVICE_UNAVAILABLE, "temporarily_unavailable");
