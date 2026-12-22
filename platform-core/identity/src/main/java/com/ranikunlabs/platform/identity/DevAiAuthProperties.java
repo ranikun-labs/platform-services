@@ -26,7 +26,7 @@ import java.util.Set;
  * @param tokenClockSkewSeconds Access JWT 검증의 시계 오차 허용. 기본 10(계약 O-2, 2026-12-10 Owner 결정), 상한 30. 30을 넘거나 음수면 기동에 실패한다
  * @param loginFailureLimit  계정별 연속 로그인 실패 상한. 기본 10. 이 횟수에 닿으면 잠근다
  * @param loginLockoutSeconds 로그인 잠금 시간. 기본 900(15분, 이메일 코드 제한과 같은 값). 잠금 중에도 응답은 일반 실패와 같다
- * @param verificationMinResponseMillis 인증 코드 요청·확인과 비밀번호 로그인 실패의 최소 응답 시간. 기본 1500, 1~10000. 계정 유무에 따른 처리 시간 차이를 덮는다
+ * @param verificationMinResponseMillis 가입, 인증 코드 요청·확인과 비밀번호 로그인 실패의 최소 응답 시간. 기본 1500, 1~10000. 계정 유무에 따른 처리 시간 차이를 덮는다
  * @param signupEnabled      Dev AI 신규 계정 생성 스위치. 기본 true(현재 동작). false면 새 계정이 만들어지는 경로를 막는다:
  *                           가입 요청과 가입용 이메일 코드 발송(503 temporarily_unavailable, 계정 존재 비노출), 그리고 Google 로그인의
  *                           신규 생성과 미인증 잠금 인수(리디렉트 일반 실패 general_error). 이미 연결된 Google 계정 로그인, 로그인·갱신·로그아웃,

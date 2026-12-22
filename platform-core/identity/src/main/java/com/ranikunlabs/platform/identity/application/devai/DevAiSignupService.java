@@ -2,11 +2,14 @@ package com.ranikunlabs.platform.identity.application.devai;
 
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.NewPasswordAccount;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailSendQuota;
 import com.ranikunlabs.platform.identity.application.port.devai.PasswordHashPort;
 import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeSender;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
 import com.ranikunlabs.platform.identity.core.DevAiLoginId;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
@@ -18,8 +21,11 @@ import java.util.UUID;
  *
  * <p>중복(이메일·로그인 ID)은 {@link Conflict}로 돌려주지만, HTTP 응답은 새 가입({@link Created})과 같은 모양으로 만든다(Owner 결정:
  * 가입 응답으로 계정 존재를 알리지 않는다). 겹쳤다는 사실은 그 이메일 주소로 가는 안내 메일로만 전달한다.
+ * 모든 가입 응답은 인증 요청과 같은 최소 시간을 지킨다(RPL-621).
  */
 public class DevAiSignupService {
+
+    private static final Logger LOG = LoggerFactory.getLogger(DevAiSignupService.class);
 
     /** 최소 길이는 Owner가 정하지 않았다(UNKNOWN). 8은 임시 하한이며 확정 전 활성화하지 않는다. */
     public static final int MIN_PASSWORD_CHARS = 8;
@@ -41,14 +47,28 @@ public class DevAiSignupService {
     private final AccountRegistrationPort registration;
     private final PasswordHashPort passwordHash;
     private final VerificationCodeSender notifier;
+    private final EmailSendQuota noticeQuota;
+    private final ResponseTimeFloor floor;
 
-    public DevAiSignupService(AccountRegistrationPort registration, PasswordHashPort passwordHash, VerificationCodeSender notifier) {
+    public DevAiSignupService(AccountRegistrationPort registration, PasswordHashPort passwordHash, VerificationCodeSender notifier,
+                              EmailSendQuota noticeQuota, ResponseTimeFloor floor) {
         this.registration = Objects.requireNonNull(registration);
         this.passwordHash = Objects.requireNonNull(passwordHash);
         this.notifier = Objects.requireNonNull(notifier);
+        this.noticeQuota = Objects.requireNonNull(noticeQuota);
+        this.floor = Objects.requireNonNull(floor);
     }
 
     public Result signup(String loginId, String email, String password) {
+        long start = floor.begin();
+        try {
+            return signupBody(loginId, email, password);
+        } finally {
+            floor.finish(start);
+        }
+    }
+
+    private Result signupBody(String loginId, String email, String password) {
         var normalizedLogin = DevAiLoginId.normalize(loginId);
         var normalizedEmail = DevAiEmail.normalize(email);
         if (normalizedLogin.isEmpty() || normalizedEmail.isEmpty() || !passwordAcceptable(password)) {
@@ -66,9 +86,13 @@ public class DevAiSignupService {
 
     private Result notCreated(String email) {
         try {
-            notifier.notifyRegistrationNotCreated(email);
-        } catch (RuntimeException ignored) {
-            // 안내는 최선 노력이다. 실패해도 응답은 새 가입과 같다.
+            // 안내 한도와, 인증 메일과 함께 쓰는 주소별 하루 한도를 모두 통과해야 보낸다. 한도에 닿았거나 한도를 확인하지 못하면 보내지 않는다.
+            if (noticeQuota.reserve(email)) {
+                notifier.notifyRegistrationNotCreated(email);
+            }
+        } catch (RuntimeException failure) {
+            // 안내는 최선 노력이다. 실패해도 응답은 새 가입과 같다. 예외 메시지에 주소가 있을 수 있어 종류만 남긴다.
+            LOG.warn("signup notice skipped ({})", failure.getClass().getSimpleName());
         }
         return new Conflict();
     }
