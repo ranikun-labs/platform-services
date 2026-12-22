@@ -7,6 +7,7 @@ import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountS
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.Audit;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.GrantMode;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.ResolveOutcome;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.WriteResult;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.IllegalAccountStatusTransitionException;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
@@ -156,7 +157,7 @@ public class AccountStatusCommandService {
     /**
      * 운영자 회수 진입점(DynamoDB 저장소). CLI는 이 메서드만 부른다.
      *
-     * <p>입력 검증은 부여 서비스와 같다. 운영자는 검증된 principal ARN이어야 하고, 사유는 1~200자의 제어 문자 없는 문장이다.
+     * <p>입력 검증은 부여 서비스와 같다. 운영자는 검증된 principal ARN이어야 하고, 사유는 1~200자이며 제어 문자·글자 방향 문자·@를 쓰지 않는다.
      * 검증은 저장소를 읽기 전에 한다. 계정을 읽은 뒤 GRANTED일 때만 회수 Transact를 쓴다. 쓰기가 조건으로 실패하면 다시 읽고
      * 상한까지 재시도한다. 회수와 감사는 한 Transact라 함께 남거나 함께 실패한다.
      *
@@ -185,7 +186,11 @@ public class AccountStatusCommandService {
             }
             AccountStatusMirror stored = read.get();
             if (REVOKED.equals(stored.devAiAccess())) {
-                return OperatorRevokeResult.ALREADY_REVOKED;
+                // 이전 회수가 남긴 미완료 표식을 관찰한 version에서 닫는다. 닫히지 않았으면(계정이 그 사이 바뀜) 다시 읽는다.
+                if (resolveRevokePending(accountId, stored.version()) != ResolveOutcome.KEPT_OPEN) {
+                    return OperatorRevokeResult.ALREADY_REVOKED;
+                }
+                continue;
             }
             if (!GRANTED.equals(stored.devAiAccess())) {
                 return OperatorRevokeResult.NOT_GRANTED;
@@ -194,6 +199,8 @@ public class AccountStatusCommandService {
             WriteResult result = store.revokeDevAiByOperator(accountId, stored, stored.version() + 1, newMcpRevokedAfter,
                     new Audit(OPERATOR_REVOKE_ACTION, clock.instant(), operator, checkedReason));
             if (result == WriteResult.COMMITTED) {
+                // 회수는 이미 남았다. 표식 종결이 막히면 결과는 REVOKED로 두고 표식은 열어 둔다(안전 방향).
+                closePendingOrKeepOpen(accountId, stored.version() + 1);
                 return OperatorRevokeResult.REVOKED;
             }
             // 조건 실패는 부여·회수·버전 변화 중 하나다. 다시 읽어 판정한다.
@@ -202,15 +209,38 @@ public class AccountStatusCommandService {
         throw new AccountStatusMirrorConflictException(MAX_CONDITION_ATTEMPTS);
     }
 
-    private static String checkReason(String reason) {
+    private ResolveOutcome resolveRevokePending(UUID accountId, long observedVersion) {
+        // 저장소 장애는 그대로 던진다. 같은 명령을 다시 실행하면 이 경로에서 다시 닫는다.
+        return store.resolveRevokePending(accountId, observedVersion);
+    }
+
+    /**
+     * 사유 검사. 한 줄에 한 사실만 남도록 줄바꿈·글자 방향 제어 문자를 막고, 개인 식별 가능한 이메일 기호 {@code @}를 막는다.
+     */
+    static String checkReason(String reason) {
         if (reason == null) {
             throw new IllegalArgumentException("reason is required");
         }
+        // strip() 전에 원문을 본다. 문단 구분자(U+2029)처럼 공백으로 분류되는 문자가 끝에서 지워져 빠지지 않게 한다.
+        if (reason.indexOf('@') >= 0) {
+            throw new IllegalArgumentException("reason must not contain '@'");
+        }
+        if (reason.chars().anyMatch(AccountStatusCommandService::isForbiddenReasonCharacter)) {
+            throw new IllegalArgumentException("reason must not contain control or bidirectional formatting characters");
+        }
         String trimmed = reason.strip();
-        if (trimmed.isEmpty() || trimmed.length() > MAX_REASON_LENGTH || trimmed.chars().anyMatch(Character::isISOControl)) {
-            throw new IllegalArgumentException("reason must be 1-" + MAX_REASON_LENGTH + " characters without control characters");
+        if (trimmed.isEmpty() || trimmed.length() > MAX_REASON_LENGTH) {
+            throw new IllegalArgumentException("reason must be 1-" + MAX_REASON_LENGTH + " characters");
         }
         return trimmed;
+    }
+
+    /** ISO 제어 문자, 줄·문단 구분자(U+2028·U+2029), 글자 방향 제어(U+202A~U+202E, U+2066~U+2069)를 막는다. */
+    private static boolean isForbiddenReasonCharacter(int codePoint) {
+        return Character.isISOControl(codePoint)
+                || codePoint == 0x2028 || codePoint == 0x2029
+                || (codePoint >= 0x202A && codePoint <= 0x202E)
+                || (codePoint >= 0x2066 && codePoint <= 0x2069);
     }
 
     /**
@@ -267,7 +297,7 @@ public class AccountStatusCommandService {
     private void closePendingOrKeepOpen(UUID accountId, long observedVersion) {
         try {
             if (store.resolveRevokePending(accountId, observedVersion)
-                    == AccountStatusStorePort.ResolveOutcome.KEPT_OPEN) {
+                    == ResolveOutcome.KEPT_OPEN) {
                 log.warn("dev AI revoke pending kept open: account changed after the observed version; accountRef={}",
                         accountRef(accountId));
             }
