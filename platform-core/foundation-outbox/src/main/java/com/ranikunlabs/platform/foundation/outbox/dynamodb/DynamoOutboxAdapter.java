@@ -131,6 +131,13 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
      */
     public static final int DEFAULT_MAX_PAGES_PER_CLAIM = 10;
 
+    /**
+     * 페이지 크기의 하한. 실제 페이지 크기는 max(limit, MIN_PAGE_SIZE)다. 근거: 임대 수가 1이어도 한 페이지에서 여러 항목을
+     * 보아야 임대 불가 항목이 몰린 앞부분을 한 번의 조회로 넘길 수 있다. 한 호출이 읽는 항목 상한은
+     * {@code maxPagesPerClaim × pageSize}이다. 기본값은 10 × 25 = 250건이다.
+     */
+    public static final int MIN_PAGE_SIZE = 25;
+
     private final DynamoDbClient client;
     private final DynamoTransactions transactions;
     private final String table;
@@ -232,6 +239,8 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         }
         Instant truncatedNow = now.truncatedTo(ChronoUnit.MILLIS);
         String bound = TIME.format(truncatedNow) + BOUND_SUFFIX;
+        // 페이지 크기는 임대 수와 분리한다. 임대 수(limit)를 페이지 크기로 쓰면 limit=1일 때 상한 10페이지가 10건뿐이다.
+        int pageSize = Math.max(limit, MIN_PAGE_SIZE);
         int start = Math.floorMod(nextStartShard.getAndIncrement(), shardCount);
         List<ClaimedEvent> claimed = new ArrayList<>();
         int pagesRead = 0;
@@ -240,9 +249,10 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
             shards:
             for (int k = 0; k < shardCount && claimed.size() < limit; k++) {
                 int shard = (start + k) % shardCount;
+                // 재개 위치는 두지 않는다. 샤드는 매 호출 처음부터 읽는다. 한계는 README에 적는다.
                 Map<String, AttributeValue> startKey = null;
                 do {
-                    // 상한은 호출 전체의 페이지 수다. 닿으면 이미 임대한 건만 돌려주고, 남은 건은 다음 호출이 이어서 본다.
+                    // 상한은 호출 전체의 페이지 수다. 닿으면 이미 임대한 건만 돌려주고 알린다.
                     if (pagesRead >= maxPagesPerClaim) {
                         notifyPageLimitReached(pagesRead, claimed.size());
                         break shards;
@@ -255,7 +265,7 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                             .expressionAttributeValues(Map.of(
                                     ":gp", s(SHARD_PREFIX + shard),
                                     ":bound", s(bound)))
-                            .limit(limit);
+                            .limit(pageSize);
                     if (startKey != null) {
                         request.exclusiveStartKey(startKey);
                     }

@@ -229,39 +229,39 @@ class DynamoOutboxClaimBoundTest {
 
     @Test
     void pageCapReturnsTheLeasesAlreadyTakenAndLeavesTheRestForTheNextCall() {
-        // 한 페이지는 3건이다. 1페이지: 정상 1 + 깨진 2. 2페이지: 깨진 2 + 정상 1. 상한 2페이지에서 끊는다.
+        // 페이지 크기는 max(limit, 25) = 25다. 1페이지: 정상 V1 + 깨진 24건. 2페이지: 깨진 25건. 상한 2페이지에서 끊는다.
+        // 3페이지의 V2·V3는 첫 호출이 읽지 않는다. 이미 임대한 V1은 잃지 않는다.
         FakeIndex index = new FakeIndex();
         index.items.add(valid("V1", 1));
-        index.items.add(broken("C1", 2));
-        index.items.add(broken("C2", 3));
-        index.items.add(broken("C3", 4));
-        index.items.add(broken("C4", 5));
-        index.items.add(valid("V2", 6));
-        index.items.add(valid("V3", 7));
+        for (int i = 1; i <= 49; i++) {
+            index.items.add(broken("C" + i, i + 1));
+        }
+        index.items.add(valid("V2", 51));
+        index.items.add(valid("V3", 52));
         RecordingObserver recording = new RecordingObserver();
         DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 1, POLICY,
                 recording, 2);
 
         List<ClaimedEvent> first = adapter.claimDue(NOW, 3, "relay-1");
 
-        assertThat(first).extracting(ClaimedEvent::eventId).containsExactly("V1", "V2");
-        assertThat(recording.limits).containsExactly("2/2");
-        assertThat(recording.skipped).containsExactly("OUTBOX#C1", "OUTBOX#C2", "OUTBOX#C3", "OUTBOX#C4");
+        assertThat(first).extracting(ClaimedEvent::eventId).containsExactly("V1");
+        assertThat(recording.limits).containsExactly("2/1");
+        assertThat(recording.skipped).hasSize(49);
 
         List<ClaimedEvent> second = adapter.claimDue(NOW, 3, "relay-1");
 
-        assertThat(second).extracting(ClaimedEvent::eventId).containsExactly("V3");
+        assertThat(second).extracting(ClaimedEvent::eventId).containsExactly("V2", "V3");
     }
 
     @Test
     void corruptItemsBeyondTheCapDoNotStarveTheHealthyItemBehindThem() {
-        // 앞쪽 깨진 건 4개가 상한 2페이지(한 페이지 2건)를 모두 쓴다. 첫 호출은 비어 있다.
+        // 앞쪽 깨진 50건(페이지 25건 × 2)이 상한 2페이지를 모두 쓴다. 첫 호출은 비어 있다.
         // 격리된 항목은 색인에서 빠지므로 다음 호출이 뒤쪽 정상 건에 닿는다.
         FakeIndex index = new FakeIndex();
-        for (int i = 1; i <= 4; i++) {
+        for (int i = 1; i <= 50; i++) {
             index.items.add(broken("C" + i, i));
         }
-        index.items.add(valid("V1", 5));
+        index.items.add(valid("V1", 51));
         RecordingObserver observer = new RecordingObserver();
         DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 1, POLICY,
                 observer, 2);

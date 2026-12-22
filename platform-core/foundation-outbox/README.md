@@ -21,7 +21,13 @@ Notification(RPL-579)과 이후 제품 서비스가 같은 규칙을 재구현�
 ## 사용 방식
 
 ```java
-// 2) 실행기. 건을 한 건씩 임대해 발행하고, 건마다 완료 또는 실패를 기록한다.
+// 1) 업무 쓰기와 같은 트랜잭션에 기록한다 (DynamoDB 예)
+List<TransactWriteItem> tx = new ArrayList<>();
+tx.add(businessPut);                       // 업무 항목
+outbox.stage(tx, new OutboxEvent(id, "notification.requested", partitionKey, payloadJson, now));
+new DynamoTransactions(client, 0).execute(tx, UUID.randomUUID().toString()); // Committed 또는 ConditionFailed(index)
+
+// 2) 실행기(relay). 건을 한 건씩 임대해 발행하고, 건마다 완료 또는 실패를 기록한다.
 OutboxRelayRunner runner = new OutboxRelayRunner(
         relayPort,                       // OutboxRelayPort (DynamoOutboxAdapter 등)
         event -> publishToQueue(event),  // OutboxPublisher: 결과를 Published·RetryableFailure·PermanentFailure로 돌려준다
@@ -36,6 +42,8 @@ OutboxRelayRunner.RunSummary summary = runner.runOnce(50, "relay-1");
 - 묶음 크기 × 건당 발행 시간 < leaseDuration. 임대가 발행 도중 만료되면 다른 릴레이가 같은 건을 다시 집는다.
 - leaseDuration은 릴레이 간 최대 시계 차이보다 충분히 커야 한다. 시계가 어긋나면 살아 있는 임대를 만료로 볼 수 있다.
 - 두 조건을 어기면 중복 발행이 늘어난다(정확성은 소비자 멱등성이 지킨다).
+- 실행이 `Error`로 끝나면 `runOnce`는 요약을 돌려주지 않는다. 요약 없이 예외가 전달되며, 그 건만 실패가 기록된다.
+- 호출 기한(callDeadline)은 임대 시간(leaseDuration)보다 짧아야 한다. 기한 이후에 끝난 발행의 실패 시각은 기한과 현재 시각 중 늦은 쪽이다.
 
 ## 상태와 전이
 
@@ -108,6 +116,7 @@ OutboxRelayRunner.RunSummary summary = runner.runOnce(50, "relay-1");
 ## 상한과 임대 시간
 
 claim 한 번이 읽는 페이지 수는 `maxPagesPerClaim`(기본 `DEFAULT_MAX_PAGES_PER_CLAIM` = 10, 생성자에서 1 이상만 받는다)으로 제한한다. 임대는 건마다 저장되므로, 상한 × (페이지 조회 + 건당 쓰기 시간)이 `leaseDuration`보다 충분히 짧아야 한다. 그렇지 않으면 이 호출이 아직 끝나지 않은 사이에 먼저 임대한 건의 임대가 만료되고, 다른 릴레이가 같은 건을 다시 집어 중복 발행이 늘어난다. 예: 페이지 조회 20ms, 건당 쓰기 20ms, 한 페이지 50건이면 한 페이지는 약 1초이므로, 상한 10이면 최악 약 10초다. 임대가 60초라면 여유가 있다. 기본값은 호출자가 임대 시간을 고려해 낮출 수 있다. 상한을 올리려면 임대 시간을 함께 늘린다.
+- 재개 위치는 저장하지 않는다. 샤드는 매 호출 처음부터 읽는다. 따라서 한 샤드 앞쪽에 상한(기본 250건)을 넘는 임대 불가 항목이 계속 남으면, 그 뒤의 정상 항목은 `pageLimitReached` 알림으로만 드러나고 자동으로 집히지 않는다. 이런 항목은 두 종류다: 정의되지 않은 상태값(격리하지 않고 색인에 남긴다), 격리 쓰기가 실패하거나 같은 호출에서 닫힌 깨진 항목. 프로세스 재시작으로 인한 재개 위치 손실은 없다(저장하지 않으므로).
 
 상한에 닿으면 그때까지 임대한 건만 돌려주고 `pageLimitReached`로 알린다. 임대는 이미 커밋됐으므로 잃지 않는다. 깨진 항목은 격리되어 색인에서 빠지므로, 상한 때문에 뒤쪽 정상 건이 영구히 막히지는 않는다. 격리 쓰기가 계속 실패하면 같은 앞쪽 항목이 매 호출 상한을 쓰므로 뒤쪽 건은 그 샤드에서 굶는다. 다른 샤드는 회전으로 계속 처리된다(`quarantineFailed`로 알린다).
 
