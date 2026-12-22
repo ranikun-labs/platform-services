@@ -9,7 +9,6 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusSto
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoConsentConfirmTokenAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiIpRateLimiter;
-import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailSendQuota;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailVerificationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoGoogleAccountAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoOAuthStateAdapter;
@@ -174,20 +173,19 @@ final class RuntimeItemsFixture implements AutoCloseable {
                 new OAuthState("verifier", "nonce", null, null, null, null, "b".repeat(64), NOW + 300));
         new DynamoConsentConfirmTokenAdapter(client, IDENTITY, CLOCK)
                 .issue(id, "client-1", "interaction-uid-0001", "c".repeat(64), "read");
-        assertThat(new DynamoEmailSendQuota(client, IDENTITY, KEYER, CLOCK, 10).reserve("ann@example.test")).isTrue();
         assertThat(new DynamoDevAiIpRateLimiter(client, IDENTITY, CLOCK, KEYS)
                 .check("signup", "192.0.2.1", 5, 60).allowed()).isTrue();
     }
 
-    /** 자격이 있는 상태로 만든다. 가입이 이미 자격을 줬으면(Open Beta) 그대로 둔다. */
+    /** 자격이 있는 상태로 만든다. 가입이 이미 자격을 줬으면 그대로 둔다. */
     void grant(UUID id) {
         statusService.grantDevAiAutomatically(id);
-        assertThat(statusRow(id).get("devAiAccess")).isEqualTo(AttributeValue.fromS("GRANTED"));
+        assertThat(devAiAccess(id)).isEqualTo("GRANTED");
     }
 
     void operatorRevoke(UUID id) {
-        assertThat(statusService.revokeDevAiByOperator(id, "arn:aws:sts::123456789012:assumed-role/dev-ai-operator/owner-session", "synthetic reason"))
-                .isEqualTo(AccountStatusCommandService.OperatorRevokeResult.REVOKED);
+        assertThat(statusService.revokeDevAiByOperator(id, "arn:aws:sts::123456789012:assumed-role/ops/alice",
+                "synthetic reason")).isEqualTo(AccountStatusCommandService.OperatorRevokeResult.REVOKED);
     }
 
     /** 이전한 상태 행처럼 마이크로초 보조 속성을 둔다. */
@@ -200,6 +198,13 @@ final class RuntimeItemsFixture implements AutoCloseable {
     Map<String, AttributeValue> statusRow(UUID id) {
         return client.getItem(b -> b.tableName(STATUS).consistentRead(true)
                 .key(Map.of("accountId", AttributeValue.fromS(id.toString())))).item();
+    }
+
+    /** 상태 행의 자격 값. 없으면 null이다. */
+    String devAiAccess(UUID id) {
+        AttributeValue value = client.getItem(b -> b.tableName(STATUS).consistentRead(true)
+                .key(Map.of("accountId", AttributeValue.fromS(id.toString())))).item().get("devAiAccess");
+        return value == null ? null : value.s();
     }
 
     void revoke(UUID id) {
