@@ -83,7 +83,7 @@ class IdentityRoundTripTest {
     private static ReverseResult reverse(List<MigratedItem> items) {
         return new IdentityReverseItemConverter().reverse(items,
                 new IdentityReverseItemConverter.Target(IdentityReverseItemConverter.LATEST_SCHEMA_VERSION,
-                        IdentityReverseItemConverter.RevocationMarkers.NOT_CONFIRMED,
+                        IdentityReverseItemConverter.RevocationMarkers.EXISTING_TABLE_PRESERVED,
                         new IdentityReverseItemConverter.ExistingRows.ConfirmedEmpty()));
     }
 
