@@ -38,4 +38,11 @@ dependencies {
 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+    // CI 로그에 시험별 결과(PASSED/SKIPPED/FAILED)와 표준 출력(실제 엔진 경쟁 집계)을 그대로 남긴다.
+    // 실제 엔진 시험은 클래스 이름이 *IntegrationTest이므로 Mockito 시험과 로그에서 구분된다.
+    testLogging {
+        events("passed", "skipped", "failed")
+        showStandardStreams = true
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
 }
