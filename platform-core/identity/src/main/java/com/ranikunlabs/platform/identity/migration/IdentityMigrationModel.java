@@ -114,8 +114,8 @@ public final class IdentityMigrationModel {
         /** 이메일 잠금 키가 런타임 규칙(정규화 + HMAC)과 다르다. */
         EMAIL_KEY_MISMATCH,
         /**
-         * 이메일 잠금에 legacyUnverified 표식이 없다. 런타임 코드는 이 표식을 읽지 않으므로 표식 유무가
-         * 인수를 막거나 허용하지 않는다. Google 경로의 인수 허용 정책은 별도 결정 사항이다.
+         * 이메일 잠금에 legacyUnverified 표식이 없다. 표식이 없으면 이전한 계정의 이메일이 가입 보호를
+         * 받지 못하므로 이전을 중단한다(RPL-562).
          */
         LOCK_MARKER_MISSING,
         /** 이메일 잠금에 verifiedAt 또는 pendingExpiresAt이 있다(§1.3a 위반). */
@@ -127,7 +127,21 @@ public final class IdentityMigrationModel {
         /** 외부 계정 정방향과 역참조의 accountId가 다르다. */
         EXT_BACKREF_MISMATCH,
         /** 테이블별 항목 수가 원천에서 기대한 수와 다르다. */
-        COUNT_MISMATCH
+        COUNT_MISMATCH,
+        /** 끝나지 않은 회수 표식이 있다. 회수를 마친 뒤 다시 실행한다. 계정은 싣지 않는다(역변환). */
+        REVOKE_NOT_FINISHED,
+        /** 값을 담을 열이 되돌릴 데이터베이스의 스키마에 없다(역변환). 속성 이름만 보고한다. */
+        TARGET_SCHEMA_UNSUPPORTED,
+        /** 회수 기준 시각이 있는 계정인데 그 시각을 어떻게 지키는지 확인되지 않았다(역변환). */
+        REVOCATION_NOT_PRESERVED,
+        /** 이미 있는 password_credentials 행을 이 재발급 번호로 맞출 수 없다(역변환). */
+        CREDENTIAL_REVISION_CONFLICT,
+        /** 자격이 없는 계정인데 되돌릴 데이터베이스에 그 계정의 password_credentials 행이 있다(역변환). */
+        TARGET_CREDENTIAL_CONFLICT,
+        /** 되돌릴 데이터베이스에만 있는 계정이 있다. 건수만 보고하고 계정은 싣지 않는다(역변환). */
+        TARGET_ONLY_ACCOUNT,
+        /** 뜻을 모르는 속성이 있다. 버리면 무엇을 잃는지 알 수 없어 되돌리지 않는다(역변환). */
+        UNKNOWN_ATTRIBUTE
     }
 
     /**
