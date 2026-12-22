@@ -27,10 +27,13 @@ import java.util.Objects;
  * <p>인증 전 잠금은 {@code pendingExpiresAt}이 지난 뒤에만 인수할 수 있다. 인증된 잠금
  * ({@code verifiedAt} 존재)은 시간이 지나도 인수하지 않는다. 이메일 소유의 판정 원천은 EMAIL# 항목의
  * accountId 하나다. PROFILE의 primaryEmail은 판정에 쓰지 않는다.
+ * 표식({@link #LEGACY_UNVERIFIED})이 있는 이메일 잠금은 가입으로 넘겨받을 수 없다. 결과는 이메일 중복과 같다.
  */
 public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort {
 
     static final int SCHEMA_VERSION = 1;
+    /** 이전한 계정의 이메일 잠금 표식. 값과 무관하게 속성이 있으면 표식이 있는 것으로 본다(RPL-562). */
+    static final String LEGACY_UNVERIFIED = "legacyUnverified";
 
     private final DynamoDbClient dynamo;
     private final String identityTable;
@@ -85,14 +88,14 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
         String auditSk = DynamoAuditKeys.sk(now);
 
         List<TransactWriteItem> items = List.of(
-                // [0] 이메일 잠금: 없거나, 인증 전이고 pending이 만료된 경우에만 인수한다.
+                // [0] 이메일 잠금: 없거나, 인증 전이고 pending이 만료됐고 표식이 없는 경우에만 인수한다.
                 DynamoTransactions.put(identityTable, Map.of(
                                 "pk", s("EMAIL#" + emailKeyer.indexKey(emailKey)), "sk", s("OWNER"),
                                 "accountId", s(accountId.toString()),
                                 "pendingExpiresAt", n(now + pendingWindow.getSeconds()),
                                 "schemaVersion", n(SCHEMA_VERSION)),
-                        "attribute_not_exists(#pk) OR (attribute_not_exists(#va) AND #pe < :now)",
-                        Map.of("#pk", "pk", "#va", "verifiedAt", "#pe", "pendingExpiresAt"),
+                        "attribute_not_exists(#pk) OR (attribute_not_exists(#va) AND attribute_not_exists(#lu) AND #pe < :now)",
+                        Map.of("#pk", "pk", "#va", "verifiedAt", "#lu", LEGACY_UNVERIFIED, "#pe", "pendingExpiresAt"),
                         Map.of(":now", n(now))),
                 // [1] 로그인 ID 잠금
                 DynamoTransactions.put(identityTable, Map.of(
