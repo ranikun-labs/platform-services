@@ -32,7 +32,7 @@ import java.util.stream.Collectors;
  * 시험용 메모리 DynamoDB. DynamoDB Local 대신 쓴다(Docker 소켓이 없는 환경에서도 돈다).
  *
  * <p>조건식·갱신식을 문자열 그대로 해석한다. 지원 범위는 어댑터가 쓰는 것뿐이다: attribute_exists,
- * attribute_not_exists, 비교 = &lt; &gt; &lt;= &gt;=, AND·OR·괄호, 갱신 SET. 정의되지 않은 #이름·:값은 실패한다.
+ * attribute_not_exists, 비교 = &lt;&gt; &lt; &gt; &lt;= &gt;=, AND·OR·괄호, 갱신 SET. 정의되지 않은 #이름·:값은 실패한다.
  *
  * <p>모든 쓰기는 한 락 아래에서 일어나므로 트랜잭션은 원자적이다. 커밋마다 순번을 올리고 행마다 마지막 커밋 순번을 기록한다.
  */
@@ -460,7 +460,7 @@ final class InMemoryDynamoDb implements DynamoDbClient {
 
         private String operator() {
             skipSpaces();
-            for (String op : new String[] {"<=", ">=", "=", "<", ">"}) {
+            for (String op : new String[] {"<>", "<=", ">=", "=", "<", ">"}) {
                 if (src.startsWith(op, pos)) {
                     pos += op.length();
                     return op;
@@ -486,6 +486,9 @@ final class InMemoryDynamoDb implements DynamoDbClient {
         }
 
         private static boolean compare(AttributeValue left, String op, AttributeValue right) {
+            if ("<>".equals(op)) {
+                return !java.util.Objects.equals(left, right);
+            }
             if (left == null || right == null) {
                 return false;
             }
