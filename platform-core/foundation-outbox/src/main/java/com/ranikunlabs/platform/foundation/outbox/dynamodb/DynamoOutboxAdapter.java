@@ -37,6 +37,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -147,6 +148,11 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
     private final OutboxObserver observer;
     private final int maxPagesPerClaim;
     private final AtomicInteger nextStartShard;
+    /**
+     * 샤드별 재개 위치(힌트). 상한에 걸려 멈춘 뒤 다음 호출이 여기서 이어 읽는다. 이 인스턴스 메모리에만 있다.
+     * 정합성에는 쓰지 않는다(임대는 항목별 조건부 갱신이 맡는다). 콜드 스타트·재배포로 사라지며 한계는 README에 적는다.
+     */
+    private final Map<Integer, Map<String, AttributeValue>> resumeAt = new ConcurrentHashMap<>();
 
     /**
      * 기본 페이지 상한({@link #DEFAULT_MAX_PAGES_PER_CLAIM})으로 만든다.
@@ -245,12 +251,31 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         List<ClaimedEvent> claimed = new ArrayList<>();
         int pagesRead = 0;
         ClaimCall call = new ClaimCall();
-        // 샤드마다 한 페이지씩 돌아가며 읽는다(라운드 로빈). 생성자가 상한 ≥ 샤드 수를 강제하므로 매 호출이
-        // 모든 샤드의 첫 페이지를 본다. 한 샤드의 임대 불가 항목이 다른 샤드의 몫을 상한으로 밀어내지 못한다.
-        // 재개 위치는 두지 않는다. 다음 호출은 샤드를 처음부터 다시 읽는다(README 한계).
-        Map<Integer, Map<String, AttributeValue>> cursors = new HashMap<>();
+        // 이번 호출 안의 샤드별 "첫 페이지 다음" 위치. 1단계에서만 채운다.
+        Map<Integer, Map<String, AttributeValue>> firstPageNext = new HashMap<>();
         boolean[] exhausted = new boolean[shardCount];
         try {
+            // 1단계: 샤드마다 첫 페이지를 항상 처음부터 읽는다. 앞쪽에 새로 온 정상 건을 매 호출 본다.
+            // 생성자가 상한 ≥ 샤드 수를 강제하므로 이 단계는 상한 안에 항상 들어간다.
+            for (int k = 0; k < shardCount && claimed.size() < limit; k++) {
+                int shard = (start + k) % shardCount;
+                QueryResponse page = queryShard(shard, bound, null, pageSize);
+                pagesRead++;
+                for (Map<String, AttributeValue> item : page.items()) {
+                    if (claimed.size() >= limit) {
+                        break;
+                    }
+                    leaseOrSkip(item, truncatedNow, relayId, claimed, call);
+                }
+                if (page.hasLastEvaluatedKey()) {
+                    firstPageNext.put(shard, page.lastEvaluatedKey());
+                } else {
+                    exhausted[shard] = true;
+                    resumeAt.remove(shard);
+                }
+            }
+            // 2단계: 남은 페이지 예산을 샤드별 재개 위치부터 라운드 로빈으로 읽는다. 재개 위치가 없으면 첫 페이지 다음부터 읽는다.
+            // 끝까지 간 샤드는 재개 위치를 지우고, 다음 호출이 첫 페이지 다음부터 다시 돈다(순환).
             rounds:
             while (claimed.size() < limit) {
                 boolean readAny = false;
@@ -264,32 +289,35 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                         notifyPageLimitReached(pagesRead, claimed.size());
                         break rounds;
                     }
-                    QueryRequest.Builder request = QueryRequest.builder()
-                            .tableName(table)
-                            .indexName(dueIndex)
-                            .keyConditionExpression("#gp = :gp AND #gs <= :bound")
-                            .expressionAttributeNames(Map.of("#gp", "gsi_pk", "#gs", "gsi_sk"))
-                            .expressionAttributeValues(Map.of(
-                                    ":gp", s(SHARD_PREFIX + shard),
-                                    ":bound", s(bound)))
-                            .limit(pageSize);
-                    Map<String, AttributeValue> startKey = cursors.remove(shard);
-                    if (startKey != null) {
-                        request.exclusiveStartKey(startKey);
+                    Map<String, AttributeValue> from = resumeAt.get(shard);
+                    if (from == null) {
+                        from = firstPageNext.get(shard);
                     }
-                    QueryResponse page = client.query(request.build());
+                    if (from == null) {
+                        exhausted[shard] = true;
+                        continue;
+                    }
+                    QueryResponse page = queryShard(shard, bound, from, pageSize);
                     pagesRead++;
                     readAny = true;
+                    Map<String, AttributeValue> lastProcessed = null;
+                    boolean stoppedAtLimit = false;
                     for (Map<String, AttributeValue> item : page.items()) {
                         if (claimed.size() >= limit) {
+                            stoppedAtLimit = true;
                             break;
                         }
                         leaseOrSkip(item, truncatedNow, relayId, claimed, call);
+                        lastProcessed = item;
                     }
-                    if (page.hasLastEvaluatedKey()) {
-                        cursors.put(shard, page.lastEvaluatedKey());
+                    if (stoppedAtLimit && lastProcessed != null) {
+                        // 임대 수에 닿아 페이지 중간에서 멈췄다. 남은 항목을 건너뛰지 않도록 처리한 마지막 항목 뒤부터 잇는다.
+                        putResume(shard, indexKeyOf(lastProcessed));
+                    } else if (page.hasLastEvaluatedKey()) {
+                        putResume(shard, page.lastEvaluatedKey());
                     } else {
                         exhausted[shard] = true;
+                        resumeAt.remove(shard);
                     }
                 }
                 if (!readAny) {
@@ -303,6 +331,44 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
             notifyStopped(storageFailure, claimed.size());
         }
         return claimed;
+    }
+
+    /** 색인의 한 샤드·한 페이지를 읽는다. 시작 위치가 null이면 샤드의 처음부터다. */
+    private QueryResponse queryShard(int shard, String bound, Map<String, AttributeValue> exclusiveStart, int pageSize) {
+        QueryRequest.Builder request = QueryRequest.builder()
+                .tableName(table)
+                .indexName(dueIndex)
+                .keyConditionExpression("#gp = :gp AND #gs <= :bound")
+                .expressionAttributeNames(Map.of("#gp", "gsi_pk", "#gs", "gsi_sk"))
+                .expressionAttributeValues(Map.of(
+                        ":gp", s(SHARD_PREFIX + shard),
+                        ":bound", s(bound)))
+                .limit(pageSize);
+        if (exclusiveStart != null) {
+            request.exclusiveStartKey(exclusiveStart);
+        }
+        return client.query(request.build());
+    }
+
+    /** 재개 위치를 저장한다. 키를 만들 수 없으면(속성 누락) 지운다. 다음 호출은 첫 페이지 다음부터 다시 돈다. */
+    private void putResume(int shard, Map<String, AttributeValue> key) {
+        if (key == null) {
+            resumeAt.remove(shard);
+        } else {
+            resumeAt.put(shard, key);
+        }
+    }
+
+    /** 항목에서 색인 재개 키(기본 키 + 색인 키)를 만든다. 속성이 없으면 null이다. */
+    private static Map<String, AttributeValue> indexKeyOf(Map<String, AttributeValue> item) {
+        AttributeValue pk = item.get(ATTR_PK);
+        AttributeValue sk = item.get(ATTR_SK);
+        AttributeValue gsiPk = item.get("gsi_pk");
+        AttributeValue gsiSk = item.get("gsi_sk");
+        if (pk == null || sk == null || gsiPk == null || gsiSk == null) {
+            return null;
+        }
+        return Map.of(ATTR_PK, pk, ATTR_SK, sk, "gsi_pk", gsiPk, "gsi_sk", gsiSk);
     }
 
     private void leaseOrSkip(Map<String, AttributeValue> item, Instant now, String relayId, List<ClaimedEvent> claimed,
