@@ -126,12 +126,12 @@ class OutboxRelayRunnerTest {
     }
 
     /** claimed, published, retried, permanentFailed, dead, leaseLostAfterPublish, leaseLostAfterFailure,
-     *  publishedRecordFailed, failureRecordFailed, deadlineReached 순서. */
+     *  publishedRecordFailed, failureRecordFailed, deadlineReached 순서. emptyClaimLimitReached는 항상 false다. */
     private static RunSummary summary(int claimed, int published, int retried, int permanent, int dead,
                                       int lostAfterPublish, int lostAfterFailure, int publishedRecordFailed,
                                       int failureRecordFailed, boolean deadlineReached) {
         return new RunSummary(claimed, published, retried, permanent, dead, lostAfterPublish, lostAfterFailure,
-                publishedRecordFailed, failureRecordFailed, deadlineReached);
+                publishedRecordFailed, failureRecordFailed, deadlineReached, false);
     }
 
     @Test

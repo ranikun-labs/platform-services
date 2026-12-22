@@ -8,7 +8,9 @@ import com.ranikunlabs.platform.foundation.outbox.FailureOutcome;
 import com.ranikunlabs.platform.foundation.outbox.OutboxConflictException;
 import com.ranikunlabs.platform.foundation.outbox.OutboxEvent;
 import com.ranikunlabs.platform.foundation.outbox.OutboxPolicy;
+import com.ranikunlabs.platform.foundation.outbox.OutboxPublisher;
 import com.ranikunlabs.platform.foundation.outbox.OutboxRelayPort;
+import com.ranikunlabs.platform.foundation.outbox.OutboxRelayRunner;
 import com.ranikunlabs.platform.foundation.outbox.OutboxStatus;
 import org.junit.jupiter.api.Test;
 
@@ -16,6 +18,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -23,6 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -435,5 +439,135 @@ public abstract class OutboxContractSuite {
             }
         }
         assertThat(seen).as("every DEAD record reached before the cursor is null").hasSize(count);
+    }
+
+    // ---- (6) 실행 요약: "할 일 없음"과 "조회 한도를 다 쓰고 발행 0건"의 구분 ---------------------------
+
+    /**
+     * 처음 {@code visibleClaims}번 뒤의 claim을 "상한에 걸려 빔"으로 바꾸는 위임자. 나머지는 실제 어댑터가 처리한다.
+     * 인메모리 어댑터에는 조회 상한이 없어, 두 어댑터에 같은 조건을 주려고 둔다.
+     * 실제 색인이 막혀 상한에 걸리는 경우는 OutboxRelayThroughputTest가 본다.
+     */
+    private static final class CappedAfter implements OutboxRelayPort {
+        private final OutboxRelayPort delegate;
+        private int visibleClaims;
+
+        CappedAfter(OutboxRelayPort delegate, int visibleClaims) {
+            this.delegate = delegate;
+            this.visibleClaims = visibleClaims;
+        }
+
+        @Override
+        public ClaimBatch claimBatch(Instant now, int limit, String relayId) {
+            return visibleClaims-- > 0 ? delegate.claimBatch(now, limit, relayId) : new ClaimBatch(List.of(), true);
+        }
+
+        @Override
+        public List<ClaimedEvent> claimDue(Instant now, int limit, String relayId) {
+            return claimBatch(now, limit, relayId).claimed();
+        }
+
+        @Override
+        public boolean markPublished(ClaimedEvent claimed, Instant now) {
+            return delegate.markPublished(claimed, now);
+        }
+
+        @Override
+        public FailureOutcome markFailed(ClaimedEvent claimed, Instant now, String reason) {
+            return delegate.markFailed(claimed, now, reason);
+        }
+
+        @Override
+        public DeadPage listDead(String cursor, int limit) {
+            return delegate.listDead(cursor, limit);
+        }
+
+        @Override
+        public boolean requeueDead(String eventId, long expectedFence, Instant now) {
+            return delegate.requeueDead(eventId, expectedFence, now);
+        }
+
+        @Override
+        public Optional<OutboxRecord> find(String eventId) {
+            return delegate.find(eventId);
+        }
+    }
+
+    private static OutboxRelayRunner.RunSummary run(OutboxRelayPort port, OutboxPublisher.PublishOutcome outcome,
+                                                    Supplier<Instant> clock) {
+        return new OutboxRelayRunner(port, event -> outcome, clock, Duration.ofSeconds(20), Duration.ofSeconds(5))
+                .runOnce(10, "relay-1");
+    }
+
+    private static final Instant RUN_AT = T0.plusSeconds(1);
+
+    @Test
+    public void aRunOverAnEmptyQueueIsNotStalled() {
+        OutboxRelayRunner.RunSummary summary = run(subject().relay(), new OutboxPublisher.Published(), () -> RUN_AT);
+
+        assertThat(summary.claimed()).isZero();
+        assertThat(summary.deadlineReached()).isFalse();
+        assertThat(summary.emptyClaimLimitReached()).isFalse();
+        assertThat(summary.stalled()).isFalse();
+    }
+
+    @Test
+    public void aRunThatPublishesAndDrainsTheQueueIsNotStalled() {
+        Subject s = subject();
+        s.appendInTransaction(List.of(event(freshId("OK1"), T0), event(freshId("OK2"), T0)));
+
+        OutboxRelayRunner.RunSummary summary = run(s.relay(), new OutboxPublisher.Published(), () -> RUN_AT);
+
+        assertThat(summary.published()).isEqualTo(2);
+        assertThat(summary.emptyClaimLimitReached()).isFalse();
+        assertThat(summary.stalled()).isFalse();
+    }
+
+    @Test
+    public void aRunEndedByItsDeadlineIsReportedAsDeadlineNotAsStall() {
+        Subject s = subject();
+        s.appendInTransaction(List.of(event(freshId("LATE"), T0)));
+        Instant[] now = {RUN_AT.minusSeconds(20)};
+        // 시계를 읽을 때마다 20초 간다. 첫 임대 전에 기한(20초)에 닿는다.
+        OutboxRelayRunner.RunSummary summary = run(s.relay(), new OutboxPublisher.Published(),
+                () -> now[0] = now[0].plusSeconds(20));
+
+        assertThat(summary.claimed()).isZero();
+        assertThat(summary.deadlineReached()).isTrue();
+        assertThat(summary.emptyClaimLimitReached()).isFalse();
+        assertThat(summary.stalled()).isFalse();
+    }
+
+    @Test
+    public void aRunThatUsesUpItsEmptyClaimsWithoutPublishingIsStalledAndLeavesTheEventPending() {
+        Subject s = subject();
+        OutboxEvent hidden = event(freshId("HIDDEN"), T0);
+        s.appendInTransaction(List.of(hidden));
+
+        OutboxRelayRunner.RunSummary summary = run(new CappedAfter(s.relay(), 0), new OutboxPublisher.Published(), () -> RUN_AT);
+
+        assertThat(summary.claimed()).isZero();
+        assertThat(summary.deadlineReached()).isFalse();
+        assertThat(summary.emptyClaimLimitReached()).isTrue();
+        assertThat(summary.stalled()).isTrue();
+        assertThat(s.relay().find(hidden.eventId())).hasValueSatisfying(r ->
+                assertThat(r.status()).isEqualTo(OutboxStatus.PENDING));
+    }
+
+    @Test
+    public void usingUpTheEmptyClaimsIsAStallOnlyWhenNothingWasPublished() {
+        Subject published = subject();
+        published.appendInTransaction(List.of(event(freshId("SENT"), T0)));
+        OutboxRelayRunner.RunSummary sent = run(new CappedAfter(published.relay(), 1), new OutboxPublisher.Published(), () -> RUN_AT);
+        assertThat(sent.published()).isEqualTo(1);
+        assertThat(sent.emptyClaimLimitReached()).isTrue();
+        assertThat(sent.stalled()).isFalse();
+
+        Subject failed = subject();
+        failed.appendInTransaction(List.of(event(freshId("FAILED"), T0)));
+        OutboxRelayRunner.RunSummary retried = run(new CappedAfter(failed.relay(), 1),
+                new OutboxPublisher.RetryableFailure("throttled"), () -> RUN_AT);
+        assertThat(retried.retried()).isEqualTo(1);
+        assertThat(retried.stalled()).as("claimed but nothing left the outbox").isTrue();
     }
 }
