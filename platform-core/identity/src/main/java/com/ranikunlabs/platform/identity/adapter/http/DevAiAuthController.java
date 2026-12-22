@@ -47,19 +47,34 @@ public class DevAiAuthController {
     private final DevAiSessionService session;
     private final DevAiOriginPolicy origins;
     private final DevAiRefreshCookie cookie;
+    private final boolean signupEnabled;
 
     public DevAiAuthController(
             DevAiSignupService signup, DevAiEmailVerificationService verification, DevAiSessionService session,
             DevAiOriginPolicy origins, DevAiRefreshCookie cookie) {
+        this(signup, verification, session, origins, cookie, true);
+    }
+
+    /**
+     * @param signupEnabled false면 가입 요청과 가입용 이메일 코드 발송을 서비스 호출 없이 거부한다(platform.identity.dev-ai-auth.signup-enabled).
+     *                      로그인·갱신·로그아웃·인증 완료에는 영향이 없다.
+     */
+    public DevAiAuthController(
+            DevAiSignupService signup, DevAiEmailVerificationService verification, DevAiSessionService session,
+            DevAiOriginPolicy origins, DevAiRefreshCookie cookie, boolean signupEnabled) {
         this.signup = Objects.requireNonNull(signup);
         this.verification = Objects.requireNonNull(verification);
         this.session = Objects.requireNonNull(session);
         this.origins = Objects.requireNonNull(origins);
         this.cookie = Objects.requireNonNull(cookie);
+        this.signupEnabled = signupEnabled;
     }
 
     @PostMapping(value = SIGNUP, consumes = MediaType.APPLICATION_JSON_VALUE)
     ResponseEntity<Object> signup(@RequestBody Map<String, Object> body) {
+        if (!signupEnabled) {
+            return signupClosed();
+        }
         Map<String, String> in = strict(body, Set.of("loginId", "email", "password"));
         return switch (signup.signup(in.get("loginId"), in.get("email"), in.get("password"))) {
             case DevAiSignupService.Created ignored -> response(HttpStatus.CREATED, Map.of("status", "verification_required"));
@@ -71,12 +86,23 @@ public class DevAiAuthController {
 
     @PostMapping(value = VERIFY_REQUEST, consumes = MediaType.APPLICATION_JSON_VALUE)
     ResponseEntity<Object> requestVerification(@RequestBody Map<String, Object> body) {
+        if (!signupEnabled) {
+            // 가입용 코드 발송도 가입 스위치에 묶는다. 계정 유무와 무관하게 같은 응답이다.
+            return signupClosed();
+        }
         Map<String, String> in = strict(body, Set.of("loginId"));
         return switch (verification.request(in.get("loginId"))) {
             // 계정이 없거나 이미 인증됐거나 쿨다운 중이어도 같은 응답이다.
             case ACCEPTED -> response(HttpStatus.ACCEPTED, Map.of("status", "accepted"));
             case INVALID_INPUT -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
         };
+    }
+
+    /**
+     * 가입 스위치가 꺼졌을 때의 응답. 기존 오류 코드를 재사용한다(temporarily_unavailable). 계정이 있는지 없는지, 가입이 막힌 이유를 드러내지 않는다.
+     */
+    private static ResponseEntity<Object> signupClosed() {
+        return error(HttpStatus.SERVICE_UNAVAILABLE, "temporarily_unavailable");
     }
 
     @PostMapping(value = VERIFY_CONFIRM, consumes = MediaType.APPLICATION_JSON_VALUE)
