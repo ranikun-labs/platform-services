@@ -112,16 +112,10 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
         String condition = "#v = :readV AND " + markerCondition("#ra", ":readRA", expected.revokedAfter(), values)
                 + " AND " + markerCondition("#mra", ":readMRA", expected.mcpRevokedAfter(), values);
 
-        Map<String, AttributeValue> auditItem = new HashMap<>();
-        auditItem.put("pk", s(ACCOUNT_PREFIX + accountId));
-        auditItem.put("sk", s(DynamoAuditKeys.sk(audit.at().getEpochSecond())));
-        auditItem.put("action", s(audit.action()));
-        auditItem.put("at", n(audit.at().getEpochSecond()));
-
         List<TransactWriteItem> items = List.of(
                 DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
                         update, condition, names, values),
-                DynamoTransactions.put(identityTable, auditItem, "attribute_not_exists(#pk)",
+                DynamoTransactions.put(identityTable, auditItem(accountId, audit), "attribute_not_exists(#pk)",
                         Map.of("#pk", "pk"), Map.of()));
         return toWriteResult(transactions.execute(items, SecureTokenGenerator.uuidV4().toString()));
     }
@@ -154,6 +148,39 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
         } catch (SdkException failure) {
             throw new AccountStatusStoreException("account-status revoke failed", failure);
         }
+    }
+
+    /**
+     * 운영자 회수 한 Transact. 계정 항목이 GRANTED이고 version·마커가 읽은 값과 같을 때만 REVOKED로 쓰고,
+     * 같은 Transact에서 감사 기록을 남긴다. 회수 미완료 표식은 확인하지 않는다(회수는 부여를 막는 쪽이라 항상 허용한다).
+     */
+    @Override
+    public WriteResult revokeDevAiByOperator(UUID accountId, AccountStatusMirror expected, long newVersion,
+                                             long newMcpRevokedAfter, Audit audit) {
+        Objects.requireNonNull(audit);
+        Map<String, AttributeValue> values = new HashMap<>();
+        Map<String, String> names = Map.of("#d", DEV_AI_ACCESS, "#v", VERSION, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT,
+                "#um", UPDATED_AT_MICROS);
+        values.put(":granted", s("GRANTED"));
+        values.put(":revoked", s("REVOKED"));
+        values.put(":newV", n(newVersion));
+        values.put(":newMRA", n(newMcpRevokedAfter));
+        values.put(":now", n(clock.instant().getEpochSecond()));
+        values.put(":readV", n(expected.version()));
+        String update = "REMOVE #um SET #d = :revoked, #v = :newV, #mra = :newMRA, #u = :now";
+        String condition = "#d = :granted AND #v = :readV AND "
+                + markerCondition("#mra", ":readMRA", expected.mcpRevokedAfter(), values);
+        List<TransactWriteItem> items = List.of(
+                DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
+                        update, condition, names, values),
+                DynamoTransactions.put(identityTable, auditItem(accountId, audit), "attribute_not_exists(#pk)",
+                        Map.of("#pk", "pk"), Map.of()));
+        return switch (transactions.execute(items, SecureTokenGenerator.uuidV4().toString())) {
+            case DynamoTransactions.Committed ignored -> WriteResult.COMMITTED;
+            // 계정 조건 실패(이미 회수됨·부여 없음·경합)와 충돌은 모두 "쓰지 않음"이다. 호출자가 다시 읽는다.
+            case DynamoTransactions.ConditionFailed ignored -> WriteResult.CONDITION_FAILED;
+            case DynamoTransactions.Conflict ignored -> WriteResult.CONDITION_FAILED;
+        };
     }
 
     @Override
@@ -314,6 +341,25 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
             case DynamoTransactions.ConditionFailed ignored -> WriteResult.CONDITION_FAILED;
             case DynamoTransactions.Conflict ignored -> WriteResult.CONDITION_FAILED;
         };
+    }
+
+    /**
+     * 감사 항목(identity 테이블). 키·action·at은 모든 쓰기가 같은 형식이고, actor·reason은 운영자 경로가 값을 줄 때만 붙인다.
+     * 식별자(sk의 끝)는 무작위다. 같은 요청의 재시도는 ClientRequestToken으로 한 번만 반영된다.
+     */
+    private Map<String, AttributeValue> auditItem(UUID accountId, Audit audit) {
+        Map<String, AttributeValue> item = new HashMap<>();
+        item.put("pk", s(ACCOUNT_PREFIX + accountId));
+        item.put("sk", s(DynamoAuditKeys.sk(audit.at().getEpochSecond())));
+        item.put("action", s(audit.action()));
+        item.put("at", n(audit.at().getEpochSecond()));
+        if (audit.actor() != null) {
+            item.put("actor", s(audit.actor()));
+        }
+        if (audit.reason() != null) {
+            item.put("reason", s(audit.reason()));
+        }
+        return item;
     }
 
     /** 기대값이 없으면 attribute_not_exists, 있으면 같은 값이어야 한다. */

@@ -33,14 +33,34 @@ public final class DevAiGrantCli {
         try (StsClient sts = newStsClient();
              SsmTrustedParameterSource parameters = new SsmTrustedParameterSource(
                      env, systemProperties, DevAiGrantCli::newSsmClient)) {
-            DevAiGrantCommand command = new DevAiGrantCommand(
-                    new StsCallerIdentityAdapter(sts),
-                    new SpringGrantExecutor(),
-                    new Slf4jDevAiAuditAdapter(),
-                    parameters,
-                    System.out,
-                    System.err);
-            exitCode = command.run(args, env);
+            if (args != null && args.length > 0 && DevAiAccountLookupCommand.COMMAND.equals(args[0])) {
+                // Read-only lookup (RPL-537). It never reaches the grant executor, so it cannot write.
+                exitCode = new DevAiAccountLookupCommand(
+                        new StsCallerIdentityAdapter(sts),
+                        parameters,
+                        new Slf4jDevAiAuditAdapter(),
+                        DynamoAccountLookupPort.factory(),
+                        System.out,
+                        System.err).run(args, env);
+            } else if (args != null && args.length > 0 && DevAiRevokeCommand.COMMAND.equals(args[0])) {
+                // Operator revoke (RPL-611). Confirm mode by default. Only --execute writes, through the identity service.
+                exitCode = new DevAiRevokeCommand(
+                        new StsCallerIdentityAdapter(sts),
+                        new SpringRevokeExecutor(),
+                        new Slf4jDevAiAuditAdapter(),
+                        parameters,
+                        System.out,
+                        System.err).run(args, env);
+            } else {
+                DevAiGrantCommand command = new DevAiGrantCommand(
+                        new StsCallerIdentityAdapter(sts),
+                        new SpringGrantExecutor(),
+                        new Slf4jDevAiAuditAdapter(),
+                        parameters,
+                        System.out,
+                        System.err);
+                exitCode = command.run(args, env);
+            }
         }
         // Exit only after the STS and SSM clients are closed. System.exit would skip a finally block.
         System.exit(exitCode);

@@ -25,10 +25,22 @@ the following external configuration:
 - `platform.shared-ai.openai.api-key` from `OPENAI_API_KEY`
 - `platform.shared-ai.openai.model` from `SHARED_AI_OPENAI_MODEL`
 - optional bounded `platform.shared-ai.openai.max-output-tokens` (default `128`)
-- optional explicit `platform.shared-ai.openai.timeout` (default `30s`)
+- optional explicit `platform.shared-ai.openai.timeout` (default `18s`, a pre-measurement proposal)
+- optional `platform.shared-ai.execution.total-timeout` from `SHARED_AI_EXECUTION_TOTAL_TIMEOUT` (default `21s`,
+  a pre-measurement proposal). Spring AI mode fails startup unless the provider timeout is strictly shorter than
+  this value; zero or negative values are rejected. The error names only the two keys and their values.
+
+Timeout order is checked at startup only. `total-timeout` is **not enforced yet**: the runtime does not stop
+an execution when it expires. Enforcement is follow-up work. The 18s and 21s values are not measured.
 
 The exact GPT model is intentionally deferred and has no production default.
-Retries are disabled for this first slice (`maxRetries(0)`). The library uses
+SDK retries are disabled for this first slice (`maxRetries(0)`), and the OkHttp transport is told that the request
+body is one-shot so it does not resend after a failed reused connection. The contract test
+`OpenAiSingleAttemptContractTest` points the real provider configuration at a local HTTP server. Within one process,
+one Shared AI call sends at most one model request at the SDK and HTTP layers. It covers 200, 401, 429, 500, a
+response slower than the timeout, a dropped connection, and a reused connection that drops after the full request
+(sync and streaming). It makes no external call. Retransmission by network intermediaries or by the provider is out
+of this scope and is not guaranteed. The library uses
 the Spring AI `spring-ai-openai` model artifact, not the OpenAI starter; there
 is no global `spring.ai.model.*` suppression in the host configuration.
 
@@ -40,6 +52,9 @@ Input sent to the model remains fenced as untrusted data with
 markers inside untrusted content are deterministically backslash-escaped.
 Adapter-local failure reasons are observable through the existing Micrometer
 telemetry seam only, and never become application or Product result fields.
+
+The OpenAI SDK diagnostic log is pinned off: Spring AI mode fails startup when `OPENAI_LOG` is set to a
+non-empty value other than `off`, because the SDK would otherwise write request and response bodies to stderr.
 
 API keys are never logged or included in provider properties' diagnostic
 representation. The host exposes only health/info Actuator endpoints by
@@ -58,7 +73,7 @@ $env:SHARED_AI_OPENAI_MODEL = 'your-enabled-model'
 .\gradlew.bat -p platform-core :app:test --tests '*LiveOpenAiSmokeTest'
 ```
 
-The smoke uses one bounded request, 32 output tokens, a 30-second timeout, and
+The smoke uses one bounded request, 32 output tokens, an 18-second timeout, and
 does not log the prompt, response, model output, or credential.
 
 `SYNC_CANCELLATION_SEAM_DEFERRED_TO_EXISTING_CONTRACT_EVOLUTION`: the current

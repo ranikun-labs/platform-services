@@ -71,8 +71,9 @@ Each runtime is also independently buildable:
 
 The Platform Core dependency direction is `app -> {identity, shared-ai}`. The
 `verifyModuleBoundaries` task, included in Platform Core `check`, verifies that
-the app owns the Spring Boot plugin, feature modules do not, and no feature
-module directly depends on another Platform Core project.
+the app owns the Spring Boot plugin, feature modules do not, feature modules
+depend only on `:foundation-*` modules (never on another feature), and
+foundation modules depend on no feature or app module.
 
 Platform Core uses Java 21, Spring Boot 4.1.1, Kotlin 2.3.21, Spring AI 2.0.1,
 and Gradle 8.14.3. Gateway remains independently governed on JVM target 17,

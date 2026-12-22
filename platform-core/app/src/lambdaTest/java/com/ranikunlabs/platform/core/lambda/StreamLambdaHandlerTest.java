@@ -20,12 +20,21 @@ class StreamLambdaHandlerTest {
 
     @BeforeAll
     static void lambdaEnvironment() {
-        // Same names as the Lambda environment variables. Values are test-only placeholders, not secrets.
+        applyEnvironment();
+    }
+
+    /**
+     * 모든 lambda 테스트 클래스가 공유하는 환경. 핸들러 컨텍스트는 JVM당 한 번만 뜨므로 어느 클래스가 먼저 돌아도
+     * 같은 값이 있어야 한다. 값은 모두 테스트 자리값이며 비밀값이 아니다.
+     */
+    static void applyEnvironment() {
+        // Same names as the Lambda environment variables.
         System.setProperty("PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION", "ap-northeast-2");
         System.setProperty("PLATFORM_IDENTITY_ACCOUNT_STATUS_TABLE", "test-account-status");
         System.setProperty("PLATFORM_IDENTITY_HANDOFF_TABLE", "test-handoff");
         System.setProperty("PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS", "30");
         System.setProperty("PLATFORM_IDENTITY_ACCOUNT_STATUS_ENDPOINT_OVERRIDE", "http://127.0.0.1:9");
+        ApiGatewayIpRateLimitTest.applyDevAiEnvironment();
     }
 
     @Test

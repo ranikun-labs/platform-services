@@ -4,6 +4,7 @@ import com.ranikunlabs.platform.identity.adapter.audit.Slf4jDevAiAuditAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusLedgerAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusStoreAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCommittedGrantMirror;
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusTransitionService;
 import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessService;
 import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
@@ -50,6 +51,12 @@ public class IdentityAccountStatusDynamoLedgerConfiguration {
     @Bean
     AccountStatusLedgerPort accountStatusLedgerPort(DynamoAccountStatusStoreAdapter store) {
         return new DynamoAccountStatusLedgerAdapter(store, Clock.systemUTC());
+    }
+
+    @Bean
+    AccountStatusCommandService accountStatusCommandService(
+            DynamoAccountStatusStoreAdapter store, IdentityAccountStatusProperties properties) {
+        return new AccountStatusCommandService(store, Clock.systemUTC(), properties.clockSkewSeconds());
     }
 
     @Bean

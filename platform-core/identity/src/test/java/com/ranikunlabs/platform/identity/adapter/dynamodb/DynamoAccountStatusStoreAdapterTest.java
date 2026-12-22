@@ -205,6 +205,47 @@ class DynamoAccountStatusStoreAdapterTest {
     }
 
     @Test
+    void operatorRevokeCommitsRevokeAndAuditInOneTransaction() {
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenReturn(TransactWriteItemsResponse.builder().build());
+        Audit audit = new Audit("DEV_AI_REVOKE", Instant.ofEpochSecond(NOW), "arn:aws:sts::123456789012:role/ops", "사유");
+
+        assertThat(adapter.revokeDevAiByOperator(account,
+                new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"), 6, NOW, audit))
+                .isEqualTo(WriteResult.COMMITTED);
+
+        ArgumentCaptor<TransactWriteItemsRequest> captor = ArgumentCaptor.forClass(TransactWriteItemsRequest.class);
+        verify(dynamo).transactWriteItems(captor.capture());
+        List<TransactWriteItem> items = captor.getValue().transactItems();
+        assertThat(items).hasSize(2);
+        var update = items.get(0).update();
+        assertThat(update.tableName()).isEqualTo("acct-status");
+        assertThat(update.updateExpression()).isEqualTo("REMOVE #um SET #d = :revoked, #v = :newV, #mra = :newMRA, #u = :now");
+        assertThat(update.expressionAttributeNames()).containsEntry("#um", "updatedAtMicros");
+        assertThat(update.conditionExpression())
+                .isEqualTo("#d = :granted AND #v = :readV AND attribute_not_exists(#mra)");
+        var put = items.get(1).put();
+        assertThat(put.tableName()).isEqualTo("identity");
+        assertThat(put.item().get("pk").s()).isEqualTo("ACCT#" + account);
+        assertThat(put.item().get("sk").s()).startsWith(String.format("AUDIT#%010d#", NOW));
+        assertThat(put.item().get("action").s()).isEqualTo("DEV_AI_REVOKE");
+        assertThat(put.item().get("actor").s()).isEqualTo("arn:aws:sts::123456789012:role/ops");
+        assertThat(put.item().get("reason").s()).isEqualTo("사유");
+        assertThat(put.item()).doesNotContainKey("email");
+    }
+
+    @Test
+    void operatorRevokeConditionFailureWritesNothingAndReportsNotCommitted() {
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenThrow(canceled("ConditionalCheckFailed", "None"));
+        Audit audit = new Audit("DEV_AI_REVOKE", Instant.ofEpochSecond(NOW), "arn:aws:sts::123456789012:role/ops", "사유");
+
+        assertThat(adapter.revokeDevAiByOperator(account,
+                new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"), 6, NOW, audit))
+                .isEqualTo(WriteResult.CONDITION_FAILED);
+    }
+
+    @Test
     void markPendingCreatesItemAndReopensResolvedOne() {
         doThrow(ConditionalCheckFailedException.builder().message("exists").build())
                 .when(dynamo).putItem(any(PutItemRequest.class));

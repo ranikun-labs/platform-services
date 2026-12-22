@@ -356,7 +356,26 @@ final class InMemoryDynamoDb implements DynamoDbClient {
         void applySet(String expression, Map<String, AttributeValue> target) {
             // 지원: "SET a = :v, ..." 와 "REMOVE a[, b] SET ..." 혼합(재개방 경로가 쓴다).
             String setPart = expression;
-            if (expression.startsWith("REMOVE ")) {
+            if (expression.startsWith("ADD ")) {
+                // 지원: "ADD a :n[, b :m] [SET ...]". 숫자 가산이며 속성이 없으면 0에서 시작한다(RPL-450 IP 카운터가 쓴다).
+                int set = expression.indexOf(" SET ");
+                String addPart = set < 0 ? expression.substring(4) : expression.substring(4, set);
+                for (String addition : addPart.split(",")) {
+                    String[] parts = addition.trim().split("\\s+");
+                    if (parts.length != 2) {
+                        throw new IllegalArgumentException("bad ADD clause: " + addition);
+                    }
+                    String attribute = name(parts[0]);
+                    long delta = Long.parseLong(value(parts[1]).n());
+                    AttributeValue current = target.get(attribute);
+                    long base = current == null ? 0 : Long.parseLong(current.n());
+                    target.put(attribute, AttributeValue.builder().n(Long.toString(base + delta)).build());
+                }
+                setPart = set < 0 ? "" : expression.substring(set + 1);
+                if (setPart.isEmpty()) {
+                    return;
+                }
+            } else if (expression.startsWith("REMOVE ")) {
                 int set = expression.indexOf(" SET ");
                 String removePart = set < 0 ? expression.substring(7) : expression.substring(7, set);
                 for (String attribute : removePart.split(",")) {
