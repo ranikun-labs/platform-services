@@ -9,6 +9,8 @@ import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
@@ -29,16 +31,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.mockito.Mockito.never;
 
 /**
- * Docker 없이 도는 claim 상한·격리 시험.
+ * Docker 없이 도는 claim 상한·격리 시험. DynamoDB 전용이다.
  *
- * <p>DynamoDB 전용이다. 인메모리 어댑터는 페이지도 깨진 항목도 만들지 않으므로 같은 계약을 표현할 수 없어
- * TCK에 올리지 않는다. 가짜 색인({@link FakeIndex})은 claim이 쓰는 SET 갱신과 페이지 커서만 흉내 낸다.
- * 조건식은 시험이 요청 본문으로 따로 확인한다(단일 스레드 시험이므로 조건은 항상 참이다).
+ * <p>인메모리 어댑터는 페이지도 깨진 항목도 만들지 않으므로 TCK에 올리지 않는다. 가짜 색인({@link FakeIndex})은
+ * claim이 쓰는 SET 갱신, 페이지 커서, 일관된 읽기를 흉내 낸다. 조건식은 시험이 요청 본문에서 따로 확인한다.
+ * 가짜 색인은 조건을 평가하지 않는다. 조건이 실제로 막는지는 DynamoDB 계약 시험(Docker 필요)의 몫이다.
  */
 class DynamoOutboxClaimBoundTest {
 
@@ -48,9 +50,15 @@ class DynamoOutboxClaimBoundTest {
 
     // ---- 가짜 색인 ----------------------------------------------------------------------------
 
-    /** 한 샤드(DUE#0)만 쓰는 최소 색인. 질의는 gsi_sk 순서와 LastEvaluatedKey를 흉내 낸다. */
+    /** 한 샤드(DUE#0)만 쓰는 최소 색인. 페이지는 복사본을 돌려준다(실제 응답처럼 스냅샷). */
     private static final class FakeIndex {
         final List<Map<String, AttributeValue>> items = new ArrayList<>();
+        final List<String> updates = new ArrayList<>();
+        /** true면 색인 투영에서 payload가 빠진다(보조 색인 투영 범위 문제를 재현). */
+        boolean projectionDropsPayload;
+        /** 페이지를 만든 뒤, 응답을 돌려주기 전에 한 번 실행한다(읽기 직후 운영자 복구를 재현). */
+        Runnable afterQuery = () -> {
+        };
 
         QueryResponse query(QueryRequest request) {
             String bound = request.expressionAttributeValues().get(":bound").s();
@@ -66,24 +74,45 @@ class DynamoOutboxClaimBoundTest {
                 matching.removeIf(item -> str(item, "gsi_sk").compareTo(after) <= 0);
             }
             int limit = request.limit();
-            List<Map<String, AttributeValue>> page = new ArrayList<>(matching.subList(0, Math.min(limit, matching.size())));
+            int size = Math.min(limit, matching.size());
+            List<Map<String, AttributeValue>> page = new ArrayList<>();
+            for (Map<String, AttributeValue> item : matching.subList(0, size)) {
+                Map<String, AttributeValue> copy = new HashMap<>(item);
+                if (projectionDropsPayload) {
+                    copy.remove("payload");
+                }
+                page.add(copy);
+            }
             QueryResponse.Builder response = QueryResponse.builder().items(page);
             if (matching.size() > limit) {
-                Map<String, AttributeValue> last = page.get(page.size() - 1);
+                Map<String, AttributeValue> last = matching.get(size - 1);
                 response.lastEvaluatedKey(Map.of(
                         "pk", last.get("pk"), "sk", last.get("sk"),
                         "gsi_pk", last.get("gsi_pk"), "gsi_sk", last.get("gsi_sk")));
             }
+            afterQuery.run();
             return response.build();
         }
 
-        /** SET 갱신만 적용한다(claim 경로의 쓰기 모양). */
+        /** 기본 테이블의 현재 값을 돌려준다(일관된 읽기). */
+        GetItemResponse getItem(GetItemRequest request) {
+            AttributeValue pk = request.key().get("pk");
+            for (Map<String, AttributeValue> item : items) {
+                if (item.get("pk").equals(pk)) {
+                    return GetItemResponse.builder().item(new HashMap<>(item)).build();
+                }
+            }
+            return GetItemResponse.builder().build();
+        }
+
+        /** SET 갱신만 적용한다. 조건은 평가하지 않는다. */
         void apply(TransactWriteItemsRequest request) {
             for (TransactWriteItem write : request.transactItems()) {
                 Update update = write.update();
                 if (update == null) {
                     continue;
                 }
+                updates.add(update.updateExpression());
                 Map<String, AttributeValue> target = null;
                 for (Map<String, AttributeValue> item : items) {
                     if (item.get("pk").equals(update.key().get("pk"))) {
@@ -102,6 +131,19 @@ class DynamoOutboxClaimBoundTest {
             }
         }
 
+        long quarantineUpdates() {
+            return updates.stream().filter(e -> e.contains("#qgp")).count();
+        }
+
+        Map<String, AttributeValue> byId(String id) {
+            for (Map<String, AttributeValue> item : items) {
+                if (item.get("pk").s().equals("OUTBOX#" + id)) {
+                    return item;
+                }
+            }
+            throw new IllegalStateException("no item " + id);
+        }
+
         private static String str(Map<String, AttributeValue> item, String key) {
             return item.get(key).s();
         }
@@ -115,7 +157,7 @@ class DynamoOutboxClaimBoundTest {
         return AttributeValue.builder().n(Long.toString(v)).build();
     }
 
-    /** 정상 항목. due 순서는 index로 정해서 gsi_sk가 입력 순서와 같게 한다. */
+    /** 정상 항목. due 순서는 index로 정해 gsi_sk가 입력 순서와 같게 한다. */
     private static Map<String, AttributeValue> valid(String id, int index) {
         String due = String.format("2026-12-21T23:00:%02d.000Z", index);
         Map<String, AttributeValue> item = new HashMap<>();
@@ -170,6 +212,7 @@ class DynamoOutboxClaimBoundTest {
     private static DynamoDbClient clientOver(FakeIndex index) {
         DynamoDbClient client = mock(DynamoDbClient.class);
         when(client.query(any(QueryRequest.class))).thenAnswer(invocation -> index.query(invocation.getArgument(0)));
+        when(client.getItem(any(GetItemRequest.class))).thenAnswer(invocation -> index.getItem(invocation.getArgument(0)));
         when(client.transactWriteItems(any(TransactWriteItemsRequest.class))).thenAnswer(invocation -> {
             index.apply(invocation.getArgument(0));
             return TransactWriteItemsResponse.builder().build();
@@ -250,14 +293,26 @@ class DynamoOutboxClaimBoundTest {
         assertThat(DynamoOutboxAdapter.DEFAULT_MAX_PAGES_PER_CLAIM).isEqualTo(10);
     }
 
-    // ---- 격리 ---------------------------------------------------------------------------------
+    @Test
+    void aCapBelowTheShardCountIsRejectedAtConstruction() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        RecordingObserver observer = new RecordingObserver();
+
+        assertThatThrownBy(() -> new DynamoOutboxAdapter(client, "t", "outbox-due", 4, POLICY, observer, 3))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("shardCount");
+        new DynamoOutboxAdapter(client, "t", "outbox-due", 4, POLICY, observer, 4);
+    }
+
+    // ---- 격리: 재확인과 조건 ----------------------------------------------------------------
 
     @Test
-    void theQuarantineWriteMovesOnlyTheIndexKeyAndGuardsOnTheSnapshotRead() {
+    void theQuarantineWriteMovesOnlyTheIndexKeyAndGuardsOnTheRereadJudgement() {
         DynamoDbClient client = mock(DynamoDbClient.class);
         Map<String, AttributeValue> broken = broken("C1", 1);
-        broken.remove("due_at"); // 읽은 시점에 due_at이 없었던 항목. 조건은 "없음"을 확인해야 한다.
+        broken.remove("due_at"); // 다시 읽을 때 due_at도 없다. 조건은 "없음"을 확인해야 한다.
         when(client.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder().items(List.of(broken)).build());
+        when(client.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(broken).build());
         when(client.transactWriteItems(any(TransactWriteItemsRequest.class)))
                 .thenReturn(TransactWriteItemsResponse.builder().build());
         DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, "t", "outbox-due", 1, POLICY,
@@ -273,10 +328,11 @@ class DynamoOutboxClaimBoundTest {
         assertThat(update.expressionAttributeValues()).containsEntry(":qp", s("QUARANTINE"));
         assertThat(update.conditionExpression())
                 .contains("attribute_exists(#pk)")
-                .contains("#g0 = :g0")          // gsi_pk 읽은 값
-                .contains("#g1 = :g1")          // gsi_sk 읽은 값
-                .contains("#g2 = :g2")          // status
-                .contains("attribute_not_exists(#g5)"); // due_at은 읽을 때 없었다
+                .contains("attribute_not_exists(#j3)")   // payload: 다시 읽을 때 없었다
+                .contains("#j5 = :j5")                   // status
+                .contains("#j10 = :j10")                 // gsi_pk
+                .contains("#j11 = :j11")                 // gsi_sk
+                .contains("attribute_not_exists(#j8)");  // due_at: 다시 읽을 때 없었다
         assertThat(update.updateExpression()).doesNotContain("REMOVE").doesNotContain("payload");
     }
 
@@ -285,6 +341,8 @@ class DynamoOutboxClaimBoundTest {
         DynamoDbClient client = mock(DynamoDbClient.class);
         when(client.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder()
                 .items(List.of(broken("BROKEN", 1), valid("OK", 2))).build());
+        when(client.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder()
+                .item(broken("BROKEN", 1)).build());
         when(client.transactWriteItems(any(TransactWriteItemsRequest.class)))
                 .thenThrow(SdkClientException.create("simulated quarantine failure"))
                 .thenReturn(TransactWriteItemsResponse.builder().build());
@@ -300,10 +358,12 @@ class DynamoOutboxClaimBoundTest {
 
     @Test
     void aGuardMismatchLeavesTheItemAloneWithoutAFailureReport() {
-        // 다른 워커가 먼저 바꿔 조건이 어긋났다. 쓰지 않고, 실패로도 세지 않는다. 다음 claim이 다시 판단한다.
+        // 다른 워커나 운영자가 먼저 바꿔 조건이 어긋났다. 쓰지 않고, 실패로도 세지 않는다. 다음 claim이 다시 판단한다.
         DynamoDbClient client = mock(DynamoDbClient.class);
         when(client.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder()
                 .items(List.of(broken("BROKEN", 1), valid("OK", 2))).build());
+        when(client.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder()
+                .item(broken("BROKEN", 1)).build());
         when(client.transactWriteItems(any(TransactWriteItemsRequest.class)))
                 .thenThrow(TransactionCanceledException.builder()
                         .cancellationReasons(CancellationReason.builder().code("ConditionalCheckFailed").build())
@@ -319,22 +379,133 @@ class DynamoOutboxClaimBoundTest {
     }
 
     @Test
-    void theOperatorListingPagesQuarantinedKeysWithTheDeadCursorRule() {
+    void aProjectionThatDropsThePayloadDoesNotQuarantineAHealthyRecord() {
+        // 회귀(M1-A): 보조 색인 투영에 payload가 빠졌지만 기본 항목은 정상이다. 정상 건을 격리하면 유실이다.
+        FakeIndex index = new FakeIndex();
+        index.items.add(valid("V1", 1));
+        index.projectionDropsPayload = true;
+        RecordingObserver observer = new RecordingObserver();
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 1, POLICY, observer);
+
+        List<ClaimedEvent> claimed = adapter.claimDue(NOW, 10, "relay-1");
+
+        assertThat(claimed).extracting(ClaimedEvent::eventId).containsExactly("V1");
+        assertThat(index.quarantineUpdates()).isZero();
+        assertThat(observer.skipped).isEmpty();
+    }
+
+    @Test
+    void aPayloadRestoredAfterTheIndexReadIsNotQuarantined() {
+        // 회귀(M1-B): 색인을 읽은 직후 운영자가 payload를 복구했다. 일관된 재읽기가 복구본을 보므로 격리하지 않는다.
+        FakeIndex index = new FakeIndex();
+        index.items.add(broken("C1", 1));
+        index.afterQuery = () -> {
+            index.items.get(0).put("payload", s("{}"));
+            index.afterQuery = () -> {
+            };
+        };
+        RecordingObserver observer = new RecordingObserver();
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 1, POLICY, observer);
+
+        List<ClaimedEvent> claimed = adapter.claimDue(NOW, 10, "relay-1");
+
+        assertThat(claimed).extracting(ClaimedEvent::eventId).containsExactly("C1");
+        assertThat(index.quarantineUpdates()).isZero();
+    }
+
+    @Test
+    void aMissingDueAtIsQuarantinedInsteadOfCrashingTheClaimBehindIt() {
+        // 회귀(M2): PENDING인데 due_at만 없다. 예전에는 try 밖 isClaimable에서 NPE가 났고, 뒤 샤드가 굶었다.
+        FakeIndex index = new FakeIndex();
+        Map<String, AttributeValue> noDue = valid("D", 1);
+        noDue.remove("due_at");
+        index.items.add(noDue);
+        index.items.add(valid("V", 2));
+        RecordingObserver observer = new RecordingObserver();
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 1, POLICY, observer);
+
+        List<ClaimedEvent> claimed = adapter.claimDue(NOW, 1, "relay-1");
+
+        assertThat(claimed).extracting(ClaimedEvent::eventId).containsExactly("V");
+        assertThat(observer.skipped).containsExactly("OUTBOX#D");
+        assertThat(index.quarantineUpdates()).isEqualTo(1);
+    }
+
+    @Test
+    void anUnknownStatusIsSkippedAndNeverQuarantined() {
+        // 버전 차이로 볼 수 있는 값은 격리하지 않는다. 건너뛰고 알리며, 색인에 그대로 둔다.
+        FakeIndex index = new FakeIndex();
+        Map<String, AttributeValue> future = valid("U", 1);
+        future.put("status", s("RETIRED_IN_A_LATER_VERSION"));
+        index.items.add(future);
+        index.items.add(valid("V", 2));
+        RecordingObserver observer = new RecordingObserver();
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 1, POLICY, observer);
+
+        List<ClaimedEvent> claimed = adapter.claimDue(NOW, 1, "relay-1");
+
+        assertThat(claimed).extracting(ClaimedEvent::eventId).containsExactly("V");
+        assertThat(observer.skipped).containsExactly("OUTBOX#U");
+        assertThat(index.quarantineUpdates()).isZero();
+        assertThat(index.byId("U").get("gsi_pk").s()).isEqualTo("DUE#0");
+    }
+
+    @Test
+    void aFailedQuarantineStopsFurtherQuarantinesInThatCall() {
         DynamoDbClient client = mock(DynamoDbClient.class);
-        Map<String, AttributeValue> lastKey = Map.of("pk", s("OUTBOX#Q1"), "sk", s("META"),
-                "gsi_pk", s("QUARANTINE"), "gsi_sk", s("2026-12-22T00:00:00.000Z#Q1"));
+        Map<String, AttributeValue> b1 = broken("B1", 1);
+        Map<String, AttributeValue> b2 = broken("B2", 2);
         when(client.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder()
-                .items(List.of(broken("Q1", 1))).lastEvaluatedKey(lastKey).build());
-        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, "t", "outbox-due", 1, POLICY,
+                .items(List.of(b1, b2, valid("V", 3))).build());
+        when(client.getItem(any(GetItemRequest.class))).thenAnswer(invocation -> {
+            String pk = ((GetItemRequest) invocation.getArgument(0)).key().get("pk").s();
+            return GetItemResponse.builder().item(pk.equals("OUTBOX#B1") ? b1 : b2).build();
+        });
+        when(client.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenThrow(SdkClientException.create("simulated quarantine failure"))
+                .thenReturn(TransactWriteItemsResponse.builder().build());
+        RecordingObserver observer = new RecordingObserver();
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, "t", "outbox-due", 1, POLICY, observer);
+
+        List<ClaimedEvent> claimed = adapter.claimDue(NOW, 10, "relay-1");
+
+        assertThat(claimed).extracting(ClaimedEvent::eventId).containsExactly("V");
+        assertThat(observer.quarantineFailed).containsExactly("OUTBOX#B1");
+        assertThat(observer.skipped).containsExactly("OUTBOX#B1", "OUTBOX#B2");
+        verify(client, times(2)).transactWriteItems(any(TransactWriteItemsRequest.class)); // B1 실패 + V 임대
+        verify(client, times(1)).getItem(any(GetItemRequest.class));                        // B2는 다시 읽지 않는다
+    }
+
+    // ---- 격리 복구 -------------------------------------------------------------------------
+
+    @Test
+    void releaseQuarantinedRestoresAFixedItemToTheDueIndex() {
+        FakeIndex index = new FakeIndex();
+        index.items.add(broken("Q", 1));
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 1, POLICY,
                 new RecordingObserver());
+        adapter.claimDue(NOW, 1, "relay-1");
+        assertThat(index.byId("Q").get("gsi_pk").s()).isEqualTo("QUARANTINE");
 
-        DynamoOutboxAdapter.QuarantinedPage page = adapter.listQuarantined(null, 5);
+        index.byId("Q").put("payload", s("{}")); // 운영자가 원본을 고쳤다
 
-        assertThat(page.keys()).containsExactly("OUTBOX#Q1");
-        assertThat(page.nextCursor()).isEqualTo("2026-12-22T00:00:00.000Z#Q1");
-        verify(client).query(ArgumentMatchers.argThat((QueryRequest r) ->
-                r.expressionAttributeValues().get(":q").s().equals("QUARANTINE")
-                        && !r.hasExclusiveStartKey()));
-        verify(client, never()).transactWriteItems(any(TransactWriteItemsRequest.class));
+        assertThat(adapter.releaseQuarantined("Q")).isTrue();
+        assertThat(index.byId("Q").get("gsi_pk").s()).isEqualTo("DUE#0");
+        assertThat(index.byId("Q").get("gsi_sk").s()).isEqualTo("2026-12-21T23:00:01.000Z#Q");
+        assertThat(adapter.claimDue(NOW, 1, "relay-1")).extracting(ClaimedEvent::eventId).containsExactly("Q");
+    }
+
+    @Test
+    void releaseQuarantinedRefusesWhileTheItemIsStillBroken() {
+        FakeIndex index = new FakeIndex();
+        index.items.add(broken("Q", 1));
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 1, POLICY,
+                new RecordingObserver());
+        adapter.claimDue(NOW, 1, "relay-1");
+        long writesBefore = index.updates.size();
+
+        assertThat(adapter.releaseQuarantined("Q")).isFalse();
+        assertThat(index.byId("Q").get("gsi_pk").s()).isEqualTo("QUARANTINE");
+        assertThat(index.updates).hasSize((int) writesBefore);
     }
 }
