@@ -251,6 +251,26 @@ class DevAiDynamoLocalIntegrationTest {
     }
 
     @Test
+    void googleStateIsConsumedOnceWithinTheAllowedActionsOnTheRealEngine() throws Exception {
+        var adapter = new DynamoOAuthStateAdapter(new IamBoundedDynamoDb(client).client(), IDENTITY);
+        long now = Instant.now().getEpochSecond();
+        String hash = UUID.randomUUID().toString();
+        var state = new com.ranikunlabs.platform.identity.application.port.devai.OAuthStatePort.OAuthState(
+                "verifier", "nonce", "client-42", "uid-1", "b".repeat(64), "read write", "c".repeat(64), now + 300);
+        adapter.save(hash, state);
+        assertThat(DynamoOAuthStateAdapterTest.winners(adapter, hash, now)).isEqualTo(1);
+        var row = item(IDENTITY, Map.of("pk", s("OAUTHSTATE#" + hash), "sk", s("STATE")));
+        assertThat(row).containsKey("consumedAt").doesNotContainKey("codeVerifier");
+
+        String second = UUID.randomUUID().toString();
+        adapter.save(second, state);
+        assertThat(adapter.consume(second, now + 300)).as("만료").isEmpty();
+        assertThat(adapter.consume(second, now)).contains(state);
+        assertThat(adapter.consume(second, now)).as("재사용").isEmpty();
+        assertThat(adapter.consume(UUID.randomUUID().toString(), now)).as("없음").isEmpty();
+    }
+
+    @Test
     void concurrentSendReservationsNeverExceedTheLimitOnTheRealEngine() throws Exception {
         var clock = new MutableClock(Instant.now());
         String index = "k1#" + UUID.randomUUID();
