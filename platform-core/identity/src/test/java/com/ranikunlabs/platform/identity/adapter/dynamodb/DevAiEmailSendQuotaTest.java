@@ -199,7 +199,16 @@ class DevAiEmailSendQuotaTest {
     }
 
     private static VerificationCodeSender sender(OnSend onSend) {
-        return (normalizedEmail, code, ttlSeconds) -> onSend.run();
+        return new VerificationCodeSender() {
+            @Override
+            public void send(String normalizedEmail, String code, long ttlSeconds) throws SendFailedException {
+                onSend.run();
+            }
+
+            @Override
+            public void notifyRegistrationNotCreated(String normalizedEmail) {
+            }
+        };
     }
 
     @Test
