@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -98,7 +99,7 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
     private final int shardCount;
     private final OutboxPolicy policy;
     private final OutboxObserver observer;
-    private final AtomicInteger nextStartShard = new AtomicInteger();
+    private final AtomicInteger nextStartShard;
 
     /**
      * @param table 항목을 둘 테이블. 호출자 소유이며 이 모듈은 만들거나 바꾸지 않는다.
@@ -109,6 +110,16 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
      */
     public DynamoOutboxAdapter(DynamoDbClient client, String table, String dueIndex, int shardCount,
                                OutboxPolicy policy, OutboxObserver observer) {
+        this(client, table, dueIndex, shardCount, policy, observer, ThreadLocalRandom.current().nextInt());
+    }
+
+    /**
+     * 시작 샤드 시드를 주입한다. 시험에서 샤드 순서를 결정적으로 만들 때만 쓴다.
+     * 시작 샤드는 생성 시 정해지고 호출마다 한 칸씩 돈다(README 한계: 단발 실행에서는 확률적 완화다).
+     */
+    DynamoOutboxAdapter(DynamoDbClient client, String table, String dueIndex, int shardCount,
+                        OutboxPolicy policy, OutboxObserver observer, int startShardSeed) {
+        this.nextStartShard = new AtomicInteger(startShardSeed);
         this.client = Objects.requireNonNull(client, "client");
         this.table = requireText(table, "table");
         this.dueIndex = requireText(dueIndex, "dueIndex");
@@ -280,7 +291,8 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                     .expressionAttributeNames(Map.of("#gp", "gsi_pk", "#gs", "gsi_sk"))
                     .expressionAttributeValues(Map.of(":dead", s(DEAD_PARTITION), ":cursor", s(cursor)));
         }
-        List<Map<String, AttributeValue>> rawItems = client.query(request.build()).items();
+        QueryResponse page = client.query(request.build());
+        List<Map<String, AttributeValue>> rawItems = page.items();
         List<OutboxRecord> records = new ArrayList<>();
         for (Map<String, AttributeValue> item : rawItems) {
             try {
@@ -289,15 +301,16 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                 notifySkipped(itemKey(item), corrupt);
             }
         }
-        // 페이지가 가득 찼을 때만 다음 커서를 준다. 마지막 원시 항목의 정렬 키가 커서다(깨진 항목도 위치는 지나간다).
-        String next = rawItems.size() == limit ? str(rawItems.get(rawItems.size() - 1), "gsi_sk") : null;
+        // DynamoDB는 1MB에서 조회를 끊는다. 개수가 limit보다 적어도 LastEvaluatedKey가 있으면 뒤가 남아 있다.
+        // 커서는 응답이 준 마지막 키의 정렬 키다. 항목이 깨져 건너뛰어도 위치는 지나간 것이다.
+        String next = page.hasLastEvaluatedKey() ? str(page.lastEvaluatedKey(), "gsi_sk") : null;
         return new DeadPage(records, next);
     }
 
     @Override
     public boolean requeueDead(String eventId, long expectedFence, Instant now) {
         Instant at = now.truncatedTo(ChronoUnit.MILLIS);
-        Outcome outcome = transactions.execute(List.of(DynamoTransactions.update(table,
+        Outcome outcome = runMark(DynamoTransactions.update(table,
                 keyOf(eventId),
                 "SET #st = :pend, #due = :at, #att = :zero, #fence = :newFence, #gp = :gp, #gs = :gs",
                 "#st = :dead AND #fence = :expFence",
@@ -306,7 +319,7 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                 Map.of(":pend", s(OutboxStatus.PENDING.name()), ":at", s(TIME.format(at)),
                         ":zero", n(0), ":newFence", n(expectedFence + 1),
                         ":gp", s(shardKey(eventId)), ":gs", s(OutboxSortKey.of(at, eventId)),
-                        ":dead", s(OutboxStatus.DEAD.name()), ":expFence", n(expectedFence)))), newToken());
+                        ":dead", s(OutboxStatus.DEAD.name()), ":expFence", n(expectedFence))));
         return outcome instanceof Committed;
     }
 

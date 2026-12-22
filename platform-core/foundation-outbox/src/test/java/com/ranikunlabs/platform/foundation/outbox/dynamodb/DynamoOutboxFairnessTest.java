@@ -81,7 +81,7 @@ class DynamoOutboxFairnessTest {
             return QueryResponse.builder().items(List.of(item("OLD-ONE", "{}", "DUE#1"))).build();
         });
         allWritesSucceed(client);
-        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, "t", "outbox-due", 2, POLICY, noopObserver());
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, "t", "outbox-due", 2, POLICY, noopObserver(), 0);
 
         List<String> claimed = new ArrayList<>();
         for (int call = 0; call < 4; call++) {
@@ -142,6 +142,29 @@ class DynamoOutboxFairnessTest {
         List<ClaimedEvent> claimed = adapter.claimDue(NOW, 10, "relay-1");
 
         assertThat(claimed).extracting(ClaimedEvent::eventId).containsExactly("GOOD");
+    }
+
+    @Test
+    void deadPagingFollowsTheLastEvaluatedKeyEvenWhenAPageIsShort() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        Map<String, AttributeValue> cursorKey = Map.of("pk", s("OUTBOX#DEAD-1"), "sk", s("META"),
+                "gsi_pk", s("DEAD"), "gsi_sk", s("2026-12-22T00:00:00.000Z#DEAD-1"));
+        when(client.query(any(QueryRequest.class))).thenAnswer(invocation -> {
+            QueryRequest request = invocation.getArgument(0);
+            if (request.expressionAttributeValues().containsKey(":cursor")) {
+                return QueryResponse.builder().items(List.of(item("DEAD-2", "{}", "DEAD"))).build();
+            }
+            // 개수는 limit(5)보다 적지만 1MB 절단으로 뒤가 남은 응답이다.
+            return QueryResponse.builder().items(List.of(item("DEAD-1", "{}", "DEAD"))).lastEvaluatedKey(cursorKey).build();
+        });
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, "t", "outbox-due", 1, POLICY, noopObserver());
+
+        com.ranikunlabs.platform.foundation.outbox.DeadPage first = adapter.listDead(null, 5);
+        assertThat(first.records()).hasSize(1);
+        assertThat(first.nextCursor()).isEqualTo("2026-12-22T00:00:00.000Z#DEAD-1");
+        com.ranikunlabs.platform.foundation.outbox.DeadPage second = adapter.listDead(first.nextCursor(), 5);
+        assertThat(second.records()).hasSize(1);
+        assertThat(second.nextCursor()).isNull();
     }
 
     private static DynamoOutboxAdapter.OutboxObserver noopObserver() {
