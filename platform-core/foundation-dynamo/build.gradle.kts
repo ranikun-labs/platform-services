@@ -31,6 +31,8 @@ dependencies {
     testImplementation("org.assertj:assertj-core")
     testImplementation("org.mockito:mockito-core")
     testImplementation("com.tngtech.archunit:archunit-junit5:1.3.0")
+    // 실제 DynamoDB Local 시험(DynamoDbLocalConcurrencyIntegrationTest)용. 버전은 identity와 같은 1.21.4로 맞춘다.
+    testImplementation("org.testcontainers:testcontainers:1.21.4")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
