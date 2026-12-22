@@ -21,23 +21,14 @@ Notification(RPL-579)과 이후 제품 서비스가 같은 규칙을 재구현�
 ## 사용 방식
 
 ```java
-// 1) 업무 쓰기와 같은 트랜잭션에 기록한다 (DynamoDB 예)
-List<TransactWriteItem> tx = new ArrayList<>();
-tx.add(businessPut);                       // 업무 항목
-outbox.stage(tx, new OutboxEvent(id, "notification.requested", partitionKey, payloadJson, now));
-new DynamoTransactions(client, 0).execute(tx, UUID.randomUUID().toString()); // Committed 또는 ConditionFailed(index)
-
-// 2) 릴레이. 발행과 완료 기록은 서로 다른 try로 나눈다.
-for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
-    try {
-        publish(c.event());                // 발행 (외부 호출)
-    } catch (RuntimeException failure) {
-        relay.markFailed(c, now, failure.getMessage());
-        continue;
-    }
-    // 발행은 끝났다. 완료 기록이 실패하거나 false여도 발행을 되돌릴 수 없다.
-    relay.markPublished(c, now);           // false: 인수당했거나 DEAD(발행됐을 수 있음)
-}
+// 2) 실행기. 건을 한 건씩 임대해 발행하고, 건마다 완료 또는 실패를 기록한다.
+OutboxRelayRunner runner = new OutboxRelayRunner(
+        relayPort,                       // OutboxRelayPort (DynamoOutboxAdapter 등)
+        event -> publishToQueue(event),  // OutboxPublisher: 결과를 Published·RetryableFailure·PermanentFailure로 돌려준다
+        Clock.systemUTC()::instant,      // 시계는 주입한다(Supplier<Instant>)
+        Duration.ofSeconds(50),          // 호출 기한: 이 시간이 지나면 새 임대를 하지 않는다
+        Duration.ofSeconds(5));          // 임대 여유: 새 임대의 남은 시간이 이보다 짧으면 설정 오류다
+OutboxRelayRunner.RunSummary summary = runner.runOnce(50, "relay-1");
 ```
 
 릴레이 시간 조건(운영자가 지켜야 한다):
@@ -75,6 +66,38 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 - 발행 완료 기록이 실패하면 같은 이벤트가 다시 발행된다. 소비자가 eventId로 중복을 흡수해야 한다.
 - `markPublished`가 false를 돌려주면 "인수당했다"는 뜻만은 아니다. 건이 이미 DEAD일 수도 있다. 그 경우 외부 발행은 이미 나갔을 수 있다.
 - **DEAD에는 이미 발행됐을 수 있는 건이 들어 있다.** 발행 후 완료 기록이 실패하거나 임대 만료 뒤 낡은 릴레이가 발행한 건도 DEAD가 될 수 있다. 재처리 전 소비자 멱등성을 확인해야 한다.
+
+## 발행 실행기 (OutboxPublisher·OutboxRelayRunner)
+
+**OutboxPublisher**: 이벤트 한 건을 외부 전송 수단으로 내보내고 결과를 돌려준다. 결과는 세 가지다.
+- `Published`: 발행 성공
+- `RetryableFailure(reason)`: 일시 실패. 시간이 지나면 다시 시도한다
+- `PermanentFailure(reason)`: 영구 실패. 다시 시도해도 성공하지 않는다
+
+발행기가 던진 `Exception`(검사 예외 포함)은 일시 실패다. `Error`는 그 건에 실패를 기록한 뒤 원래 `Error`를 다시 던진다. 전달은 최소 한 번이다. 소비자는 `event_id`로 중복을 거른다. 사유(`reason`)에는 이벤트 본문을 넣지 않는다. 예외 사유는 클래스 이름이고, 단순 이름이 없으면 전체 이름이다.
+
+**OutboxRelayRunner.runOnce(limit, relayId)**: 건을 **한 건씩** 임대해 발행하고 건마다 결과를 기록한다.
+- 한꺼번에 임대하고 순서대로 발행하면 뒤쪽 건의 임대가 만료되어 시도 횟수가 올라가 DEAD가 된다. 그래서 발행 직전에 한 건만 임대한다.
+- 비용: 건당 색인 조회가 한 번씩 늘어난다(묶음 임대는 호출 한 번이었다). 건수가 많으면 색인 읽기 비용이 늘어난다는 뜻이다.
+- 같은 호출 안에서 방금 실패한 건은 다시 집히지 않는다. 실패 기록의 다음 시도 시각을 호출 기한 시각으로 잡기 때문이다. 대가: 재시도는 실패 시각 + 대기가 아니라 호출 기한 + 대기 이후에 집힌다.
+
+시간 규칙:
+- 호출 기한(`callDeadline`): 임대 전에 확인한다. 기한 시각에 닿거나 넘으면 새 임대를 하지 않는다.
+- 임대 여유(`leaseMargin`): 새로 받은 임대의 남은 시간이 여유 이하이면 설정 오류다. `LeaseMarginConfigurationException`을 던지고 그때까지의 요약(`partialSummary()`)을 담는다. 이미 기록된 건은 그대로다. 방금 받은 한 건은 기록하지 않아 임대 만료 뒤 다음 claim이 다시 집는다(이때 시도 횟수가 1 올라 있다). 여유는 임대 시간보다 짧아야 한다.
+- 발행기의 시간 초과는 여유보다 짧아야 한다. 발행이 임대 만료를 넘기면 다른 릴레이가 같은 건을 다시 집어 중복 발행이 생긴다.
+- 시계는 단조 증가해야 한다. 시계가 뒤로 가면 기한·여유 판정이 틀어진다.
+
+예외와 중단:
+- `claimDue`의 예외는 잡지 않고 그대로 전파한다.
+- 발행기가 `InterruptedException`을 던지거나 인터럽트 상태이면 인터럽트 상태를 복원하고 새 건을 임대하지 않는다.
+- 한 건의 실패 기록이 실패해도 그 건만 세고 다음 건은 계속한다.
+
+결과 구분(`RunSummary`):
+- `leaseLostAfterPublish`: 발행은 나갔는데 완료 기록의 세대가 맞지 않았다. 다른 릴레이가 인수했다. 중복 발행 가능성이 있다.
+- `publishedRecordFailed`: 발행은 나갔는데 완료 기록이 예외로 실패했다. 임대가 만료되면 다시 발행된다.
+- `leaseLostAfterFailure`: 실패 기록의 세대가 맞지 않아 기록이 버려졌다.
+- `permanentFailed`: 영구 실패 건 수. 재시도·DEAD와 무관하게 센다. 포트에 DEAD로 바로 보내는 메서드가 없어 영구 실패도 재시도 대기로 기록하고, 시도 한도에 닿으면 DEAD가 된다.
+- `deadlineReached`: 호출 기한에 닿아 새 임대를 멈췄는가.
 
 ## 운영 전제 (배포 순서·권한)
 
