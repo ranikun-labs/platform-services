@@ -52,7 +52,11 @@ class SpringAiModelGateway(
             recordProviderFailure(failure)
             throw failure
         } catch (failure: RuntimeException) {
-            val reason = OpenAiProviderFailureMapper.map(failure, trace.stoppedAtTokenExchange)
+            val reason = if (trace.emptyAnswer) {
+                OpenAiFailureReason.EMPTY_TEXT
+            } else {
+                OpenAiProviderFailureMapper.map(failure, trace.stoppedAtTokenExchange)
+            }
             val normalizedFailure = OpenAiProviderFailure(reason, failure, listOf(failedCall(trace, reason, failure)))
             recordProviderFailure(normalizedFailure)
             throw normalizedFailure

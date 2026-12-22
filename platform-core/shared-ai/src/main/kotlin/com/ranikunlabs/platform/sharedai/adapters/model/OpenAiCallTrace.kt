@@ -24,6 +24,10 @@ internal class OpenAiCallTrace {
     var usage: CompletionUsage? = null
         private set
 
+    /** 성공 응답을 받았지만 답변 후보 목록이 비어 있다. */
+    var emptyAnswer = false
+        private set
+
     /** 토큰 교환 요청은 있었지만 모델 요청까지 가지 못했다. */
     val stoppedAtTokenExchange: Boolean get() = tokenExchangeSeen && !modelRequestSeen
 
@@ -35,6 +39,7 @@ internal class OpenAiCallTrace {
             modelRequestSeen = true
             responded = false
             usage = null
+            emptyAnswer = false
         } else if (request.url.encodedPath.endsWith(TOKEN_EXCHANGE_PATH)) {
             tokenExchangeSeen = true
         }
@@ -44,7 +49,10 @@ internal class OpenAiCallTrace {
         if (request.isModelRequest()) modelBodyStarted = true
     }
 
-    /** 성공 응답은 본문을 끝까지 읽어야 받은 것으로 본다. 도중에 끊기면 결과를 모르는 호출이다. */
+    /**
+     * 성공 응답은 본문을 끝까지 읽어야 받은 것으로 본다. 도중에 끊기면 결과를 모르는 호출이다.
+     * 답변 후보가 없는 응답은 받은 사실과 사용량을 적은 뒤, 프레임워크로 넘기지 않고 여기서 [EmptyAnswerException]으로 끝낸다.
+     */
     fun onResponse(request: Request, response: Response): Response {
         if (!request.isModelRequest()) return response
         val body = response.body
@@ -55,9 +63,12 @@ internal class OpenAiCallTrace {
         val contentType = body.contentType()
         val bytes = body.bytes()
         responded = true
+        val answer = runCatching { jsonMapper().readTree(bytes) }.getOrNull()
         usage = runCatching {
-            jsonMapper().readTree(bytes)?.get("usage")?.let { jsonMapper().treeToValue(it, CompletionUsage::class.java) }
+            answer?.get("usage")?.let { jsonMapper().treeToValue(it, CompletionUsage::class.java) }
         }.getOrNull()
+        emptyAnswer = answer?.get("choices")?.let { it.isArray && it.isEmpty } ?: false
+        if (emptyAnswer) throw EmptyAnswerException()
         return response.newBuilder().body(bytes.toResponseBody(contentType)).build()
     }
 
@@ -81,3 +92,6 @@ internal class OpenAiCallTrace {
         private fun Request.isModelRequest() = url.encodedPath.endsWith(MODEL_PATH)
     }
 }
+
+/** 재시도 대상인 IOException으로 만들지 않는다. 이미 응답을 받은 호출이다. 문구에 요청·응답 내용을 넣지 않는다. */
+internal class EmptyAnswerException : RuntimeException("Model answer has no choices")
