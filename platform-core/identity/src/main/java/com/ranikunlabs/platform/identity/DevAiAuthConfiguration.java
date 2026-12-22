@@ -14,6 +14,7 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapte
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiAccountDirectory;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailSendQuota;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailVerificationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRefreshTokenAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoGoogleAccountAdapter;
@@ -131,6 +132,7 @@ public class DevAiAuthConfiguration {
         var verification = new DevAiEmailVerificationService(
                 new DynamoDevAiAccountDirectory(dynamo, identity, hmac), statusStore,
                 new DynamoEmailVerificationAdapter(dynamo, identity, statusTable, clock, hmac),
+                new DynamoEmailSendQuota(dynamo, identity, hmac, clock, properties.emailSendDailyLimit()),
                 hmac, sender, clock,
                 new DevAiEmailVerificationService.Settings(
                         properties.codeTtlSeconds(), properties.maxAttempts(), properties.resendCooldownSeconds(),

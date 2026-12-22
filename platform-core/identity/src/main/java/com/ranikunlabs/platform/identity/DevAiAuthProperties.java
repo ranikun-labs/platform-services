@@ -1,5 +1,7 @@
 package com.ranikunlabs.platform.identity;
 
+import com.ranikunlabs.platform.identity.application.port.devai.EmailSendQuota;
+
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.List;
@@ -30,6 +32,7 @@ import java.util.Set;
  *                           신규 생성과 미인증 잠금 인수(리디렉트 일반 실패 general_error). 이미 연결된 Google 계정 로그인, 로그인·갱신·로그아웃,
  *                           이메일 인증 완료는 그대로 둔다. Finance·Carelog·공용 가입·Kakao는 대상이 아니다.
  *                           `enabled=false`(기능 전체 끄기)와 다르다. 그쪽은 로그인까지 끈다.
+ * @param emailSendDailyLimit 한 이메일 주소로 24시간 안에 보내는 인증 메일 수의 상한(RPL-450). 기본 10. 1 미만이면 기동에 실패한다
  */
 @ConfigurationProperties(prefix = "platform.identity.dev-ai-auth")
 public record DevAiAuthProperties(
@@ -54,7 +57,8 @@ public record DevAiAuthProperties(
         Integer loginFailureLimit,
         Long loginLockoutSeconds,
         Long verificationMinResponseMillis,
-        Boolean signupEnabled
+        Boolean signupEnabled,
+        Integer emailSendDailyLimit
 ) {
 
     /** 시도 상한 뒤 임시 제한 기본값(15분). */
@@ -100,6 +104,9 @@ public record DevAiAuthProperties(
         if (signupEnabled == null) {
             signupEnabled = true;
         }
+        if (emailSendDailyLimit == null) {
+            emailSendDailyLimit = EmailSendQuota.DEFAULT_LIMIT;
+        }
     }
 
     public void requireCompleteWhenEnabled() {
@@ -136,6 +143,9 @@ public record DevAiAuthProperties(
         // 0 은 재발급 제한을 없애 시도 상한 우회의 한 축이 되므로 허용하지 않는다.
         positive(resendCooldownSeconds, "resend-cooldown-seconds");
         positive(attemptLockoutSeconds, "attempt-lockout-seconds");
+        if (emailSendDailyLimit < 1) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth.email-send-daily-limit must be positive");
+        }
         if (loginFailureLimit < 1) {
             throw new IllegalStateException("platform.identity.dev-ai-auth.login-failure-limit must be positive (0 would remove the limit)");
         }

@@ -48,6 +48,7 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
     private final EmailIndexKeyer emailKeyer;
     private final DynamoTransactions transactions;
     private final DynamoRevokePendingAdapter revokePending;
+    private final DynamoEmailWindowCounter emailAttempts;
 
     public DynamoEmailVerificationAdapter(
             DynamoDbClient dynamo, String identityTable, String accountStatusTable, Clock clock, EmailIndexKeyer emailKeyer) {
@@ -58,6 +59,7 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
         this.emailKeyer = Objects.requireNonNull(emailKeyer);
         this.transactions = new DynamoTransactions(dynamo, 0);
         this.revokePending = new DynamoRevokePendingAdapter(dynamo, identityTable);
+        this.emailAttempts = new DynamoEmailWindowCounter(dynamo, identityTable, emailKeyer, EMAIL_ATTEMPT_SK);
     }
 
     @Override
@@ -133,77 +135,17 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
         }
     }
 
-    /**
-     * 이메일 단위 확인 실패 총량 행: pk {@code EMAIL#<색인>}, sk {@code CODEATTEMPTS}(windowStart·attemptCount·ttl).
-     * 같은 pk의 OWNER 잠금 행과 sk가 달라 잠금 인수 판정에 영향이 없다. TTL은 기간 끝 시각이다.
-     */
+    /** 이메일 단위 확인 실패 총량 행의 sk. 같은 pk의 OWNER 잠금 행과 달라 잠금 인수 판정에 영향이 없다. */
     static final String EMAIL_ATTEMPT_SK = "CODEATTEMPTS";
 
     @Override
     public boolean emailAttemptsExhausted(String email, long now, int limit, long windowSeconds) {
-        Map<String, AttributeValue> row = get(identityTable, Map.of("pk", s(emailAttemptPk(email)), "sk", s(EMAIL_ATTEMPT_SK)));
-        if (row.isEmpty()) {
-            return false;
-        }
-        try {
-            long windowStart = Long.parseLong(row.get("windowStart").n());
-            long count = Long.parseLong(row.get("attemptCount").n());
-            return windowStart > now - windowSeconds && count >= limit;
-        } catch (RuntimeException malformed) {
-            throw new AccountStatusStoreException("email attempt row is malformed", malformed);
-        }
+        return emailAttempts.exhausted(email, now, limit, windowSeconds);
     }
 
     @Override
     public boolean reserveEmailAttempt(String email, long now, int limit, long windowSeconds) {
-        long floor = now - windowSeconds;
-        // 진행 중 기간에서 올리기 → 기간 열기 → 다시 올리기. 두 번째 시도 사이에 다른 요청이 기간을 열었을 때도 상한은 넘지 않는다.
-        return incrementInWindow(email, limit, floor)
-                || openWindow(email, now, windowSeconds, floor)
-                || incrementInWindow(email, limit, floor);
-    }
-
-    private boolean incrementInWindow(String email, int limit, long floor) {
-        Map<String, String> names = Map.of("#pk", "pk", "#c", "attemptCount", "#ws", "windowStart");
-        Map<String, AttributeValue> values = Map.of(":one", n(1), ":max", n(limit), ":floor", n(floor));
-        String update = "SET #c = #c + :one";
-        String condition = "attribute_exists(#pk) AND #ws > :floor AND #c < :max";
-        DynamoTransactions.requireMatchingPlaceholders(names, values, update, condition);
-        try {
-            dynamo.updateItem(UpdateItemRequest.builder().tableName(identityTable)
-                    .key(Map.of("pk", s(emailAttemptPk(email)), "sk", s(EMAIL_ATTEMPT_SK)))
-                    .updateExpression(update).conditionExpression(condition)
-                    .expressionAttributeNames(names).expressionAttributeValues(values).build());
-            return true;
-        } catch (ConditionalCheckFailedException refused) {
-            return false;
-        } catch (SdkException failure) {
-            throw new AccountStatusStoreException("email attempt write failed", failure);
-        }
-    }
-
-    private boolean openWindow(String email, long now, long windowSeconds, long floor) {
-        Map<String, String> names = Map.of("#pk", "pk", "#c", "attemptCount", "#ws", "windowStart", "#ttl", "ttl");
-        Map<String, AttributeValue> values = Map.of(":one", n(1), ":now", n(now), ":floor", n(floor),
-                ":ttl", n(now + windowSeconds));
-        String update = "SET #ws = :now, #c = :one, #ttl = :ttl";
-        String condition = "attribute_not_exists(#pk) OR #ws <= :floor";
-        DynamoTransactions.requireMatchingPlaceholders(names, values, update, condition);
-        try {
-            dynamo.updateItem(UpdateItemRequest.builder().tableName(identityTable)
-                    .key(Map.of("pk", s(emailAttemptPk(email)), "sk", s(EMAIL_ATTEMPT_SK)))
-                    .updateExpression(update).conditionExpression(condition)
-                    .expressionAttributeNames(names).expressionAttributeValues(values).build());
-            return true;
-        } catch (ConditionalCheckFailedException refused) {
-            return false;
-        } catch (SdkException failure) {
-            throw new AccountStatusStoreException("email attempt window write failed", failure);
-        }
-    }
-
-    private String emailAttemptPk(String email) {
-        return "EMAIL#" + emailKeyer.indexKey(email);
+        return emailAttempts.reserve(email, now, limit, windowSeconds);
     }
 
     private static final int STATUS_INDEX = 1;

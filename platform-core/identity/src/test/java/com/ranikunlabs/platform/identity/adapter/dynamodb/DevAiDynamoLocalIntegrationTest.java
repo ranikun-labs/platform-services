@@ -251,6 +251,35 @@ class DevAiDynamoLocalIntegrationTest {
     }
 
     @Test
+    void concurrentSendReservationsNeverExceedTheLimitOnTheRealEngine() throws Exception {
+        var clock = new MutableClock(Instant.now());
+        String index = "k1#" + UUID.randomUUID();
+        var quota = new DynamoEmailSendQuota(client, IDENTITY, email -> index, clock, 10);
+        ExecutorService pool = Executors.newFixedThreadPool(24);
+        try {
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<Boolean>> futures = new ArrayList<>();
+            for (int i = 0; i < 24; i++) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    return quota.reserve("a@example.com");
+                }));
+            }
+            start.countDown();
+            int granted = 0;
+            for (Future<Boolean> f : futures) {
+                granted += f.get() ? 1 : 0;
+            }
+            assertThat(granted).isEqualTo(10);
+            clock.now = clock.now.plusSeconds(86_400);
+            assertThat(quota.reserve("a@example.com")).isTrue();
+            assertThat(item(IDENTITY, Map.of("pk", s("EMAIL#" + index), "sk", s("CODESENDS"))).get("attemptCount").n()).isEqualTo("1");
+        } finally {
+            pool.shutdown();
+        }
+    }
+
+    @Test
     void concurrentWrongCodesNeverExceedTheCapOnTheRealEngine() {
         withServices((services, clock) -> {
             String loginId = unique("race");

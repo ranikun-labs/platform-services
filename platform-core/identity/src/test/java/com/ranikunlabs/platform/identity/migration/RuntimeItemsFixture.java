@@ -9,6 +9,7 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusSto
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoConsentConfirmTokenAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiIpRateLimiter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailSendQuota;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailVerificationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoGoogleAccountAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoOAuthStateAdapter;
@@ -173,6 +174,7 @@ final class RuntimeItemsFixture implements AutoCloseable {
                 new OAuthState("verifier", "nonce", null, null, null, null, "b".repeat(64), NOW + 300));
         new DynamoConsentConfirmTokenAdapter(client, IDENTITY, CLOCK)
                 .issue(id, "client-1", "interaction-uid-0001", "c".repeat(64), "read");
+        assertThat(new DynamoEmailSendQuota(client, IDENTITY, KEYER, CLOCK, 10).reserve("ann@example.test")).isTrue();
         assertThat(new DynamoDevAiIpRateLimiter(client, IDENTITY, CLOCK, KEYS)
                 .check("signup", "192.0.2.1", 5, 60).allowed()).isTrue();
     }

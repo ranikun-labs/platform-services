@@ -28,6 +28,7 @@ public enum IdentityItemKind {
     ANONYMOUS_LOGIN_FAILURES(Disposition.DISCARDED, "없는 로그인 ID의 실패 횟수. 짧은 시간만 유효하다"),
     EMAIL_CODE(Disposition.DISCARDED, "이메일 인증 코드. 짧은 시간만 유효하다"),
     EMAIL_CODE_ATTEMPTS(Disposition.DISCARDED, "이메일별 코드 확인 횟수. 짧은 시간만 유효하다"),
+    EMAIL_SEND_COUNT(Disposition.DISCARDED, "이메일별 하루 발송 횟수. 짧은 시간만 유효하다"),
     GENERAL_SESSION(Disposition.DISCARDED, "원문 토큰이 없어 refresh_token을 만들 수 없다. 다시 로그인해야 한다"),
     GENERAL_SESSION_TOKEN(Disposition.DISCARDED, "세션 역참조. 세션과 함께 버린다"),
     DEV_AI_SESSION_FAMILY(Disposition.DISCARDED, "Aurora에 Dev AI 세션 테이블이 없다. 다시 로그인해야 한다"),
@@ -85,6 +86,7 @@ public enum IdentityItemKind {
             case "EMAIL#" -> switch (sk) {
                 case "OWNER" -> EMAIL_LOCK;
                 case "CODEATTEMPTS" -> EMAIL_CODE_ATTEMPTS;
+                case "CODESENDS" -> EMAIL_SEND_COUNT;
                 default -> UNKNOWN;
             };
             case "LOGIN#" -> when(sk, "OWNER", LOGIN_LOCK);
