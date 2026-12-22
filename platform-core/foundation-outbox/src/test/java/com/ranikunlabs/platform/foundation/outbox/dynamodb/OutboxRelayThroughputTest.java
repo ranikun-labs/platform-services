@@ -1,0 +1,334 @@
+package com.ranikunlabs.platform.foundation.outbox.dynamodb;
+
+import com.ranikunlabs.platform.foundation.outbox.OutboxPolicy;
+import com.ranikunlabs.platform.foundation.outbox.OutboxPublisher;
+import com.ranikunlabs.platform.foundation.outbox.OutboxRelayRunner;
+import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
+import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsResponse;
+import software.amazon.awssdk.services.dynamodb.model.Update;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/**
+ * 릴레이 처리량·상한 시험. Docker 없이 돈다. 가짜 색인은 샤드별 DUE#n 색인을 흉내 낸다.
+ *
+ * <p>임대 불가 항목은 알 수 없는 상태값({@code FUTURE_STATUS})으로 만든다. 이 값은 격리되지 않고 색인에 남으며,
+ * 매 claim마다 다시 읽힌다. 실제 "앞쪽에 막힌 항목"과 같은 모양이다.
+ */
+class OutboxRelayThroughputTest {
+
+    private static final Instant NOW = Instant.parse("2026-12-22T00:00:00.000Z");
+    private static final OutboxPolicy POLICY =
+            new OutboxPolicy(3, List.of(Duration.ofSeconds(10)), Duration.ofSeconds(30));
+    private static final String BLOCKED_STATUS = "FUTURE_STATUS";
+
+    /** 샤드별 DUE#n 색인을 흉내 낸다. 조건식은 평가하지 않는다(조건의 실제 차단은 DynamoDB 계약 시험의 몫). */
+    private static final class FakeIndex {
+        final List<Map<String, AttributeValue>> items = new ArrayList<>();
+        int queries;
+
+        QueryResponse query(QueryRequest request) {
+            queries++;
+            String shard = request.expressionAttributeValues().get(":gp").s();
+            String bound = request.expressionAttributeValues().get(":bound").s();
+            List<Map<String, AttributeValue>> matching = new ArrayList<>();
+            for (Map<String, AttributeValue> item : items) {
+                if (item.containsKey("gsi_pk") && item.get("gsi_pk").s().equals(shard)
+                        && item.get("gsi_sk").s().compareTo(bound) <= 0) {
+                    matching.add(item);
+                }
+            }
+            matching.sort(Comparator.comparing(item -> item.get("gsi_sk").s()));
+            if (request.hasExclusiveStartKey()) {
+                String after = request.exclusiveStartKey().get("gsi_sk").s();
+                matching.removeIf(item -> item.get("gsi_sk").s().compareTo(after) <= 0);
+            }
+            int limit = request.limit();
+            int size = Math.min(limit, matching.size());
+            List<Map<String, AttributeValue>> page = new ArrayList<>();
+            for (Map<String, AttributeValue> item : matching.subList(0, size)) {
+                page.add(new HashMap<>(item));
+            }
+            QueryResponse.Builder response = QueryResponse.builder().items(page);
+            if (matching.size() > limit) {
+                Map<String, AttributeValue> last = matching.get(size - 1);
+                response.lastEvaluatedKey(Map.of(
+                        "pk", last.get("pk"), "sk", last.get("sk"),
+                        "gsi_pk", last.get("gsi_pk"), "gsi_sk", last.get("gsi_sk")));
+            }
+            return response.build();
+        }
+
+        GetItemResponse getItem(GetItemRequest request) {
+            AttributeValue pk = request.key().get("pk");
+            for (Map<String, AttributeValue> item : items) {
+                if (item.get("pk").equals(pk)) {
+                    return GetItemResponse.builder().item(new HashMap<>(item)).build();
+                }
+            }
+            return GetItemResponse.builder().build();
+        }
+
+        /** SET와 REMOVE 갱신만 적용한다. 조건은 평가하지 않는다. */
+        void apply(TransactWriteItemsRequest request) {
+            for (TransactWriteItem write : request.transactItems()) {
+                Update update = write.update();
+                if (update == null) {
+                    continue;
+                }
+                String expression = update.updateExpression();
+                String set = expression;
+                String remove = null;
+                int at = expression.indexOf(" REMOVE ");
+                if (at >= 0) {
+                    set = expression.substring(0, at);
+                    remove = expression.substring(at + " REMOVE ".length());
+                }
+                Map<String, AttributeValue> target = null;
+                for (Map<String, AttributeValue> item : items) {
+                    if (item.get("pk").equals(update.key().get("pk"))) {
+                        target = item;
+                    }
+                }
+                if (target == null) {
+                    throw new IllegalStateException("no item for update");
+                }
+                for (String assignment : set.substring("SET ".length()).split(", ")) {
+                    String[] parts = assignment.split(" = ");
+                    target.put(update.expressionAttributeNames().get(parts[0]),
+                            update.expressionAttributeValues().get(parts[1]));
+                }
+                if (remove != null) {
+                    for (String name : remove.split(", ")) {
+                        target.remove(update.expressionAttributeNames().get(name.trim()));
+                    }
+                }
+            }
+        }
+
+        Map<String, AttributeValue> byId(String id) {
+            for (Map<String, AttributeValue> item : items) {
+                if (item.get("pk").s().equals("OUTBOX#" + id)) {
+                    return item;
+                }
+            }
+            throw new IllegalStateException("no item " + id);
+        }
+
+        long countStatus(String status) {
+            return items.stream().filter(item -> item.get("status").s().equals(status)).count();
+        }
+    }
+
+    private static DynamoDbClient clientOver(FakeIndex index) {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        when(client.query(any(QueryRequest.class))).thenAnswer(invocation -> index.query(invocation.getArgument(0)));
+        when(client.getItem(any(GetItemRequest.class))).thenAnswer(invocation -> index.getItem(invocation.getArgument(0)));
+        when(client.transactWriteItems(any(TransactWriteItemsRequest.class))).thenAnswer(invocation -> {
+            index.apply(invocation.getArgument(0));
+            return TransactWriteItemsResponse.builder().build();
+        });
+        return client;
+    }
+
+    /** 색인 항목 하나. due 순서는 seq로 정해 샤드 안에서 seq가 작을수록 앞에 온다. */
+    private static Map<String, AttributeValue> item(String id, int shard, int seq, String status) {
+        String due = String.format("2026-12-21T22:%02d:%02d.000Z", seq / 60, seq % 60);
+        Map<String, AttributeValue> item = new HashMap<>();
+        item.put("pk", s("OUTBOX#" + id));
+        item.put("sk", s("META"));
+        item.put("event_id", s(id));
+        item.put("event_type", s("notification.requested"));
+        item.put("partition_key", s("account-1"));
+        item.put("payload", s("{}"));
+        item.put("created_at", s("2026-12-21T22:00:00.000Z"));
+        item.put("status", s(status));
+        item.put("attempt", n(0));
+        item.put("fence", n(0));
+        item.put("due_at", s(due));
+        item.put("gsi_pk", s("DUE#" + shard));
+        item.put("gsi_sk", s(due + "#" + id));
+        return item;
+    }
+
+    private static AttributeValue s(String v) {
+        return AttributeValue.builder().s(v).build();
+    }
+
+    private static AttributeValue n(long v) {
+        return AttributeValue.builder().n(Long.toString(v)).build();
+    }
+
+    private static final class NoopObserver implements DynamoOutboxAdapter.OutboxObserver {
+        @Override
+        public void itemSkipped(String key, RuntimeException cause) {
+        }
+
+        @Override
+        public void quarantineFailed(String key, RuntimeException cause) {
+        }
+
+        @Override
+        public void pageLimitReached(int pagesRead, int claimedSoFar) {
+        }
+
+        @Override
+        public void claimStopped(RuntimeException cause, int claimedSoFar) {
+        }
+    }
+
+    /** 샤드 4개. 앞쪽 {@code frontShards}개 샤드에는 임대 불가 항목을 {@code blockedPerFrontShard}개씩 둔다. 정상 건은 샤드당 50건. */
+    private static FakeIndex shardedIndex(int frontShards, int blockedPerFrontShard) {
+        FakeIndex index = new FakeIndex();
+        int seq = 1;
+        for (int shard = 0; shard < 4; shard++) {
+            int blocked = shard < frontShards ? blockedPerFrontShard : 0;
+            for (int i = 0; i < blocked; i++) {
+                index.items.add(item("B" + shard + "-" + i, shard, seq++, BLOCKED_STATUS));
+            }
+            for (int i = 0; i < 50; i++) {
+                index.items.add(item("N" + shard + "-" + i, shard, seq++, "PENDING"));
+            }
+        }
+        return index;
+    }
+
+    /** 실행기를 limit 50으로 네 번 돌려 정상 200건이 정확히 한 번씩 발행되는지 본다. */
+    private static void assertFourRunsPublishEveryNormalOnce(int frontShards, int blockedPerFrontShard) {
+        FakeIndex index = shardedIndex(frontShards, blockedPerFrontShard);
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        List<String> published = new ArrayList<>();
+        OutboxPublisher publisher = event -> {
+            published.add(event.eventId());
+            return new OutboxPublisher.Published();
+        };
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, publisher, () -> NOW,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+
+        for (int run = 1; run <= 4; run++) {
+            OutboxRelayRunner.RunSummary summary = runner.runOnce(50, "relay-1");
+            assertThat(summary.claimed()).as("run %d claimed", run).isEqualTo(50);
+            assertThat(summary.published()).as("run %d published", run).isEqualTo(50);
+        }
+
+        assertThat(published).hasSize(200);
+        assertThat(published).doesNotHaveDuplicates();
+        assertThat(published).allMatch(id -> id.startsWith("N"));
+        assertThat(index.countStatus("DEAD")).isZero();
+    }
+
+    @Test
+    void nineBlockedItemsInFrontOfOneShardDoNotStopTheRuns() {
+        assertFourRunsPublishEveryNormalOnce(1, 9);
+    }
+
+    @Test
+    void tenBlockedItemsInFrontOfOneShardDoNotStopTheRuns() {
+        assertFourRunsPublishEveryNormalOnce(1, 10);
+    }
+
+    @Test
+    void elevenBlockedItemsInFrontOfOneShardDoNotStopTheRuns() {
+        assertFourRunsPublishEveryNormalOnce(1, 11);
+    }
+
+    @Test
+    void thirtyBlockedItemsInFrontOfOneShardDoNotStopTheRuns() {
+        assertFourRunsPublishEveryNormalOnce(1, 30);
+    }
+
+    @Test
+    void thirtyBlockedItemsInFrontOfEveryShardStillPublishEveryNormalOnce() {
+        assertFourRunsPublishEveryNormalOnce(4, 30);
+    }
+
+    @Test
+    void slowPublisherWithRetriesNeverMovesUnpublishedItemsToDead() {
+        AtomicReference<Instant> clock = new AtomicReference<>(NOW);
+        FakeIndex index = new FakeIndex();
+        for (int i = 1; i <= 50; i++) {
+            index.items.add(item("S" + i, 0, i, "PENDING"));
+        }
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        List<String> published = new ArrayList<>();
+        OutboxPublisher slow = event -> {
+            clock.updateAndGet(now -> now.plusSeconds(5));
+            published.add(event.eventId());
+            return new OutboxPublisher.Published();
+        };
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, slow, clock::get,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+
+        for (int run = 1; run <= 3; run++) {
+            runner.runOnce(50, "relay-1");
+        }
+
+        assertThat(index.countStatus("DEAD")).isZero();
+        assertThat(published).hasSize(12).doesNotHaveDuplicates();
+        assertThat(index.countStatus("PUBLISHED")).isEqualTo(12);
+        assertThat(index.countStatus("PENDING")).isEqualTo(38);
+    }
+
+    @Test
+    void oneClaimReadsAtMostTheCapEvenWhenEveryShardIsBlocked() {
+        FakeIndex index = new FakeIndex();
+        int seq = 1;
+        for (int shard = 0; shard < 4; shard++) {
+            for (int i = 0; i < 300; i++) {
+                index.items.add(item("B" + shard + "-" + i, shard, seq++, BLOCKED_STATUS));
+            }
+        }
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+
+        List<?> claimed = adapter.claimDue(NOW, 5, "relay-1");
+
+        assertThat(claimed).isEmpty();
+        assertThat(index.queries).isEqualTo(DynamoOutboxAdapter.DEFAULT_MAX_PAGES_PER_CLAIM);
+    }
+
+    @Test
+    void retryWaitAfterAnOverrunPublishIsMeasuredFromTheDeadlineOrLaterNotFromTheStartOfTheCall() {
+        AtomicReference<Instant> clock = new AtomicReference<>(NOW);
+        FakeIndex index = new FakeIndex();
+        index.items.add(item("E1", 0, 1, "PENDING"));
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        OutboxPublisher overrun = event -> {
+            clock.updateAndGet(now -> now.plusSeconds(25));
+            return new OutboxPublisher.RetryableFailure("slow");
+        };
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, overrun, clock::get,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+
+        runner.runOnce(5, "relay-1");
+
+        Map<String, AttributeValue> stored = index.byId("E1");
+        assertThat(stored.get("status").s()).isEqualTo("RETRY_WAIT");
+        Instant nextAt = Instant.parse(stored.get("due_at").s());
+        // 실패 시각 = max(현재 NOW+25s, 기한 NOW+20s) = NOW+25s. 다음 시도 = 실패 시각 + 정책 대기 10s.
+        assertThat(nextAt).isAfterOrEqualTo(NOW.plusSeconds(35));
+    }
+}
