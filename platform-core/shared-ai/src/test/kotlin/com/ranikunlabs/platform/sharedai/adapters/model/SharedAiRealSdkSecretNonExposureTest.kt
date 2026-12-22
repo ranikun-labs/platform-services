@@ -5,22 +5,25 @@ import ch.qos.logback.classic.Logger
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
 import com.ranikunlabs.platform.sharedai.core.ExecutionScope
+import com.ranikunlabs.platform.sharedai.ports.ModelCallDisposition
 import com.ranikunlabs.platform.sharedai.ports.ModelRequest
 import com.ranikunlabs.platform.sharedai.ports.ProductFact
 import com.ranikunlabs.platform.sharedai.ports.RetrievedItem
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
+import io.micrometer.core.instrument.observation.DefaultMeterObservationHandler
 import io.micrometer.observation.ObservationRegistry
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.catchThrowable
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.Arguments
+import org.junit.jupiter.params.provider.MethodSource
 import org.slf4j.LoggerFactory
 import org.springframework.ai.chat.client.ChatClient
-import org.springframework.ai.openai.OpenAiChatModel
-import org.springframework.ai.openai.OpenAiChatOptions
 import java.io.ByteArrayOutputStream
 import java.io.PrintStream
 import java.net.InetAddress
@@ -46,7 +49,9 @@ class SharedAiRealSdkSecretNonExposureTest {
     private val questionProbe = "fake-question-PROBE-real-질문원문-9d1e"
     private val modelTextProbe = "fake-model-text-PROBE-real-9d1e"
     private val providerBodyProbe = "fake-provider-body-PROBE-real-9d1e"
-    private val probes = listOf(apiKeyProbe, signatureProbe, questionProbe, modelTextProbe, providerBodyProbe)
+    private val systemTextProbe = "You interpret evidence selected by the application"
+    private val probes =
+        listOf(apiKeyProbe, signatureProbe, questionProbe, systemTextProbe, modelTextProbe, providerBodyProbe)
 
     private val scope = ExecutionScope("product-a", "tenant-a", setOf("resource-a"))
     private val requestCount = AtomicInteger()
@@ -105,6 +110,44 @@ class SharedAiRealSdkSecretNonExposureTest {
         assertFailureHidesProbes(OpenAiFailureReason.PROVIDER_UNAVAILABLE)
     }
 
+    /** 성공 상태이지만 답변이 없거나 형식이 어긋난 응답도, 질문과 응답 본문이 어느 레벨의 로그에도 남지 않아야 한다. */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("unusableAnswers")
+    fun `real SDK 200 without a usable answer leaks no probe on any surface`(
+        name: String,
+        choices: String,
+        expected: String,
+    ) {
+        behavior = { respond(it, 200, answerBody(choices)) }
+
+        val failure = assertFailureHidesProbes(OpenAiFailureReason.valueOf(expected))
+
+        val call = failure.modelCalls.single()
+        assertThat(call.disposition).`as`(name).isEqualTo(ModelCallDisposition.RESPONDED)
+        assertThat(call.output).isEqualTo(2)
+        assertThat(call.referenceTotal).isEqualTo(5)
+    }
+
+    @Test
+    fun `real SDK 200 that is not JSON leaks no probe on any surface`() {
+        behavior = { respond(it, 200, "$providerBodyProbe $questionProbe") }
+
+        val failure = assertFailureHidesProbes(OpenAiFailureReason.PROVIDER_UNAVAILABLE)
+
+        assertThat(failure.modelCalls.single().disposition).isEqualTo(ModelCallDisposition.RESPONDED)
+    }
+
+    @Test
+    fun `real SDK 200 with unknown response fields leaks no probe on any surface`() {
+        val extra = ""","x_text":"$questionProbe","x_object":{"a":["$providerBodyProbe",1,null]},"x_null":null"""
+        behavior = { respond(it, 200, answerBody(answerChoice(""""content":"$modelTextProbe""""), extra)) }
+
+        assertThat(gateway().interpret(request()).interpretation).contains(modelTextProbe)
+
+        assertSingleRequest()
+        assertNoProbeOnSurfaces()
+    }
+
     @Test
     fun `OpenAI provider properties dump never shows the api key`() {
         val dump = OpenAiProviderProperties().apply {
@@ -137,7 +180,7 @@ class SharedAiRealSdkSecretNonExposureTest {
         println("SHARED_AI_REAL_SDK_DEBUG_STDERR_SAMPLE=" + err.take(600).replace("\n", "\\n"))
     }
 
-    private fun assertFailureHidesProbes(expected: OpenAiFailureReason) {
+    private fun assertFailureHidesProbes(expected: OpenAiFailureReason): OpenAiProviderFailure {
         val thrown = catchThrowable { gateway().interpret(request()) }
         assertThat(thrown).isInstanceOf(OpenAiProviderFailure::class.java)
         val failure = thrown as OpenAiProviderFailure
@@ -152,6 +195,7 @@ class SharedAiRealSdkSecretNonExposureTest {
             .sumOf { cause -> probes.count { cause.toString().contains(it) } }
         println("SHARED_AI_REAL_SDK_CAUSE_CHAIN reason=$expected probeHitsInInternalCauseChain=$chainHits")
         assertNoProbeOnSurfaces()
+        return failure
     }
 
     private fun assertSingleRequest() {
@@ -177,19 +221,22 @@ class SharedAiRealSdkSecretNonExposureTest {
     }
 
     private fun gateway(): SpringAiModelGateway {
-        val baseUrl = "http://127.0.0.1:${server.address.port}"
-        val options = OpenAiChatOptions.builder()
-            .apiKey(apiKeyProbe)
-            .baseUrl(baseUrl)
-            .model("fake-model")
-            .maxCompletionTokens(16)
-            .timeout(Duration.ofSeconds(5))
-            .maxRetries(0)
-            .build()
-        val chatModel = OpenAiChatModel.builder()
-            .options(options)
-            .observationRegistry(ObservationRegistry.NOOP)
-            .build()
+        // 운영 Bean과 같은 생성 경로를 쓴다. 관찰 처리도 켜서 그 경로의 출력까지 검사한다.
+        val observationRegistry = ObservationRegistry.create().apply {
+            observationConfig().observationHandler(DefaultMeterObservationHandler(meterRegistry))
+        }
+        val chatModel = OpenAiProviderConfiguration().createChatModel(
+            OpenAiProviderProperties().apply {
+                apiKey = apiKeyProbe
+                model = "fake-model"
+                maxOutputTokens = 16
+                timeout = Duration.ofSeconds(5)
+            },
+            observationRegistry,
+            baseUrlOverride = "http://127.0.0.1:${server.address.port}",
+            // SDK_DEBUG_FACT 시험은 환경 변수를 켠 채로 실행하므로 여기서는 기동 판정을 건너뛴다.
+            getenv = { null },
+        )
         return SpringAiModelGateway(ChatClient.builder(chatModel).build(), "openai", "fake-model", meterRegistry)
     }
 
@@ -204,6 +251,10 @@ class SharedAiRealSdkSecretNonExposureTest {
             """"choices":[{"index":0,"message":{"role":"assistant","content":"$modelTextProbe"},""" +
             """"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"""
 
+    private fun answerBody(choices: String, extraFields: String = ""): String =
+        """{"id":"chatcmpl-fake","object":"chat.completion","created":1,"model":"fake-model"$choices$extraFields,""" +
+            """"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"""
+
     private fun errorBody(): String =
         """{"error":{"message":"$providerBodyProbe key $apiKeyProbe","type":"fake_error","param":null,"code":null}}"""
 
@@ -215,6 +266,43 @@ class SharedAiRealSdkSecretNonExposureTest {
         val bytes = body.toByteArray(Charsets.UTF_8)
         exchange.sendResponseHeaders(status, bytes.size.toLong())
         exchange.responseBody.use { it.write(bytes) }
+    }
+
+    private companion object {
+        fun answerChoice(message: String) =
+            ""","choices":[{"index":0,"message":{"role":"assistant",$message},"finish_reason":"stop"}]"""
+
+        @JvmStatic
+        fun unusableAnswers(): List<Arguments> {
+            val empty = OpenAiFailureReason.EMPTY_TEXT.name
+            val unknown = OpenAiFailureReason.UNKNOWN_PROVIDER_FAILURE.name
+            return listOf(
+                Arguments.of("choices empty", ""","choices":[]""", empty),
+                Arguments.of("choices missing", "", unknown),
+                Arguments.of("choices null", ""","choices":null""", unknown),
+                Arguments.of("choices object", ""","choices":{}""", unknown),
+                Arguments.of("choices text", ""","choices":"fake-question-PROBE-real-질문원문-9d1e"""", unknown),
+                Arguments.of("choice null", ""","choices":[null]""", unknown),
+                Arguments.of("choice empty", ""","choices":[{}]""", unknown),
+                Arguments.of(
+                    "message null",
+                    ""","choices":[{"index":0,"message":null,"finish_reason":"stop"}]""",
+                    unknown,
+                ),
+                Arguments.of(
+                    "message empty",
+                    ""","choices":[{"index":0,"message":{},"finish_reason":"stop"}]""",
+                    empty,
+                ),
+                Arguments.of("content null", answerChoice(""""content":null"""), empty),
+                Arguments.of("content blank", answerChoice(""""content":" """"), empty),
+                Arguments.of(
+                    "refusal only",
+                    answerChoice(""""content":null,"refusal":"fake-model-text-PROBE-real-9d1e""""),
+                    empty,
+                ),
+            )
+        }
     }
 
     /** Logback root (TRACE) and JUL root (ALL) capture; same pipeline as the synthetic scan. */

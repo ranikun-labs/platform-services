@@ -105,7 +105,11 @@ class OpenAiModelCallOutcomeTest {
         val body = """{"id":"c","object":"chat.completion","created":1,"model":"m","choices":[],"usage":$USAGE}"""
         behavior = { respond(it, 200, body) }
 
-        assertThat(failure().modelCalls).containsExactly(MEASURED)
+        val failure = failure()
+
+        assertThat(failure.reason).isEqualTo(OpenAiFailureReason.EMPTY_TEXT)
+        assertThat(failure.modelCalls).containsExactly(MEASURED)
+        assertThat(requestCount.get()).isEqualTo(1)
     }
 
     @Test
