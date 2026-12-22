@@ -42,7 +42,14 @@ DynamoTransactions.Outcome outcome = tx.executeWithRetry(List.of(put, check), cl
 - 이 모듈은 `Committed`/`Conflict`의 의미(예: 503 응답, 재시도 후 재조회)를 정하지 않는다. 호출자가 정한다.
 - `Conflict`는 "같은 요청을 다시 보내도 된다"는 뜻일 뿐 성공을 보장하지 않는다. 상한 뒤에는 마지막 결과를 그대로 돌려준다.
 - 재시도 간격은 호출자가 준 고정 밀리초다. 지터·백오프는 없다.
-- 실제 DynamoDB 엔진 검증은 이 모듈 시험에 포함하지 않는다(Mockito로 SDK 응답을 모사). 엔진 동작은 Identity의 DynamoDB Local 시험이 확인한다.
+- 시험은 두 종류다. `DynamoTransactionsTest`는 Mockito로 SDK 응답을 모사한 단위 시험이다. 실제 엔진 결과와 섞지 않는다.
+  - 실제 엔진 시험은 `DynamoDbLocalConcurrencyIntegrationTest`(`@Tag("real-engine")`, DynamoDB Local 2.5.2, Testcontainers)다.
+    같은 키 경쟁(16 스레드, 성공 정확히 1건, 나머지는 조건 실패 0 또는 충돌), 버전 비교 갱신(커밋 수 = 최종 버전 증가),
+    다항목 트랜잭션의 조건 실패 시 전체 미기록과 실패 인덱스를 확인한다.
+  - Docker가 없으면 이 시험은 건너뛰지 않고 실패한다. 건너뜀은 PASS가 아니다.
+  - 실제 엔진 시험이 덮지 않는 것: 같은 `ClientRequestToken` 재전송의 멱등성(이 로컬 엔진의 동작을 확인하지 못해 NOT_RUN),
+    실제 AWS DynamoDB 동작, 지터·백오프 조건의 부하 특성.
+  - Identity 호출부의 엔진 시험(DynamoDB Local)은 기존 그대로 둔다.
 - 공개 시그니처에 AWS SDK 타입(`TransactWriteItem` 등)이 노출된다. 제품 도메인 타입은 이 모듈에 두지 않는다.
 
 ## Java 호환
