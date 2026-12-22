@@ -2,6 +2,7 @@
 FROM gradle:8.13-jdk17 AS build
 
 WORKDIR /workspace
+COPY docker/gradle-retry.sh /usr/local/bin/gradle-retry.sh
 COPY settings.gradle.kts build.gradle.kts ./
 COPY src ./src
 RUN --mount=type=secret,id=proxy_ca,required=false \
@@ -43,7 +44,7 @@ RUN --mount=type=secret,id=proxy_ca,required=false \
         printf 'systemProp.javax.net.ssl.trustStore=%s\nsystemProp.javax.net.ssl.trustStorePassword=changeit\n' \
             "$truststore" >> "$gradle_properties"; \
     fi; \
-    gradle --no-daemon bootJar
+    sh /usr/local/bin/gradle-retry.sh --no-daemon bootJar
 
 FROM eclipse-temurin:17-jre
 
