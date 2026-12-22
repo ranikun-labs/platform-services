@@ -81,7 +81,8 @@ class DynamoOutboxFairnessTest {
             return QueryResponse.builder().items(List.of(item("OLD-ONE", "{}", "DUE#1"))).build();
         });
         allWritesSucceed(client);
-        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, "t", "outbox-due", 2, POLICY, noopObserver(), 0);
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, "t", "outbox-due", 2, POLICY, noopObserver(),
+                DynamoOutboxAdapter.DEFAULT_MAX_PAGES_PER_CLAIM, 0);
 
         List<String> claimed = new ArrayList<>();
         for (int call = 0; call < 4; call++) {
@@ -134,6 +135,14 @@ class DynamoOutboxFairnessTest {
                     }
 
                     @Override
+                    public void quarantineFailed(String key, RuntimeException cause) {
+                    }
+
+                    @Override
+                    public void pageLimitReached(int pagesRead, int claimedSoFar) {
+                    }
+
+                    @Override
                     public void claimStopped(RuntimeException cause, int claimedSoFar) {
                         throw new IllegalStateException("observer broke again");
                     }
@@ -174,6 +183,14 @@ class DynamoOutboxFairnessTest {
             }
 
             @Override
+            public void quarantineFailed(String key, RuntimeException cause) {
+            }
+
+            @Override
+            public void pageLimitReached(int pagesRead, int claimedSoFar) {
+            }
+
+            @Override
             public void claimStopped(RuntimeException cause, int claimedSoFar) {
             }
         };
@@ -185,6 +202,14 @@ class DynamoOutboxFairnessTest {
         @Override
         public void itemSkipped(String key, RuntimeException cause) {
             skipped.add(key);
+        }
+
+        @Override
+        public void quarantineFailed(String key, RuntimeException cause) {
+        }
+
+        @Override
+        public void pageLimitReached(int pagesRead, int claimedSoFar) {
         }
 
         @Override

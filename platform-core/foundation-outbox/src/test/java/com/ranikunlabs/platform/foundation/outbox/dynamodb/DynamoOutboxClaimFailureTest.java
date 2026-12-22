@@ -45,6 +45,14 @@ class DynamoOutboxClaimFailureTest {
         }
 
         @Override
+        public void quarantineFailed(String key, RuntimeException cause) {
+        }
+
+        @Override
+        public void pageLimitReached(int pagesRead, int claimedSoFar) {
+        }
+
+        @Override
         public void claimStopped(RuntimeException cause, int claimedSoFar) {
             stoppedWithClaimed.add(claimedSoFar);
         }

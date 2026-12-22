@@ -84,6 +84,8 @@ class DynamoOutboxContractIntegrationTest extends OutboxContractSuite {
                 .build());
         DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, table, DUE_INDEX, 4, policy, new DynamoOutboxAdapter.OutboxObserver() {
             @Override public void itemSkipped(String key, RuntimeException cause) { }
+            @Override public void quarantineFailed(String key, RuntimeException cause) { }
+            @Override public void pageLimitReached(int pagesRead, int claimedSoFar) { }
             @Override public void claimStopped(RuntimeException cause, int claimedSoFar) { }
         });
         return new Subject() {
