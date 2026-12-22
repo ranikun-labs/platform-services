@@ -287,8 +287,7 @@ class DevAiDisconnectDynamoFlowTest {
             Map<String, AttributeValue> key = Map.of("accountId", s(account.toString()));
             env.db.setAttribute(STATUS, key, "devAiAccess", s("REVOKED"));
             // 로그인: 거부
-            assertThat(services.session().login(env.loginId, "correct-horse"))
-                    .isInstanceOf(com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginNotGranted.class);
+            DevAiAuthFlowTest.assertLoginDenied(services, account, env.loginId);
             // 갱신: 새 토큰을 받지 못한다
             assertThat(services.session().refresh(login.refreshToken()))
                     .isNotInstanceOf(com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.RefreshSuccess.class);

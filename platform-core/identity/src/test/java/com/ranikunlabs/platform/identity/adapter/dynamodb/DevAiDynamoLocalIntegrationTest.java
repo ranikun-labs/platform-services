@@ -242,7 +242,7 @@ class DevAiDynamoLocalIntegrationTest {
                     }
                     revoke.get();
                     assertThat(item(STATUS, Map.of("accountId", s(account.toString()))).get("devAiAccess").s()).isEqualTo("REVOKED");
-                    assertThat(services.session().login(loginId, "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+                    DevAiAuthFlowTest.assertLoginDenied(services, accountOf(loginId), loginId);
                 }
             } finally {
                 pool.shutdown();

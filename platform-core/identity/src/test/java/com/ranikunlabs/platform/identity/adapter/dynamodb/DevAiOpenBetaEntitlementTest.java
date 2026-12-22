@@ -8,7 +8,6 @@ import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatus
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorRevokeResult;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.RevokeResult;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
-import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginNotGranted;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginSuccess;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.devai.GoogleAccountPort;
@@ -80,7 +79,7 @@ class DevAiOpenBetaEntitlementTest {
     void verificationGrantsInTheSameWriteAndTheAuditSaysItWasAutomatic() {
         env.with(services -> {
             String code = signupAndRequest(services);
-            assertThat(services.session().login(LOGIN, PASSWORD)).as("인증 전").isInstanceOf(LoginNotGranted.class);
+            DevAiAuthFlowTest.assertLoginDenied(services, env.accountOf(LOGIN), LOGIN);
             UUID account = env.accountOf(LOGIN);
             assertThat(env.status(account)).doesNotContainKey("devAiAccess");
             long version = Long.parseLong(env.status(account).get("version").n());
@@ -126,7 +125,7 @@ class DevAiOpenBetaEntitlementTest {
             assertThat(env.status(env.accountOf(LOGIN))).doesNotContainKey("devAiAccess");
             // 표식이 사라져도 나중에 자격이 생기지 않는다(값 자체가 없다).
             env.db.remove(IDENTITY, pendingKey());
-            assertThat(services.session().login(LOGIN, PASSWORD)).isInstanceOf(LoginNotGranted.class);
+            DevAiAuthFlowTest.assertLoginDenied(services, env.accountOf(LOGIN), LOGIN);
         });
     }
 
@@ -135,7 +134,7 @@ class DevAiOpenBetaEntitlementTest {
         assertThat(env.status(account).get("accountStatus").s()).isEqualTo("ACTIVE");
         assertThat(audits(account)).anyMatch(i -> i.get("action").s().equals("EMAIL_VERIFIED"));
         assertThat(audits(account)).noneMatch(i -> i.containsKey("reason"));
-        assertThat(services.session().login(LOGIN, PASSWORD)).isInstanceOf(LoginNotGranted.class);
+        DevAiAuthFlowTest.assertLoginDenied(services, env.accountOf(LOGIN), LOGIN);
     }
 
     private String attempts() {
@@ -252,7 +251,7 @@ class DevAiOpenBetaEntitlementTest {
 
             assertThat(env.status(env.accountOf(LOGIN)).get("accountStatus").s()).isEqualTo("SUSPENDED");
             assertThat(env.status(env.accountOf(LOGIN))).doesNotContainKey("devAiAccess");
-            assertThat(services.session().login(LOGIN, PASSWORD)).isInstanceOf(LoginNotGranted.class);
+            DevAiAuthFlowTest.assertLoginDenied(services, env.accountOf(LOGIN), LOGIN);
         });
     }
 
@@ -307,7 +306,7 @@ class DevAiOpenBetaEntitlementTest {
             assertThat(operatorRevoke()).isEqualTo(OperatorRevokeResult.REVOKED);
             assertThat(revokeAudits()).isEqualTo(1);
             assertThat(env.status(env.accountOf(LOGIN)).get("devAiAccess").s()).isEqualTo("REVOKED");
-            assertThat(services.session().login(LOGIN, PASSWORD)).isInstanceOf(LoginNotGranted.class);
+            DevAiAuthFlowTest.assertLoginDenied(services, env.accountOf(LOGIN), LOGIN);
         });
     }
 
@@ -330,7 +329,7 @@ class DevAiOpenBetaEntitlementTest {
         assertThat(env.status(account).get("accountStatus").s()).isEqualTo("ACTIVE");
         assertThat(env.status(account).get("devAiAccess").s()).isEqualTo("REVOKED");
         assertThat(revokeAudits()).isEqualTo(1);
-        assertThat(services.session().login(LOGIN, PASSWORD)).isInstanceOf(LoginNotGranted.class);
+        DevAiAuthFlowTest.assertLoginDenied(services, env.accountOf(LOGIN), LOGIN);
     }
 
     // ---- Google 가입 -------------------------------------------------------------
