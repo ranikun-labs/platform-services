@@ -11,7 +11,10 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapsh
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +32,15 @@ import java.util.regex.Pattern;
  * 외부 계정 항목(EXT 정방향·역참조)이 모두 있어야 계정을 복원한다. 짝이 하나라도 없거나 값이 형식에 맞지 않으면
  * 그 계정은 복원하지 않고 {@link Issue}로 계정 UUID를 보고한다(fail-closed).
  *
+ * <p>런타임이 쓴 항목도 받는다(RPL-562). 종류별 처리는 {@link IdentityItemKind} 한 곳에서 정한다. 모르는 종류나 끝나지 않은
+ * 회수가 하나라도 있으면 아무 계정도 되돌리지 않는다. 버린 종류는 {@link ReverseResult#kinds()}에, 되돌리지 못한 값은
+ * {@link ReverseResult#losses()}에 건수로 남긴다. 런타임에서만 생기는 두 모양도 되돌린다.
+ * <ul>
+ *   <li>Google로만 가입한 계정: 비밀번호 자격 없이 되돌린다(Aurora의 password_credentials 행은 필수가 아니다).</li>
+ *   <li>인증 전에 이메일이 다른 가입으로 넘어간 INACTIVE 계정: INACTIVE 그대로 되돌린다.</li>
+ * </ul>
+ * 차단·회수 상태를 대상 스키마에 담을 수 없거나 되돌린 상태만으로 회수가 유지되지 않으면 실패로 끝낸다.
+ *
  * <p>시각: 정방향이 쓴 마이크로초 보조 속성({@code <속성>Micros})을 읽어 원천 마이크로초를 복원한다(RPL-565).
  * 보조 속성이 없는 항목(구 형식, 또는 런타임 UpdateItem이 초 속성만 갱신하고 보조 속성을 REMOVE한 뒤의 항목)은
  * 복원할 수 없는 마이크로초를 되살리지 않고 초 × 1,000,000 마이크로초로 읽는다. 이 값은 원천 정밀도가 아니다.
@@ -44,12 +56,79 @@ public final class IdentityReverseItemConverter {
     private static final String EXT = "EXT#";
     private static final String EMAIL = "EMAIL#";
     private static final String LOGIN = "LOGIN#";
+    /** 키의 나머지가 계정 UUID인 접두. */
+    private static final List<String> ACCOUNT_KEYED = List.of(ACCT, "GSESS#", "REVOKE_PENDING#", "GRANT_PENDING#");
 
-    /** 복원 결과. 문제가 하나라도 있으면 {@link #passed()}는 거짓이고, 문제 계정의 데이터는 snapshot에 없다. */
-    public record ReverseResult(Snapshot snapshot, List<Issue> issues) {
+    /** 이 변환기가 아는 마지막 Identity 스키마 버전(V6). 새 버전은 뜻을 확인하고 올린다. */
+    static final int LATEST_SCHEMA_VERSION = 6;
+    private static final int CREDENTIAL_REVISION_SINCE = 3;
+    private static final int ACCOUNT_LIFECYCLE_SINCE = 4;
+    private static final int DEV_AI_ACCESS_SINCE = 5;
+
+    /** 되돌리는 항목마다 아는 속성. 여기에 없는 속성이 있으면 그 계정은 되돌리지 않는다. */
+    private static final Map<IdentityItemKind, Set<String>> KNOWN_ATTRIBUTES = Map.of(
+            IdentityItemKind.PROFILE, Set.of("primaryEmail", "createdAt", "createdAtMicros", "schemaVersion"),
+            IdentityItemKind.ACCOUNT_STATUS, Set.of("accountId", "accountStatus", "version", "updatedAt",
+                    "updatedAtMicros", "devAiAccess", "revokedAfter", "mcpRevokedAfter"),
+            IdentityItemKind.PASSWORD_CREDENTIAL, Set.of("loginId", "passwordHash", "credentialRevision"),
+            IdentityItemKind.LOGIN_LOCK, Set.of("accountId"),
+            IdentityItemKind.EMAIL_LOCK, Set.of("accountId", "verifiedAt", "pendingExpiresAt", "legacyUnverified",
+                    "schemaVersion"),
+            IdentityItemKind.EXTERNAL_OWNER, Set.of("accountId", "createdAt", "createdAtMicros"),
+            IdentityItemKind.EXTERNAL_BACKREF, Set.of("linkedAt", "linkedAtMicros"));
+
+    /**
+     * 되돌릴 데이터베이스의 현재 모습.
+     *
+     * @param schemaVersion       실제로 적용된 Identity 마이그레이션 버전. 모르는 버전은 받지 않는다
+     * @param existingCredentials 이미 들어 있는 password_credentials 행. V3 트리거는 비밀번호가 바뀌는 UPDATE의 재발급 번호를
+     *                            "기존 + 1"로 정하고, 번호가 줄어드는 UPDATE를 거부한다. 그래서 기존 행이 있으면 맞출 수 있는지 먼저 본다
+     */
+    public record Target(int schemaVersion, List<CredentialRow> existingCredentials) {
+        public Target {
+            if (schemaVersion < 1 || schemaVersion > LATEST_SCHEMA_VERSION) {
+                throw new IllegalArgumentException("unknown identity schema version: " + schemaVersion);
+            }
+            existingCredentials = List.copyOf(existingCredentials);
+        }
+
+        /** 비어 있는 데이터베이스. */
+        public static Target empty(int schemaVersion) {
+            return new Target(schemaVersion, List.of());
+        }
+    }
+
+    /** 되돌리지 못한 값. 개별 값이 아니라 종류와 건수만 보고한다. */
+    public enum Loss {
+        /** 이메일 인증 완료 시각. Aurora에 열이 없다. */
+        EMAIL_VERIFIED_AT,
+        /** 인증 전 가입의 만료 시각. Aurora에 열이 없다. */
+        EMAIL_PENDING_EXPIRES_AT,
+        /** 이메일이 다른 가입으로 넘어갔다는 사실. 되돌린 두 계정은 같은 primary_email을 가진다. */
+        EMAIL_TAKEN_OVER,
+        /** 전체 회수 기준 시각. 되돌린 상태가 접근을 막는 계정만 센다. 나머지는 실패로 끝낸다. */
+        REVOKED_AFTER,
+        /** Dev AI 회수 기준 시각. 되돌린 상태가 접근을 막는 계정만 센다. 나머지는 실패로 끝낸다. */
+        MCP_REVOKED_AFTER,
+        /** password_credentials의 created_at·updated_at. DynamoDB에 값이 없어 적재할 때 따로 정해야 한다. */
+        CREDENTIAL_TIMESTAMPS,
+        /** external_identities의 updated_at·email_snapshot. DynamoDB에 값이 없어 적재할 때 따로 정해야 한다. */
+        EXTERNAL_COLUMNS
+    }
+
+    /**
+     * 복원 결과. 문제가 하나라도 있으면 {@link #passed()}는 거짓이고, 문제 계정의 데이터는 snapshot에 없다.
+     *
+     * @param kinds  입력 항목의 종류별 건수. 합은 입력 항목 수와 같다. 버린 종류와 멈춘 종류도 들어 있다
+     * @param losses 되돌리지 못한 값의 종류별 건수
+     */
+    public record ReverseResult(Snapshot snapshot, List<Issue> issues, Map<IdentityItemKind, Integer> kinds,
+                                Map<Loss, Integer> losses) {
         public ReverseResult {
             Objects.requireNonNull(snapshot, "snapshot");
             issues = List.copyOf(issues);
+            kinds = Collections.unmodifiableMap(new TreeMap<>(kinds));
+            losses = Collections.unmodifiableMap(new TreeMap<>(losses));
         }
 
         public boolean passed() {
@@ -57,9 +136,26 @@ public final class IdentityReverseItemConverter {
         }
     }
 
-    public ReverseResult reverse(List<MigratedItem> items) {
+    public ReverseResult reverse(List<MigratedItem> items, Target target) {
         Objects.requireNonNull(items, "items");
+        Objects.requireNonNull(target, "target");
         List<Issue> issues = new ArrayList<>();
+        Map<Loss, Integer> losses = new EnumMap<>(Loss.class);
+
+        // 0. 종류를 먼저 센다. 멈추는 종류가 하나라도 있으면 아무 계정도 되돌리지 않고 종류와 건수만 보고한다.
+        Map<IdentityItemKind, Integer> kinds = new EnumMap<>(IdentityItemKind.class);
+        for (MigratedItem item : items) {
+            kinds.merge(IdentityItemKind.of(item), 1, Integer::sum);
+        }
+        if (kinds.containsKey(IdentityItemKind.UNKNOWN)) {
+            issues.add(Issue.of(Code.COUNT_MISMATCH, "unexpected_item"));
+        }
+        if (kinds.containsKey(IdentityItemKind.REVOKE_PENDING_OPEN)) {
+            issues.add(Issue.of(Code.REVOKE_NOT_FINISHED, "REVOKE_PENDING#"));
+        }
+        if (!issues.isEmpty()) {
+            return new ReverseResult(new Snapshot(List.of(), List.of(), List.of()), issues, kinds, losses);
+        }
         Set<String> excluded = new TreeSet<>();
 
         // 1. 같은 키가 둘 이상이면 DUPLICATE_KEY. 키의 주인 계정은 복원에서 뺀다.
@@ -84,48 +180,40 @@ public final class IdentityReverseItemConverter {
             issues.add(new Issue(Code.DUPLICATE_KEY, new ArrayList<>(ids), prefixOf(same.get(0))));
         }
 
-        // 2. 항목을 종류별로 나눈다. 알 수 없는 모양은 항목 수 불일치로 보고한다.
+        // 2. 되돌릴 항목을 종류별로 나눈다. 버리는 종류는 위에서 센 건수로만 남는다.
         Map<String, MigratedItem> profiles = new TreeMap<>();
         Map<String, MigratedItem> credentials = new TreeMap<>();
         Map<String, MigratedItem> statuses = new TreeMap<>();
         Map<String, MigratedItem> logins = new TreeMap<>();
-        Set<String> emailLockOwners = new HashSet<>();
+        Map<String, MigratedItem> emailLocks = new TreeMap<>();
+        List<MigratedItem> discarded = new ArrayList<>();
         List<MigratedItem> externalOwners = new ArrayList<>();
         List<MigratedItem> backrefs = new ArrayList<>();
         for (MigratedItem item : items) {
-            if (item.table() == Table.ACCOUNT_STATUS) {
-                String id = uuidOrReport(item.pk(), "accountId", issues);
-                if (id != null) {
-                    statuses.putIfAbsent(id, item);
-                }
-                continue;
+            IdentityItemKind kind = IdentityItemKind.of(item);
+            String owner = ownerIdOf(item);
+            if (kind.disposition() == IdentityItemKind.Disposition.RESTORED
+                    && !knownShape(item, kind, owner, issues) && owner != null) {
+                excluded.add(owner);
             }
-            if (item.table() != Table.IDENTITY) {
-                issues.add(Issue.of(Code.COUNT_MISMATCH, "unexpected_item"));
-                continue;
-            }
-            String pk = item.pk();
-            String sk = item.sk();
-            if (pk.startsWith(ACCT) && "PROFILE".equals(sk)) {
-                String id = uuidOrReport(pk.substring(ACCT.length()), "accountId", issues);
-                if (id != null) {
-                    profiles.putIfAbsent(id, item);
+            switch (kind) {
+                case ACCOUNT_STATUS -> putByAccount(statuses, item, issues);
+                case PROFILE -> putByAccount(profiles, item, issues);
+                case PASSWORD_CREDENTIAL -> putByAccount(credentials, item, issues);
+                case EXTERNAL_BACKREF -> backrefs.add(item);
+                case EXTERNAL_OWNER -> externalOwners.add(item);
+                case LOGIN_LOCK -> logins.putIfAbsent(item.pk(), item);
+                case EMAIL_LOCK -> {
+                    if (owner == null) {
+                        issues.add(Issue.of(Code.INVALID_VALUE, EMAIL));
+                    } else if (emailLocks.putIfAbsent(owner, item) != null
+                            && !emailLocks.get(owner).pk().equals(item.pk())) {
+                        // 한 계정이 이메일 잠금을 둘 이상 가지면 어느 쪽이 맞는지 정할 수 없다.
+                        issues.add(Issue.of(Code.DUPLICATE_KEY, EMAIL, owner));
+                        excluded.add(owner);
+                    }
                 }
-            } else if (pk.startsWith(ACCT) && "CRED#PASSWORD".equals(sk)) {
-                String id = uuidOrReport(pk.substring(ACCT.length()), "accountId", issues);
-                if (id != null) {
-                    credentials.putIfAbsent(id, item);
-                }
-            } else if (pk.startsWith(ACCT) && sk != null && sk.startsWith(EXT)) {
-                backrefs.add(item);
-            } else if (pk.startsWith(EXT) && "OWNER".equals(sk)) {
-                externalOwners.add(item);
-            } else if (pk.startsWith(EMAIL) && "OWNER".equals(sk) && item.attribute("accountId") instanceof String accountId) {
-                emailLockOwners.add(accountId);
-            } else if (pk.startsWith(LOGIN) && "OWNER".equals(sk)) {
-                logins.putIfAbsent(pk, item);
-            } else {
-                issues.add(Issue.of(Code.COUNT_MISMATCH, "unexpected_item"));
+                default -> discarded.add(item);
             }
         }
 
@@ -133,6 +221,30 @@ public final class IdentityReverseItemConverter {
         knownIds.addAll(profiles.keySet());
         knownIds.addAll(credentials.keySet());
         knownIds.addAll(statuses.keySet());
+
+        // 계정이 없는 잠금·세션·감사 항목은 입력이 덜 왔다는 뜻이다. 버리는 종류라도 넘어가지 않는다.
+        Set<String> loginOwners = new HashSet<>();
+        for (MigratedItem login : logins.values()) {
+            loginOwners.add(ownerIdOf(login));
+            requireKnownOwner(login, LOGIN, knownIds, issues);
+        }
+        emailLocks.values().forEach(lock -> requireKnownOwner(lock, EMAIL, knownIds, issues));
+        for (MigratedItem item : discarded) {
+            if (accountKeyed(item) || item.has("accountId")) {
+                requireKnownOwner(item, IdentityItemKind.of(item).name(), knownIds, issues);
+            }
+        }
+        Set<String> externalAccounts = new HashSet<>();
+        externalOwners.forEach(external -> externalAccounts.add(ownerIdOf(external)));
+        // 잠금을 가진 계정들의 이메일. 잠금을 잃은 INACTIVE 계정의 이메일이 여기에 있으면 다른 가입으로 넘어간 것이다.
+        Set<Object> lockedEmails = new HashSet<>();
+        for (String id : emailLocks.keySet()) {
+            if (profiles.containsKey(id)) {
+                lockedEmails.add(profiles.get(id).attribute("primaryEmail"));
+            }
+        }
+        Map<UUID, CredentialRow> existingCredentials = new HashMap<>();
+        target.existingCredentials().forEach(row -> existingCredentials.put(row.accountId(), row));
 
         // 3. 계정별로 짝을 맞춘다. 하나라도 어긋나면 그 계정은 복원하지 않는다.
         List<AccountRow> accounts = new ArrayList<>();
@@ -151,10 +263,17 @@ public final class IdentityReverseItemConverter {
             if (status == null) {
                 own.add(Issue.of(Code.MISSING_ITEM, "account-status", id));
             }
-            if (cred == null) {
+            // 비밀번호 자격이 원래 없는 계정은 Google 가입뿐이다. 로그인 ID나 이전 표식이 남아 있으면 자격이 빠진 것이다.
+            MigratedItem emailLock = emailLocks.get(id);
+            boolean googleOnly = externalAccounts.contains(id) && !loginOwners.contains(id)
+                    && emailLock != null && !emailLock.has("legacyUnverified");
+            if (cred == null && !googleOnly) {
                 own.add(Issue.of(Code.MISSING_ITEM, "CRED#PASSWORD", id));
             }
-            if (!emailLockOwners.contains(id)) {
+            boolean emailTakenOver = emailLock == null && profile != null && status != null
+                    && "INACTIVE".equals(status.attribute("accountStatus"))
+                    && lockedEmails.contains(profile.attribute("primaryEmail"));
+            if (emailLock == null && !emailTakenOver) {
                 own.add(Issue.of(Code.MISSING_ITEM, "EMAIL#", id));
             }
 
@@ -173,12 +292,13 @@ public final class IdentityReverseItemConverter {
             Long updatedAtMicros = null;
             String devAiAccess = null;
             if (status != null) {
-                accountStatus = stringAttr(status, "accountStatus", id, own);
-                version = longAttr(status, "version", id, own);
+                accountStatus = enumAttr(status, "accountStatus", IdentityItemConverter.MAPPED_STATUSES, id, own);
+                version = nonNegativeAttr(status, "version", id, own);
                 updatedAtMicros = microsAttr(status, "updatedAt", id, own);
                 if (status.has("devAiAccess")) {
-                    devAiAccess = stringAttr(status, "devAiAccess", id, own);
+                    devAiAccess = enumAttr(status, "devAiAccess", IdentityItemConverter.DEV_AI_ACCESS_VALUES, id, own);
                 }
+                checkRevocation(status, accountStatus, devAiAccess, id, own);
             }
 
             String loginId = null;
@@ -187,10 +307,19 @@ public final class IdentityReverseItemConverter {
             if (cred != null) {
                 loginId = stringAttr(cred, "loginId", id, own);
                 passwordHash = stringAttr(cred, "passwordHash", id, own);
-                credentialRevision = longAttr(cred, "credentialRevision", id, own);
+                credentialRevision = nonNegativeAttr(cred, "credentialRevision", id, own);
                 if (loginId != null && !loginOwnedBy(logins, loginId, id)) {
                     own.add(Issue.of(Code.MISSING_ITEM, "LOGIN#", id));
                 }
+                String loginPk = LOGIN + loginId;
+                if (logins.values().stream().anyMatch(l -> id.equals(ownerIdOf(l)) && !loginPk.equals(l.pk()))) {
+                    own.add(Issue.of(Code.ATTRIBUTE_MISMATCH, LOGIN, id));
+                }
+            }
+            checkTargetSchema(target.schemaVersion(), accountStatus, version, devAiAccess, credentialRevision, id, own);
+            if (target.schemaVersion() >= CREDENTIAL_REVISION_SINCE && passwordHash != null && credentialRevision != null
+                    && !revisionReachable(existingCredentials.get(UUID.fromString(id)), passwordHash, credentialRevision)) {
+                own.add(Issue.of(Code.CREDENTIAL_REVISION_CONFLICT, "credentialRevision", id));
             }
 
             if (!own.isEmpty()) {
@@ -202,7 +331,15 @@ public final class IdentityReverseItemConverter {
             UUID uuid = UUID.fromString(id);
             accounts.add(new AccountRow(uuid, accountStatus, email, createdAtMicros, updatedAtMicros, version,
                     devAiAccess));
-            creds.add(new CredentialRow(uuid, loginId, passwordHash, credentialRevision));
+            if (cred != null) {
+                creds.add(new CredentialRow(uuid, loginId, passwordHash, credentialRevision));
+            }
+            countLoss(losses, Loss.CREDENTIAL_TIMESTAMPS, cred != null);
+            countLoss(losses, Loss.EMAIL_TAKEN_OVER, emailTakenOver);
+            countLoss(losses, Loss.EMAIL_VERIFIED_AT, emailLock != null && emailLock.has("verifiedAt"));
+            countLoss(losses, Loss.EMAIL_PENDING_EXPIRES_AT, emailLock != null && emailLock.has("pendingExpiresAt"));
+            countLoss(losses, Loss.REVOKED_AFTER, status.has("revokedAfter"));
+            countLoss(losses, Loss.MCP_REVOKED_AFTER, status.has("mcpRevokedAfter"));
         }
 
         // 4. 외부 계정: 정방향 항목(EXT#<provider>#<subject>/OWNER)과 역참조(ACCT#<id>/EXT#...)가 짝을 이뤄야 한다.
@@ -245,6 +382,7 @@ public final class IdentityReverseItemConverter {
                 continue;
             }
             externals.add(new ExternalRow(UUID.fromString(id), provider, subject, createdAtMicros));
+            countLoss(losses, Loss.EXTERNAL_COLUMNS, true);
         }
         // 역참조 쪽에서만 보이는 짝 없는 항목(정방향 항목이 없는 역참조)도 보고한다.
         for (MigratedItem back : backrefs) {
@@ -266,7 +404,110 @@ public final class IdentityReverseItemConverter {
                 .thenComparing(ExternalRow::provider)
                 .thenComparing(ExternalRow::providerSubject));
 
-        return new ReverseResult(new Snapshot(accounts, creds, externals), issues);
+        return new ReverseResult(new Snapshot(accounts, creds, externals), issues, kinds, losses);
+    }
+
+    /**
+     * 이미 있는 행을 되돌릴 재발급 번호로 맞출 수 있는지 본다(V3 트리거 규칙).
+     * 비밀번호가 같으면 번호를 유지하거나 올릴 수 있다. 비밀번호가 다르면 비밀번호를 먼저 바꾸는 순간 "기존 + 1"이 되므로
+     * 그보다 작은 번호로는 맞출 수 없다. 더 큰 번호는 비밀번호와 번호를 두 번의 UPDATE로 나눠야 맞는다.
+     */
+    private static boolean revisionReachable(CredentialRow existing, String passwordHash, long revision) {
+        if (existing == null) {
+            return true;
+        }
+        long lowest = existing.passwordHash().equals(passwordHash)
+                ? existing.credentialRevision() : existing.credentialRevision() + 1;
+        return revision >= lowest;
+    }
+
+    /**
+     * 회수 기준 시각(revokedAfter·mcpRevokedAfter)은 Aurora에 열이 없다. 되돌린 상태가 접근을 막으면 시각이 없어도
+     * 회수가 유지된다. 접근을 허용하는 상태면 회수가 유지된다고 볼 수 없으므로 실패로 보고한다.
+     */
+    private static void checkRevocation(MigratedItem status, String accountStatus, String devAiAccess, String id,
+                                        List<Issue> own) {
+        boolean active = "ACTIVE".equals(accountStatus);
+        if (status.has("revokedAfter") && longAttr(status, "revokedAfter", id, own) != null && active) {
+            own.add(Issue.of(Code.REVOCATION_NOT_PRESERVED, "revokedAfter", id));
+        }
+        if (status.has("mcpRevokedAfter") && longAttr(status, "mcpRevokedAfter", id, own) != null
+                && active && "GRANTED".equals(devAiAccess)) {
+            own.add(Issue.of(Code.REVOCATION_NOT_PRESERVED, "mcpRevokedAfter", id));
+        }
+    }
+
+    /** 대상 스키마에 열이나 허용 값이 없으면 실패로 보고한다. 값을 바꾸거나 빼고 되돌리지 않는다. */
+    private static void checkTargetSchema(int schema, String accountStatus, Long version, String devAiAccess,
+                                          Long credentialRevision, String id, List<Issue> own) {
+        if (schema < CREDENTIAL_REVISION_SINCE && credentialRevision != null && credentialRevision != 0) {
+            own.add(Issue.of(Code.TARGET_SCHEMA_UNSUPPORTED, "credentialRevision", id));
+        }
+        if (schema < ACCOUNT_LIFECYCLE_SINCE && "SUSPENDED".equals(accountStatus)) {
+            own.add(Issue.of(Code.TARGET_SCHEMA_UNSUPPORTED, "accountStatus", id));
+        }
+        if (schema < ACCOUNT_LIFECYCLE_SINCE && version != null && version != 0) {
+            own.add(Issue.of(Code.TARGET_SCHEMA_UNSUPPORTED, "version", id));
+        }
+        if (schema < DEV_AI_ACCESS_SINCE && devAiAccess != null) {
+            own.add(Issue.of(Code.TARGET_SCHEMA_UNSUPPORTED, "devAiAccess", id));
+        }
+    }
+
+    /** 아는 속성만 있고 schemaVersion이 아는 값인지 본다. 아니면 종류 이름만 보고한다. */
+    private static boolean knownShape(MigratedItem item, IdentityItemKind kind, String owner, List<Issue> issues) {
+        List<String> ids = owner == null ? List.of() : List.of(owner);
+        boolean known = true;
+        if (!KNOWN_ATTRIBUTES.get(kind).containsAll(item.attributes().keySet())) {
+            issues.add(new Issue(Code.UNKNOWN_ATTRIBUTE, ids, kind.name()));
+            known = false;
+        }
+        Object schemaVersion = item.attribute("schemaVersion");
+        if (schemaVersion != null && !schemaVersion.equals(IdentityItemConverter.SCHEMA_VERSION)) {
+            issues.add(new Issue(Code.INVALID_VALUE, ids, "schemaVersion"));
+            known = false;
+        }
+        return known;
+    }
+
+    private static void putByAccount(Map<String, MigratedItem> target, MigratedItem item, List<Issue> issues) {
+        String id = ownerIdOf(item);
+        if (id == null) {
+            issues.add(Issue.of(Code.INVALID_VALUE, "accountId"));
+        } else {
+            target.putIfAbsent(id, item);
+        }
+    }
+
+    private static void requireKnownOwner(MigratedItem item, String kind, Set<String> knownIds, List<Issue> issues) {
+        String id = ownerIdOf(item);
+        if (id == null) {
+            issues.add(Issue.of(Code.INVALID_VALUE, kind));
+        } else if (!knownIds.contains(id)) {
+            issues.add(Issue.of(Code.ORPHAN_REFERENCE, kind, id));
+        }
+    }
+
+    private static void countLoss(Map<Loss, Integer> losses, Loss loss, boolean lost) {
+        if (lost) {
+            losses.merge(loss, 1, Integer::sum);
+        }
+    }
+
+    private static String enumAttr(MigratedItem item, String attr, Set<String> allowed, String id, List<Issue> own) {
+        String value = stringAttr(item, attr, id, own);
+        if (value != null && !allowed.contains(value)) {
+            own.add(Issue.of(Code.UNKNOWN_ENUM, attr, id));
+        }
+        return value;
+    }
+
+    private static Long nonNegativeAttr(MigratedItem item, String attr, String id, List<Issue> own) {
+        Long value = longAttr(item, attr, id, own);
+        if (value != null && value < 0) {
+            own.add(Issue.of(Code.INVALID_VALUE, attr, id));
+        }
+        return value;
     }
 
     private static boolean loginOwnedBy(Map<String, MigratedItem> logins, String loginId, String id) {
@@ -335,26 +576,21 @@ public final class IdentityReverseItemConverter {
         }
     }
 
-    /** 키 값이 UUID 형식이면 그대로, 아니면 INVALID_VALUE를 보고하고 null을 돌려준다. 잘못된 값은 보고에 싣지 않는다. */
-    private static String uuidOrReport(String raw, String attr, List<Issue> issues) {
-        if (raw != null && UUID_FORMAT.matcher(raw).matches()) {
-            return raw;
-        }
-        issues.add(Issue.of(Code.INVALID_VALUE, attr));
-        return null;
-    }
-
     /** 항목의 계정 UUID. UUID 형식이 아니면 null이다(보고에는 종류 접두만 쓴다). */
     private static String ownerIdOf(MigratedItem item) {
         String candidate = null;
         if (item.table() == Table.ACCOUNT_STATUS) {
             candidate = item.pk();
-        } else if (item.pk().startsWith(ACCT)) {
-            candidate = item.pk().substring(ACCT.length());
+        } else if (accountKeyed(item)) {
+            candidate = item.pk().substring(item.pk().indexOf('#') + 1);
         } else if (item.attribute("accountId") instanceof String accountId) {
             candidate = accountId;
         }
         return candidate != null && UUID_FORMAT.matcher(candidate).matches() ? candidate : null;
+    }
+
+    private static boolean accountKeyed(MigratedItem item) {
+        return ACCOUNT_KEYED.stream().anyMatch(item.pk()::startsWith);
     }
 
     private static String keyOf(MigratedItem item) {

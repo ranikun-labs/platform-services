@@ -81,7 +81,8 @@ class IdentityRoundTripTest {
     }
 
     private static ReverseResult reverse(List<MigratedItem> items) {
-        return new IdentityReverseItemConverter().reverse(items);
+        return new IdentityReverseItemConverter().reverse(items,
+                IdentityReverseItemConverter.Target.empty(IdentityReverseItemConverter.LATEST_SCHEMA_VERSION));
     }
 
     /** 왕복 기준. 시각은 원천 마이크로초 그대로, 이메일은 정규화만 적용한다. 그 밖의 값은 원천 그대로다. */
