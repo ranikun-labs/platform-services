@@ -42,7 +42,9 @@ class IdentityItemKindCoverageTest {
     private static final Set<String> NOT_KEYS = Set.of(
             "ACTIVE", "INACTIVE", "GRANTED", "REVOKED",
             "REGISTER", "EMAIL_VERIFIED", "DEV_AI_GOOGLE_SIGNUP", "DEV_AI_GOOGLE_PENDING_TAKEOVER",
-            "DEV_AI_GRANT", "ACCOUNT_DENIED", "FAMILY_STATE", "CONCURRENT_LOSER", "REUSE", "SHA-256");
+            "DEV_AI_GRANT", "ACCOUNT_DENIED", "FAMILY_STATE", "CONCURRENT_LOSER", "REUSE", "SHA-256",
+            // dev의 가입 자격 부여(RPL-446)가 감사 사유로 쓰는 값이다. 이 브랜치의 기준에는 아직 없다.
+            "OPEN_BETA_AUTO_GRANT");
 
     @Test
     void 저장_코드의_모든_키가_분류표에_있다() throws IOException {
@@ -58,7 +60,9 @@ class IdentityItemKindCoverageTest {
         Set<String> without = new HashSet<>(IdentityItemKind.knownKeyParts());
         assertThat(without.remove(part)).isTrue();
 
-        assertThat(missing(without)).isNotEmpty().allSatisfy((constant, classes) -> assertThat(constant).startsWith(part));
+        Map<String, Set<String>> found = missing(without);
+        found.keySet().removeAll(missing(IdentityItemKind.knownKeyParts()).keySet());
+        assertThat(found).isNotEmpty().allSatisfy((constant, classes) -> assertThat(constant).startsWith(part));
     }
 
     /** 분류표에 없는 상수와 그 상수를 쓰는 클래스. */
