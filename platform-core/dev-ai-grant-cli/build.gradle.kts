@@ -36,6 +36,9 @@ dependencies {
     implementation(platform("software.amazon.awssdk:bom:2.60.3"))
     implementation("software.amazon.awssdk:sts")
     implementation("software.amazon.awssdk:ssm")
+    // Read-only find-account lookup (RPL-537): DynamoDB EMAIL# lock and status reads, and the email HMAC key from Secrets Manager.
+    implementation("software.amazon.awssdk:dynamodb")
+    implementation("software.amazon.awssdk:secretsmanager")
 
     runtimeOnly("org.postgresql:postgresql")
 
