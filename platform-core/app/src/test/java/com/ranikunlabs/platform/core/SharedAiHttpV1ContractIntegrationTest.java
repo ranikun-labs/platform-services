@@ -16,14 +16,19 @@ import com.jayway.jsonpath.JsonPath;
 import com.ranikunlabs.platform.sharedai.application.ExecutionReferenceGenerator;
 import com.ranikunlabs.platform.sharedai.core.ExecutionContext;
 import com.ranikunlabs.platform.sharedai.core.ExecutionScope;
+import com.ranikunlabs.platform.sharedai.ports.ModelCallDisposition;
+import com.ranikunlabs.platform.sharedai.ports.ModelCallException;
 import com.ranikunlabs.platform.sharedai.ports.ModelGateway;
 import com.ranikunlabs.platform.sharedai.ports.ModelRequest;
 import com.ranikunlabs.platform.sharedai.ports.ModelResult;
 import com.ranikunlabs.platform.sharedai.ports.ModelUsage;
+import com.ranikunlabs.platform.sharedai.ports.NormalizedUsage;
 import com.ranikunlabs.platform.sharedai.ports.ProductFact;
 import com.ranikunlabs.platform.sharedai.ports.ProductToolPort;
+import com.ranikunlabs.platform.sharedai.ports.UsageMeasurementStatus;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeoutException;
@@ -323,6 +328,46 @@ class SharedAiHttpV1ContractIntegrationTest {
                 .andExpect(status().isInternalServerError())
                 .andExpect(jsonPath("$.error").value("INTERNAL_ERROR"))
                 .andExpect(jsonPath("$.message").doesNotExist());
+    }
+
+    @Test
+    void keepsV1FieldsUnchangedWhenModelCallsAreRecordedInternally() throws Exception {
+        var modelCalls = List.of(new NormalizedUsage(
+                1, "test:model", "test", null,
+                ModelCallDisposition.RESPONDED, UsageMeasurementStatus.CONFIRMED, 4L, 3L, 0L, 5L, 12L));
+        doAnswer(invocation -> {
+            ModelRequest request = invocation.getArgument(0);
+            return new ModelResult(
+                    request.getExecutionReference(),
+                    request.getScope(),
+                    "model:source-fixture-1",
+                    "test:model",
+                    "Synthetic interpretation.",
+                    new ModelUsage(7, 5, 12),
+                    modelCalls);
+        }).when(modelGateway).interpret(any(ModelRequest.class));
+
+        String success = mockMvc.perform(post(ENDPOINT).contentType(MediaType.APPLICATION_JSON).content(REQUEST))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        Map<String, Object> successBody = JsonPath.read(success, "$");
+        assertThat(successBody).containsOnlyKeys(
+                "outcome", "executionReference", "interpretation", "warnings", "usage", "evidence");
+        assertThat(successBody.get("usage"))
+                .isEqualTo(Map.of("inputTokens", 7, "outputTokens", 5, "totalTokens", 12));
+
+        doAnswer(invocation -> {
+            throw new ModelCallException("synthetic failure detail must not be exposed", null, modelCalls);
+        }).when(modelGateway).interpret(any(ModelRequest.class));
+
+        String failure = mockMvc.perform(post(ENDPOINT).contentType(MediaType.APPLICATION_JSON).content(REQUEST))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        Map<String, Object> failureBody = JsonPath.read(failure, "$");
+        assertThat(failureBody).containsOnlyKeys("outcome", "executionReference", "category");
+        assertThat(failureBody)
+                .containsEntry("outcome", "technicalFailure")
+                .containsEntry("category", "MODEL_FAILURE");
     }
 
     @Test

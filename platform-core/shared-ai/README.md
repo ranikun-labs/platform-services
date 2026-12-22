@@ -53,6 +53,13 @@ markers inside untrusted content are deterministically backslash-escaped.
 Adapter-local failure reasons are observable through the existing Micrometer
 telemetry seam only, and never become application or Product result fields.
 
+Every execution result, including a failed one, also carries `modelCalls`: one `NormalizedUsage` per model call, or an
+empty list when no model was called. It records whether the request was sent and answered (`NOT_SENT`, `RESPONDED`,
+`UNKNOWN`) and four non-overlapping token buckets. A count that is not known is `null` with an `UNCONFIRMED`
+measurement, never zero; buckets the provider did report are kept. The adapter takes this evidence at the HTTP
+interceptor because SDK exceptions alone do not tell whether a request left the process. There is no price field,
+`billingScopeRef` has no source yet, and the HTTP v1 response does not expose any of this.
+
 The OpenAI SDK diagnostic log is pinned off: Spring AI mode fails startup when `OPENAI_LOG` is set to a
 non-empty value other than `off`, because the SDK would otherwise write request and response bodies to stderr.
 
@@ -79,4 +86,4 @@ does not log the prompt, response, model output, or credential.
 `SYNC_CANCELLATION_SEAM_DEFERRED_TO_EXISTING_CONTRACT_EVOLUTION`: the current
 synchronous neutral `ModelGateway` has no cancellation operation, so Slice A
 does not invent one. Streaming, cancellation terminal semantics, resource
-limits, and usage aggregation remain Slice B work.
+limits, and usage aggregation across calls remain Slice B work.

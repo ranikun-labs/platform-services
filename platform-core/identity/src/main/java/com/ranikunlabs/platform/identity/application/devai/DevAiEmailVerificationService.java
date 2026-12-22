@@ -26,7 +26,7 @@ import java.util.regex.Pattern;
 /**
  * 이메일 인증 요청·확인. 요청은 계정 존재·상태·쿨다운과 무관하게 같은 결과(ACCEPTED)를 돌려 계정 존재를 드러내지 않는다.
  * 코드 TTL·최대 시도·재전송 간격은 Owner 값이 없어(UNKNOWN) 설정 필수값으로 받는다.
- * 확인에 성공하면 자격 부여를 요청당 1회 시도하되, 그 결과는 응답에 영향을 주지 않는다(계약 §3.10 보충).
+ * 확인에 성공하면 저장소가 계정 활성화와 Open Beta 자격을 한 번에 쓴다(RPL-446). 이 서비스는 자격을 따로 쓰지 않는다.
  */
 public class DevAiEmailVerificationService {
 
@@ -194,7 +194,6 @@ public class DevAiEmailVerificationService {
         if (store.confirm(id, presented, settings.maxAttempts()) != ConfirmResult.CONFIRMED) {
             return ConfirmOutcome.REJECTED;
         }
-        // 이메일 인증은 자격을 주지 않는다(RPL-446). Beta 이용 권한은 운영자 부여 절차로만 생긴다.
         return ConfirmOutcome.CONFIRMED;
     }
 

@@ -146,6 +146,27 @@ class DynamoOperatorRevokeLocalTest {
     }
 
     @Test
+    void emptyDevAiAccountIsRevokedWithOneAuditAndItsOpenMarkIsClosed() {
+        UUID account = UUID.randomUUID();
+        putAccount(account, "INACTIVE", null, 1, null);
+        client.putItem(PutItemRequest.builder().tableName(IDENTITY)
+                .item(Map.of("pk", s("ACCT#" + account), "sk", s("PROFILE"))).build());
+        store.markRevokePending(account);
+
+        assertThat(service.revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.REVOKED);
+        AccountStatusMirror row = store.read(account).orElseThrow();
+        assertThat(row.status()).isEqualTo(AccountStatus.INACTIVE);
+        assertThat(row.devAiAccess()).isEqualTo("REVOKED");
+        assertThat(row.version()).isEqualTo(2);
+        assertThat(row.mcpRevokedAfter()).isEqualTo(NOW + SKEW);
+        assertThat(auditCount(account)).isEqualTo(1);
+        assertThat(new DynamoRevokePendingAdapter(client, IDENTITY).isOpen(account)).isFalse();
+
+        assertThat(service.revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.ALREADY_REVOKED);
+        assertThat(auditCount(account)).isEqualTo(1);
+    }
+
+    @Test
     void rerunClosesAnOpenPendingMarkSoRegrantIsNotBlockedByIt() {
         UUID account = UUID.randomUUID();
         putAccount(account, "ACTIVE", "REVOKED", 2, NOW);

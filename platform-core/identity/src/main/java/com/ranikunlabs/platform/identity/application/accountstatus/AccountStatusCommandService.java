@@ -158,13 +158,14 @@ public class AccountStatusCommandService {
      * 운영자 회수 진입점(DynamoDB 저장소). CLI는 이 메서드만 부른다.
      *
      * <p>입력 검증은 부여 서비스와 같다. 운영자는 검증된 principal ARN이어야 하고, 사유는 1~200자이며 제어 문자·글자 방향 문자·@를 쓰지 않는다.
-     * 검증은 저장소를 읽기 전에 한다. 계정을 읽은 뒤 GRANTED일 때만 회수 Transact를 쓴다. 쓰기가 조건으로 실패하면 다시 읽고
+     * 검증은 저장소를 읽기 전에 한다. 계정을 읽은 뒤 GRANTED이거나 값이 없을 때 회수 Transact를 쓴다. 쓰기가 조건으로 실패하면 다시 읽고
      * 상한까지 재시도한다. 회수와 감사는 한 Transact라 함께 남거나 함께 실패한다.
      *
      * <ul>
-     *   <li>{@link OperatorRevokeResult#REVOKED}: 이번 호출이 회수했다(감사 1건).</li>
+     *   <li>{@link OperatorRevokeResult#REVOKED}: 이번 호출이 회수했다(감사 1건). 값이 없던 Dev AI 계정(이메일 인증 전 포함)도 해당하며,
+     *       이후 인증해도 자격이 생기지 않는다.</li>
      *   <li>{@link OperatorRevokeResult#ALREADY_REVOKED}: 이미 회수된 상태다. 쓰지 않고 감사도 남기지 않는다(멱등).</li>
-     *   <li>{@link OperatorRevokeResult#NOT_GRANTED}: 부여된 적이 없다(값 없음 또는 알 수 없는 값). 쓰지 않는다.</li>
+     *   <li>{@link OperatorRevokeResult#NOT_GRANTED}: 회수를 쓰지 않았다. 알 수 없는 값이거나, 값이 없고 Dev AI 가입 기록도 없는 다른 제품 계정이다.</li>
      *   <li>{@link OperatorRevokeResult#NOT_FOUND}: 계정 항목이 없다. 만들지 않는다.</li>
      * </ul>
      *
@@ -192,7 +193,7 @@ public class AccountStatusCommandService {
                 }
                 continue;
             }
-            if (!GRANTED.equals(stored.devAiAccess())) {
+            if (stored.devAiAccess() != null && !GRANTED.equals(stored.devAiAccess())) {
                 return OperatorRevokeResult.NOT_GRANTED;
             }
             long newMcpRevokedAfter = Math.max(orZero(stored.mcpRevokedAfter()), target());
@@ -202,6 +203,9 @@ public class AccountStatusCommandService {
                 // 회수는 이미 남았다. 종결이 막혀도 새 표식을 만들지 않는다. 기존 표식은 그대로 두고 재실행이 닫는다.
                 closeAfterOperatorRevoke(accountId, stored.version() + 1);
                 return OperatorRevokeResult.REVOKED;
+            }
+            if (result == WriteResult.NOT_DEV_AI_ACCOUNT) {
+                return OperatorRevokeResult.NOT_GRANTED;
             }
             // 조건 실패는 부여·회수·버전 변화 중 하나다. 다시 읽어 판정한다.
         }

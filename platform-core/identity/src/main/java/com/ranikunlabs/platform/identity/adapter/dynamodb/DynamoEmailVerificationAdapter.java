@@ -14,6 +14,8 @@ import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 
 import java.time.Clock;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -24,15 +26,20 @@ import java.util.UUID;
  * {@link EmailVerificationStore}의 DynamoDB 구현. 코드 행: pk {@code ACCT#<id>}, sk {@code EMAILCODE}
  * (codeHash·issuedAt·expiresAt·attempts·consumedAt). 원문 코드는 저장하지 않는다.
  *
- * <p>확인 Transact 항목 순서(고정): [0] 코드 소비 [1] account-status INACTIVE→ACTIVE(version+1, devAiAccess 미기록)
- * [2] EMAIL# 잠금 verifiedAt [3] 감사. 하나라도 조건이 어긋나면 전부 쓰지 않는다.
+ * <p>확인 Transact 항목 순서(고정): [0] 코드 소비 [1] account-status INACTIVE→ACTIVE(version+1, Open Beta 자격)
+ * [2] EMAIL# 잠금 verifiedAt [3] 감사 [4] 회수 미완료 표식 없음 확인(자격을 줄 때만). 하나라도 조건이 어긋나면 전부 쓰지 않는다.
  * [2]는 표식이 없는 잠금에만 쓴다. 표식이 있는 이메일 잠금은 이 경로로 인증 처리하지 않는다(RPL-562).
- * 이메일 가입은 자격(Beta 이용 권한)을 자동으로 주지 않는다. 부여 표식(GRANT_PENDING#)을 쓰지 않는다(RPL-446).
- * 권한은 운영자 부여 절차(DevAiAccessService.grant)로만 생긴다.
+ *
+ * <p>Open Beta(RPL-446, 2026-12-22 Owner 결정): 인증 완료와 같은 갱신에서 {@code devAiAccess=GRANTED}를 쓴다.
+ * 값이 이미 있거나(REVOKED·알 수 없는 값) 회수 미완료 표식이 열려 있으면 인증만 완료하고 자격은 그대로 둔다.
+ * 읽은 뒤 계정 상태·자격·표식이 바뀌면([1]·[4] 조건 실패) 전체가 취소된다. 같은 요청에서 다시 읽어 1회만 재판정한다.
+ * 조건을 빼고 다시 쓰지 않으며 시도 횟수도 다시 올리지 않는다. 재판정까지 경합하면 저장소 장애와 같은 예외로 끝낸다(코드 미소비).
  */
 public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
 
     static final String CODE_SK = "EMAILCODE";
+    /** 감사 항목의 {@code reason}. 운영자 부여(action=DEV_AI_GRANT)와 구분되는 자동 부여 표시다. */
+    static final String AUTO_GRANT_REASON = "OPEN_BETA_AUTO_GRANT";
 
     private final DynamoDbClient dynamo;
     private final String identityTable;
@@ -40,6 +47,7 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
     private final Clock clock;
     private final EmailIndexKeyer emailKeyer;
     private final DynamoTransactions transactions;
+    private final DynamoRevokePendingAdapter revokePending;
 
     public DynamoEmailVerificationAdapter(
             DynamoDbClient dynamo, String identityTable, String accountStatusTable, Clock clock, EmailIndexKeyer emailKeyer) {
@@ -49,6 +57,7 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
         this.clock = Objects.requireNonNull(clock);
         this.emailKeyer = Objects.requireNonNull(emailKeyer);
         this.transactions = new DynamoTransactions(dynamo, 0);
+        this.revokePending = new DynamoRevokePendingAdapter(dynamo, identityTable);
     }
 
     @Override
@@ -197,13 +206,25 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
         return "EMAIL#" + emailKeyer.indexKey(email);
     }
 
+    private static final int STATUS_INDEX = 1;
+    private static final int REVOKE_PENDING_INDEX = 4;
+
     @Override
     public ConfirmResult confirm(UUID accountId, String codeHash, int maxAttempts) {
+        return tryConfirm(accountId, codeHash, maxAttempts)
+                .or(() -> tryConfirm(accountId, codeHash, maxAttempts))
+                .orElseThrow(() -> new AccountStatusStoreException(
+                        "email verification kept racing with account changes", new IllegalStateException("race")));
+    }
+
+    /** 한 번 읽고 판정해 쓴다. 읽은 뒤 계정 상태·자격·회수 표식이 바뀌어 취소됐으면 빈 값이다(아무것도 쓰지 않음). */
+    private Optional<ConfirmResult> tryConfirm(UUID accountId, String codeHash, int maxAttempts) {
         Map<String, AttributeValue> profile = get(identityTable, Map.of("pk", s("ACCT#" + accountId), "sk", s("PROFILE")));
         Map<String, AttributeValue> status = get(accountStatusTable, Map.of("accountId", s(accountId.toString())));
         if (profile.isEmpty() || status.isEmpty() || profile.get("primaryEmail") == null
-                || status.get("version") == null || status.get("version").n() == null) {
-            return ConfirmResult.REJECTED;
+                || status.get("version") == null || status.get("version").n() == null
+                || !s("INACTIVE").equals(status.get("accountStatus"))) {
+            return Optional.of(ConfirmResult.REJECTED);
         }
         long readVersion;
         try {
@@ -214,34 +235,51 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
         String emailPk = "EMAIL#" + emailKeyer.indexKey(profile.get("primaryEmail").s());
         long now = clock.instant().getEpochSecond();
         String acct = accountId.toString();
+        boolean grant = !status.containsKey(DynamoAccountStatusStoreAdapter.DEV_AI_ACCESS) && !revokePending.isOpen(accountId);
 
-        List<TransactWriteItem> items = List.of(
+        Map<String, String> statusNames = new HashMap<>(Map.of("#s", "accountStatus", "#v", "version", "#u", "updatedAt",
+                "#um", DynamoAccountStatusStoreAdapter.UPDATED_AT_MICROS));
+        Map<String, AttributeValue> statusValues = new HashMap<>(Map.of(
+                ":active", s("ACTIVE"), ":inactive", s("INACTIVE"), ":newV", n(readVersion + 1),
+                ":readV", n(readVersion), ":now", n(now)));
+        String statusUpdate = "REMOVE #um SET #s = :active, #v = :newV, #u = :now";
+        String statusCondition = "#v = :readV AND #s = :inactive";
+        Map<String, AttributeValue> audit = new HashMap<>(Map.of(
+                "pk", s("ACCT#" + acct), "sk", s(DynamoAuditKeys.sk(now)),
+                "action", s("EMAIL_VERIFIED"), "at", n(now)));
+        if (grant) {
+            statusNames.put("#d", DynamoAccountStatusStoreAdapter.DEV_AI_ACCESS);
+            statusValues.put(":granted", s("GRANTED"));
+            statusUpdate += ", #d = :granted";
+            statusCondition += " AND attribute_not_exists(#d)";
+            audit.put("reason", s(AUTO_GRANT_REASON));
+        }
+
+        List<TransactWriteItem> items = new ArrayList<>(List.of(
                 DynamoTransactions.update(identityTable, Map.of("pk", s("ACCT#" + acct), "sk", s(CODE_SK)),
                         "SET #c = :now",
                         "attribute_exists(#pk) AND attribute_not_exists(#c) AND #h = :hash AND #exp > :now AND #att <= :max",
                         Map.of("#pk", "pk", "#c", "consumedAt", "#h", "codeHash", "#exp", "expiresAt", "#att", "attempts"),
                         Map.of(":now", n(now), ":hash", s(codeHash), ":max", n(maxAttempts))),
-                // devAiAccess는 쓰지 않는다(조건 f). 이메일 가입은 자격을 자동 부여하지 않는다(RPL-446).
                 DynamoTransactions.update(accountStatusTable, Map.of("accountId", s(acct)),
-                        "REMOVE #um SET #s = :active, #v = :newV, #u = :now",
-                        "#v = :readV AND #s = :inactive",
-                        Map.of("#s", "accountStatus", "#v", "version", "#u", "updatedAt",
-                                "#um", DynamoAccountStatusStoreAdapter.UPDATED_AT_MICROS),
-                        Map.of(":active", s("ACTIVE"), ":inactive", s("INACTIVE"), ":newV", n(readVersion + 1),
-                                ":readV", n(readVersion), ":now", n(now))),
+                        statusUpdate, statusCondition, statusNames, statusValues),
                 DynamoTransactions.update(identityTable, Map.of("pk", s(emailPk), "sk", s("OWNER")),
                         "SET #va = :now",
                         "#a = :acct AND attribute_not_exists(#va) AND attribute_not_exists(#lu)",
                         Map.of("#a", "accountId", "#va", "verifiedAt",
                                 "#lu", DynamoAccountRegistrationAdapter.LEGACY_UNVERIFIED),
                         Map.of(":now", n(now), ":acct", s(acct))),
-                DynamoTransactions.put(identityTable, Map.of(
-                                "pk", s("ACCT#" + acct), "sk", s(DynamoAuditKeys.sk(now)),
-                                "action", s("EMAIL_VERIFIED"), "at", n(now)),
-                        "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
+                DynamoTransactions.put(identityTable, audit,
+                        "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of())));
+        if (grant) {
+            items.add(DynamoAccountStatusStoreAdapter.pendingCheck(identityTable, accountId));
+        }
         return switch (transactions.executeWithRetry(items, SecureTokenGenerator.uuidV4().toString())) {
-            case DynamoTransactions.Committed ignored -> ConfirmResult.CONFIRMED;
-            case DynamoTransactions.ConditionFailed ignored -> ConfirmResult.REJECTED;
+            case DynamoTransactions.Committed ignored -> Optional.of(ConfirmResult.CONFIRMED);
+            case DynamoTransactions.ConditionFailed failed
+                    when failed.index() == STATUS_INDEX || failed.index() == REVOKE_PENDING_INDEX -> Optional.empty();
+            // 코드(소비·만료·불일치·횟수)나 이메일 잠금, 감사 키가 맞지 않았다. 다시 판정하지 않는다.
+            case DynamoTransactions.ConditionFailed ignored -> Optional.of(ConfirmResult.REJECTED);
             case DynamoTransactions.Conflict ignored ->
                     throw new AccountStatusStoreException("email verification kept conflicting", new IllegalStateException("conflict"));
         };

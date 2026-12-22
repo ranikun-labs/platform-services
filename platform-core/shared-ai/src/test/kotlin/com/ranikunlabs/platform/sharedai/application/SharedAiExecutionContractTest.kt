@@ -236,8 +236,9 @@ class SharedAiExecutionContractTest {
     }
 
     private fun assertTechnicalFailure(result: ExecutionResult, category: TechnicalFailureCategory) {
-        assertThat(result)
-            .isEqualTo(ExecutionResult.TechnicalFailure(context.executionReference, category))
+        val failure = result as ExecutionResult.TechnicalFailure
+        assertThat(failure.executionReference).isEqualTo(context.executionReference)
+        assertThat(failure.category).isEqualTo(category)
     }
 
     private class RecordingFakeModelGateway(

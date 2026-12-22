@@ -21,7 +21,10 @@ import java.util.UUID;
  *
  * <p>신규 가입 Transact 항목 순서(고정): [0] EMAIL# 잠금(HMAC 키, 인증 완료 시각 기록) [1] EXT#google#sub 잠금
  * [2] PROFILE [3] ACCT 역참조 EXT#google#sub(linkedAt) [4] account-status ACTIVE version 1 [5] 감사.
- * LOGIN#·CRED#PASSWORD·GRANT_PENDING#은 쓰지 않는다. 그래서 Beta 권한은 자동으로 붙지 않는다.
+ * LOGIN#·CRED#PASSWORD·GRANT_PENDING#은 쓰지 않는다.
+ *
+ * <p>Open Beta(RPL-446, 2026-12-22 Owner 결정): 검증된 신규 계정은 [4]에서 {@code devAiAccess=GRANTED}로 만든다.
+ * 조건은 [4]의 "행 없음"과 마지막 항목의 회수 미완료 표식 없음이다. 그래서 기존 값(REVOKED 등)을 덮어쓰지 않는다. 연결된 계정 로그인은 쓰기가 없다.
  *
  * <p>[0]의 조건은 "잠금이 없거나, 인증 완료가 아니고 표식이 없음"이다. 표식이 있는 이메일 잠금은 가입으로 넘겨받을 수 없다(RPL-562).
  * 인증 전 잠금(비밀번호 가입의 pending)은 Google 검증 소유자가 인수한다.
@@ -136,15 +139,17 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
                                 "pk", s("ACCT#" + acct), "sk", s(EXT_PREFIX + sub),
                                 "linkedAt", n(now)),
                         "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()),
-                // [4] ACTIVE, devAiAccess 없음. 자격(Beta)은 별도 쓰기다.
+                // [4] ACTIVE와 Open Beta 자격을 한 번에 만든다. 행이 이미 있으면 전체가 실패한다.
                 DynamoTransactions.put(accountStatusTable, Map.of(
                                 "accountId", s(acct), "accountStatus", s("ACTIVE"),
+                                DynamoAccountStatusStoreAdapter.DEV_AI_ACCESS, s("GRANTED"),
                                 "version", n(1), "updatedAt", n(now)),
                         "attribute_not_exists(#k)", Map.of("#k", "accountId"), Map.of()),
                 // [5] 가입 감사(계약 L.8)
                 DynamoTransactions.put(identityTable, Map.of(
                                 "pk", s("ACCT#" + acct), "sk", s(auditSk),
-                                "action", s("DEV_AI_GOOGLE_SIGNUP"), "at", n(now)),
+                                "action", s("DEV_AI_GOOGLE_SIGNUP"), "at", n(now),
+                                "reason", s(DynamoEmailVerificationAdapter.AUTO_GRANT_REASON)),
                         "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of())));
         if (pendingOwner != null) {
             // [6] 인수당한 pending 계정 쪽 감사(계약 L.8). 같은 Transact라서 인수와 감사가 함께 성공하거나 함께 실패한다.
@@ -154,6 +159,8 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
                             "takenOverBy", s(acct)),
                     "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
         }
+        // [마지막] 회수 미완료 표식이 열려 있으면 계정과 자격을 만들지 않는다(전체 실패).
+        items.add(DynamoAccountStatusStoreAdapter.pendingCheck(identityTable, accountId));
         DynamoTransactions.Outcome outcome = transactions.executeWithRetry(items,
                 SecureTokenGenerator.uuidV4().toString());
         return switch (outcome) {

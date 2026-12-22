@@ -8,7 +8,7 @@ import java.util.UUID;
  * <p>규칙: 외부 계정 잠금 EXT#google#sub가 있으면 그 계정으로 로그인한다(이메일 조건 없음).
  * 없으면 이메일 권위 조건을 먼저 본다. {@code emailAuthoritative}가 false면 가입·인수·연결 판정을 하지 않는다({@link NotAuthoritative}).
  * 권위가 있을 때 EMAIL# 잠금이 인증 완료(verifiedAt)이거나 표식(legacyUnverified)이 있으면 {@link EmailInUse}(자동 연결 금지).
- * 없거나 표식 없는 인증 전 잠금만 있으면 새 계정을 만들고 잠금을 인수한다. 새 계정은 ACTIVE이고 devAiAccess와 GRANT_PENDING#을 쓰지 않는다.
+ * 없거나 표식 없는 인증 전 잠금만 있으면 새 계정을 만들고 잠금을 인수한다. 새 계정은 ACTIVE이고 devAiAccess=GRANTED다(Open Beta, RPL-446).
  */
 public interface GoogleAccountPort {
 

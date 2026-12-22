@@ -128,12 +128,16 @@ final class RuntimeItemsFixture implements AutoCloseable {
     /** 이메일 가입 뒤 코드 확인까지 마친 ACTIVE 계정. */
     UUID signUpVerified(String loginId, String email) {
         UUID id = signUp(loginId, email);
+        verify(id, email);
+        return id;
+    }
+
+    void verify(UUID id, String email) {
         var verification = new DynamoEmailVerificationAdapter(client, IDENTITY, STATUS, CLOCK, KEYER);
         assertThat(verification.issue(id, "synthetic-code-hash", NOW, NOW + 600, 0, 0, 0, null)).isTrue();
         assertThat(verification.reserveAttempt(id, 3, NOW)).isTrue();
         assertThat(verification.reserveEmailAttempt(email, NOW, 10, 86_400)).isTrue();
         assertThat(verification.confirm(id, "synthetic-code-hash", 3)).isEqualTo(ConfirmResult.CONFIRMED);
-        return id;
     }
 
     UUID googleSignUp(String subject, String email) {
@@ -173,8 +177,27 @@ final class RuntimeItemsFixture implements AutoCloseable {
                 .check("signup", "192.0.2.1", 5, 60).allowed()).isTrue();
     }
 
+    /** 자격이 있는 상태로 만든다. 가입이 이미 자격을 줬으면(Open Beta) 그대로 둔다. */
     void grant(UUID id) {
-        assertThat(statusService.grantDevAiAutomatically(id)).isTrue();
+        statusService.grantDevAiAutomatically(id);
+        assertThat(statusRow(id).get("devAiAccess")).isEqualTo(AttributeValue.fromS("GRANTED"));
+    }
+
+    void operatorRevoke(UUID id) {
+        assertThat(statusService.revokeDevAiByOperator(id, "arn:aws:sts::123456789012:assumed-role/dev-ai-operator/owner-session", "synthetic reason"))
+                .isEqualTo(AccountStatusCommandService.OperatorRevokeResult.REVOKED);
+    }
+
+    /** 이전한 상태 행처럼 마이크로초 보조 속성을 둔다. */
+    void putUpdatedAtMicros(UUID id) {
+        Map<String, AttributeValue> row = new HashMap<>(statusRow(id));
+        row.put("updatedAtMicros", AttributeValue.fromN("1700000000123456"));
+        client.putItem(b -> b.tableName(STATUS).item(row));
+    }
+
+    Map<String, AttributeValue> statusRow(UUID id) {
+        return client.getItem(b -> b.tableName(STATUS).consistentRead(true)
+                .key(Map.of("accountId", AttributeValue.fromS(id.toString())))).item();
     }
 
     void revoke(UUID id) {
