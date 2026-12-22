@@ -37,7 +37,7 @@ val verifyModuleBoundaries by tasks.registering {
         // Foundation modules are reusable libraries shared by features. They are not composed by app and are not
         // features, so they are excluded from the feature set below. Classification is explicit: a module is
         // foundation only when listed here. A ":foundation-*" name alone is not enough, and an unlisted one fails.
-        val foundationModulePaths = setOf(":foundation-dynamo")
+        val foundationModulePaths = setOf(":foundation-dynamo", ":foundation-outbox")
         val foundationNamedPaths = subprojects.map { it.path }.filter { it.startsWith(":foundation-") }.toSet()
         check(foundationNamedPaths.all { it in foundationModulePaths }) {
             "Modules named ':foundation-*' must be listed in foundationModulePaths $foundationModulePaths; " +
