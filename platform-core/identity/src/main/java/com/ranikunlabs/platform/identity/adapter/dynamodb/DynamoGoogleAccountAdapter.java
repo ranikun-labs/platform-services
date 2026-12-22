@@ -23,7 +23,8 @@ import java.util.UUID;
  * [2] PROFILE [3] ACCT 역참조 EXT#google#sub(linkedAt) [4] account-status ACTIVE version 1 [5] 감사.
  * LOGIN#·CRED#PASSWORD·GRANT_PENDING#은 쓰지 않는다. 그래서 Beta 권한은 자동으로 붙지 않는다.
  *
- * <p>[0]의 조건은 "잠금이 없거나 인증 완료가 아님"이다. 인증 전 잠금(비밀번호 가입의 pending)은 Google 검증 소유자가 인수한다.
+ * <p>[0]의 조건은 "잠금이 없거나, 인증 완료가 아니고 표식이 없음"이다. 표식이 있는 이메일 잠금은 가입으로 넘겨받을 수 없다(RPL-562).
+ * 인증 전 잠금(비밀번호 가입의 pending)은 Google 검증 소유자가 인수한다.
  * 인수된 잠금의 기존 가입은 이메일 확인 Transact의 {@code accountId = :acct} 조건 때문에 나중에 실패한다(선점 무력화).
  * [1]이 실패하면 같은 sub의 동시 가입이므로 다시 읽는다. 그 밖의 실패는 장애로 끝낸다.
  */
@@ -33,6 +34,7 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
     /** 외부 계정 잠금 키(계약 §4.2). 이메일 평문은 키·속성 어디에도 쓰지 않는다. */
     static final String EXT_PREFIX = "EXT#google#";
     private static final int MAX_ATTEMPTS = 3;
+    private static final String LEGACY_UNVERIFIED = DynamoAccountRegistrationAdapter.LEGACY_UNVERIFIED;
 
     private final DynamoDbClient dynamo;
     private final String identityTable;
@@ -77,15 +79,15 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
                 return new NotAuthoritative();
             }
             Map<String, AttributeValue> emailOwner = get(identityTable, Map.of("pk", s(emailPk), "sk", s("OWNER")));
-            if (!emailOwner.isEmpty() && emailOwner.containsKey("verifiedAt")) {
-                // 같은 이메일의 인증 완료 계정이 있다. 자동 연결하지 않는다.
+            if (emailOwner.containsKey("verifiedAt") || emailOwner.containsKey(LEGACY_UNVERIFIED)) {
+                // 같은 이메일의 인증 완료 계정 또는 표식이 있는 잠금이 있다. 자동 연결하지 않고 같은 결과로 끝낸다.
                 return new EmailInUse();
             }
             if (!signupEnabled) {
                 // 새 계정이 만들어질 자리다. 스위치가 꺼졌으면 아무것도 쓰지 않고 끝낸다(인수 포함).
                 return new SignupClosed();
             }
-            // 인증 전(pending) 잠금의 소유자. 없으면 null이다. 인증 완료 잠금은 위에서 EmailInUse로 끝났다.
+            // 인증 전(pending) 잠금의 소유자. 없으면 null이다. 인증 완료 잠금과 표식이 있는 잠금은 위에서 EmailInUse로 끝났다.
             String pendingOwner = emailOwner.isEmpty() ? null : emailOwner.get("accountId").s();
             Resolution created = tryCreate(sub, normalizedEmail, emailPk, candidateAccountId, now, pendingOwner);
             if (created != null) {
@@ -105,17 +107,18 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
         String acct = accountId.toString();
         String auditSk = DynamoAuditKeys.sk(now);
         List<TransactWriteItem> items = new java.util.ArrayList<>(List.of(
-                // [0] 잠금이 없을 때는 아무도 새로 만들지 않았어야 하고, pending일 때는 읽은 소유자 그대로여야 한다.
+                // [0] 잠금이 없을 때는 아무도 새로 만들지 않았어야 하고, pending일 때는 읽은 소유자 그대로이고 표식이 없어야 한다.
                 DynamoTransactions.put(identityTable, Map.of(
                                 "pk", s(emailPk), "sk", s("OWNER"),
                                 "accountId", s(acct), "verifiedAt", n(now),
                                 "schemaVersion", n(SCHEMA_VERSION)),
                         pendingOwner == null
                                 ? "attribute_not_exists(#pk)"
-                                : "attribute_exists(#pk) AND attribute_not_exists(#va) AND #acct = :prev",
+                                : "attribute_exists(#pk) AND attribute_not_exists(#va)"
+                                        + " AND attribute_not_exists(#lu) AND #acct = :prev",
                         pendingOwner == null
                                 ? Map.of("#pk", "pk")
-                                : Map.of("#pk", "pk", "#va", "verifiedAt", "#acct", "accountId"),
+                                : Map.of("#pk", "pk", "#va", "verifiedAt", "#lu", LEGACY_UNVERIFIED, "#acct", "accountId"),
                         pendingOwner == null ? Map.of() : Map.of(":prev", s(pendingOwner))),
                 // [1] 외부 계정 잠금(sub당 한 계정)
                 DynamoTransactions.put(identityTable, Map.of(
@@ -155,7 +158,7 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
                 SecureTokenGenerator.uuidV4().toString());
         return switch (outcome) {
             case DynamoTransactions.Committed ignored -> new Created(accountId);
-            // [0] 실패는 누가 잠금을 바꿨다는 뜻이다. 다시 읽으면 인증 완료면 EmailInUse, 아니면 새 pending을 본다.
+            // [0] 실패는 누가 잠금을 바꿨다는 뜻이다. 다시 읽으면 인증 완료이거나 표식이 있으면 EmailInUse, 아니면 새 pending을 본다.
             case DynamoTransactions.ConditionFailed failed when failed.index() == 0 -> null;
             case DynamoTransactions.ConditionFailed failed when failed.index() == 1 -> null;
             case DynamoTransactions.ConditionFailed failed ->
