@@ -33,8 +33,6 @@ public enum IdentityItemKind {
     EMAIL_CODE_ATTEMPTS("EMAIL#", "CODEATTEMPTS", Disposition.DISCARDED, "이메일별 코드 확인 횟수. 짧은 시간만 유효하다"),
     // 이 브랜치의 기준에는 아직 쓰는 코드가 없다. dev의 하루 발송 상한(RPL-450)이 쓰는 종류라 합치기 전에 먼저 정해 둔다.
     EMAIL_SEND_COUNT("EMAIL#", "CODESENDS", Disposition.DISCARDED, "이메일별 하루 발송 횟수. 짧은 시간만 유효하다"),
-    // 예정된 종류다. 가입 안내 메일(RPL-621)이 쓸 횟수이고 성격은 하루 발송 횟수와 같다.
-    EMAIL_NOTICE_SEND_COUNT("EMAIL#", "NOTICESENDS", Disposition.DISCARDED, "이메일별 가입 안내 메일 횟수. 짧은 시간만 유효하다"),
     GENERAL_SESSION("GSESS#", "SESSION", Disposition.DISCARDED, "원문 토큰이 없어 refresh_token을 만들 수 없다. 다시 로그인해야 한다"),
     GENERAL_SESSION_TOKEN("GSESS_TOKEN#", "TOKEN", Disposition.DISCARDED, "세션 역참조. 세션과 함께 버린다"),
     DEV_AI_SESSION_FAMILY("ACCT#", "RFAM#", Disposition.DISCARDED, "Aurora에 Dev AI 세션 테이블이 없다. 다시 로그인해야 한다"),
