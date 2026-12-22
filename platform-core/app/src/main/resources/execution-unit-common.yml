@@ -1,6 +1,7 @@
 # Common base for the execution-unit profiles (lambda-shared-ai, lambda-reclaim). Loaded only through
-# spring.config.import from those profiles. The exclusion list must match application-lambda.yml exactly;
-# ExecutionUnitCommonConfigTest pins that so the two cannot drift apart.
+# spring.config.import from those profiles. The exclusion list is the application-lambda.yml list plus every
+# Redis auto-configuration: these units have no Redis, and a leftover Redis health check would report 503.
+# The lambda profile keeps Redis because login uses it. ExecutionUnitCommonConfigTest pins both parts.
 spring:
   autoconfigure:
     exclude:
@@ -11,6 +12,12 @@ spring:
       - org.springframework.boot.jdbc.autoconfigure.JdbcClientAutoConfiguration
       - org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration
       - org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.DataRedisAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.DataRedisReactiveAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.DataRedisRepositoriesAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.health.DataRedisHealthContributorAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.health.DataRedisReactiveHealthContributorAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.observation.LettuceObservationAutoConfiguration
 
 # Same single-context rules as the lambda profile: no listening port, no management child context, health only.
 server:

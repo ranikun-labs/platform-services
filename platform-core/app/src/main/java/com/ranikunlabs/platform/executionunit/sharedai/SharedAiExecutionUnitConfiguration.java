@@ -1,5 +1,7 @@
 package com.ranikunlabs.platform.executionunit.sharedai;
 
+import com.ranikunlabs.platform.executionunit.common.ExecutionUnitProfileGuard;
+import com.ranikunlabs.platform.executionunit.common.RequiresRuntimeProfile;
 import com.ranikunlabs.platform.sharedai.SharedAiModuleConfiguration;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Import;
@@ -16,6 +18,7 @@ import org.springframework.context.annotation.Import;
  * because {@code PlatformCoreApplication} scans that package and would then pull this configuration in.
  */
 @SpringBootApplication
+@RequiresRuntimeProfile(ExecutionUnitProfileGuard.SHARED_AI)
 @Import(SharedAiModuleConfiguration.class)
 public class SharedAiExecutionUnitConfiguration {
 }

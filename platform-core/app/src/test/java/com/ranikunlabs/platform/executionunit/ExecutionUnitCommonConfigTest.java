@@ -6,20 +6,34 @@ import java.io.InputStream;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.context.annotation.ImportCandidates;
 import org.yaml.snakeyaml.Yaml;
 
 /**
  * Pins the execution-unit profile files to the lambda profile so the relational exclusion list cannot drift.
+ * The units exclude Redis on top of that list; the lambda profile itself keeps Redis because login uses it.
  * Reads the YAML files as plain maps. No Spring context is started.
  */
 class ExecutionUnitCommonConfigTest {
 
     @Test
-    void autoconfigurationExclusionsMatchTheLambdaProfileExactly() {
-        List<?> lambda = excludeList(load("application-lambda.yml"));
-        List<?> common = excludeList(load("execution-unit-common.yml"));
+    void autoconfigurationExclusionsAreTheLambdaProfileListPlusEveryRedisAutoConfiguration() {
+        List<String> lambda = excludeList(load("application-lambda.yml"));
+        List<String> common = excludeList(load("execution-unit-common.yml"));
 
-        assertThat(common).isNotEmpty().isEqualTo(lambda);
+        assertThat(lambda).isNotEmpty();
+        assertThat(common).doesNotHaveDuplicates().containsAll(lambda);
+        // The only allowed additions are the Redis ones, and all of them: a Redis auto-configuration that a later
+        // Spring Boot version adds or renames fails here instead of turning the unit health check to DOWN.
+        assertThat(common.stream().filter(name -> !lambda.contains(name)).toList())
+                .isNotEmpty()
+                .containsExactlyInAnyOrderElementsOf(redisAutoConfigurationsOnTheClasspath());
+    }
+
+    @Test
+    void lambdaProfileKeepsRedisForLogin() {
+        assertThat(excludeList(load("application-lambda.yml"))).noneMatch(name -> name.contains(".redis."));
     }
 
     @Test
@@ -44,9 +58,16 @@ class ExecutionUnitCommonConfigTest {
         }
     }
 
+    private static List<String> redisAutoConfigurationsOnTheClasspath() {
+        return ImportCandidates.load(AutoConfiguration.class, ExecutionUnitCommonConfigTest.class.getClassLoader())
+                .getCandidates().stream()
+                .filter(name -> name.startsWith("org.springframework.boot.data.redis."))
+                .toList();
+    }
+
     @SuppressWarnings("unchecked")
-    private static List<?> excludeList(Map<String, Object> doc) {
-        return (List<?>) path(doc, "spring", "autoconfigure", "exclude");
+    private static List<String> excludeList(Map<String, Object> doc) {
+        return (List<String>) path(doc, "spring", "autoconfigure", "exclude");
     }
 
     private static Object path(Map<String, Object> root, String... keys) {
