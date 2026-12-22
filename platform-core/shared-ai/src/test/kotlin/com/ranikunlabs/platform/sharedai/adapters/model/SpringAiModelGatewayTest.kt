@@ -279,6 +279,107 @@ class SpringAiModelGatewayTest {
             }
     }
 
+    @Test
+    fun `Spring AI mode starts with the proposed default timeout order`() {
+        contextRunner
+            .withUserConfiguration(ExternalProductPortsFixture::class.java)
+            .withPropertyValues(
+                "platform.shared-ai.spring-ai.enabled=true",
+                "platform.shared-ai.openai.api-key=test-api-key",
+                "platform.shared-ai.openai.model=test-model-id",
+            )
+            .run { context ->
+                assertThat(context).hasNotFailed()
+                assertThat(context.getBean(OpenAiChatModel::class.java).options.timeout)
+                    .isEqualTo(java.time.Duration.ofSeconds(18))
+            }
+    }
+
+    @Test
+    fun `provider timeout shorter than the execution total timeout starts`() {
+        assertTimeoutOrderStarts("5s", "21s")
+    }
+
+    @Test
+    fun `provider timeout equal to the execution total timeout fails startup`() {
+        assertTimeoutOrderFails(
+            providerTimeout = "21s",
+            totalTimeout = "21s",
+            message = "platform.shared-ai.openai.timeout (PT21S) must be shorter than " +
+                "platform.shared-ai.execution.total-timeout (PT21S)",
+        )
+    }
+
+    @Test
+    fun `provider timeout longer than the execution total timeout fails startup`() {
+        assertTimeoutOrderFails(
+            providerTimeout = "30s",
+            totalTimeout = "21s",
+            message = "platform.shared-ai.openai.timeout (PT30S) must be shorter than " +
+                "platform.shared-ai.execution.total-timeout (PT21S)",
+        )
+    }
+
+    @Test
+    fun `zero execution total timeout fails startup`() {
+        assertTimeoutOrderFails(
+            providerTimeout = "18s",
+            totalTimeout = "0s",
+            message = "platform.shared-ai.execution.total-timeout must be positive, found PT0S",
+        )
+    }
+
+    @Test
+    fun `negative execution total timeout fails startup`() {
+        assertTimeoutOrderFails(
+            providerTimeout = "18s",
+            totalTimeout = "-1s",
+            message = "platform.shared-ai.execution.total-timeout must be positive, found PT-1S",
+        )
+    }
+
+    @Test
+    fun `timeout order is not checked when Spring AI mode is off`() {
+        contextRunner
+            .withPropertyValues(
+                "platform.shared-ai.openai.timeout=30s",
+                "platform.shared-ai.execution.total-timeout=0s",
+            )
+            .run { context ->
+                assertThat(context).hasNotFailed()
+                assertThat(context).doesNotHaveBean(OpenAiChatModel::class.java)
+            }
+    }
+
+    private fun assertTimeoutOrderStarts(providerTimeout: String, totalTimeout: String) {
+        contextRunner
+            .withPropertyValues(
+                "platform.shared-ai.spring-ai.enabled=true",
+                "platform.shared-ai.openai.api-key=test-api-key",
+                "platform.shared-ai.openai.model=test-model-id",
+                "platform.shared-ai.openai.timeout=$providerTimeout",
+                "platform.shared-ai.execution.total-timeout=$totalTimeout",
+            )
+            .withUserConfiguration(ExternalProductPortsFixture::class.java)
+            .run { context -> assertThat(context).hasNotFailed() }
+    }
+
+    private fun assertTimeoutOrderFails(providerTimeout: String, totalTimeout: String, message: String) {
+        contextRunner
+            .withPropertyValues(
+                "platform.shared-ai.spring-ai.enabled=true",
+                "platform.shared-ai.openai.api-key=test-api-key",
+                "platform.shared-ai.openai.model=test-model-id",
+                "platform.shared-ai.openai.timeout=$providerTimeout",
+                "platform.shared-ai.execution.total-timeout=$totalTimeout",
+            )
+            .withUserConfiguration(ExternalProductPortsFixture::class.java)
+            .run { context ->
+                assertThat(context).hasFailed()
+                assertThat(context.startupFailure).hasRootCauseMessage(message)
+            }
+    }
+
     private fun assertFoundationModeRejected(vararg profiles: String) {
         contextRunner
             .withInitializer { context -> context.environment.setActiveProfiles(*profiles) }
