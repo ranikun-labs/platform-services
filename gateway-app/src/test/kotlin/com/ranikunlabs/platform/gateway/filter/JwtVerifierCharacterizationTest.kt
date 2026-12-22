@@ -38,6 +38,24 @@ class JwtVerifierCharacterizationTest {
         assertThat(claims["publicId"]).isEqualTo("22222222-2222-2222-2222-222222222222")
     }
 
+    @Test
+    fun `additional login evidence claims do not change verification`() {
+        val token = Jwts.builder()
+            .issuer("urn:test:issuer").audience().single("test-audience")
+            .subject("11111111-1111-4111-8111-111111111111")
+            .id("22222222-2222-4222-8222-222222222222")
+            .expiration(Date(System.currentTimeMillis() + 60_000))
+            .claim("login_at", 1_800_000_000L)
+            .claim("login_interaction", "interaction-uid-0001")
+            .signWith(key)
+            .compact()
+
+        val claims = verifier.verifyAndGetClaims(token)
+
+        assertThat(claims.subject).isEqualTo("11111111-1111-4111-8111-111111111111")
+        assertThat(claims["login_interaction"]).isEqualTo("interaction-uid-0001")
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["not-a-jwt", "a.b.c"])
     fun `malformed token throws JwtException`(token: String) {

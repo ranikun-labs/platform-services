@@ -122,7 +122,7 @@ class DevAiGoogleLoginFlowTest {
             assertThat(connect.entry()).as("완료 이동에 네 값이 그대로 돌아간다").isEqualTo(CONNECT);
             assertThat(services.session().refresh(connect.refreshToken())).isInstanceOf(DevAiSessionService.RefreshSuccess.class);
             env.signupAndVerify(services, "mail.user", "mail.user@example.com");
-            assertThat(services.session().login("mail.user", PASSWORD)).isInstanceOf(LoginSuccess.class);
+            assertThat(services.session().login("mail.user", PASSWORD, "uid-A")).isInstanceOf(LoginSuccess.class);
 
             assertThat(iam.used()).containsExactlyInAnyOrder(
                     IamBoundedDynamoDb.GET, IamBoundedDynamoDb.PUT, IamBoundedDynamoDb.UPDATE, IamBoundedDynamoDb.CHECK);
@@ -311,5 +311,16 @@ class DevAiGoogleLoginFlowTest {
                 }
             });
         }
+    }
+
+    /** 연결 요청 값은 비밀번호 로그인의 판정과 결과에 영향을 주지 않는다. */
+    @Test
+    void passwordLoginKeepsItsResultWithOrWithoutAConnectionRequest() {
+        env.with(services -> {
+            env.signupAndVerify(services, LOGIN, EMAIL);
+            assertThat(services.session().login(LOGIN, PASSWORD)).isInstanceOf(LoginSuccess.class);
+            assertThat(services.session().login(LOGIN, PASSWORD, "uid-A")).isInstanceOf(LoginSuccess.class);
+            assertThat(services.session().login(LOGIN, "wrong", "uid-A")).isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
+        });
     }
 }

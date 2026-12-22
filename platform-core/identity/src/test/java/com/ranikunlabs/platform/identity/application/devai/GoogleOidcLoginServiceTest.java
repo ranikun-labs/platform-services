@@ -1,5 +1,7 @@
 package com.ranikunlabs.platform.identity.application.devai;
 
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
+import com.ranikunlabs.platform.identity.application.port.devai.SessionOpening;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.ConsentEntry;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Failed;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Started;
@@ -137,17 +139,6 @@ class GoogleOidcLoginServiceTest {
     }
 
     @Test
-    void staleAuthTimeWithConsentEntryIsInvalidState() {
-        Started started = start();
-        String state = param(started.authorizationUrl(), "state");
-        String nonce = param(started.authorizationUrl(), "nonce");
-        when(google.exchange(any(), any(), any())).thenReturn(validToken(nonce, true, "u@gmail.com", null, NOW - 3600));
-        var callback = service().complete("code-1", state, null, started.bindingCookie());
-        assertThat(callback).isEqualTo(new Failed(GoogleOidcLoginService.INVALID_STATE, ENTRY));
-        verify(accounts, never()).resolve(any(), any(), any(), anyLong(), anyBoolean());
-    }
-
-    @Test
     void unverifiedGoogleEmailIsGeneralErrorBeforeAccountWork() {
         Started started = start();
         String state = param(started.authorizationUrl(), "state");
@@ -224,24 +215,24 @@ class GoogleOidcLoginServiceTest {
     @Test
     void claimChecksRejectWrongIssuerAudienceNonceExpiryAndFutureIat() {
         String nonce = "n";
-        assertThat(GoogleOidcLoginService.checkClaims(validToken(nonce, true), CLIENT, nonce, NOW, 10)).isEmpty();
+        assertThat(GoogleOidcLoginService.checkClaims(validToken(nonce, true), CLIENT, nonce, NOW, NOW, 10)).isEmpty();
         assertThat(GoogleOidcLoginService.checkClaims(new GoogleIdToken("https://evil.test", "s", CLIENT, CLIENT, nonce,
-                "e@gmail.com", true, NOW + 60, NOW, null, null), CLIENT, nonce, NOW, 10))
+                "e@gmail.com", true, NOW + 60, NOW, null, null), CLIENT, nonce, NOW, NOW, 10))
                 .contains(GoogleOidcLoginService.REASON_ID_TOKEN_INVALID);
         assertThat(GoogleOidcLoginService.checkClaims(new GoogleIdToken("accounts.google.com", "s", "other", CLIENT, nonce,
-                "e@gmail.com", true, NOW + 60, NOW, null, null), CLIENT, nonce, NOW, 10))
+                "e@gmail.com", true, NOW + 60, NOW, null, null), CLIENT, nonce, NOW, NOW, 10))
                 .contains(GoogleOidcLoginService.REASON_ID_TOKEN_INVALID);
         assertThat(GoogleOidcLoginService.checkClaims(new GoogleIdToken("accounts.google.com", "s", CLIENT, CLIENT, "wrong",
-                "e@gmail.com", true, NOW + 60, NOW, null, null), CLIENT, nonce, NOW, 10))
+                "e@gmail.com", true, NOW + 60, NOW, null, null), CLIENT, nonce, NOW, NOW, 10))
                 .contains(GoogleOidcLoginService.REASON_ID_TOKEN_INVALID);
         assertThat(GoogleOidcLoginService.checkClaims(new GoogleIdToken("accounts.google.com", "s", CLIENT, CLIENT, nonce,
-                "e@gmail.com", true, NOW - 100, NOW, null, null), CLIENT, nonce, NOW, 10))
+                "e@gmail.com", true, NOW - 100, NOW, null, null), CLIENT, nonce, NOW, NOW, 10))
                 .contains(GoogleOidcLoginService.REASON_ID_TOKEN_INVALID);
         assertThat(GoogleOidcLoginService.checkClaims(new GoogleIdToken("accounts.google.com", "s", CLIENT, CLIENT, nonce,
-                "e@gmail.com", true, NOW + 60, NOW + 500, null, null), CLIENT, nonce, NOW, 10))
+                "e@gmail.com", true, NOW + 60, NOW + 500, null, null), CLIENT, nonce, NOW, NOW, 10))
                 .contains(GoogleOidcLoginService.REASON_ID_TOKEN_INVALID);
         assertThat(GoogleOidcLoginService.checkClaims(new GoogleIdToken("accounts.google.com", "s", CLIENT, "other-azp", nonce,
-                "e@gmail.com", true, NOW + 60, NOW, null, null), CLIENT, nonce, NOW, 10))
+                "e@gmail.com", true, NOW + 60, NOW, null, null), CLIENT, nonce, NOW, NOW, 10))
                 .contains(GoogleOidcLoginService.REASON_ID_TOKEN_INVALID);
     }
 
@@ -251,6 +242,55 @@ class GoogleOidcLoginServiceTest {
         assertThat(GoogleOidcLoginService.emailAuthoritative("a@googlemail.com", null)).isTrue();
         assertThat(GoogleOidcLoginService.emailAuthoritative("a@corp.example", null)).isFalse();
         assertThat(GoogleOidcLoginService.emailAuthoritative("a@corp.example", "corp.example")).isTrue();
+    }
+
+    private GoogleOidcLoginService.Callback callback(ConsentEntry entry, long iat, Long authTime) {
+        UUID account = UUID.randomUUID();
+        Started started = service().start(entry);
+        when(google.exchange(any(), any(), any())).thenReturn(new GoogleIdToken("https://accounts.google.com", "sub-1", CLIENT, CLIENT,
+                param(started.authorizationUrl(), "nonce"), "user@gmail.com", true, NOW + 600, iat, null, authTime));
+        when(accounts.resolve(any(), any(), any(), anyLong(), anyBoolean())).thenReturn(new GoogleAccountPort.Linked(account));
+        when(session.openSession(eq(account), any())).thenReturn(new DevAiSessionService.LoginSuccess(
+                new IssuedDevAiAccessToken("x", Instant.ofEpochSecond(NOW + 900)), "refresh-raw", 3600));
+        return service().complete("code-1", param(started.authorizationUrl(), "state"), null, started.bindingCookie());
+    }
+
+    @Test
+    void aConnectStartAsksForAuthTimeAsAnEssentialIdTokenClaim() {
+        assertThat(param(service().start(ENTRY).authorizationUrl(), "claims"))
+                .isEqualTo("{\"id_token\":{\"auth_time\":{\"essential\":true}}}");
+        assertThat(service().start(null).authorizationUrl()).doesNotContain("claims=");
+    }
+
+    @Test
+    void idTokenMustBeIssuedDuringThisAttempt() {
+        assertThat(callback(null, NOW - 10, null)).isInstanceOf(Succeeded.class);
+        assertThat(callback(null, NOW + 10, null)).isInstanceOf(Succeeded.class);
+        org.mockito.Mockito.clearInvocations(session);
+        assertThat(callback(null, NOW - 11, null)).isEqualTo(new Failed(GoogleOidcLoginService.GENERAL_ERROR, null));
+        assertThat(callback(null, NOW + 11, null)).isEqualTo(new Failed(GoogleOidcLoginService.GENERAL_ERROR, null));
+        verify(session, never()).openSession(any(), any());
+    }
+
+    /** 세션에 기록하는 증거는 검증된 auth_time과 저장해 둔 연결 요청뿐이다. 없거나 벗어난 시각을 서버 시각으로 채우지 않는다. */
+    @Test
+    void theSessionRecordsOnlyVerifiedAuthTimeAndTheStoredConnectionRequest() {
+        var connect = new SessionOpening.Audit("DEV_AI_GOOGLE_LOGIN", "connect", null);
+        var noEvidence = new SessionOpening.Audit("DEV_AI_GOOGLE_LOGIN", "connect", "no_recent_auth_evidence");
+        for (long ok : new long[] {NOW - 600, NOW, NOW + 10}) {
+            org.mockito.Mockito.clearInvocations(session);
+            assertThat(callback(ENTRY, NOW, ok)).isInstanceOf(Succeeded.class);
+            verify(session).openSession(any(), eq(new SessionOpening(new LoginEvidence(ok, "uid-1"), connect)));
+        }
+        for (Long bad : new Long[] {null, NOW - 601, NOW + 11, Long.MIN_VALUE, Long.MAX_VALUE}) {
+            org.mockito.Mockito.clearInvocations(session);
+            assertThat(callback(ENTRY, NOW, bad)).isInstanceOf(Succeeded.class);
+            verify(session).openSession(any(), eq(new SessionOpening(new LoginEvidence(null, "uid-1"), noEvidence)));
+        }
+        // 연결 없이 한 로그인은 auth_time이 있어도 증거를 남기지 않는다.
+        callback(null, NOW, NOW);
+        verify(session).openSession(any(), eq(new SessionOpening(LoginEvidence.NONE,
+                new SessionOpening.Audit("DEV_AI_GOOGLE_LOGIN", "web", null))));
     }
 
     @Test

@@ -396,7 +396,7 @@ class DevAiDynamoLocalIntegrationTest {
     // ---- G4 동의 토큰 단일 소비 ------------------------------------------------------
 
     private static ConsentConfirmTokenPort.Claim claim(String token, UUID account, String scope) {
-        return new ConsentConfirmTokenPort.Claim(token, account, "client-42", "interaction-uid-0001", "b".repeat(64), scope);
+        return new ConsentConfirmTokenPort.Claim(token, account, "client-42", "interaction-uid-0001", "b".repeat(64), scope, 1_800_000_000L);
     }
 
     @Test
@@ -511,21 +511,49 @@ class DevAiDynamoLocalIntegrationTest {
         });
     }
 
-    /** 감사가 함께 들어가는 세션 트랜잭션이 실제 엔진에서 통과한다. */
+    /** 감사가 함께 들어가는 세션 트랜잭션과 회전이 실제 엔진에서 통과하고 로그인 증거가 유지된다. */
     @Test
-    void googleSessionWithAuditOpensOnTheRealEngine() {
+    void googleSessionWithAuditOpensAndRotatesKeepingItsEvidenceOnTheRealEngine() {
         withServices((services, clock) -> {
             var iam = new IamBoundedDynamoDb(client);
             UUID account = UUID.randomUUID();
             String sub = UUID.randomUUID().toString();
+            long now = clock.instant().getEpochSecond();
             new DynamoGoogleAccountAdapter(iam.client(), IDENTITY, STATUS, clock, e -> "k9#" + sub, 5)
-                    .resolve(sub, "real@gmail.com", account, clock.instant().getEpochSecond(), true);
+                    .resolve(sub, "real@gmail.com", account, now, true);
             var families = new DynamoRefreshTokenAdapter(iam.client(), IDENTITY, STATUS, clock, 5);
+            var evidence = new com.ranikunlabs.platform.identity.core.LoginEvidence(now - 42, "uid-A");
             var first = com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-1");
-            assertThat(families.open(account, first, new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening(new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening.Audit("DEV_AI_GOOGLE_LOGIN", "connect"))))
+            assertThat(families.open(account, first, new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening(evidence,
+                    new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening.Audit("DEV_AI_GOOGLE_LOGIN", "connect", null))))
                     .isInstanceOf(com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.OpenResult.Opened.class);
-            assertThat(families.rotate(first, com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-2")))
-                    .isInstanceOf(com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.RotationResult.Rotated.class);
+            clock.now = clock.now.plusSeconds(30);
+            var second = com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-2");
+            var rotated = (com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.RotationResult.Rotated) families.rotate(first, second);
+            assertThat(rotated.login()).isEqualTo(evidence);
+            var again = (com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.RotationResult.Rotated)
+                    families.rotate(second, com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-3"));
+            assertThat(again.login()).isEqualTo(evidence);
+        });
+    }
+
+    @Test
+    void oneLoginServesOneConnectionRequestOnTheRealEngine() {
+        withServices((services, clock) -> {
+            var adapter = new DynamoConsentConfirmTokenAdapter(new IamBoundedDynamoDb(client).client(), IDENTITY, clock);
+            UUID account = UUID.randomUUID();
+            long at = clock.instant().getEpochSecond();
+            String bearer = "b".repeat(64);
+            java.util.function.BiFunction<String, String, ConsentConfirmTokenPort.Outcome> confirm = (token, uid) -> adapter.consume(
+                    new ConsentConfirmTokenPort.Claim(token, account, "client-42", uid, bearer, "read write", at));
+            for (int retry = 0; retry < 2; retry++) {
+                assertThat(confirm.apply(adapter.issue(account, "client-42", "uid-A", bearer, "read write"), "uid-A"))
+                        .isEqualTo(ConsentConfirmTokenPort.Outcome.CONSUMED);
+            }
+            String other = adapter.issue(account, "client-42", "uid-B", bearer, "read write");
+            assertThat(confirm.apply(other, "uid-B")).isEqualTo(ConsentConfirmTokenPort.Outcome.LOGIN_ALREADY_USED);
+            assertThat(adapter.consume(new ConsentConfirmTokenPort.Claim(other, account, "client-42", "uid-B", bearer, "read write", at + 1)))
+                    .as("거부된 확정은 토큰을 소비하지 않는다").isEqualTo(ConsentConfirmTokenPort.Outcome.CONSUMED);
         });
     }
 }

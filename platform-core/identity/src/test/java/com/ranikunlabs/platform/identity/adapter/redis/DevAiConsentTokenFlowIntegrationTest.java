@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.identity.adapter.redis;
 
 
 import com.ranikunlabs.platform.identity.adapter.http.IdentityHttpConfiguration;
+import com.ranikunlabs.platform.identity.adapter.http.RecentLoginTestFilter;
 import com.ranikunlabs.platform.identity.application.AuthService;
 import com.ranikunlabs.platform.identity.application.handoff.IdentityBridgeHandoffService;
 import com.ranikunlabs.platform.identity.application.oauth.OAuthAuthorizationService;
@@ -118,7 +119,8 @@ class DevAiConsentTokenFlowIntegrationTest {
         when(mirror.read(account)).thenReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null, "GRANTED")));
         when(store.putIfAbsent(any())).thenReturn(true);
         mvc = MockMvcBuilders.webAppContextSetup(context)
-                .addFilter(new DelegatingFilterProxy("springSecurityFilterChain", context)).build();
+                .addFilters(new DelegatingFilterProxy("springSecurityFilterChain", context),
+                        RecentLoginTestFilter.with(1_800_000_000L, "interaction-uid-0001")).build();
     }
 
     private MockHttpServletRequestBuilder authenticated(String path, String body) {
@@ -156,14 +158,15 @@ class DevAiConsentTokenFlowIntegrationTest {
     }
 
     @Test
-    void confirmWithAnotherInteractionIsRefusedAndTheTokenIsBurned() throws Exception {
+    void confirmWithAnotherInteractionIsRefusedBeforeTheTokenIsConsumed() throws Exception {
         String token = issueToken();
 
         mvc.perform(authenticated(CONFIRM_PATH, confirmBody("interaction-uid-9999", token)))
-                .andExpect(status().isForbidden());
-        mvc.perform(authenticated(CONFIRM_PATH, confirmBody(INTERACTION, token)))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("RECENT_LOGIN_REQUIRED"));
         verify(store, times(0)).putIfAbsent(any());
+        mvc.perform(authenticated(CONFIRM_PATH, confirmBody(INTERACTION, token))).andExpect(status().isOk());
+        verify(store, times(1)).putIfAbsent(any());
     }
 
     @Configuration(proxyBeanMethods = false)

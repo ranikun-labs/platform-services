@@ -9,6 +9,7 @@ import com.ranikunlabs.platform.identity.application.port.devai.OAuthStatePort;
 import com.ranikunlabs.platform.identity.application.port.devai.OAuthStatePort.OAuthState;
 import com.ranikunlabs.platform.identity.application.port.devai.SessionOpening;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -45,6 +46,7 @@ public class GoogleOidcLoginService {
 
     public static final String AUTHORIZATION_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
     public static final long STATE_TTL_SECONDS = 300;
+    static final String AUTH_TIME_CLAIMS = "{\"id_token\":{\"auth_time\":{\"essential\":true}}}";
     static final Set<String> GOOGLE_ISSUERS = Set.of("https://accounts.google.com", "accounts.google.com");
     static final Set<String> AUTHORITATIVE_DOMAINS = Set.of("gmail.com", "googlemail.com");
 
@@ -61,15 +63,16 @@ public class GoogleOidcLoginService {
     static final String REASON_EMAIL_NOT_AUTHORITATIVE = "email_not_authoritative";
     static final String REASON_EXCHANGE_FAILED = "exchange_failed";
     static final String REASON_STORE_UNAVAILABLE = "store_unavailable";
-    static final String REASON_AUTH_TIME_STALE = "auth_time_stale";
     static final String REASON_SIGNUP_CLOSED = "signup_closed";
     static final String REASON_TAKEOVER_REFUSED = "takeover_refused";
     static final String REASON_AUDIT_FAILED = "audit_failed";
 
-    /** 감사 사건(계약 L.8). SIGNUP·PENDING_TAKEOVER는 가입 Transact가 쓴다. */
+    /** 감사 사건(계약 L.8, 부록 M.4). SIGNUP·PENDING_TAKEOVER는 가입 Transact가 쓴다. */
     static final String AUDIT_LOGIN = "DEV_AI_GOOGLE_LOGIN";
     static final String AUDIT_EMAIL_IN_USE = "DEV_AI_GOOGLE_EMAIL_IN_USE";
     static final String AUDIT_NOT_GRANTED = "DEV_AI_GOOGLE_NOT_GRANTED";
+    /** 로그인은 성공했지만 연결용 최근 인증 증거가 없다. */
+    static final String AUDIT_REASON_NO_EVIDENCE = "no_recent_auth_evidence";
 
     /** FE 동의 진입값. 없으면 null(웹 로그인 진입). 있으면 형식 검증을 끝낸 값이다. */
     public record ConsentEntry(String clientId, String interactionUid, String bindingHash, String scope) {
@@ -120,7 +123,7 @@ public class GoogleOidcLoginService {
         this.clockSkewSeconds = clockSkewSeconds;
     }
 
-    /** entry가 null이면 웹 로그인 진입이다(prompt=select_account만). entry가 있으면 max_age=0을 더한다. */
+    /** entry가 null이면 웹 로그인 진입이다(prompt=select_account만). entry가 있으면 auth_time 요청(claims)과 max_age=0을 더한다. */
     public Started start(ConsentEntry entry) {
         long now = clock.instant().getEpochSecond();
         String state = SecureTokenGenerator.urlToken();
@@ -144,6 +147,9 @@ public class GoogleOidcLoginService {
                 "code_challenge_method", "S256",
                 "prompt", "select_account"));
         if (entry != null) {
+            // 연결 동의의 판정 근거는 돌아온 auth_time 값뿐이다(부록 M.2). max_age는 부탁일 뿐이고 보냈다는 사실은 증거가 아니다.
+            params.add("claims");
+            params.add(AUTH_TIME_CLAIMS);
             params.add("max_age");
             params.add("0");
         }
@@ -183,21 +189,21 @@ public class GoogleOidcLoginService {
         } catch (GoogleExchangeException failure) {
             return general(REASON_EXCHANGE_FAILED, entry);
         }
-        Optional<String> claimFailure = checkClaims(token, googleClientId, record.nonce(), now, clockSkewSeconds);
+        // 교환에 걸린 시간만큼 iat가 앞서 보이지 않게 시계를 다시 읽는다.
+        now = clock.instant().getEpochSecond();
+        long startedAt = record.expiresAt() - STATE_TTL_SECONDS;
+        Optional<String> claimFailure = checkClaims(token, googleClientId, record.nonce(), startedAt, now, clockSkewSeconds);
         if (claimFailure.isPresent()) {
             if (REASON_EMAIL_UNVERIFIED.equals(claimFailure.get())) {
                 return general(REASON_EMAIL_UNVERIFIED, entry);
             }
             return general(REASON_ID_TOKEN_INVALID, entry);
         }
-        if (entry != null && !authTimeFresh(token.authTime(), record.expiresAt() - STATE_TTL_SECONDS, now, clockSkewSeconds)) {
-            // 동의 진입값이 있는 흐름은 max_age=0으로 재인증을 요구했다. 그 증거(auth_time)가 시작 이후가 아니면 거부한다.
-            return new Failed(INVALID_STATE, entry);
-        }
         Optional<String> email = DevAiEmail.normalize(token.email());
         if (email.isEmpty()) {
             return general(REASON_ID_TOKEN_INVALID, entry);
         }
+        LoginEvidence login = LoginEvidence.google(token.authTime(), entry == null ? null : entry.interactionUid(), now);
         GoogleAccountPort.Resolution resolution;
         try {
             resolution = accounts.resolve(token.sub(), email.get(), SecureTokenGenerator.uuidV4(), now,
@@ -214,14 +220,15 @@ public class GoogleOidcLoginService {
             case GoogleAccountPort.NotAuthoritative ignored -> general(REASON_EMAIL_NOT_AUTHORITATIVE, entry);
             // 가입 스위치가 꺼졌다. 리디렉트 흐름이라 HTTP 503 대신 일반 실패 코드로 돌리고, 사유는 로그에만 남긴다.
             case GoogleAccountPort.SignupClosed ignored -> general(REASON_SIGNUP_CLOSED, entry);
-            case GoogleAccountPort.Linked linked -> open(linked.accountId(), entry, now);
-            case GoogleAccountPort.Created created -> open(created.accountId(), entry, now);
+            case GoogleAccountPort.Linked linked -> open(linked.accountId(), login, entry, now);
+            case GoogleAccountPort.Created created -> open(created.accountId(), login, entry, now);
         };
     }
 
-    /** 로그인 감사는 세션과 같은 트랜잭션에 기록한다. */
-    private Callback open(UUID accountId, ConsentEntry entry, long now) {
-        SessionOpening opening = new SessionOpening(new SessionOpening.Audit(AUDIT_LOGIN, entryKind(entry)));
+    /** 로그인 감사와 연결 요청은 세션과 같은 트랜잭션에 기록한다. 연결 요청은 소비한 state에 저장돼 있던 값이다(콜백 쿼리가 아니다). */
+    private Callback open(UUID accountId, LoginEvidence login, ConsentEntry entry, long now) {
+        SessionOpening opening = new SessionOpening(login, new SessionOpening.Audit(AUDIT_LOGIN, entryKind(entry),
+                entry != null && login.authenticatedAt() == null ? AUDIT_REASON_NO_EVIDENCE : null));
         return switch (session.openSession(accountId, opening)) {
             case DevAiSessionService.LoginSuccess ok -> new Succeeded(ok.refreshToken(), ok.refreshMaxAgeSeconds(), entry);
             case DevAiSessionService.LoginNotGranted ignored -> {
@@ -262,16 +269,11 @@ public class GoogleOidcLoginService {
         return at >= 0 && AUTHORITATIVE_DOMAINS.contains(normalizedEmail.substring(at + 1).toLowerCase(Locale.ROOT));
     }
 
-    /** auth_time이 있고 시작 시각(허용 오차 포함) 이후이며 미래가 아니면 신선하다. */
-    static boolean authTimeFresh(Long authTime, long startedAt, long now, long skewSeconds) {
-        return authTime != null && authTime >= startedAt - skewSeconds && authTime <= now + skewSeconds;
-    }
-
     /**
      * id_token claim 검사. 서명은 검사하지 않는다(token endpoint TLS 직접 응답). 실패 사유를 돌려준다.
      * email_verified가 true가 아니면 REASON_EMAIL_UNVERIFIED, 나머지 형식·대상 불일치는 REASON_ID_TOKEN_INVALID다.
      */
-    static Optional<String> checkClaims(GoogleIdToken token, String clientId, String nonce, long now, long skewSeconds) {
+    static Optional<String> checkClaims(GoogleIdToken token, String clientId, String nonce, long startedAt, long now, long skewSeconds) {
         if (token == null || token.iss() == null || !GOOGLE_ISSUERS.contains(token.iss())) {
             return Optional.of(REASON_ID_TOKEN_INVALID);
         }
@@ -281,7 +283,8 @@ public class GoogleOidcLoginService {
         if (token.exp() == null || token.exp() <= now - skewSeconds) {
             return Optional.of(REASON_ID_TOKEN_INVALID);
         }
-        if (token.iat() == null || token.iat() > now + skewSeconds) {
+        // 이번 시도에서 새로 발급된 응답이어야 한다(부록 M.2 E6).
+        if (token.iat() == null || token.iat() > now + skewSeconds || token.iat() < startedAt - skewSeconds) {
             return Optional.of(REASON_ID_TOKEN_INVALID);
         }
         if (token.nonce() == null || nonce == null || !MessageDigest.isEqual(

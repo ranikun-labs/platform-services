@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.adapter.devai;
 
 import com.ranikunlabs.platform.identity.application.port.devai.SigningKeyProvider;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jws;
 import io.jsonwebtoken.JwtException;
@@ -38,8 +39,8 @@ public final class DevAiAccessTokenVerifier {
         }
     }
 
-    /** 검증을 통과한 토큰의 계정과 jti. */
-    public record Verified(UUID accountId, String jti) {
+    /** 검증을 통과한 토큰의 계정, jti, 로그인 증거. 증거가 없거나 형식이 틀리면 그 값만 비운다(토큰 자체는 유효하다). */
+    public record Verified(UUID accountId, String jti, LoginEvidence login) {
     }
 
     private final SigningKeyProvider keys;
@@ -101,9 +102,17 @@ public final class DevAiAccessTokenVerifier {
             if (!JTI.matcher(claims.getId()).matches()) {
                 return Optional.empty();
             }
-            return Optional.of(new Verified(UUID.fromString(claims.getSubject()), claims.getId()));
+            return Optional.of(new Verified(UUID.fromString(claims.getSubject()), claims.getId(), login(claims)));
         } catch (JwtException | IllegalArgumentException | IllegalStateException invalid) {
             return Optional.empty();
         }
+    }
+
+    /** 이전 Access에는 이 클레임이 없다. 정수·문자열이 아니면 없는 것으로 보고, 연결 동의 판정이 거부한다. */
+    private static LoginEvidence login(Claims claims) {
+        Object at = claims.get(DevAiJwtAccessTokenIssuer.LOGIN_AT);
+        Object interaction = claims.get(DevAiJwtAccessTokenIssuer.LOGIN_INTERACTION);
+        return new LoginEvidence(at instanceof Integer || at instanceof Long ? ((Number) at).longValue() : null,
+                interaction instanceof String uid ? uid : null);
     }
 }

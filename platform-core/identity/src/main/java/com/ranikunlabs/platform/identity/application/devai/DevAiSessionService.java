@@ -15,6 +15,7 @@ import com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial;
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshTokenLifetime;
 import com.ranikunlabs.platform.identity.application.port.devai.SessionOpening;
 import com.ranikunlabs.platform.identity.core.DevAiLoginId;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 
 import org.slf4j.Logger;
@@ -106,12 +107,17 @@ public class DevAiSessionService {
      * 뒤에 돌려준다(RPL-627). 시도 횟수는 세션을 발급한 뒤에만 초기화한다.
      */
     public LoginResult login(String loginId, String password) {
+        return login(loginId, password, null);
+    }
+
+    /** @param interactionUid 이 로그인을 시작하게 한 연결 요청(형식 검증을 끝낸 값). 일반 로그인은 null. 판정과 응답에는 영향이 없다. */
+    public LoginResult login(String loginId, String password, String interactionUid) {
         Optional<String> normalized = DevAiLoginId.normalize(loginId);
         if (normalized.isEmpty() || password == null) {
             return new LoginInvalidInput();
         }
         long start = loginFailureFloor.begin();
-        LoginResult result = passwordLogin(normalized.get(), password);
+        LoginResult result = passwordLogin(normalized.get(), password, interactionUid);
         if (result instanceof LoginUnauthenticated) {
             // 이유와 식별자는 남기지 않는다. 실패 로그는 여기 한 곳뿐이다.
             LOG.warn("Identity login failed");
@@ -120,7 +126,7 @@ public class DevAiSessionService {
         return result;
     }
 
-    private LoginResult passwordLogin(String loginId, String password) {
+    private LoginResult passwordLogin(String loginId, String password, String interactionUid) {
         AuthenticatedIdentity identity;
         try {
             identity = credentials.verify(loginId, password);
@@ -131,7 +137,9 @@ public class DevAiSessionService {
         } catch (AccountStatusStoreException | IllegalStateException unavailable) {
             return new LoginUnavailable();
         }
-        LoginResult result = openSession(identity.accountId());
+        long verifiedAt = clock.instant().getEpochSecond();
+        LoginResult result = openSession(identity.accountId(),
+                new SessionOpening(LoginEvidence.password(verifiedAt, interactionUid), null));
         if (result instanceof LoginNotGranted) {
             return new LoginUnauthenticated();
         }
@@ -158,7 +166,7 @@ public class DevAiSessionService {
         return openSession(accountId, SessionOpening.PLAIN);
     }
 
-    /** @param opening 세션과 함께 기록할 감사 */
+    /** @param opening 세션과 함께 기록할 로그인 증거와 감사(부록 M.3·M.4) */
     public LoginResult openSession(UUID accountId, SessionOpening opening) {
         try {
             return openSessionOrDeny(accountId, opening);
@@ -180,7 +188,7 @@ public class DevAiSessionService {
         OpenResult opened = families.open(accountId, RefreshMaterial.fromRawToken(raw), opening);
         return switch (opened) {
             case OpenResult.Opened ok -> new LoginSuccess(
-                    accessTokens.issue(accountId), raw, maxAge(ok.absoluteExpiresAt()));
+                    accessTokens.issue(accountId, opening.login()), raw, maxAge(ok.absoluteExpiresAt()));
             case OpenResult.AccountDenied ignored -> new LoginNotGranted();
             case OpenResult.EntitlementDenied ignored -> new LoginNotGranted();
             case OpenResult.Unavailable ignored -> new LoginUnavailable();
@@ -197,7 +205,7 @@ public class DevAiSessionService {
             RotationResult rotated = families.rotate(RefreshMaterial.fromRawToken(presentedRefresh), RefreshMaterial.fromRawToken(raw));
             return switch (rotated) {
                 case RotationResult.Rotated ok -> new RefreshSuccess(
-                        accessTokens.issue(ok.accountId()), raw, maxAge(ok.absoluteExpiresAt()));
+                        accessTokens.issue(ok.accountId(), ok.login()), raw, maxAge(ok.absoluteExpiresAt()));
                 case RotationResult.Reused ignored -> new RefreshInvalidGrant();
                 case RotationResult.Invalid ignored -> new RefreshInvalidGrant();
                 case RotationResult.AccountDenied ignored -> new RefreshInvalidGrant();

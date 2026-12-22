@@ -10,6 +10,7 @@ import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailure
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailureException.Reason;
 import com.ranikunlabs.platform.identity.application.port.handoff.IdentityHandoffStorePort;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -39,6 +40,7 @@ class ConsentTokenIssuanceServiceTest {
     private static final String INTERACTION = "interaction-uid-0001";
     private static final String BINDING = "a".repeat(64);
 
+    private static final LoginEvidence LOGIN = new LoginEvidence(NOW, INTERACTION);
     private final UUID account = UUID.randomUUID();
     private AccountStatusMirrorPort mirror;
     private IdentityHandoffStorePort store;
@@ -59,7 +61,7 @@ class ConsentTokenIssuanceServiceTest {
 
     private Reason refusedIssue(String clientId, String interactionUid) {
         try {
-            service.issueConsentToken(account, clientId, interactionUid, BEARER, "read write");
+            service.issueConsentToken(account, clientId, interactionUid, BEARER, "read write", LOGIN);
         } catch (HandoffFailureException refused) {
             return refused.reason();
         }
@@ -70,7 +72,7 @@ class ConsentTokenIssuanceServiceTest {
     void issuesThroughThePortOnlyForAnActiveGrantedAccount() {
         when(issuer.issue(account, "client-42", INTERACTION, BEARER, "read write")).thenReturn("issued-token");
 
-        assertThat(service.issueConsentToken(account, "client-42", INTERACTION, BEARER, "read write")).isEqualTo("issued-token");
+        assertThat(service.issueConsentToken(account, "client-42", INTERACTION, BEARER, "read write", LOGIN)).isEqualTo("issued-token");
         verify(issuer).issue(eq(account), eq("client-42"), eq(INTERACTION), eq(BEARER), eq("read write"));
     }
 
@@ -103,7 +105,7 @@ class ConsentTokenIssuanceServiceTest {
     void issuerFailureIsPropagatedAndNoHandoffIsWritten() {
         when(issuer.issue(any(), any(), any(), any(), any())).thenThrow(new ConsentConfirmTokenStoreUnavailableException("down", null));
 
-        assertThatThrownBy(() -> service.issueConsentToken(account, "client-42", INTERACTION, BEARER, "read write"))
+        assertThatThrownBy(() -> service.issueConsentToken(account, "client-42", INTERACTION, BEARER, "read write", LOGIN))
                 .isInstanceOf(ConsentConfirmTokenStoreUnavailableException.class);
         verifyNoInteractions(store);
     }
@@ -112,7 +114,7 @@ class ConsentTokenIssuanceServiceTest {
     void confirmWithAnUnavailableTokenStoreWritesNoHandoff() {
         when(tokens.consume(any())).thenThrow(new ConsentConfirmTokenStoreUnavailableException("down", null));
 
-        assertThatThrownBy(() -> service.createHandoff(account, "client-42", INTERACTION, BINDING, "t".repeat(43), BEARER, "read write"))
+        assertThatThrownBy(() -> service.createHandoff(account, "client-42", INTERACTION, BINDING, "t".repeat(43), BEARER, "read write", LOGIN))
                 .isInstanceOf(ConsentConfirmTokenStoreUnavailableException.class);
         verify(store, never()).putIfAbsent(any());
     }
@@ -122,7 +124,7 @@ class ConsentTokenIssuanceServiceTest {
         IdentityBridgeHandoffService unwired = new IdentityBridgeHandoffService(mirror, store, tokens,
                 Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC), 45L, new SecureRandom(), false);
 
-        assertThatThrownBy(() -> unwired.issueConsentToken(account, "client-42", INTERACTION, BEARER, "read write"))
+        assertThatThrownBy(() -> unwired.issueConsentToken(account, "client-42", INTERACTION, BEARER, "read write", LOGIN))
                 .isInstanceOf(ConsentConfirmTokenStoreUnavailableException.class);
         assertThat(IdentityBridgeHandoffService.CONSENT_TOKEN_LIFETIME_SECONDS).isEqualTo(300L);
     }

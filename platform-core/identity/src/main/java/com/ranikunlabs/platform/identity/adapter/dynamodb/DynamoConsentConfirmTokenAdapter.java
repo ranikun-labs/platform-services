@@ -1,14 +1,18 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenIssuePort;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenPort;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenStoreUnavailableException;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
+import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 
 import java.nio.charset.StandardCharsets;
@@ -17,6 +21,7 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -30,7 +35,11 @@ import java.util.UUID;
  * {@code fingerprint} (account, Bearer hash, interaction, client, scope), {@code expiresAt} (epoch seconds, 300 s),
  * {@code ttl} (cleanup only), and {@code consumedAt} once used.
  *
- * <p>Consume is one conditional {@code UpdateItem} (no {@code DeleteItem}, which IAM does not grant): the condition
+ * <p>Consume is one transaction of two items (no {@code DeleteItem}, which IAM does not grant). The first marks the token
+ * used, the second records that this login served this interaction (appendix M.3): pk {@code ACCT#<accountId>}, sk
+ * {@code LOGINUSE#<loginAt>}, written only when absent or already recorded for the same interaction hash. Either both are
+ * written or neither. The token condition is judged first. Conflicts alone are retried a bounded number of times and then
+ * reported as a store failure. The token condition
  * is {@code attribute_exists AND attribute_not_exists(consumedAt) AND expiresAt > :now AND fingerprint = :fp}. The
  * expiry is judged by comparing {@code expiresAt} with the clock, never by the TTL deletion (which can lag by days).
  * Absent, used, expired, and mismatched tokens are all {@link Outcome#INVALID}; expiry is deliberately not reported
@@ -44,16 +53,20 @@ public class DynamoConsentConfirmTokenAdapter implements ConsentConfirmTokenPort
     static final long LIFETIME_SECONDS = 300;
     private static final long CLEANUP_GRACE_SECONDS = 86_400;
     private static final int TOKEN_BYTES = 32;
+    private static final long CONFLICT_RETRY_DELAY_MILLIS = 40;
+    static final String LOGIN_USE_PREFIX = "LOGINUSE#";
 
     private final DynamoDbClient dynamo;
     private final String identityTable;
     private final Clock clock;
+    private final DynamoTransactions transactions;
     private final SecureRandom random = new SecureRandom();
 
     public DynamoConsentConfirmTokenAdapter(DynamoDbClient dynamo, String identityTable, Clock clock) {
         this.dynamo = Objects.requireNonNull(dynamo);
         this.identityTable = Objects.requireNonNull(identityTable);
         this.clock = Objects.requireNonNull(clock);
+        this.transactions = new DynamoTransactions(dynamo, CONFLICT_RETRY_DELAY_MILLIS);
     }
 
     @Override
@@ -100,36 +113,52 @@ public class DynamoConsentConfirmTokenAdapter implements ConsentConfirmTokenPort
                 storedFingerprint.s().getBytes(StandardCharsets.UTF_8), expected.getBytes(StandardCharsets.UTF_8));
         if (!bound) {
             // A mismatched presentation burns the token (same as the Redis GETDEL behaviour), best effort.
-            conditionalConsume(key, now, null);
+            burn(key, now);
             return Outcome.INVALID;
         }
-        return conditionalConsume(key, now, expected) ? Outcome.CONSUMED : Outcome.INVALID;
+        return consumeWithLogin(key, now, expected, claim);
     }
 
-    /** @return true when this call is the one that consumed the token */
-    private boolean conditionalConsume(Map<String, AttributeValue> key, long now, String fingerprintOrNull) {
-        Map<String, String> names = fingerprintOrNull == null
-                ? Map.of("#pk", "pk", "#c", "consumedAt", "#exp", "expiresAt")
-                : Map.of("#pk", "pk", "#c", "consumedAt", "#exp", "expiresAt", "#fp", "fingerprint");
-        Map<String, AttributeValue> values = fingerprintOrNull == null
-                ? Map.of(":now", n(now))
-                : Map.of(":now", n(now), ":fp", s(fingerprintOrNull));
-        String condition = "attribute_exists(#pk) AND attribute_not_exists(#c) AND #exp > :now"
-                + (fingerprintOrNull == null ? "" : " AND #fp = :fp");
+    /** [0] 토큰 소비, [1] 로그인 사용 기록. 둘 다 어긋나면 앞선 항목(토큰)으로 답한다. */
+    private Outcome consumeWithLogin(Map<String, AttributeValue> key, long now, String fingerprint, Claim claim) {
+        String interactionHash = sha256Hex(claim.interactionUid());
+        List<TransactWriteItem> items = List.of(
+                DynamoTransactions.update(identityTable, key, "SET #c = :now",
+                        "attribute_exists(#pk) AND attribute_not_exists(#c) AND #exp > :now AND #fp = :fp",
+                        Map.of("#pk", "pk", "#c", "consumedAt", "#exp", "expiresAt", "#fp", "fingerprint"),
+                        Map.of(":now", n(now), ":fp", s(fingerprint))),
+                DynamoTransactions.put(identityTable,
+                        Map.of("pk", s("ACCT#" + claim.accountId()), "sk", s(LOGIN_USE_PREFIX + claim.loginAt()),
+                                "interactionHash", s(interactionHash),
+                                "ttl", n(claim.loginAt() + LoginEvidence.WINDOW_SECONDS + CLEANUP_GRACE_SECONDS)),
+                        "attribute_not_exists(#pk) OR #ih = :ih",
+                        Map.of("#pk", "pk", "#ih", "interactionHash"), Map.of(":ih", s(interactionHash))));
+        DynamoTransactions.Outcome outcome;
+        try {
+            outcome = transactions.executeWithRetry(items, SecureTokenGenerator.uuidV4().toString());
+        } catch (AccountStatusStoreException failure) {
+            throw unavailable(failure);
+        }
+        return switch (outcome) {
+            case DynamoTransactions.Committed ignored -> Outcome.CONSUMED;
+            case DynamoTransactions.ConditionFailed failed when failed.index() == 0 -> Outcome.INVALID;
+            case DynamoTransactions.ConditionFailed ignored -> Outcome.LOGIN_ALREADY_USED;
+            case DynamoTransactions.Conflict ignored -> throw unavailable(null);
+        };
+    }
+
+    private void burn(Map<String, AttributeValue> key, long now) {
+        Map<String, String> names = Map.of("#pk", "pk", "#c", "consumedAt", "#exp", "expiresAt");
+        Map<String, AttributeValue> values = Map.of(":now", n(now));
+        String condition = "attribute_exists(#pk) AND attribute_not_exists(#c) AND #exp > :now";
         String update = "SET #c = :now";
         DynamoTransactions.requireMatchingPlaceholders(names, values, update, condition);
         try {
             dynamo.updateItem(UpdateItemRequest.builder().tableName(identityTable).key(key)
                     .updateExpression(update).conditionExpression(condition)
                     .expressionAttributeNames(names).expressionAttributeValues(values).build());
-            return true;
-        } catch (ConditionalCheckFailedException lost) {
-            return false;
-        } catch (SdkException failure) {
-            if (fingerprintOrNull == null) {
-                return false;
-            }
-            throw unavailable(failure);
+        } catch (SdkException ignored) {
+            // 어느 쪽이든 이 제시는 INVALID다.
         }
     }
 

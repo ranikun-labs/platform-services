@@ -11,6 +11,7 @@ import com.ranikunlabs.platform.identity.application.port.handoff.HandoffGrant;
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffRecord;
 import com.ranikunlabs.platform.identity.application.port.handoff.IdentityHandoffStorePort;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -47,6 +48,7 @@ class IdentityBridgeHandoffServiceTest {
     /** Lowercase hex SHA-256 of the presented Bearer token (RPL-447). Core passes only this hash, never the raw token. */
     private static final String BEARER = "1".repeat(64);
 
+    private static final LoginEvidence LOGIN = new LoginEvidence(NOW, INTERACTION);
     private final UUID account = UUID.randomUUID();
     private AccountStatusMirrorPort mirror;
     private IdentityHandoffStorePort store;
@@ -67,7 +69,7 @@ class IdentityBridgeHandoffServiceTest {
     }
 
     private HandoffGrant confirm() {
-        return service.createHandoff(account, "client-42", INTERACTION, BINDING, TOKEN, BEARER, "read write");
+        return service.createHandoff(account, "client-42", INTERACTION, BINDING, TOKEN, BEARER, "read write", LOGIN);
     }
 
     private Reason refusedReason(Runnable call) {
@@ -136,9 +138,9 @@ class IdentityBridgeHandoffServiceTest {
 
     @Test
     void missingTokenIsRefusedBeforeMirrorOrTokenCheck() {
-        assertThat(refusedReason(() -> service.createHandoff(account, "client", INTERACTION, BINDING, null, BEARER, "read write")))
+        assertThat(refusedReason(() -> service.createHandoff(account, "client", INTERACTION, BINDING, null, BEARER, "read write", LOGIN)))
                 .isEqualTo(Reason.CONSENT_TOKEN_INVALID);
-        assertThat(refusedReason(() -> service.createHandoff(account, "client", INTERACTION, BINDING, "", BEARER, "read write")))
+        assertThat(refusedReason(() -> service.createHandoff(account, "client", INTERACTION, BINDING, "", BEARER, "read write", LOGIN)))
                 .isEqualTo(Reason.CONSENT_TOKEN_INVALID);
         verifyNoInteractions(mirror, tokens, store);
     }
@@ -146,7 +148,7 @@ class IdentityBridgeHandoffServiceTest {
     @Test
     void defaultTokenPortRefusesEveryTokenSoNoHandoffIsCreated() {
         var defaultService = new IdentityBridgeHandoffService(mirror, store, clock, SKEW, new SecureRandom());
-        assertThat(refusedReason(() -> defaultService.createHandoff(account, "client", INTERACTION, BINDING, TOKEN, BEARER, "read write")))
+        assertThat(refusedReason(() -> defaultService.createHandoff(account, "client", INTERACTION, BINDING, TOKEN, BEARER, "read write", LOGIN)))
                 .isEqualTo(Reason.CONSENT_TOKEN_INVALID);
         verifyNoInteractions(store);
     }
@@ -172,7 +174,7 @@ class IdentityBridgeHandoffServiceTest {
     @ParameterizedTest
     @MethodSource("malformedBindings")
     void bindingMustBeLowercaseSha256Hex(String binding) {
-        assertThatThrownBy(() -> service.createHandoff(account, "client", INTERACTION, binding, TOKEN, BEARER, "read write"))
+        assertThatThrownBy(() -> service.createHandoff(account, "client", INTERACTION, binding, TOKEN, BEARER, "read write", LOGIN))
                 .isInstanceOfSatisfying(HandoffFailureException.class, e -> assertThat(e.reason()).isEqualTo(Reason.INVALID_BINDING));
         verifyNoInteractions(mirror, tokens, store);
     }
@@ -184,14 +186,14 @@ class IdentityBridgeHandoffServiceTest {
     @ParameterizedTest
     @MethodSource("malformedInteractions")
     void interactionUidMustBeBoundedPrintableAscii(String interaction) {
-        assertThat(refusedReason(() -> service.createHandoff(account, "client", interaction, BINDING, TOKEN, BEARER, "read write")))
+        assertThat(refusedReason(() -> service.createHandoff(account, "client", interaction, BINDING, TOKEN, BEARER, "read write", LOGIN)))
                 .isEqualTo(Reason.INVALID_INTERACTION);
         verifyNoInteractions(mirror, tokens, store);
     }
 
     @Test
     void blankClientIsRefusedBeforeAnyStorageCall() {
-        assertThatThrownBy(() -> service.createHandoff(account, " ", INTERACTION, BINDING, TOKEN, BEARER, "read write"))
+        assertThatThrownBy(() -> service.createHandoff(account, " ", INTERACTION, BINDING, TOKEN, BEARER, "read write", LOGIN))
                 .isInstanceOfSatisfying(HandoffFailureException.class, e -> assertThat(e.reason()).isEqualTo(Reason.INVALID_CLIENT));
         verifyNoInteractions(mirror, tokens, store);
     }
