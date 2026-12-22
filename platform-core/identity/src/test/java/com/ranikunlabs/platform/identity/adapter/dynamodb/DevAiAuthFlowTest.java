@@ -743,7 +743,7 @@ class DevAiAuthFlowTest {
 
     private static com.ranikunlabs.platform.identity.DevAiAuthProperties defaults() {
         return new com.ranikunlabs.platform.identity.DevAiAuthProperties(true, "dev", "t", "i", "a", "s", "e", "k",
-                java.util.List.of("https://o"), null, "dev", null, 1L, 1L, 1, 1L, null, null, null, null, null, null);
+                java.util.List.of("https://o"), null, "dev", null, 1L, 1L, 1, 1L, null, null, null, null, null, null, null);
     }
 
     @Test
