@@ -44,4 +44,10 @@ dependencies {
 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+    // CI 로그에 시험 건수와 실패 원인이 남도록 한다(건수가 안 보이면 실행 여부를 확인할 수 없다).
+    testLogging {
+        events("passed", "skipped", "failed")
+        showStandardStreams = false
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.SHORT
+    }
 }

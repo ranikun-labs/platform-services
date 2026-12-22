@@ -27,16 +27,24 @@ tx.add(businessPut);                       // 업무 항목
 outbox.stage(tx, new OutboxEvent(id, "notification.requested", partitionKey, payloadJson, now));
 new DynamoTransactions(client, 0).execute(tx, UUID.randomUUID().toString()); // Committed 또는 ConditionFailed(index)
 
-// 2) 릴레이
+// 2) 릴레이. 발행과 완료 기록은 서로 다른 try로 나눈다.
 for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
     try {
         publish(c.event());                // 발행 (외부 호출)
-        relay.markPublished(c, now);       // false면 다른 릴레이가 인수했다
     } catch (RuntimeException failure) {
         relay.markFailed(c, now, failure.getMessage());
+        continue;
     }
+    // 발행은 끝났다. 완료 기록이 실패하거나 false여도 발행을 되돌릴 수 없다.
+    relay.markPublished(c, now);           // false: 인수당했거나 DEAD(발행됐을 수 있음)
 }
 ```
+
+릴레이 시간 조건(운영자가 지켜야 한다):
+
+- 묶음 크기 × 건당 발행 시간 < leaseDuration. 임대가 발행 도중 만료되면 다른 릴레이가 같은 건을 다시 집는다.
+- leaseDuration은 릴레이 간 최대 시계 차이보다 충분히 커야 한다. 시계가 어긋나면 살아 있는 임대를 만료로 볼 수 있다.
+- 두 조건을 어기면 중복 발행이 늘어난다(정확성은 소비자 멱등성이 지킨다).
 
 ## 상태와 전이
 
@@ -53,7 +61,15 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 - 동시 claim: 두 릴레이가 같은 시각에 claim해도 한 건을 둘 다 얻지 못한다. DynamoDB에서는 읽은 스냅샷(status·fence·due_at)이 같을 때만 갱신하는 조건부 쓰기로 보장한다.
 - 임대 만료 후 재claim: fence가 올라간다. 낡은 임대의 발행 완료·실패 기록은 fence 불일치로 버려진다.
 - 크래시(claim 후 발행 전): 임대 만료 뒤 다시 집힌다. 발행은 최소 한 번(at-least-once)이다.
+- 시간 중간 실패(DynamoDB claim): 건마다 임대를 저장하므로, 저장소 예외가 나면 그때까지 임대한 건은 호출자에게 돌려준다. 한 건도 못 얻었을 때만 예외를 던진다. 깨진 항목은 건 단위로 건너뛰고 `OutboxObserver.itemSkipped`로 알린다. 중단은 `claimStopped`로 알린다.
+- 예외가 난 바로 그 건은 저장소에 실제로 커밋됐을 수 있다. 응답을 받지 못한 쓰기는 임대 1회를 소모한 것으로 본다. 반복 실패가 이 건을 DEAD로 만들 수 있다(한계).
 - 발행 완료 기록이 실패하면 같은 이벤트가 다시 발행된다. 소비자가 eventId로 중복을 흡수해야 한다.
+- `markPublished`가 false를 돌려주면 "인수당했다"는 뜻만은 아니다. 건이 이미 DEAD일 수도 있다. 그 경우 외부 발행은 이미 나갔을 수 있다.
+
+## 계약: 재기록 때 createdAt을 고정한다
+
+- `contentHash()`는 eventType·partitionKey·createdAt·payload를 모두 포함한다. 같은 eventId로 재기록할 때 createdAt이 바뀌면 `CONFLICT_DIFFERENT_CONTENT`가 된다.
+- 따라서 재시도하는 호출자는 eventId뿐 아니라 createdAt도 처음 값으로 고정해야 한다. 재시도 때 현재 시각으로 다시 만들면 안 된다.
 
 ## 보장하지 않는 것
 
@@ -63,6 +79,9 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 - 발행 후 자동 정리. 보존 기간과 TTL은 이 모듈이 정하지 않는다.
 - 시각 정밀도 밀리초 초과. 저장소 어댑터는 밀리초로 저장하며 `OutboxEvent`는 생성 시 밀리초로 자른다.
 - 페이지네이션 완전성. DynamoDB claim은 샤드별 한 페이지만 읽는다. 한 번의 claim이 `limit`보다 적게 돌려줄 수 있고, 다음 호출이 이어서 처리한다.
+- 샤드 기아. claim은 항상 0번 샤드부터 읽는다. 앞 샤드에 건이 계속 있으면 뒤 샤드가 늦어질 수 있다(시작 샤드 회전은 아직 없다).
+- DEAD 건을 조회하거나 재처리하는 수단은 이 모듈에 없다. `find`로 개별 조회만 한다.
+- 관측 창구의 `lastError`는 RETRY_WAIT·DEAD 전이에서만 기록된다. 전이 방식에 따라 보존 차이가 있다.
 
 ## DynamoDB 항목 구조
 
@@ -97,5 +116,6 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 
 - `InMemoryOutboxContractTest`: TCK 17건을 인메모리 어댑터로 실행한다. 동시 claim은 두 스레드로 시험한다.
 - `FoundationOutboxArchitectureTest`: 허용 의존 목록을 강제한다.
+- `dynamodb.DynamoOutboxClaimFailureTest`: Docker 없이 도는 claim 실패 회귀 시험. 가짜 클라이언트가 N번째 쓰기에서 실패한다. 부분 임대 반환, 실패 0건 때 예외, 깨진 항목 격리를 확인한다.
 - `dynamodb.DynamoOutboxContractIntegrationTest`(`@Tag("real-engine")`): 같은 TCK를 DynamoDB Local 2.5.2(Testcontainers)로 실행한다. Docker가 없으면 건너뛰지 않고 실패한다.
 - PostgreSQL 어댑터: 이번 범위에 없다(NOT_RUN). Docker 없이 검증할 수 없어 출하하지 않았다.

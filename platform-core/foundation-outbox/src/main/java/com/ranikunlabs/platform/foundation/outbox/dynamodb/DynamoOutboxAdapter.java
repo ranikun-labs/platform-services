@@ -75,14 +75,26 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
     private final String dueIndex;
     private final int shardCount;
     private final OutboxPolicy policy;
+    private final OutboxObserver observer;
+
+    /** 건너뛴 항목과 중단된 claim을 호출자가 관측하는 창구. 조용히 삼키지 않기 위해 필수다. */
+    public interface OutboxObserver {
+        /** 항목이 깨져 건너뛰었다(예: payload 없음). 뒤 항목과 뒤 샤드는 계속 처리한다. */
+        void itemSkipped(String key, RuntimeException cause);
+
+        /** 저장소 예외로 claim을 멈췄다. 이미 임대한 {@code claimedSoFar}건은 호출자에게 돌려준다. */
+        void claimStopped(RuntimeException cause, int claimedSoFar);
+    }
 
     /**
      * @param table 항목을 둘 테이블. 호출자 소유이며 이 모듈은 만들거나 바꾸지 않는다.
      * @param dueIndex 희소 색인(gsi_pk, gsi_sk)을 가진 보조 색인. 투영은 ALL이어야 한다.
      * @param shardCount 색인 샤드 수(1 이상). claim은 샤드를 차례로 조회하므로 키우면 조회 비용이 는다.
      * @param policy 재시도·임대 정책. 모든 값은 호출자가 명시한다.
+     * @param observer 건너뛴 항목과 중단된 claim을 받는다. 필수다.
      */
-    public DynamoOutboxAdapter(DynamoDbClient client, String table, String dueIndex, int shardCount, OutboxPolicy policy) {
+    public DynamoOutboxAdapter(DynamoDbClient client, String table, String dueIndex, int shardCount,
+                               OutboxPolicy policy, OutboxObserver observer) {
         this.client = Objects.requireNonNull(client, "client");
         this.table = requireText(table, "table");
         this.dueIndex = requireText(dueIndex, "dueIndex");
@@ -91,6 +103,7 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         }
         this.shardCount = shardCount;
         this.policy = Objects.requireNonNull(policy, "policy");
+        this.observer = Objects.requireNonNull(observer, "observer");
         // 재시도 간격 0. 충돌 재시도는 발행 완료·실패 기록에만 쓴다(runMark).
         this.transactions = new DynamoTransactions(client, 0);
     }
@@ -136,38 +149,59 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         }
         Instant truncatedNow = now.truncatedTo(ChronoUnit.MILLIS);
         String bound = TIME.format(truncatedNow) + BOUND_SUFFIX;
+        // 건마다 저장소에 커밋되므로(임대 기록) 이미 임대한 건을 잃지 않도록 예외 시 지금까지의 결과를 돌려준다.
         List<ClaimedEvent> claimed = new ArrayList<>();
-        for (int shard = 0; shard < shardCount && claimed.size() < limit; shard++) {
-            QueryResponse page = client.query(QueryRequest.builder()
-                    .tableName(table)
-                    .indexName(dueIndex)
-                    .keyConditionExpression("#gp = :gp AND #gs <= :bound")
-                    .expressionAttributeNames(Map.of("#gp", "gsi_pk", "#gs", "gsi_sk"))
-                    .expressionAttributeValues(Map.of(
-                            ":gp", s(SHARD_PREFIX + shard),
-                            ":bound", s(bound)))
-                    .limit(limit - claimed.size())
-                    .build());
-            for (Map<String, AttributeValue> item : page.items()) {
-                if (claimed.size() >= limit) {
-                    break;
-                }
-                OutboxRecord record = fromItem(item);
-                if (!isClaimable(record, truncatedNow)) {
-                    continue;
-                }
-                if (record.attempt() >= policy.maxAttempts()) {
-                    // 한도에 닿은 만료 임대는 다시 주지 않고 DEAD로 끝낸다. 조건 실패면 다른 실행이 이미 바꾼 것이다.
-                    casUpdate(deadUpdate(record, "attempt limit reached before lease expiry"));
-                    continue;
-                }
-                Instant leaseUntil = truncatedNow.plus(policy.leaseDuration()).truncatedTo(ChronoUnit.MILLIS);
-                if (casUpdate(leaseUpdate(record, leaseUntil, relayId))) {
-                    claimed.add(new ClaimedEvent(record.event(), record.fence() + 1, record.attempt() + 1, leaseUntil));
+        try {
+            for (int shard = 0; shard < shardCount && claimed.size() < limit; shard++) {
+                QueryResponse page = client.query(QueryRequest.builder()
+                        .tableName(table)
+                        .indexName(dueIndex)
+                        .keyConditionExpression("#gp = :gp AND #gs <= :bound")
+                        .expressionAttributeNames(Map.of("#gp", "gsi_pk", "#gs", "gsi_sk"))
+                        .expressionAttributeValues(Map.of(
+                                ":gp", s(SHARD_PREFIX + shard),
+                                ":bound", s(bound)))
+                        .limit(limit - claimed.size())
+                        .build());
+                for (Map<String, AttributeValue> item : page.items()) {
+                    if (claimed.size() >= limit) {
+                        break;
+                    }
+                    OutboxRecord record;
+                    try {
+                        record = fromItem(item);
+                    } catch (RuntimeException corrupt) {
+                        // 깨진 항목 한 건만 건너뛴다. 뒤 항목과 뒤 샤드는 막지 않는다. 관측 창구로 알린다.
+                        observer.itemSkipped(itemKey(item), corrupt);
+                        continue;
+                    }
+                    if (!isClaimable(record, truncatedNow)) {
+                        continue;
+                    }
+                    if (record.attempt() >= policy.maxAttempts()) {
+                        // 한도에 닿은 만료 임대는 다시 주지 않고 DEAD로 끝낸다. 조건 실패면 다른 실행이 이미 바꾼 것이다.
+                        casUpdate(deadUpdate(record, "attempt limit reached before lease expiry"));
+                        continue;
+                    }
+                    Instant leaseUntil = truncatedNow.plus(policy.leaseDuration()).truncatedTo(ChronoUnit.MILLIS);
+                    if (casUpdate(leaseUpdate(record, leaseUntil, relayId))) {
+                        claimed.add(new ClaimedEvent(record.event(), record.fence() + 1, record.attempt() + 1, leaseUntil));
+                    }
                 }
             }
+        } catch (RuntimeException storageFailure) {
+            if (claimed.isEmpty()) {
+                // 한 건도 임대하지 못했다면 실패를 그대로 알린다. 호출자는 다시 시도할 수 있다.
+                throw storageFailure;
+            }
+            observer.claimStopped(storageFailure, claimed.size());
         }
         return claimed;
+    }
+
+    private static String itemKey(Map<String, AttributeValue> item) {
+        AttributeValue pk = item.get(ATTR_PK);
+        return pk == null || pk.s() == null ? "<pk 없음>" : pk.s();
     }
 
     @Override

@@ -82,7 +82,10 @@ class DynamoOutboxContractIntegrationTest extends OutboxContractSuite {
                         .projection(Projection.builder().projectionType(ProjectionType.ALL).build())
                         .build())
                 .build());
-        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, table, DUE_INDEX, 4, policy);
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, table, DUE_INDEX, 4, policy, new DynamoOutboxAdapter.OutboxObserver() {
+            @Override public void itemSkipped(String key, RuntimeException cause) { }
+            @Override public void claimStopped(RuntimeException cause, int claimedSoFar) { }
+        });
         return new Subject() {
             @Override
             public OutboxRelayPort relay() {
