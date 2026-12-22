@@ -63,7 +63,6 @@ public class GoogleOidcLoginService {
     static final String REASON_STORE_UNAVAILABLE = "store_unavailable";
     static final String REASON_AUTH_TIME_STALE = "auth_time_stale";
     static final String REASON_SIGNUP_CLOSED = "signup_closed";
-    static final String REASON_TAKEOVER_REFUSED = "takeover_refused";
     static final String REASON_AUDIT_FAILED = "audit_failed";
 
     /** 감사 사건(계약 L.8). SIGNUP·PENDING_TAKEOVER는 가입 Transact가 쓴다. */
@@ -210,7 +209,6 @@ public class GoogleOidcLoginService {
                 auditRefusal(inUse.accountId(), AUDIT_EMAIL_IN_USE, entry, now);
                 yield new Failed(EMAIL_IN_USE, entry);
             }
-            case GoogleAccountPort.TakeoverRefused ignored -> general(REASON_TAKEOVER_REFUSED, entry);
             case GoogleAccountPort.NotAuthoritative ignored -> general(REASON_EMAIL_NOT_AUTHORITATIVE, entry);
             // 가입 스위치가 꺼졌다. 리디렉트 흐름이라 HTTP 503 대신 일반 실패 코드로 돌리고, 사유는 로그에만 남긴다.
             case GoogleAccountPort.SignupClosed ignored -> general(REASON_SIGNUP_CLOSED, entry);
