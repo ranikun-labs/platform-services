@@ -97,22 +97,27 @@ class IdentityReverseRuntimeItemsLocalTest {
         runtime.grant(revoked);
         runtime.markRevokePending(revoked);
         runtime.revoke(revoked);
-        List<MigratedItem> items = runtime.dump();
+        List<MigratedItem> items = new ArrayList<>(runtime.dump());
+        // 이 저장소의 지금 코드가 쓰지 않는 두 종류는 키 모양만 만든다.
+        items.add(new MigratedItem(Table.IDENTITY, "GRANT_PENDING#" + ann, "GRANT", Map.of()));
+        items.add(new MigratedItem(Table.IDENTITY, "EMAIL#synthetic-index", "CODESENDS",
+                Map.of("windowStart", RuntimeItemsFixture.NOW, "attemptCount", 1L)));
 
         ReverseResult result = reverse(items);
 
         assertThat(result.issues()).isEmpty();
+        // 가입이 자격을 주는지는 가입 정책이 정한다. 여기서는 런타임이 쓴 값 그대로 되돌아오는지만 본다.
         assertThat(statusAndAccess(result)).containsExactlyInAnyOrderEntriesOf(Map.of(
-                ann, "ACTIVE/GRANTED", pending, "INACTIVE/null", google, "ACTIVE/null",
-                blocked, "SUSPENDED/null", revoked, "ACTIVE/REVOKED"));
+                ann, "ACTIVE/GRANTED", pending, "INACTIVE/null", google, "ACTIVE/" + runtime.devAiAccess(google),
+                blocked, "SUSPENDED/" + runtime.devAiAccess(blocked), revoked, "ACTIVE/REVOKED"));
         assertThat(result.snapshot().credentials()).extracting(CredentialRow::accountId)
                 .containsExactlyInAnyOrder(ann, pending, blocked, revoked);
         assertThat(result.snapshot().externals()).extracting(ExternalRow::accountId).containsExactly(google);
 
-        // 종류별 건수의 합은 입력 수와 같다. 예전 부여 표식을 뺀 모든 되돌림·버림 종류가 실제로 나왔다.
+        // 종류별 건수의 합은 입력 수와 같다. 모든 되돌림·버림 종류가 나왔다.
         assertThat(result.kinds().values().stream().mapToInt(Integer::intValue).sum()).isEqualTo(items.size());
         assertThat(result.kinds().keySet()).containsExactlyInAnyOrderElementsOf(Arrays.stream(IdentityItemKind.values())
-                .filter(kind -> kind.disposition() != Disposition.STOP && kind != IdentityItemKind.GRANT_PENDING).toList());
+                .filter(kind -> kind.disposition() != Disposition.STOP).toList());
         assertThat(result.losses()).containsExactlyInAnyOrderEntriesOf(Map.of(
                 Loss.EMAIL_VERIFIED_AT, 4, Loss.EMAIL_PENDING_EXPIRES_AT, 4, Loss.REVOKED_AFTER, 1,
                 Loss.MCP_REVOKED_AFTER, 2, Loss.CREDENTIAL_TIMESTAMPS, 4, Loss.EXTERNAL_COLUMNS, 1));
@@ -132,7 +137,7 @@ class IdentityReverseRuntimeItemsLocalTest {
 
         assertThat(result.issues()).isEmpty();
         assertThat(statusAndAccess(result)).containsExactlyInAnyOrderEntriesOf(
-                Map.of(stale, "INACTIVE/null", google, "ACTIVE/null"));
+                Map.of(stale, "INACTIVE/null", google, "ACTIVE/" + runtime.devAiAccess(google)));
         assertThat(result.losses()).containsEntry(Loss.EMAIL_TAKEN_OVER, 1);
         insert(result.snapshot());
     }
@@ -327,7 +332,7 @@ class IdentityReverseRuntimeItemsLocalTest {
     @Test
     void 대상_스키마에_담을_열이_없는_차단과_회수는_실패다() {
         UUID blocked = runtime.signUpVerified("blocked", "blocked@example.test");
-        runtime.block(blocked);
+        runtime.overwriteStatus(blocked, "SUSPENDED", null);
         UUID revoked = runtime.signUpVerified("revoked", "revoked@example.test");
         runtime.grant(revoked);
         runtime.revoke(revoked);

@@ -173,8 +173,17 @@ final class RuntimeItemsFixture implements AutoCloseable {
                 .check("signup", "192.0.2.1", 5, 60).allowed()).isTrue();
     }
 
+    /** 자격이 있는 상태로 만든다. 가입이 이미 자격을 줬으면 그대로 둔다. */
     void grant(UUID id) {
-        assertThat(statusService.grantDevAiAutomatically(id)).isTrue();
+        statusService.grantDevAiAutomatically(id);
+        assertThat(devAiAccess(id)).isEqualTo("GRANTED");
+    }
+
+    /** 상태 행의 자격 값. 없으면 null이다. */
+    String devAiAccess(UUID id) {
+        AttributeValue value = client.getItem(b -> b.tableName(STATUS).consistentRead(true)
+                .key(Map.of("accountId", AttributeValue.fromS(id.toString())))).item().get("devAiAccess");
+        return value == null ? null : value.s();
     }
 
     void revoke(UUID id) {
