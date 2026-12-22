@@ -86,6 +86,18 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
 - `dynamodb:TransactWriteItems`(그 안의 `UpdateItem` on account-status, `ConditionCheckItem`과 `PutItem` on identity)
 - `sts:GetCallerIdentity`: 권한 정책 불필요(호출자 확인용)
 
+### 2-3. 이메일로 계정 찾기 (`find-account`, 읽기 전용, RPL-537)
+
+부여 전에 accountId를 알아내는 용도다. 이메일 원문은 저장되지 않으므로 서비스와 같은 HMAC 색인 키로 계산해 찾는다. 쓰기는 없다.
+
+- 실행: `<dev-ai-grant-cli 실행 파일> find-account --email <이메일>`. 실행 세션의 셸 이력을 끈 뒤 실행한다(`set +o history`). 이메일은 명령행 인자로 넘어가므로 공유 채널에 붙이지 않는다.
+- 출력: `accountId`, `accountStatus`(ACTIVE 등, 상태 행이 없으면 `none`), `devAiGranted`(GRANTED 여부), `emailVerified`(이메일 인증 여부). 이메일·HMAC 키·토큰은 출력하지 않는다.
+- 종료 코드: 0 찾음, 1 조회 실패, 2 인자 오류, 3 거부(주체·계정·환경·설정), 4 없음.
+- 추가 설정(이름만 기록, 값은 실행 세션에 주입): `PLATFORM_IDENTITY_DEVAIAUTH_EMAILKEYSECRETID`(이메일 HMAC 키 Secret ID 또는 ARN, 값 아님), `PLATFORM_IDENTITY_DEVAIAUTH_EMAILKEYID`(색인 키 id). 둘 중 하나라도 없으면 거부(3). 값을 SSM 고정 경로에 넣는 것은 운영 세션 Terraform 소관이며 아직 없다(UNKNOWN, 미결).
+- 필요 IAM(운영자 역할, 추가 권한): `secretsmanager:GetSecretValue`를 이메일 HMAC 키 Secret ARN 하나로 한정. 기존 `dynamodb:GetItem`(identity 테이블, account-status 테이블)으로 충분하다. 쓰기 권한은 추가하지 않는다. 이 권한 부여는 운영 세션에서 한다(이 저장소는 IAM을 바꾸지 않는다).
+- 감사: 찾았을 때만 `LOOKUP` 감사 줄을 남긴다(accountRef 해시만, 이메일 없음). 찾지 못한 경우는 감사하지 않는다.
+- 제한: 이 명령은 DynamoDB 모드(`PLATFORM_IDENTITY_STORE=dynamodb` 환경의 계정)만 본다. 실제 DEV 실행과 IAM 부여는 NOT_RUN이다.
+
 ## 3. 회수 (revoke)
 
 1. `revoke(accountId)`를 호출한다.
