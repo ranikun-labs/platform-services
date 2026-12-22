@@ -24,6 +24,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.List;
 import java.util.Map;
 
@@ -327,15 +331,33 @@ class DynamoOutboxClaimBoundTest {
         assertThat(update.updateExpression()).isEqualTo("SET #qgp = :qp, #qgs = :qs");
         assertThat(update.expressionAttributeNames()).containsEntry("#qgp", "gsi_pk").containsEntry("#qgs", "gsi_sk");
         assertThat(update.expressionAttributeValues()).containsEntry(":qp", s("QUARANTINE"));
-        assertThat(update.conditionExpression())
-                .contains("attribute_exists(#pk)")
-                .contains("attribute_not_exists(#j3)")   // payload: 다시 읽을 때 없었다
-                .contains("#j5 = :j5")                   // status
-                .contains("#j6 = :j6")                   // attempt
-                .contains("#j7 = :j7")                   // fence
-                .contains("#j10 = :j10")                 // gsi_pk
-                .contains("#j11 = :j11")                 // gsi_sk
-                .contains("attribute_not_exists(#j8)");  // due_at: 다시 읽을 때 없었다
+        // 자리 번호(#j3 등)가 아니라 속성 이름으로 단언한다. 색인 순서가 바뀌어도 의미가 같아야 한다.
+        Map<String, String> names = update.expressionAttributeNames();
+        Map<String, AttributeValue> values = update.expressionAttributeValues();
+        String condition = update.conditionExpression();
+        Set<String> absent = new HashSet<>();
+        Set<String> exists = new HashSet<>();
+        Matcher not = Pattern.compile("attribute_not_exists\\((#\\w+)\\)").matcher(condition);
+        while (not.find()) {
+            absent.add(names.get(not.group(1)));
+        }
+        Matcher ex = Pattern.compile("attribute_exists\\((#\\w+)\\)").matcher(condition);
+        while (ex.find()) {
+            exists.add(names.get(ex.group(1)));
+        }
+        Map<String, AttributeValue> equal = new HashMap<>();
+        Matcher eq = Pattern.compile("(#\\w+) = (:\\w+)").matcher(condition);
+        while (eq.find()) {
+            equal.put(names.get(eq.group(1)), values.get(eq.group(2)));
+        }
+        assertThat(exists).containsExactly("pk");
+        assertThat(absent).containsExactlyInAnyOrder("payload", "due_at", "published_at");
+        assertThat(equal).containsEntry("status", s("PENDING"))
+                .containsEntry("attempt", n(0))
+                .containsEntry("fence", n(0))
+                .containsEntry("gsi_pk", s("DUE#0"))
+                .containsKey("gsi_sk");
+        assertThat(equal).doesNotContainKey("payload");
         assertThat(update.updateExpression()).doesNotContain("REMOVE").doesNotContain("payload");
     }
 
@@ -598,5 +620,32 @@ class DynamoOutboxClaimBoundTest {
                 r.expressionAttributeValues().get(":q").s().equals("QUARANTINE")
                         && !r.hasExclusiveStartKey()));
         verify(client, never()).transactWriteItems(any(TransactWriteItemsRequest.class));
+    }
+
+    @Test
+    void theOperatorListingFollowsTheCursorToASecondPage() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        Map<String, AttributeValue> lastKey = Map.of("pk", s("OUTBOX#Q1"), "sk", s("META"),
+                "gsi_pk", s("QUARANTINE"), "gsi_sk", s("2026-12-22T00:00:00.000Z#Q1"));
+        when(client.query(any(QueryRequest.class))).thenAnswer(invocation -> {
+            QueryRequest request = invocation.getArgument(0);
+            if (request.expressionAttributeValues().containsKey(":cursor")) {
+                return QueryResponse.builder().items(List.of(broken("Q2", 2))).build();
+            }
+            return QueryResponse.builder().items(List.of(broken("Q1", 1))).lastEvaluatedKey(lastKey).build();
+        });
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, "t", "outbox-due", 1, POLICY,
+                new RecordingObserver());
+
+        DynamoOutboxAdapter.QuarantinedPage first = adapter.listQuarantined(null, 1);
+        DynamoOutboxAdapter.QuarantinedPage second = adapter.listQuarantined(first.nextCursor(), 1);
+
+        assertThat(first.keys()).containsExactly("OUTBOX#Q1");
+        assertThat(second.keys()).containsExactly("OUTBOX#Q2");
+        assertThat(second.nextCursor()).isNull();
+        ArgumentCaptor<QueryRequest> captor = ArgumentCaptor.forClass(QueryRequest.class);
+        verify(client, times(2)).query(captor.capture());
+        assertThat(captor.getAllValues().get(1).expressionAttributeValues().get(":cursor").s())
+                .isEqualTo("2026-12-22T00:00:00.000Z#Q1");
     }
 }
