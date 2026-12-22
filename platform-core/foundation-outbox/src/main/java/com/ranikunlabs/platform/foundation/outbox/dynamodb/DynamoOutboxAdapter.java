@@ -20,6 +20,7 @@ import com.ranikunlabs.platform.foundation.outbox.OutboxStatus;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
@@ -34,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -60,7 +62,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <h2>claim 순회</h2>
  * <p>시작 샤드는 호출마다 한 칸씩 돈다(샤드 기아 방지). 샤드 안에서는 페이지를 따라 읽는다.
  * 한 호출이 읽는 페이지 수는 {@code maxPagesPerClaim}으로 제한한다. 상한에 닿으면 그때까지 임대한 건만 돌려주고 끝낸다.
- * 깨진 항목은 건너뛰면서 가져가기 색인에서 격리 파티션으로 옮기므로, 다음 호출에는 다시 읽히지 않는다.
+ * 색인 투영이 깨져 보이면 일관된 읽기로 다시 확인한다. 그때도 명백히 깨졌을 때만 격리 파티션으로 옮기므로 다음 호출에는 다시 읽히지 않는다.
  * 저장소 오류는 부분 반환 규칙을 따른다({@link OutboxRelayPort#claimDue}).
  */
 public final class DynamoOutboxAdapter implements OutboxAppendPort<List<TransactWriteItem>>, OutboxRelayPort {
@@ -73,8 +75,13 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
     private static final String DEAD_PARTITION = "DEAD";
     /** 깨진 항목을 옮기는 격리 파티션. DEAD와 달리 claim도 DEAD 목록도 이 값을 읽지 않는다. */
     private static final String QUARANTINE_PARTITION = "QUARANTINE";
-    /** 격리 쓰기의 조건에 넣는 색인 속성. 읽은 값과 같을 때만 옮긴다. 다른 쓰기는 이 중 하나를 바꾼다. */
-    private static final List<String> GUARD_ATTRS = List.of("gsi_pk", "gsi_sk", "status", "fence", "attempt", "due_at");
+    /**
+     * 격리 판정에 쓰인 속성. 격리 쓰기는 다시 읽은 항목에서 이 속성들의 값(또는 부재)이 그대로일 때만 옮긴다.
+     * payload는 큰 값이므로 존재 여부만 확인한다.
+     */
+    private static final List<String> JUDGED_ATTRS = List.of("event_id", "event_type", "partition_key", "payload",
+            "created_at", "status", "attempt", "fence", "due_at", "published_at", "gsi_pk", "gsi_sk");
+    private static final Set<String> EXISTENCE_ONLY = Set.of("payload");
     private static final int REASON_MAX_CHARS = 512;
 
     private static final DateTimeFormatter TIME = DateTimeFormatter
@@ -174,6 +181,10 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         if (maxPagesPerClaim < 1) {
             throw new IllegalArgumentException("maxPagesPerClaim must be at least 1 (an unbounded claim is not allowed)");
         }
+        if (maxPagesPerClaim < shardCount) {
+            // 샤드마다 최소 한 페이지를 읽어야 빈 샤드도 확인된다. 상한이 샤드 수보다 작으면 뒤 샤드가 매번 밀린다.
+            throw new IllegalArgumentException("maxPagesPerClaim must be at least shardCount (each shard needs one page)");
+        }
         this.shardCount = shardCount;
         this.policy = Objects.requireNonNull(policy, "policy");
         this.observer = Objects.requireNonNull(observer, "observer");
@@ -224,6 +235,7 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         int start = Math.floorMod(nextStartShard.getAndIncrement(), shardCount);
         List<ClaimedEvent> claimed = new ArrayList<>();
         int pagesRead = 0;
+        ClaimCall call = new ClaimCall();
         try {
             shards:
             for (int k = 0; k < shardCount && claimed.size() < limit; k++) {
@@ -253,7 +265,7 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                         if (claimed.size() >= limit) {
                             break;
                         }
-                        leaseOrSkip(item, truncatedNow, relayId, claimed);
+                        leaseOrSkip(item, truncatedNow, relayId, claimed, call);
                     }
                     startKey = page.hasLastEvaluatedKey() ? page.lastEvaluatedKey() : null;
                 } while (startKey != null && claimed.size() < limit);
@@ -267,14 +279,18 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         return claimed;
     }
 
-    private void leaseOrSkip(Map<String, AttributeValue> item, Instant now, String relayId, List<ClaimedEvent> claimed) {
+    private void leaseOrSkip(Map<String, AttributeValue> item, Instant now, String relayId, List<ClaimedEvent> claimed,
+                             ClaimCall call) {
         OutboxRecord record;
         try {
             record = fromItem(item);
-        } catch (RuntimeException corrupt) {
-            notifySkipped(itemKey(item), corrupt);
-            quarantine(item, now);
-            return;
+        } catch (RuntimeException projectionBroken) {
+            // 색인 투영이 깨져 보였을 뿐일 수 있다(투영에 payload가 없음, 읽은 뒤 복구됨). 다시 읽고 판단한다.
+            Map<String, AttributeValue> healthy = recheckBroken(item, projectionBroken, now, call);
+            if (healthy == null) {
+                return;
+            }
+            record = fromItem(healthy);
         }
         if (!isClaimable(record, now)) {
             return;
@@ -395,6 +411,41 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         return new QuarantinedPage(keys, next);
     }
 
+    /**
+     * 격리된 건을 운영자가 명시적으로 되돌린다. 조건: 현재 격리 파티션이고, 일관된 읽기로 다시 읽은 항목이 역직렬화된다.
+     * 되돌릴 때 색인 키(due 샤드·정렬 키)를 지금 값으로 다시 계산한다. PUBLISHED·DEAD는 되돌리지 않는다.
+     * 조건이 맞지 않으면 false이고 아무 것도 바꾸지 않는다.
+     */
+    public boolean releaseQuarantined(String eventId) {
+        Objects.requireNonNull(eventId, "eventId");
+        Map<String, AttributeValue> fresh = readConsistent(
+                Map.of(ATTR_PK, s(KEY_PREFIX + eventId), ATTR_SK, s(SK_META)));
+        if (fresh == null || !QUARANTINE_PARTITION.equals(optionalStr(fresh, "gsi_pk"))) {
+            return false;
+        }
+        OutboxRecord record;
+        try {
+            record = fromItem(fresh);
+        } catch (RuntimeException stillBroken) {
+            return false;
+        }
+        if (record.status() == OutboxStatus.PUBLISHED || record.status() == OutboxStatus.DEAD) {
+            return false;
+        }
+        Guard guard = guardOf(fresh);
+        Map<String, String> names = new HashMap<>(guard.names());
+        names.put("#rgp", "gsi_pk");
+        names.put("#rgs", "gsi_sk");
+        Map<String, AttributeValue> values = new HashMap<>(guard.values());
+        values.put(":rp", s(shardKey(eventId)));
+        values.put(":rs", s(OutboxSortKey.of(record.dueAt(), eventId)));
+        return casUpdate(DynamoTransactions.update(table,
+                keyOf(eventId),
+                "SET #rgp = :rp, #rgs = :rs",
+                guard.condition(),
+                names, values));
+    }
+
     @Override
     public boolean requeueDead(String eventId, long expectedFence, Instant now) {
         Instant at = now.truncatedTo(ChronoUnit.MILLIS);
@@ -466,50 +517,134 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                         ":expDue", s(TIME.format(record.dueAt()))));
     }
 
+    /** claim 한 번 안의 격리 상태. 재읽기나 격리 쓰기가 한 번 실패하면 이 호출에서는 더 격리하지 않는다. */
+    private static final class ClaimCall {
+        boolean quarantineOpen = true;
+    }
+
+    /** 격리 쓰기의 조건(판정 근거 속성의 값 또는 부재)과 이름·값 치환. */
+    private record Guard(Map<String, String> names, Map<String, AttributeValue> values, String condition) {
+    }
+
     /**
-     * 깨진 항목을 가져가기 색인에서 격리 파티션으로 옮긴다. 원본 속성은 그대로 둔다.
-     * 조건은 "읽은 시점의 색인 키와 상태 속성이 그대로일 때만"이다. 다른 워커가 먼저 바꿨거나 낡은 색인 후보였다면
-     * 쓰지 않고 다음 claim이 다시 판단한다. 정상 건을 실수로 옮기지 않기 위한 조건이다.
-     * 저장소 실패는 관측자에 알리고 삼킨다. claim 전체를 멈추지 않는다.
+     * 색인 투영이 깨져 보일 때의 처리. 일관된 읽기로 다시 읽고, 그때도 명백히 깨졌을 때만 격리한다.
+     * 다시 읽은 항목이 정상이면 그 값을 돌려주어 정상 경로로 임대한다. 건너뛰면 null을 돌려준다.
+     * 모르는 상태값은 버전 차이로 보고 격리하지 않는다. 건너뛰고 알린다.
      */
-    private void quarantine(Map<String, AttributeValue> item, Instant now) {
-        AttributeValue pk = item.get(ATTR_PK);
-        AttributeValue sk = item.get(ATTR_SK);
-        if (pk == null || pk.s() == null || sk == null) {
-            // 기본 키가 없으면 항목의 주소를 만들 수 없다. 색인에 남고 itemSkipped로만 드러난다.
-            return;
+    private Map<String, AttributeValue> recheckBroken(Map<String, AttributeValue> projection, RuntimeException cause,
+                                                      Instant now, ClaimCall call) {
+        String key = itemKey(projection);
+        if (!call.quarantineOpen || hasUnknownStatus(projection)) {
+            notifySkipped(key, cause);
+            return null;
+        }
+        Map<String, AttributeValue> fresh;
+        try {
+            fresh = readConsistent(projection);
+        } catch (RuntimeException readFailure) {
+            call.quarantineOpen = false;
+            notifySkipped(key, cause);
+            notifyQuarantineFailed(key, readFailure);
+            return null;
+        }
+        if (fresh == null) {
+            // 다시 읽으니 항목이 없다(삭제됐거나 키를 알 수 없다). 격리할 대상이 없다.
+            notifySkipped(key, cause);
+            return null;
         }
         try {
-            Map<String, String> names = new HashMap<>();
-            Map<String, AttributeValue> values = new HashMap<>();
-            List<String> conditions = new ArrayList<>();
-            names.put("#pk", ATTR_PK);
-            conditions.add("attribute_exists(#pk)");
-            for (int i = 0; i < GUARD_ATTRS.size(); i++) {
-                String name = "#g" + i;
-                names.put(name, GUARD_ATTRS.get(i));
-                AttributeValue read = item.get(GUARD_ATTRS.get(i));
-                if (read == null) {
-                    conditions.add("attribute_not_exists(" + name + ")");
-                } else {
-                    String value = ":g" + i;
-                    values.put(value, read);
-                    conditions.add(name + " = " + value);
-                }
+            fromItem(fresh);
+            return fresh;
+        } catch (RuntimeException stillBroken) {
+            notifySkipped(key, stillBroken);
+            if (!hasUnknownStatus(fresh)) {
+                quarantine(fresh, now, call);
             }
-            String eventIdPart = pk.s().startsWith(KEY_PREFIX) ? pk.s().substring(KEY_PREFIX.length()) : pk.s();
+            return null;
+        }
+    }
+
+    /** 기본 키로 일관된 읽기를 한다. 없으면 null. */
+    private Map<String, AttributeValue> readConsistent(Map<String, AttributeValue> item) {
+        AttributeValue pk = item.get(ATTR_PK);
+        AttributeValue sk = item.get(ATTR_SK);
+        if (pk == null || sk == null) {
+            return null;
+        }
+        GetItemResponse response = client.getItem(GetItemRequest.builder()
+                .tableName(table)
+                .key(Map.of(ATTR_PK, pk, ATTR_SK, sk))
+                .consistentRead(true)
+                .build());
+        Map<String, AttributeValue> fresh = response == null ? null : response.item();
+        return fresh == null || fresh.isEmpty() ? null : fresh;
+    }
+
+    /**
+     * 다시 읽은 깨진 항목을 가져가기 색인에서 격리 파티션으로 옮긴다. 원본 속성은 그대로 둔다.
+     * 조건은 다시 읽은 시점의 판정 근거 속성이 그대로일 때만이다. 그 사이에 운영자가 payload를 복구했거나
+     * 다른 워커가 바꿨으면 쓰지 않는다. 쓰기 실패는 관측자에 알리고, 이 호출의 나머지 격리는 멈춘다.
+     */
+    private void quarantine(Map<String, AttributeValue> fresh, Instant now, ClaimCall call) {
+        String key = itemKey(fresh);
+        try {
+            AttributeValue pk = fresh.get(ATTR_PK);
+            AttributeValue sk = fresh.get(ATTR_SK);
+            Guard guard = guardOf(fresh);
+            Map<String, String> names = new HashMap<>(guard.names());
             names.put("#qgp", "gsi_pk");
             names.put("#qgs", "gsi_sk");
+            Map<String, AttributeValue> values = new HashMap<>(guard.values());
             values.put(":qp", s(QUARANTINE_PARTITION));
-            values.put(":qs", s(OutboxSortKey.of(now, eventIdPart)));
+            values.put(":qs", s(OutboxSortKey.of(now, pk.s().substring(KEY_PREFIX.length()))));
             casUpdate(DynamoTransactions.update(table,
                     Map.of(ATTR_PK, pk, ATTR_SK, sk),
                     "SET #qgp = :qp, #qgs = :qs",
-                    String.join(" AND ", conditions),
+                    guard.condition(),
                     names, values));
         } catch (RuntimeException failure) {
-            notifyQuarantineFailed(pk.s(), failure);
+            call.quarantineOpen = false;
+            notifyQuarantineFailed(key, failure);
         }
+    }
+
+    /** 판정 근거 속성으로 조건을 만든다. 읽은 값이 있으면 같을 때, 없었으면 없을 때만 참이다. */
+    private static Guard guardOf(Map<String, AttributeValue> item) {
+        Map<String, String> names = new HashMap<>();
+        Map<String, AttributeValue> values = new HashMap<>();
+        List<String> conditions = new ArrayList<>();
+        names.put("#pk", ATTR_PK);
+        conditions.add("attribute_exists(#pk)");
+        for (int i = 0; i < JUDGED_ATTRS.size(); i++) {
+            String attr = JUDGED_ATTRS.get(i);
+            String name = "#j" + i;
+            names.put(name, attr);
+            AttributeValue read = item.get(attr);
+            if (read == null) {
+                conditions.add("attribute_not_exists(" + name + ")");
+            } else if (EXISTENCE_ONLY.contains(attr)) {
+                conditions.add("attribute_exists(" + name + ")");
+            } else {
+                String value = ":j" + i;
+                values.put(value, read);
+                conditions.add(name + " = " + value);
+            }
+        }
+        return new Guard(names, values, String.join(" AND ", conditions));
+    }
+
+    /** 정의되지 않은 상태값인지. 버전 차이로 보고 격리하지 않는다. */
+    private static boolean hasUnknownStatus(Map<String, AttributeValue> item) {
+        AttributeValue status = item.get("status");
+        if (status == null || status.s() == null) {
+            return false;
+        }
+        for (OutboxStatus known : OutboxStatus.values()) {
+            if (known.name().equals(status.s())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private TransactWriteItem leaseUpdate(OutboxRecord record, Instant leaseUntil, String relayId) {
@@ -598,6 +733,10 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         return item;
     }
 
+    /**
+     * 항목을 모델로 바꾼다. 명백한 손상(필수 속성 부재, 형식 불가, due 색인 상태인데 due_at 없음)은 예외로 알린다.
+     * 모르는 상태값은 여기서 예외가 나지만, 격리 대상이 아니다({@link #hasUnknownStatus}로 따로 거른다).
+     */
     private OutboxRecord fromItem(Map<String, AttributeValue> item) {
         OutboxEvent event = new OutboxEvent(
                 str(item, "event_id"),
@@ -605,12 +744,18 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                 str(item, "partition_key"),
                 str(item, "payload"),
                 Instant.parse(str(item, "created_at")));
+        OutboxStatus status = OutboxStatus.valueOf(str(item, "status"));
+        Instant dueAt = optionalInstant(item, "due_at");
+        if (dueAt == null && (status == OutboxStatus.PENDING || status == OutboxStatus.RETRY_WAIT
+                || status == OutboxStatus.LEASED)) {
+            throw new TransactionStoreException("corrupt outbox item: missing due_at for a due-index state", null);
+        }
         return new OutboxRecord(
                 event,
-                OutboxStatus.valueOf(str(item, "status")),
+                status,
                 Integer.parseInt(num(item, "attempt")),
                 Long.parseLong(num(item, "fence")),
-                optionalInstant(item, "due_at"),
+                dueAt,
                 optionalInstant(item, "published_at"),
                 optionalStr(item, "owner"),
                 optionalStr(item, "last_error"));

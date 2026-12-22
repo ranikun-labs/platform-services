@@ -82,6 +82,8 @@ claim 한 번이 읽는 페이지 수는 `maxPagesPerClaim`(기본 `DEFAULT_MAX_
 
 상한에 닿으면 그때까지 임대한 건만 돌려주고 `pageLimitReached`로 알린다. 임대는 이미 커밋됐으므로 잃지 않는다. 깨진 항목은 격리되어 색인에서 빠지므로, 상한 때문에 뒤쪽 정상 건이 영구히 막히지는 않는다. 격리 쓰기가 계속 실패하면 같은 앞쪽 항목이 매 호출 상한을 쓰므로 뒤쪽 건은 그 샤드에서 굶는다. 다른 샤드는 회전으로 계속 처리된다(`quarantineFailed`로 알린다).
 
+상한은 샤드 수 이상이어야 한다(생성자에서 거부한다). 샤드마다 최소 한 페이지를 읽어야 빈 샤드도 확인되기 때문이다. 기본값 10은 샤드 수가 10을 넘으면 생성 시 거부되므로, 샤드가 많으면 상한을 샤드 수 이상으로 올린다. 그때는 위 시간 공식을 다시 계산한다.
+
 ## 계약: 재기록 때 createdAt을 고정한다
 
 - `contentHash()`는 eventType·partitionKey·createdAt·payload를 모두 포함한다. 같은 eventId로 재기록할 때 createdAt이 바뀌면 `CONFLICT_DIFFERENT_CONTENT`가 된다.
@@ -105,9 +107,14 @@ claim 한 번이 읽는 페이지 수는 `maxPagesPerClaim`(기본 `DEFAULT_MAX_
 - 키: `pk = OUTBOX#<eventId>`, `sk = META`.
 - 색인 속성(집을 수 있는 상태에서만): `gsi_pk = DUE#<shard>`, `gsi_sk = <dueAt 밀리초 ISO>#<eventId>`.
 - DEAD 건: `gsi_pk = DEAD`, `gsi_sk = <DEAD 전환 시각>#<eventId>`. 같은 보조 색인을 써서 DEAD 목록을 Scan 없이 페이지로 읽는다. 별도 색인을 추가하지 않는다. 테이블·색인 정의는 인프라 소유자가 같은 이름으로 맞춰야 한다.
-- 격리 건: `gsi_pk = QUARANTINE`, `gsi_sk = <격리 시각>#<pk 값>`. 깨진 항목만 간다. 원본 속성(payload 등)은 그대로 둔다. 역직렬화가 되지 않는 항목을 claim 색인에서 빼기 위한 것이며, 같은 보조 색인을 쓴다.
+- 격리 건: `gsi_pk = QUARANTINE`, `gsi_sk = <격리 시각>#<eventId>`(eventId는 pk에서 `OUTBOX#`를 뗀 값). 명백히 손상된 항목만 간다(아래 "격리 대상"). 원본 속성은 그대로 둔다. claim 색인에서만 빠지고, 같은 보조 색인을 쓴다.
 - 발행 완료 건은 두 속성을 지운다(희소 색인).
-- 격리 쓰기 조건: 읽은 시점의 `gsi_pk`·`gsi_sk`·`status`·`fence`·`attempt`·`due_at`이 그대로일 때만 옮긴다(없었던 속성은 `attribute_not_exists`로 확인). 다른 워커가 먼저 바꿨으면 쓰지 않고 다음 claim이 다시 판단한다. 정상 건을 실수로 격리하지 않기 위한 조건이다.
+- 격리 판정 순서: 색인 투영에서 깨져 보여도 **일관된 읽기(ConsistentRead)로 기본 항목을 다시 읽는다.** 다시 읽은 항목이 역직렬화되면 정상으로 보고 그대로 임대한다(투영에 payload가 빠진 경우, 읽은 뒤 복구된 경우). 다시 읽어도 깨졌을 때만 격리한다.
+- 격리 쓰기 조건: 다시 읽은 시점의 판정 근거 속성이 그대로일 때만 옮긴다. 근거 속성은 `event_id`·`event_type`·`partition_key`·`created_at`·`status`·`attempt`·`fence`·`due_at`·`published_at`·`gsi_pk`·`gsi_sk`의 값(또는 부재)이고, `payload`는 존재 여부만 본다(큰 값 비교 회피). 그 사이에 운영자가 복구했거나 다른 워커가 바꿨으면 쓰지 않는다.
+- 보장 범위: "정상 건을 격리하지 않는다"는 판정 근거 속성이 다시 읽기와 쓰기 사이에 바뀌지 않았을 때에만 성립한다. 판정 밖 속성(예: 정상 payload 내용 변경)은 비교하지 않는다.
+- 격리 대상(명백한 손상만): 필수 속성 부재(`event_id`·`event_type`·`partition_key`·`payload`·`created_at`·`status`·`attempt`·`fence`), 형식 불가(숫자·시각 파싱 실패), due 색인 상태(PENDING·RETRY_WAIT·LEASED)인데 `due_at` 없음.
+- 격리 제외(건너뛰고 `itemSkipped`로만 알림): 모르는 상태값(버전 차이로 볼 수 있다), 색인 투영이 깨졌지만 기본 항목이 없거나, 이 호출에서 이미 격리 쓰기나 재읽기가 실패해 격리를 멈춘 뒤의 항목.
+- 격리 복구: `releaseQuarantined(eventId)`는 현재 격리 파티션이고 다시 읽은 항목이 역직렬화될 때만 due 색인 키(샤드·정렬 키)를 지금 값으로 다시 계산해 되돌린다. PUBLISHED·DEAD는 되돌리지 않는다. 조건이 맞지 않으면 false.
 - 보조 색인 이름, 샤드 수는 생성자 인자다. 투영은 ALL이어야 한다. 테이블·색인은 호출자(인프라 소유자)가 만든다. 이 모듈은 만들지 않는다.
 - 샤드는 `Math.floorMod(eventId.hashCode(), shardCount)`로 정한다. 샤드 수를 바꾸면 기존 항목의 색인 키가 맞지 않으므로 이주가 필요하다.
 
@@ -115,6 +122,9 @@ claim 한 번이 읽는 페이지 수는 `maxPagesPerClaim`(기본 `DEFAULT_MAX_
 
 - DEAD 목록은 색인 파티션 `DEAD` 하나에 모인다. 건수가 많아지면 쓰기와 조회가 한 파티션에 몰린다. 현재 규모에서는 허용하고 한계로 기록한다.
 - DEAD 목록(`listDead`)은 깨진 DEAD 항목을 조회 때마다 다시 읽고 건너뛴다. 격리는 claim 경로에만 적용한다(알려진 한계).
+- 시간 기한: 격리 재읽기와 쓰기는 건마다 요청을 더 보낸다. 깨진 항목이 많은 샤드에서는 상한 × 건당 시간 공식에 이 비용이 더해진다. 호출 전체 시간 기한은 없다(페이지 수로만 막는다).
+- 색인에 남는 PUBLISHED·DEAD: 색인 키가 정상 제거됐는지 claim 경로가 다시 확인하지 않는다. 낡은 색인 후보는 조건부 쓰기에서 실패해 건너뛴다.
+- `listQuarantined` 커서는 시험으로 고정하지 않았다. 목록 조회는 진단용이다.
 - DEAD 목록을 페이지로 읽는 중 재처리를 하면 정렬 위치가 바뀌어 건이 빠지거나 두 번 보일 수 있다. 재처리 완료 확인은 처음부터 다시 조회한다.
 
 - 격리 쓰기가 저장소 실패로 끝나면 항목은 색인에 남고 다음 claim에서 다시 읽힌다(`quarantineFailed`로 알린다).
