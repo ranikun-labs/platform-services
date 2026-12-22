@@ -199,8 +199,8 @@ public class AccountStatusCommandService {
             WriteResult result = store.revokeDevAiByOperator(accountId, stored, stored.version() + 1, newMcpRevokedAfter,
                     new Audit(OPERATOR_REVOKE_ACTION, clock.instant(), operator, checkedReason));
             if (result == WriteResult.COMMITTED) {
-                // 회수는 이미 남았다. 표식 종결이 막히면 결과는 REVOKED로 두고 표식은 열어 둔다(안전 방향).
-                closePendingOrKeepOpen(accountId, stored.version() + 1);
+                // 회수는 이미 남았다. 종결이 막혀도 새 표식을 만들지 않는다. 기존 표식은 그대로 두고 재실행이 닫는다.
+                closeAfterOperatorRevoke(accountId, stored.version() + 1);
                 return OperatorRevokeResult.REVOKED;
             }
             // 조건 실패는 부여·회수·버전 변화 중 하나다. 다시 읽어 판정한다.
@@ -304,6 +304,22 @@ public class AccountStatusCommandService {
         } catch (AccountStatusStoreException resolveFailure) {
             log.error("dev AI revoke pending resolve failed; pending is kept open; accountRef={}", accountRef(accountId));
             markPendingOrAlarm(accountId);
+        }
+    }
+
+    /**
+     * 운영자 회수 뒤의 표식 종결. 저장소 장애면 경보만 남기고 표식을 새로 만들지 않는다. 새 표식은 재부여를 막는다.
+     * 기존 표식은 열린 채 남고, 같은 명령을 다시 실행하면 ALREADY_REVOKED 경로가 관찰한 version으로 닫는다.
+     */
+    private void closeAfterOperatorRevoke(UUID accountId, long committedVersion) {
+        try {
+            if (store.resolveRevokePending(accountId, committedVersion) == ResolveOutcome.KEPT_OPEN) {
+                log.warn("dev AI operator revoke: pending kept open after the commit; rerun closes it; accountRef={}",
+                        accountRef(accountId));
+            }
+        } catch (AccountStatusStoreException resolveFailure) {
+            log.error("dev AI operator revoke committed but pending close failed; no new mark written; rerun closes it; accountRef={}",
+                    accountRef(accountId));
         }
     }
 

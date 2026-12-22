@@ -26,8 +26,9 @@ import java.util.regex.Pattern;
  * role, STS account, {@code PLATFORM_ENVIRONMENT=dev}, and the account-status feature flag. The reason is checked
  * before any gate and is never printed. The email and the reason do not appear in output.
  *
- * <p>Exit codes: 0 REVOKED (confirm mode also 0), 1 FAILED (storage failure), 2 usage or input, 3 denied,
- * 4 NOT_FOUND, 5 ALREADY_REVOKED, 6 NOT_GRANTED, 7 CONFLICT (condition retries exhausted, rerun is safe).
+ * <p>Exit codes: 0 REVOKED (confirm mode: GRANTED, a revoke would apply), 1 FAILED (storage failure), 2 usage or input,
+ * 3 denied, 4 NOT_FOUND, 5 ALREADY_REVOKED, 6 NOT_GRANTED, 7 CONFLICT (condition retries exhausted, rerun is safe).
+ * Each execute result is also written as one {@code dev_ai_audit} line with a grant-style outcome.
  */
 public final class DevAiRevokeCommand {
 
@@ -131,29 +132,47 @@ public final class DevAiRevokeCommand {
         }
 
         if (!execute) {
-            return confirm(accountId, target);
+            return confirm(accountId, verifiedOperator, target);
         }
         return execute(accountId, verifiedOperator, reason, target);
     }
 
-    private int confirm(UUID accountId, TrustedDevTarget target) {
+    /**
+     * Read-only. Exit 0 means GRANTED (a revoke would change it). 5 means already REVOKED, 6 means no grant record, 4 means
+     * no account row. None of these writes. A target mismatch is denied (3) and audited, as in execute mode.
+     */
+    private int confirm(UUID accountId, String operator, TrustedDevTarget target) {
         Optional<AccountStatusMirror> row;
         try {
             row = executor.inspect(accountId, target);
+        } catch (TargetMismatchException mismatch) {
+            return deny(accountId, "DENIED_TARGET", operator, mismatch.getMessage());
         } catch (RuntimeException failure) {
             err.println("상태 확인 실패: " + failure.getClass().getSimpleName() + ". 쓰기는 하지 않았습니다.");
             return EXIT_FAILED;
         }
         if (row.isEmpty()) {
             out.println("결과: NOT_FOUND");
-            out.println("확인 모드: 아무것도 쓰지 않았습니다.");
+            out.println("확인 모드: 쓰지 않았습니다. 계정 상태 행이 없습니다.");
             return EXIT_NOT_FOUND;
         }
+        AccountStatusMirror mirror = row.get();
         out.println("accountId=" + accountId);
-        out.println("accountStatus=" + row.get().status().name());
-        out.println("devAiGranted=" + row.get().devAiGranted());
-        out.println("확인 모드: 아무것도 쓰지 않았습니다. 회수하려면 " + FLAG_EXECUTE + "를 붙여 다시 실행하세요.");
-        return EXIT_REVOKED;
+        out.println("accountStatus=" + mirror.status().name());
+        out.println("devAiGranted=" + mirror.devAiGranted());
+        if (mirror.devAiGranted()) {
+            out.println("상태: GRANTED. 회수 대상입니다.");
+            out.println("확인 모드: 쓰지 않았습니다. 회수하려면 " + FLAG_EXECUTE + "를 붙여 다시 실행하세요.");
+            return EXIT_REVOKED;
+        }
+        if ("REVOKED".equals(mirror.devAiAccess())) {
+            out.println("상태: 이미 회수됨. 회수 대상이 아닙니다.");
+            out.println("확인 모드: 쓰지 않았습니다.");
+            return EXIT_ALREADY_REVOKED;
+        }
+        out.println("상태: 부여 기록 없음. 회수 대상이 아닙니다.");
+        out.println("확인 모드: 쓰지 않았습니다.");
+        return EXIT_NOT_GRANTED;
     }
 
     private int execute(UUID accountId, String operator, String reason, TrustedDevTarget target) {
@@ -163,21 +182,31 @@ public final class DevAiRevokeCommand {
         } catch (TargetMismatchException mismatch) {
             return deny(accountId, "DENIED_TARGET", operator, mismatch.getMessage());
         } catch (AccountStatusMirrorConflictException conflict) {
+            audit.record(OPERATION, accountId, "CONFLICT", operator);
             err.println("경합으로 실패했습니다. 쓰기는 성립하지 않았습니다. 같은 명령을 다시 실행해도 안전합니다.");
             return EXIT_CONFLICT;
-        } catch (AccountStatusStoreException | IllegalArgumentException failure) {
-            err.println("실행 실패: " + failure.getClass().getSimpleName() + ". 감사 기록과 상태를 확인하세요.");
-            return EXIT_FAILED;
         } catch (RuntimeException failure) {
+            audit.record(OPERATION, accountId, "FAILED", operator);
             err.println("실행 실패: " + failure.getClass().getSimpleName() + ". 감사 기록과 상태를 확인하세요.");
             return EXIT_FAILED;
         }
         out.println("결과: " + result.name());
+        audit.record(OPERATION, accountId, auditOutcome(result), operator);
         return switch (result) {
             case REVOKED -> EXIT_REVOKED;
             case ALREADY_REVOKED -> EXIT_ALREADY_REVOKED;
             case NOT_GRANTED -> EXIT_NOT_GRANTED;
             case NOT_FOUND -> EXIT_NOT_FOUND;
+        };
+    }
+
+    /** Grant-style outcome words for the dev_ai_audit line. The reason and the email are never part of it. */
+    private static String auditOutcome(OperatorRevokeResult result) {
+        return switch (result) {
+            case REVOKED -> "COMPLETED";
+            case ALREADY_REVOKED -> "NO_OP";
+            case NOT_GRANTED -> "NOT_GRANTED";
+            case NOT_FOUND -> "NOT_FOUND";
         };
     }
 

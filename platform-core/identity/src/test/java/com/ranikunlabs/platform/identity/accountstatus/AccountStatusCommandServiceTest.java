@@ -498,6 +498,33 @@ class AccountStatusCommandServiceTest {
     }
 
     @Test
+    void operatorRevokeWhoseCloseFailsDoesNotCreateAMarkSoRegrantIsStillPossible() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        // 회수 쓰기는 성공하지만 표식 닫기 요청만 거부된다.
+        store.failNextResolve = true;
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.REVOKED);
+        assertThat(store.row(account).devAiAccess()).isEqualTo("REVOKED");
+        assertThat(store.pendingOpen(account)).isFalse();
+        assertThat(service(store).regrantDevAi(account)).isEqualTo(RegrantResult.REGRANTED);
+    }
+
+    @Test
+    void operatorRevokeWhoseCloseFailsKeepsAnExistingMarkUntilTheRerunCloses() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        store.markPendingOpen(account);
+        store.failNextResolve = true;
+        AccountStatusCommandService service = service(store);
+
+        assertThat(service.revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.REVOKED);
+        assertThat(store.pendingOpen(account)).isTrue();
+        assertThat(service.revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.ALREADY_REVOKED);
+        assertThat(store.pendingOpen(account)).isFalse();
+    }
+
+    @Test
     void operatorRevokeNeverLowersAnExistingFutureMcpMarker() {
         FakeStore store = new FakeStore();
         store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, FAR_FUTURE, "GRANTED"));

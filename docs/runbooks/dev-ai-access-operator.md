@@ -1,13 +1,13 @@
 # Dev AI 이용 자격 운영자 Runbook (O-18, DEC-136)
 
-상태: 부여 CLI 구현(RPL-447, PR #100). 실행 주체 허용 역할과 DEV 대상 값은 SSM Parameter Store의 고정 경로 7개에서 읽는다. 경로는 CLI 코드에 고정되어 있고 환경 변수로 바꿀 수 없다. 값을 읽지 못하거나 없거나 비어 있으면 모든 실행을 거부한다. 값의 소유와 쓰기는 운영 세션의 Terraform이 맡는다. 회수 경로와 운영자 인가 계약은 아직 미결이다(아래 "미결").
+상태: 부여 CLI 구현(RPL-447, PR #100). 실행 주체 허용 역할과 DEV 대상 값은 SSM Parameter Store의 고정 경로 7개에서 읽는다. 경로는 CLI 코드에 고정되어 있고 환경 변수로 바꿀 수 없다. 값을 읽지 못하거나 없거나 비어 있으면 모든 실행을 거부한다. 값의 소유와 쓰기는 운영 세션의 Terraform이 맡는다. 운영자 인가 계약은 아직 미결이다(아래 "미결"). 회수 CLI(`revoke`)는 §3-1에 있다.
 정본: `harness-foundation-docs` `docs/contracts/backend-service-foundation/platform-v2-auth-contract.md` §3.10, §3.6.
 
 ## 1. 범위
 
 - 운영자 HTTP API는 만들지 않는다. 이 runbook은 승인된 절차로 Core 메서드를 호출할 때의 순서와 확인 항목만 정한다.
 - 부여 대상 메서드: `DevAiAccessService.grant(accountId)`. 운영자 CLI `grant --account-id`로만 호출한다.
-- 회수 대상 메서드 `DevAiAccessService.revoke(accountId)`는 CLI가 아직 없다. 이 runbook의 회수 절차는 호출 경로가 정해질 때까지 쓰지 않는다(§6 미결).
+- 운영자 회수는 `revoke` 명령(§3-1)으로 실행한다. 서버 쪽 쓰기는 `AccountStatusCommandService.revokeDevAiByOperator` 한 곳이다.
 - 모든 호출은 감사 기록(`identity.dev-ai-audit` 로거, §4)을 남긴다.
 - 기능은 기본 OFF다. 판정은 사본의 `devAiAccess`가 정확히 `GRANTED`일 때만 허용한다.
 
@@ -100,10 +100,10 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
 
 ## 3. 회수 (revoke)
 
-1. `revoke(accountId)`를 호출한다.
-2. 성공은 `COMPLETED`, `AURORA_ONLY`, `NO_OP` 중 하나다. 이 셋만 성공으로 본다.
-3. 예외가 나오면 실패다. 감사 기록은 `FAILED`로 남는다. 성공으로 보고하지 않는다.
-4. 실패한 회수는 같은 `revoke`를 다시 실행해 종결한다. 재실행은 멱등이다(I3, I4).
+1. 회수는 §3-1의 `revoke` 명령으로 실행한다. 확인 모드(기본)로 대상과 현재 상태를 먼저 본다.
+2. 실제 쓰기는 `--execute`를 붙였을 때만 한다. 확인 모드 결과가 맞을 때만 실행한다.
+3. 종료 코드 0(`REVOKED`)과 5·6(이미 회수됨, 부여 기록 없음)은 자격 상태가 회수 상태임을 뜻한다. 그 밖의 실패는 성공으로 보고하지 않는다.
+4. 실패(1)나 경합(7)은 같은 명령을 다시 실행해 종결한다. 재실행은 멱등이다.
 5. 회수 중에는 다른 자격 전이를 시작하지 않는다.
 
 ### 3-1. 운영자 회수 CLI (`revoke`, RPL-611)
@@ -112,14 +112,31 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
 
 - 확인 모드(기본): `<dev-ai-grant-cli 실행 파일> revoke --account-id <UUID> --reason <사유>`. 계정 ID, `accountStatus`, `devAiGranted`를 출력한다. 아무것도 쓰지 않는다.
 - 실행: 같은 명령 끝에 `--execute`를 붙인다. 이때만 DynamoDB에 쓴다. 확인 모드 출력을 보고 대상이 맞는지 확인한 뒤 실행한다.
+- 실행 전 권한: 아래 권한을 갖춘 뒤에만 `--execute`를 쓴다. 권한이 없으면 `--execute`를 쓰지 않는다.
+  - account-status 테이블: `dynamodb:GetItem`, `dynamodb:UpdateItem`, `dynamodb:ConditionCheckItem`
+  - identity 테이블: `dynamodb:PutItem`, `dynamodb:ConditionCheckItem`, `dynamodb:UpdateItem`
+  - 두 테이블 쓰기는 한 트랜잭션(`dynamodb:TransactWriteItems`)으로 묶인다. 권한 경계는 운영 세션 IAM 소관이며 이 저장소는 IAM을 바꾸지 않는다.
+- 셸 이력: §2-1과 같이 실행 세션의 셸 이력을 끈 뒤 실행한다(`set +o history`).
 - 실행 전제: §2-2와 같은 DynamoDB 모드 환경 변수와 SSM 고정 경로, 운영자 역할, `PLATFORM_ENVIRONMENT=dev`, `PLATFORM_IDENTITY_ACCOUNT_STATUS_ENABLED=true`.
 - 사유: 1~200자. `@`, 줄·문단 구분 문자, 글자 방향 제어 문자는 쓸 수 없다(종료 코드 2). 사유는 출력하지 않으며 감사 기록에만 남는다.
-- 종료 코드: 0 회수됨(확인 모드 포함), 1 실패(저장소 장애, 같은 명령 재실행 가능), 2 입력 오류, 3 거부(주체·계정·환경·설정), 4 대상 없음, 5 이미 회수됨, 6 부여된 적 없음, 7 경합으로 실패(쓰기 미성립, 재실행 안전).
+- 종료 코드(실행):
+  - 0 회수됨
+  - 1 실패(저장소 장애, 같은 명령 재실행 가능)
+  - 2 입력 오류
+  - 3 거부(주체·계정·환경·설정·대상 불일치)
+  - 4 대상 없음
+  - 5 이미 회수됨
+  - 6 부여 기록 없음
+  - 7 경합으로 실패(쓰기 미성립, 재실행 안전)
+- 종료 코드(확인 모드, 쓰지 않음): 0 회수 대상(GRANTED), 3 거부, 4 대상 없음, 5 이미 회수됨, 6 부여 기록 없음, 1 상태 확인 실패.
 - 멱등: 이미 회수된 계정은 5로 끝나고 감사 기록을 늘리지 않는다. 이때 이전 회수가 남긴 미완료 회수 표식이 있으면 함께 닫는다.
+- 표식 종결 실패: 회수는 성립했는데 미완료 표식 종결만 실패하면 새 표식을 만들지 않는다. 기존 표식은 열린 채 남고 경보가 기록된다. 같은 명령을 다시 실행하면 닫힌다.
 - 감사: 실제 회수가 성립하면 identity 테이블에 `action=DEV_AI_REVOKE` 항목이 같은 쓰기에서 남는다. 항목에는 검증된 실행 주체 ARN과 사유가 들어간다. 계정은 UUID로만 식별하고 이메일은 넣지 않는다. 확인 모드, 이미 회수됨, 대상 없음, 부여된 적 없음은 감사 항목을 남기지 않는다.
+- 실행 결과 줄: `--execute` 실행 결과는 `dev_ai_audit` 형식 한 줄로도 남는다(`operation=REVOKE`, outcome은 `COMPLETED`·`NO_OP`·`NOT_GRANTED`·`NOT_FOUND`·`CONFLICT`·`FAILED`). 사유와 이메일은 들어가지 않는다. 대상 불일치와 권한 거부는 `DENIED_*` 줄로 남는다.
 - 되돌리기(재부여): 회수된 계정은 §2 `grant --account-id <UUID>`를 다시 실행해 부여한다. 재부여는 계정이 ACTIVE이고 REVOKED일 때만 쓴다. 미완료 회수 표식이 열려 있으면 거부(종료 코드 1)되므로, 회수 명령을 한 번 더 실행해 표식을 닫은 뒤 재부여한다.
+- 재부여 직후 주의: 회수는 `mcpRevokedAfter`를 현재 시각 + O-2 이상으로 올린다. 그래서 재부여 직후 로그인이 시계 오차(O-2)만큼 거부될 수 있다. 잠시 뒤 다시 시도하거나 거부 원인을 확인한다.
 - 회수가 바꾸는 것: 계정 항목의 `devAiAccess`를 REVOKED로 바꾸고 `mcpRevokedAfter` 마커를 현재 시각 + O-2 이상으로 올린다. 마커 값은 줄어들지 않는다. `accountStatus`와 `revokedAfter`는 바꾸지 않는다.
-- 이 경로가 하지 않는 것: refresh 토큰 family는 회수 명령이 닫지 않는다. 이 항목은 다음 갱신 때 거부된다. 이미 발급된 access 토큰이 어떤 시점까지 유효한지는 이 문서에 확정해 적지 않았다(확인 필요, UNKNOWN).
+- 토큰: 이미 발급된 access 토큰은 최대 30분 유효하지만, 동의와 MCP 호출은 매번 자격을 다시 확인해 거부한다. refresh 토큰 family는 회수 명령이 닫지 않는다. 다음 갱신 때 거부된다.
 
 ## 4. 감사 기록
 
@@ -136,6 +153,6 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
 
 ## 6. 미결 (Owner 결정 필요)
 
-- 호출 경로: 부여는 운영자 전용 CLI `grant --account-id <uuid>`(모듈 `dev-ai-grant-cli`, PR #100)로만 실행한다. 서비스 이미지에는 들어가지 않는다. 시작 시 SSM Parameter Store의 고정 경로 7개를 먼저 읽는다. 실행 주체는 AWS STS로 확인하고 SSM에서 읽은 운영자 역할과 대조한다. STS 계정과 Aurora·DynamoDB 대상도 SSM 값과 대조한다. 실행 환경 표시는 `dev`만 허용한다. 회수 경로는 아직 CLI가 없다. UNKNOWN.
+- 호출 경로: 부여는 운영자 전용 CLI `grant --account-id <uuid>`(모듈 `dev-ai-grant-cli`, PR #100)로만 실행한다. 서비스 이미지에는 들어가지 않는다. 시작 시 SSM Parameter Store의 고정 경로 7개를 먼저 읽는다. 실행 주체는 AWS STS로 확인하고 SSM에서 읽은 운영자 역할과 대조한다. STS 계정과 Aurora·DynamoDB 대상도 SSM 값과 대조한다. 실행 환경 표시는 `dev`만 허용한다. 회수 CLI는 §3-1에 있다.
 - 운영자 인증·인가 계약은 없다(H.3). 호출 권한은 이 runbook 밖에서 정해야 한다.
 - 감사 로그의 보존 기간과 저장 위치(현재는 Core 로그 한 곳)는 미정이다.
