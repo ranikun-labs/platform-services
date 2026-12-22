@@ -293,7 +293,7 @@ class OpenAiModelCallOutcomeTest {
         const val SERVER_DETAIL = "FAKE-PROVIDER-DETAIL"
         const val ERROR_BODY = """{"error":{"message":"$SERVER_DETAIL","type":"api_error","code":null}}"""
         const val USAGE = """{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130,""" +
-            """"prompt_tokens_details":{"cached_tokens":40}}"""
+            """"prompt_tokens_details":{"cached_tokens":40,"cache_write_tokens":0}}"""
         val MEASURED = NormalizedUsage(
             1, "test-model-id", "openai", null,
             ModelCallDisposition.RESPONDED, UsageMeasurementStatus.CONFIRMED, 60, 40, 0, 30, 130,
