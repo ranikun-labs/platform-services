@@ -1,5 +1,7 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
+import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
+import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.NewPasswordAccount;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
@@ -172,7 +174,40 @@ class LegacyEmailLockGuardLocalTest {
         assertThat(confirm()).isEqualTo(ConfirmResult.REJECTED);
 
         assertThat(lock()).isEqualTo(lock);
-        assertThat(status(owner).get("accountStatus").s()).isEqualTo("INACTIVE");
+        assertOwnerStaysInactiveWithoutAccess();
+    }
+
+    /** 코드 요청부터 확인까지 서비스 전체 흐름. 표식이 있으면 받은 코드가 맞아도 기존 거부 응답이고 계정은 그대로다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void requestAndConfirmActivateAnInactiveAccountOnlyWhenTheLockHasNoMarker(boolean marked) {
+        Map<String, AttributeValue> lock = putLock(marked, 0);
+        putInactiveAccount();
+        String loginId = "legacy." + owner.toString().substring(0, 8);
+        client.putItem(b -> b.tableName(IDENTITY).item(Map.of("pk", s("LOGIN#" + loginId), "sk", s("OWNER"),
+                "accountId", s(owner.toString()))));
+        List<String> codes = new ArrayList<>();
+        DevAiEmailVerificationService service = new DevAiEmailVerificationService(
+                new DynamoDevAiAccountDirectory(client, IDENTITY, KEYER),
+                new DynamoAccountStatusStoreAdapter(client, STATUS, IDENTITY, CLOCK),
+                new DynamoEmailVerificationAdapter(client, IDENTITY, STATUS, CLOCK, KEYER),
+                (account, code) -> "hash-" + account + "-" + code,
+                (to, code, ttlSeconds) -> codes.add(code),
+                CLOCK, new DevAiEmailVerificationService.Settings(600, 3, 1, 900),
+                new ResponseTimeFloor(1, ResponseTimeFloor.Timing.system()));
+
+        assertThat(service.request(loginId)).isEqualTo(DevAiEmailVerificationService.RequestResult.ACCEPTED);
+        assertThat(codes).hasSize(1);
+        var outcome = service.confirm(loginId, codes.get(0));
+
+        if (marked) {
+            assertThat(outcome).isEqualTo(DevAiEmailVerificationService.ConfirmOutcome.REJECTED);
+            assertThat(lock()).isEqualTo(lock);
+            assertOwnerStaysInactiveWithoutAccess();
+        } else {
+            assertThat(outcome).isEqualTo(DevAiEmailVerificationService.ConfirmOutcome.CONFIRMED);
+            assertThat(status(owner).get("accountStatus").s()).isEqualTo("ACTIVE");
+        }
     }
 
     // ---- 표식이 없는 잠금: 기존 동작 그대로 -------------------------------------------
@@ -241,11 +276,21 @@ class LegacyEmailLockGuardLocalTest {
         return lock;
     }
 
+    private void assertOwnerStaysInactiveWithoutAccess() {
+        assertThat(status(owner).get("accountStatus").s()).isEqualTo("INACTIVE");
+        assertThat(status(owner).get("version").n()).isEqualTo("1");
+        assertThat(status(owner)).doesNotContainKey("devAiAccess");
+    }
+
     private void putInactiveAccountWithCode() {
-        client.putItem(b -> b.tableName(IDENTITY).item(Map.of("pk", s("ACCT#" + owner), "sk", s("PROFILE"),
-                "primaryEmail", s(email))));
+        putInactiveAccount();
         client.putItem(b -> b.tableName(IDENTITY).item(Map.of("pk", s("ACCT#" + owner), "sk", s("EMAILCODE"),
                 "codeHash", s("code-hash"), "issuedAt", n(NOW), "expiresAt", n(NOW + 600), "attempts", n(1))));
+    }
+
+    private void putInactiveAccount() {
+        client.putItem(b -> b.tableName(IDENTITY).item(Map.of("pk", s("ACCT#" + owner), "sk", s("PROFILE"),
+                "primaryEmail", s(email))));
         client.putItem(b -> b.tableName(STATUS).item(Map.of("accountId", s(owner.toString()),
                 "accountStatus", s("INACTIVE"), "version", n(1), "updatedAt", n(NOW))));
     }
