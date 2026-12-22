@@ -95,6 +95,43 @@ class DevAiRevokeCommandTest {
     }
 
     @Test
+    void confirmModeDistinguishesRevokedFromNeverGrantedAndSaysNothingWasWritten() {
+        setUp();
+        executor.row = Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 3, null, null, "REVOKED"));
+        assertThat(command().run(REVOKE_ARGS, env())).isEqualTo(DevAiRevokeCommand.EXIT_ALREADY_REVOKED);
+        assertThat(out.toString(StandardCharsets.UTF_8)).contains("이미 회수됨", "쓰지 않았습니다");
+
+        setUp();
+        executor.row = Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 3, null, null, null));
+        assertThat(command().run(REVOKE_ARGS, env())).isEqualTo(DevAiRevokeCommand.EXIT_NOT_GRANTED);
+        assertThat(out.toString(StandardCharsets.UTF_8)).contains("부여 기록 없음", "쓰지 않았습니다");
+        assertThat(executor.revokes).isZero();
+        assertThat(audit.records).isEmpty();
+    }
+
+    @Test
+    void confirmModeTargetMismatchIsDeniedAndAudited() {
+        setUp();
+        executor.inspectFailure = new TargetMismatchException("mismatch");
+
+        assertThat(command().run(REVOKE_ARGS, env())).isEqualTo(DevAiRevokeCommand.EXIT_DENIED);
+        assertThat(audit.records).containsExactly("DENIED_TARGET|" + caller.arn);
+    }
+
+    @Test
+    void executeWritesOneGrantStyleAuditLinePerResult() {
+        setUp();
+        executor.result = OperatorRevokeResult.REVOKED;
+        command().run(EXECUTE_ARGS, env());
+        assertThat(audit.records).containsExactly("COMPLETED|" + caller.arn);
+
+        setUp();
+        executor.failure = new AccountStatusMirrorConflictException(3);
+        command().run(EXECUTE_ARGS, env());
+        assertThat(audit.records).containsExactly("CONFLICT|" + caller.arn);
+    }
+
+    @Test
     void confirmModeForMissingAccountIsNotFoundAndWritesNothing() {
         setUp();
         executor.row = Optional.empty();
@@ -168,6 +205,7 @@ class DevAiRevokeCommandTest {
         Optional<AccountStatusMirror> row = Optional.empty();
         OperatorRevokeResult result = OperatorRevokeResult.REVOKED;
         RuntimeException failure;
+        RuntimeException inspectFailure;
         int inspects;
         int revokes;
         String lastOperator;
@@ -176,6 +214,9 @@ class DevAiRevokeCommandTest {
         @Override
         public Optional<AccountStatusMirror> inspect(UUID accountId, TrustedDevTarget target) {
             inspects++;
+            if (inspectFailure != null) {
+                throw inspectFailure;
+            }
             return row;
         }
 
