@@ -105,7 +105,8 @@ public class DevAiAuthConfiguration {
             ObjectProvider<Clock> clockProvider,
             ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
             ObjectProvider<SesV2Client> sesProvider,
-            ObjectProvider<com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing> timingProvider
+            ObjectProvider<com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing> timingProvider,
+            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin
     ) {
         properties.requireCompleteWhenEnabled();
         accountStatus.requireCompleteWhenEnabled();
@@ -140,22 +141,23 @@ public class DevAiAuthConfiguration {
             // 메일 모양은 이름 오타면 기본(글자)으로 남는다. 적용된 모양을 기동 로그 한 줄로 남긴다.
             var mailFormat = VerificationMailFormat.of(properties.verificationMail());
             LOG.info("dev-ai verification mail format applied: {}", mailFormat);
-            sender = new SesVerificationCodeSender(() -> sesProvider.getIfAvailable(SesV2Client::create),
-                    properties.sesFromAddress(), mailFormat);
+            sender = new SesVerificationCodeSender(() -> sesProvider.getIfAvailable(SesVerificationCodeSender::createClient),
+                    properties.sesFromAddress(), mailFormat, feOrigin);
         }
 
         var registration = new DynamoAccountRegistrationAdapter(dynamo, identity, statusTable, clock,
                 Duration.ofSeconds(properties.pendingWindowSeconds()), CONFLICT_RETRY_DELAY_MILLIS, hmac);
-        var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder), sender, terms, clock);
-
         var floor = new com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor(
                 properties.verificationMinResponseMillis(),
                 timingProvider.getIfAvailable(com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing::system));
+        // 주소로 메일을 보내는 두 경로(인증 코드, 가입 안내)가 같은 하루 한도를 쓴다.
+        var sendQuota = new DynamoEmailSendQuota(dynamo, identity, hmac, clock, properties.emailSendDailyLimit());
+        var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder), sender, terms, clock,
+                DynamoEmailSendQuota.signupNotice(dynamo, identity, hmac, clock, sendQuota), floor);
         var verification = new DevAiEmailVerificationService(
                 new DynamoDevAiAccountDirectory(dynamo, identity, hmac), statusStore,
                 new DynamoEmailVerificationAdapter(dynamo, identity, statusTable, clock, hmac),
-                new DynamoEmailSendQuota(dynamo, identity, hmac, clock, properties.emailSendDailyLimit()),
-                hmac, sender, clock,
+                sendQuota, hmac, sender, clock,
                 new DevAiEmailVerificationService.Settings(
                         properties.codeTtlSeconds(), properties.maxAttempts(), properties.resendCooldownSeconds(),
                         properties.attemptLockoutSeconds()),
