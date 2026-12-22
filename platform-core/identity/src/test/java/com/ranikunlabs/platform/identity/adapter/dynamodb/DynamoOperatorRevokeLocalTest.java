@@ -159,6 +159,17 @@ class DynamoOperatorRevokeLocalTest {
         assertThat(auditCount(account)).isZero();
     }
 
+    @Test
+    void revokedAccountCanBeRegrantedByTheOperatorGrantPathOnTheRealEngine() {
+        UUID account = UUID.randomUUID();
+        putAccount(account, "ACTIVE", "GRANTED", 1, null);
+
+        assertThat(service.revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.REVOKED);
+        // 회수 뒤 version은 2다. 운영자 재부여는 REVOKED일 때만 쓰고, 표식이 없으므로 COMMITTED다.
+        assertThat(store.grantDevAi(account, 2, 3, GrantMode.OPERATOR_REGRANT)).isEqualTo(WriteResult.COMMITTED);
+        assertThat(store.read(account).orElseThrow().devAiAccess()).isEqualTo("GRANTED");
+    }
+
     private static void putAccount(UUID account, String status, String devAi, long version, Long mcpRevokedAfter) {
         Map<String, AttributeValue> item = new HashMap<>();
         item.put("accountId", s(account.toString()));
