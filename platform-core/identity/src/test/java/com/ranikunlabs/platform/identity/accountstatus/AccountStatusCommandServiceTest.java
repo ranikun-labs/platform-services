@@ -498,6 +498,57 @@ class AccountStatusCommandServiceTest {
     }
 
     @Test
+    void operatorRevokeNeverLowersAnExistingFutureMcpMarker() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, FAR_FUTURE, "GRANTED"));
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.REVOKED);
+        assertThat(store.row(account).mcpRevokedAfter()).isEqualTo(FAR_FUTURE);
+    }
+
+    @Test
+    void operatorRerunClosesPendingMarkSoRegrantIsNotBlocked() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 6, null, NOW, "REVOKED"));
+        store.markPendingOpen(account);
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON))
+                .isEqualTo(OperatorRevokeResult.ALREADY_REVOKED);
+        assertThat(store.pendingOpen(account)).isFalse();
+        assertThat(store.audits).isEmpty();
+        assertThat(service(store).regrantDevAi(account)).isEqualTo(RegrantResult.REGRANTED);
+    }
+
+    @Test
+    void operatorRerunRereadsWhenThePendingCloseSeesAMovedVersion() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 6, null, NOW, "REVOKED"));
+        store.markPendingOpen(account);
+        // 첫 종결 시도 직전에 version이 움직인다. 첫 종결은 KEPT_OPEN이고 재읽기 후 다시 닫는다.
+        store.beforeNextResolve = () -> store.bumpVersionWithoutStatusChange(account);
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON))
+                .isEqualTo(OperatorRevokeResult.ALREADY_REVOKED);
+        assertThat(store.pendingOpen(account)).isFalse();
+        assertThat(store.row(account).version()).isEqualTo(7);
+    }
+
+    @Test
+    void operatorReasonRejectsAtSignAndBidiAndLineSeparatorCharacters() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        AccountStatusCommandService service = service(store);
+
+        for (String bad : List.of("a@b", "줄\u2028바꿈", "문단\u2029", "x\u202Ey", "x\u2066y", "x\u2069y")) {
+            assertThatThrownBy(() -> service.revokeDevAiByOperator(account, OPERATOR, bad))
+                    .as("reason %s", bad)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(store.writes).isZero();
+        assertThat(store.audits).isEmpty();
+    }
+
+    @Test
     void negativeSkewIsRejected() {
         assertThatThrownBy(() -> new AccountStatusCommandService(new FakeStore(), clock, -1))
                 .isInstanceOf(IllegalArgumentException.class);
