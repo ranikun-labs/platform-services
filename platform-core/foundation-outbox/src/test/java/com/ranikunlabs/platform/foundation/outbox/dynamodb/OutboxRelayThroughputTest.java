@@ -1,11 +1,13 @@
 package com.ranikunlabs.platform.foundation.outbox.dynamodb;
 
+import com.ranikunlabs.platform.foundation.outbox.ClaimedEvent;
 import com.ranikunlabs.platform.foundation.outbox.OutboxPolicy;
 import com.ranikunlabs.platform.foundation.outbox.OutboxPublisher;
 import com.ranikunlabs.platform.foundation.outbox.OutboxRelayRunner;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
@@ -13,6 +15,7 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsResponse;
+import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException;
 import software.amazon.awssdk.services.dynamodb.model.Update;
 
 import java.time.Duration;
@@ -22,6 +25,9 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -48,7 +54,7 @@ class OutboxRelayThroughputTest {
         final List<Map<String, AttributeValue>> items = new ArrayList<>();
         int queries;
 
-        QueryResponse query(QueryRequest request) {
+        synchronized QueryResponse query(QueryRequest request) {
             queries++;
             String shard = request.expressionAttributeValues().get(":gp").s();
             String bound = request.expressionAttributeValues().get(":bound").s();
@@ -80,7 +86,7 @@ class OutboxRelayThroughputTest {
             return response.build();
         }
 
-        GetItemResponse getItem(GetItemRequest request) {
+        synchronized GetItemResponse getItem(GetItemRequest request) {
             AttributeValue pk = request.key().get("pk");
             for (Map<String, AttributeValue> item : items) {
                 if (item.get("pk").equals(pk)) {
@@ -90,8 +96,68 @@ class OutboxRelayThroughputTest {
             return GetItemResponse.builder().build();
         }
 
-        /** SET와 REMOVE 갱신만 적용한다. 조건은 평가하지 않는다. */
-        void apply(TransactWriteItemsRequest request) {
+        /**
+         * 조건부 갱신을 흉내 낸다. 어댑터가 쓰는 조건(AND로 이은 {@code #a = :v}, attribute_exists/not_exists)만 평가한다.
+         * 하나라도 거짓이면 아무것도 쓰지 않고 조건 실패를 던진다. 동시 호출의 임대 경합을 CAS처럼 재현하려고 둔다.
+         */
+        synchronized void apply(TransactWriteItemsRequest request) {
+            List<CancellationReason> reasons = new ArrayList<>();
+            boolean failed = false;
+            for (TransactWriteItem write : request.transactItems()) {
+                Update update = write.update();
+                if (update == null || update.conditionExpression() == null) {
+                    reasons.add(CancellationReason.builder().code("None").build());
+                    continue;
+                }
+                Map<String, AttributeValue> target = targetOf(update.key());
+                boolean holds = holds(update.conditionExpression(), update.expressionAttributeNames(),
+                        update.expressionAttributeValues(), target);
+                failed |= !holds;
+                reasons.add(CancellationReason.builder().code(holds ? "None" : "ConditionalCheckFailed").build());
+            }
+            if (failed) {
+                throw TransactionCanceledException.builder().message("canceled").cancellationReasons(reasons).build();
+            }
+            applyWrites(request);
+        }
+
+        private Map<String, AttributeValue> targetOf(Map<String, AttributeValue> key) {
+            for (Map<String, AttributeValue> item : items) {
+                if (item.get("pk").equals(key.get("pk"))) {
+                    return item;
+                }
+            }
+            return null;
+        }
+
+        private static boolean holds(String condition, Map<String, String> names, Map<String, AttributeValue> values,
+                                     Map<String, AttributeValue> item) {
+            for (String clause : condition.split(" AND ")) {
+                String c = clause.trim();
+                if (c.startsWith("attribute_exists(") || c.startsWith("attribute_not_exists(")) {
+                    boolean want = c.startsWith("attribute_exists(");
+                    String name = names.get(c.substring(c.indexOf('(') + 1, c.length() - 1).trim());
+                    boolean exists = item != null && item.containsKey(name);
+                    if (exists != want) {
+                        return false;
+                    }
+                } else {
+                    String[] parts = c.split(" = ");
+                    if (parts.length != 2) {
+                        throw new IllegalStateException("unsupported condition: " + c);
+                    }
+                    AttributeValue expected = values.get(parts[1].trim());
+                    AttributeValue actual = item == null ? null : item.get(names.get(parts[0].trim()));
+                    if (expected == null || !expected.equals(actual)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        /** SET와 REMOVE 갱신만 적용한다. 조건은 apply가 이미 확인했다. */
+        private void applyWrites(TransactWriteItemsRequest request) {
             // 인터럽트 상태에서는 저장소 쓰기가 실패한다고 가정한다(실제 SDK 호출도 인터럽트에 민감하다).
             if (Thread.currentThread().isInterrupted()) {
                 throw new IllegalStateException("write attempted while interrupted");
@@ -310,6 +376,129 @@ class OutboxRelayThroughputTest {
     @Test
     void threeShardsWith250BlockedItemsEachDoNotStarveTheCleanShard() {
         assertCleanShardsFlowEveryRun(3, 250);
+    }
+
+    /**
+     * 모든 샤드(4개)에 임대 불가 항목을 {@code blockedPerShard}개씩 두고 샤드마다 정상 50건을 뒤에 둔다.
+     * limit 50으로 돌려 정상 200건이 유한 실행 안에 정확히 한 번씩 나가는지 본다. 실행마다 조회는 상한 이하여야 한다.
+     */
+    private static void assertAllShardsBlockedDrainInFiniteRuns(int blockedPerShard) {
+        final int maxRuns = 20;
+        FakeIndex index = shardedIndex(4, blockedPerShard);
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        List<String> published = new ArrayList<>();
+        OutboxPublisher publisher = event -> {
+            published.add(event.eventId());
+            return new OutboxPublisher.Published();
+        };
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, publisher, () -> NOW,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+
+        // 러너는 claimDue를 limit 1로 여러 번 부르므로 실행 단위 조회 수는 상한이 아니다. 호출당 상한은 별도 시험이 본다.
+        int runs = 0;
+        while (published.size() < 200 && runs < maxRuns) {
+            runs++;
+            OutboxRelayRunner.RunSummary summary = runner.runOnce(50, "relay-1");
+            assertThat(summary.claimed()).as("run %d claimed", runs).isLessThanOrEqualTo(50);
+        }
+
+        assertThat(published).as("normal events published within %d runs", maxRuns).hasSize(200);
+        assertThat(published).doesNotHaveDuplicates();
+        assertThat(published).allMatch(id -> id.startsWith("N"));
+        assertThat(index.countStatus("DEAD")).isZero();
+    }
+
+    @Test
+    void allShardsWith75BlockedItemsStillDrainEveryNormalEventInFiniteRuns() {
+        assertAllShardsBlockedDrainInFiniteRuns(75);
+    }
+
+    @Test
+    void allShardsWith84BlockedItemsStillDrainEveryNormalEventInFiniteRuns() {
+        assertAllShardsBlockedDrainInFiniteRuns(84);
+    }
+
+    @Test
+    void allShardsWith249BlockedItemsStillDrainEveryNormalEventInFiniteRuns() {
+        assertAllShardsBlockedDrainInFiniteRuns(249);
+    }
+
+    @Test
+    void allShardsWith300BlockedItemsStillDrainEveryNormalEventInFiniteRuns() {
+        assertAllShardsBlockedDrainInFiniteRuns(300);
+    }
+
+    /** 막힌 항목이 깊어도 샤드 첫 페이지는 매 호출 읽는다. 앞쪽에 새로 온 정상 건은 그 실행에서 바로 나간다. */
+    @Test
+    void aNewNormalEventAtTheFrontOfABlockedShardIsClaimedInTheSameRun() {
+        FakeIndex index = blockedAndCleanShards(1, 300, 0);
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        List<String> published = new ArrayList<>();
+        OutboxPublisher publisher = event -> {
+            published.add(event.eventId());
+            return new OutboxPublisher.Published();
+        };
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, publisher, () -> NOW,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+
+        for (int run = 1; run <= 10; run++) {
+            // 막힌 항목보다 앞선 due를 가진 새 건(seq 0 자리)을 샤드 0 맨 앞에 넣는다.
+            index.items.add(item("F" + run, 0, 0, "PENDING"));
+            runner.runOnce(5, "relay-1");
+            assertThat(published).as("run %d publishes the new front item", run).contains("F" + run);
+        }
+    }
+
+    /** 막히지 않은 샤드에 실행마다 9건씩 새로 들어와도, 실행마다 9건씩 밀리지 않고 나간다. 막힌 샤드는 250건이다. */
+    @Test
+    void nineNewEventsPerRunKeepFlowingBesideA250BlockedShard() {
+        FakeIndex index = blockedAndCleanShards(1, 250, 0);
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        List<String> published = new ArrayList<>();
+        OutboxPublisher publisher = event -> {
+            published.add(event.eventId());
+            return new OutboxPublisher.Published();
+        };
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, publisher, () -> NOW,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+
+        for (int run = 1; run <= 10; run++) {
+            for (int i = 0; i < 9; i++) {
+                index.items.add(item("L" + run + "-" + i, 1, 1000 + run * 10 + i, "PENDING"));
+            }
+            OutboxRelayRunner.RunSummary summary = runner.runOnce(9, "relay-1");
+            assertThat(summary.claimed()).as("run %d claimed", run).isEqualTo(9);
+            assertThat(summary.published()).as("run %d published", run).isEqualTo(9);
+        }
+        assertThat(published).hasSize(90).doesNotHaveDuplicates();
+    }
+
+    /** 같은 어댑터를 여러 스레드가 동시에 불러도 한 건이 두 번 임대되지 않는다. 재개 위치는 스레드 안전해야 한다. */
+    @Test
+    void concurrentClaimsOnOneAdapterNeverLeaseTheSameEventTwice() throws Exception {
+        FakeIndex index = shardedIndex(4, 80);
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            List<Future<List<ClaimedEvent>>> futures = new ArrayList<>();
+            for (int call = 0; call < 40; call++) {
+                futures.add(pool.submit(() -> adapter.claimDue(NOW, 5, "relay-" + Thread.currentThread().getId())));
+            }
+            List<String> claimedIds = new ArrayList<>();
+            for (Future<List<ClaimedEvent>> future : futures) {
+                for (ClaimedEvent event : future.get()) {
+                    claimedIds.add(event.eventId());
+                }
+            }
+            assertThat(claimedIds).doesNotHaveDuplicates();
+            assertThat(claimedIds).isNotEmpty().allMatch(id -> id.startsWith("N"));
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @SuppressWarnings("unchecked")
