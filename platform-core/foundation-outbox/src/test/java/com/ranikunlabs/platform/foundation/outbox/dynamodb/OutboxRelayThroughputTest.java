@@ -605,18 +605,43 @@ class OutboxRelayThroughputTest {
     @Test
     void aResumePositionBeyondTheNewBoundIsDroppedNotSentToTheEngine() {
         FakeIndex index = new FakeIndex();
+        // 시각 상한 22:00:30 안에 막힌 항목 30개(첫 페이지 25건을 넘어 2단계에 닿게 한다)와 깊은 막힘을 둔다.
+        for (int seq = 1; seq <= 30; seq++) {
+            index.items.add(item("B-" + seq, 0, seq, BLOCKED_STATUS));
+        }
         for (int seq = 60; seq < 240; seq++) {
             index.items.add(item("B-" + seq, 0, seq, BLOCKED_STATUS));
         }
-        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
-                new NoopObserver());
+        List<String> stops = new ArrayList<>();
+        DynamoOutboxAdapter.OutboxObserver recording = new DynamoOutboxAdapter.OutboxObserver() {
+            @Override
+            public void itemSkipped(String key, RuntimeException cause) {
+            }
 
+            @Override
+            public void quarantineFailed(String key, RuntimeException cause) {
+            }
+
+            @Override
+            public void pageLimitReached(int pagesRead, int claimedSoFar) {
+            }
+
+            @Override
+            public void claimStopped(RuntimeException cause, int claimedSoFar) {
+                stops.add(cause.getMessage());
+            }
+        };
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY, recording);
+
+        // 첫 호출(시각 상한 끝)은 깊은 곳까지 재개 위치를 남긴다.
         adapter.claimDue(NOW, 1, "relay-1");
-        // 첫 호출 뒤에 샤드 맨 앞에 정상 건이 새로 온다. 둘째 호출의 첫 페이지가 이를 집어야 한다.
+        // 샤드 맨 앞에 정상 건이 새로 온다. 둘째 호출(시각 상한 22:00:30)은 저장된 재개 위치를 버리고 이 건을 집어야 한다.
         index.items.add(item("N-EARLY", 0, 0, "PENDING"));
-        List<ClaimedEvent> second = adapter.claimDue(Instant.parse("2026-12-21T22:00:30.000Z"), 1, "relay-1");
+        List<ClaimedEvent> second = adapter.claimDue(Instant.parse("2026-12-21T22:00:30.000Z"), 2, "relay-1");
 
         assertThat(second).extracting(ClaimedEvent::eventId).containsExactly("N-EARLY");
+        // 저장소가 시작 키를 거부하면 claim은 이미 임대한 건을 살리고 중단을 알린다. 그 알림이 없어야 정상이다.
+        assertThat(stops).as("claim must not stop on a rejected start key").isEmpty();
     }
 
     @SuppressWarnings("unchecked")
