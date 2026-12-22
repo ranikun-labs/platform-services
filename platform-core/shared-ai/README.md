@@ -25,10 +25,19 @@ the following external configuration:
 - `platform.shared-ai.openai.api-key` from `OPENAI_API_KEY`
 - `platform.shared-ai.openai.model` from `SHARED_AI_OPENAI_MODEL`
 - optional bounded `platform.shared-ai.openai.max-output-tokens` (default `128`)
-- optional explicit `platform.shared-ai.openai.timeout` (default `30s`)
+- optional explicit `platform.shared-ai.openai.timeout` (default `18s`, a pre-measurement proposal)
+- optional `platform.shared-ai.execution.total-timeout` from `SHARED_AI_EXECUTION_TOTAL_TIMEOUT` (default `21s`,
+  a pre-measurement proposal). Spring AI mode fails startup unless the provider timeout is strictly shorter than
+  this value; zero or negative values are rejected. The error names only the two keys and their values.
+
+Timeout order is checked at startup only. `total-timeout` is **not enforced yet**: the runtime does not stop
+an execution when it expires. Enforcement is follow-up work. The 18s and 21s values are not measured.
 
 The exact GPT model is intentionally deferred and has no production default.
-Retries are disabled for this first slice (`maxRetries(0)`). The library uses
+Retries are disabled for this first slice (`maxRetries(0)`). The contract test
+`OpenAiSingleAttemptContractTest` points the real provider configuration at a local HTTP server and asserts
+that 200, 401, 429, 500, a response slower than the timeout, and a dropped connection each send exactly one model
+request. It makes no external call. The library uses
 the Spring AI `spring-ai-openai` model artifact, not the OpenAI starter; there
 is no global `spring.ai.model.*` suppression in the host configuration.
 
@@ -58,7 +67,7 @@ $env:SHARED_AI_OPENAI_MODEL = 'your-enabled-model'
 .\gradlew.bat -p platform-core :app:test --tests '*LiveOpenAiSmokeTest'
 ```
 
-The smoke uses one bounded request, 32 output tokens, a 30-second timeout, and
+The smoke uses one bounded request, 32 output tokens, an 18-second timeout, and
 does not log the prompt, response, model output, or credential.
 
 `SYNC_CANCELLATION_SEAM_DEFERRED_TO_EXISTING_CONTRACT_EVOLUTION`: the current

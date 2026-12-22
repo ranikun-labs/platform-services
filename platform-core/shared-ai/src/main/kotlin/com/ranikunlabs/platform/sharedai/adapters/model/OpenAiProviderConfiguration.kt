@@ -17,7 +17,8 @@ class OpenAiProviderProperties {
     var apiKey: String = ""
     var model: String = ""
     var maxOutputTokens: Int = 128
-    var timeout: Duration = Duration.ofSeconds(30)
+    // 측정 전 제안값(18s). 실행 전체 제한 시간(total-timeout)보다 짧아야 기동된다.
+    var timeout: Duration = Duration.ofSeconds(18)
 
     fun validateForProviderMode() {
         require(apiKey.isNotBlank()) { "OpenAI mode requires platform.shared-ai.openai.api-key" }
@@ -35,8 +36,33 @@ class OpenAiProviderProperties {
             "}"
 }
 
+/**
+ * Shared AI 실행 한 건의 전체 제한 시간 설정(total-timeout)이다.
+ *
+ * 현재 동작: Provider 모드가 켜졌을 때 Provider 제한 시간(`platform.shared-ai.openai.timeout`)이
+ * 이 값보다 짧은지만 기동 시점에 검증한다. 순서가 뒤집히면 Provider 호출 결과를 기다리는 동안
+ * 실행 전체 예산이 먼저 끝나 "결과를 모르는 실행"이 생기므로, 그런 구성을 시작하지 않는다.
+ *
+ * 아직 강제하지 않음: 이 값으로 실행을 스스로 중단하는 동작은 없다. 강제는 후속 작업이다.
+ * 기본값 21s는 측정 전 제안값이다.
+ */
+@ConfigurationProperties("platform.shared-ai.execution")
+class SharedAiExecutionProperties {
+    var totalTimeout: Duration = Duration.ofSeconds(21)
+
+    fun validateOrderAgainst(providerTimeout: Duration) {
+        require(!totalTimeout.isZero && !totalTimeout.isNegative) {
+            "platform.shared-ai.execution.total-timeout must be positive, found $totalTimeout"
+        }
+        require(providerTimeout < totalTimeout) {
+            "platform.shared-ai.openai.timeout ($providerTimeout) must be shorter than " +
+                "platform.shared-ai.execution.total-timeout ($totalTimeout)"
+        }
+    }
+}
+
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties(OpenAiProviderProperties::class)
+@EnableConfigurationProperties(OpenAiProviderProperties::class, SharedAiExecutionProperties::class)
 @ConditionalOnExpression(
     "\${platform.shared-ai.spring-ai.enabled:false} && !\${platform.shared-ai.foundation.enabled:false}",
 )
@@ -44,22 +70,43 @@ class OpenAiProviderConfiguration {
     @Bean
     fun openAiChatModel(
         properties: OpenAiProviderProperties,
+        executionProperties: SharedAiExecutionProperties,
         observationRegistryProvider: ObjectProvider<ObservationRegistry>,
     ): OpenAiChatModel {
         properties.validateForProviderMode()
-        val options = OpenAiChatOptions.builder()
+        executionProperties.validateOrderAgainst(properties.timeout)
+        return createChatModel(
+            properties,
+            observationRegistryProvider.getIfUnique { ObservationRegistry.NOOP },
+            baseUrlOverride = null,
+        )
+    }
+
+    @Bean
+    fun openAiChatClient(chatModel: OpenAiChatModel): ChatClient = ChatClient.builder(chatModel).build()
+
+    /**
+     * 운영 Bean과 시험이 같은 생성 경로를 쓰도록 분리한 내부 함수다.
+     * [baseUrlOverride]는 모듈 내부 시험에서만 로컬 서버를 향하게 하며, 설정 키로 노출하지 않는다.
+     * 운영 Bean은 항상 null을 넘기므로 SDK 기본 주소를 쓴다.
+     */
+    internal fun createChatModel(
+        properties: OpenAiProviderProperties,
+        observationRegistry: ObservationRegistry,
+        baseUrlOverride: String?,
+    ): OpenAiChatModel {
+        val optionsBuilder = OpenAiChatOptions.builder()
             .apiKey(properties.apiKey)
             .model(properties.model)
             .maxCompletionTokens(properties.maxOutputTokens)
             .timeout(properties.timeout)
             .maxRetries(0)
-            .build()
+        if (baseUrlOverride != null) {
+            optionsBuilder.baseUrl(baseUrlOverride)
+        }
         return OpenAiChatModel.builder()
-            .options(options)
-            .observationRegistry(observationRegistryProvider.getIfUnique { ObservationRegistry.NOOP })
+            .options(optionsBuilder.build())
+            .observationRegistry(observationRegistry)
             .build()
     }
-
-    @Bean
-    fun openAiChatClient(chatModel: OpenAiChatModel): ChatClient = ChatClient.builder(chatModel).build()
 }
