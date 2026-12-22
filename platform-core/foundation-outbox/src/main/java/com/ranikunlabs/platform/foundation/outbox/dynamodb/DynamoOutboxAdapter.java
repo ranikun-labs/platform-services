@@ -58,8 +58,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 색인 조회는 최종 일관성이라 낡은 후보가 나올 수 있다. 그 후보는 조건에서 실패해 건너뛴다.
  *
  * <h2>claim 순회</h2>
- * <p>시작 샤드는 호출마다 한 칸씩 돈다(샤드 기아 방지). 샤드 안에서는 페이지를 따라 읽으므로, 깨진 항목이 많아도
- * 뒤의 정상 건이 가려지지 않는다. 저장소 오류는 부분 반환 규칙을 따른다({@link OutboxRelayPort#claimDue}).
+ * <p>시작 샤드는 호출마다 한 칸씩 돈다(샤드 기아 방지). 샤드 안에서는 페이지를 따라 읽는다.
+ * 한 호출이 읽는 페이지 수는 {@code maxPagesPerClaim}으로 제한한다. 상한에 닿으면 그때까지 임대한 건만 돌려주고 끝낸다.
+ * 깨진 항목은 건너뛰면서 가져가기 색인에서 격리 파티션으로 옮기므로, 다음 호출에는 다시 읽히지 않는다.
+ * 저장소 오류는 부분 반환 규칙을 따른다({@link OutboxRelayPort#claimDue}).
  */
 public final class DynamoOutboxAdapter implements OutboxAppendPort<List<TransactWriteItem>>, OutboxRelayPort {
 
@@ -69,6 +71,10 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
     private static final String KEY_PREFIX = "OUTBOX#";
     private static final String SHARD_PREFIX = "DUE#";
     private static final String DEAD_PARTITION = "DEAD";
+    /** 깨진 항목을 옮기는 격리 파티션. DEAD와 달리 claim도 DEAD 목록도 이 값을 읽지 않는다. */
+    private static final String QUARANTINE_PARTITION = "QUARANTINE";
+    /** 격리 쓰기의 조건에 넣는 색인 속성. 읽은 값과 같을 때만 옮긴다. 다른 쓰기는 이 중 하나를 바꾼다. */
+    private static final List<String> GUARD_ATTRS = List.of("gsi_pk", "gsi_sk", "status", "fence", "attempt", "due_at");
     private static final int REASON_MAX_CHARS = 512;
 
     private static final DateTimeFormatter TIME = DateTimeFormatter
@@ -81,9 +87,22 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
     public interface OutboxObserver {
         /**
          * 항목이 깨져 건너뛰었다(예: payload 없음). 뒤 항목과 뒤 샤드는 계속 처리한다.
+         * 격리 쓰기 성공 여부와 무관하게 먼저 알린다. 격리 실패는 {@link #quarantineFailed}로 따로 알린다.
          * 이 메서드는 예외를 던지지 말 것. 던져도 claim 결과에는 영향이 없도록 어댑터가 삼킨다.
          */
         void itemSkipped(String key, RuntimeException cause);
+
+        /**
+         * 깨진 항목을 색인에서 격리하지 못했다(저장소 실패). 항목은 색인에 남아 다음 claim에서 다시 읽힌다.
+         * 조건 불일치(다른 워커가 먼저 바꿈)는 실패가 아니므로 알리지 않는다.
+         */
+        void quarantineFailed(String key, RuntimeException cause);
+
+        /**
+         * 한 claim이 페이지 상한({@code maxPagesPerClaim})에 닿아 여기서 끝냈다. 아직 읽지 않은 건은 다음 호출이 이어서 처리한다.
+         * 상한에 자주 닿으면 색인에 깨진 항목·낡은 임대가 쌓였다는 신호다.
+         */
+        void pageLimitReached(int pagesRead, int claimedSoFar);
 
         /**
          * 저장소 예외로 claim을 멈췄다. 이미 임대한 {@code claimedSoFar}건은 호출자에게 돌려준다.
@@ -92,6 +111,19 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         void claimStopped(RuntimeException cause, int claimedSoFar);
     }
 
+    /** 격리된 항목의 키 한 페이지. {@code keys}는 기본 키 {@code pk} 값이다. 원본 속성은 항목에 그대로 있다. */
+    public record QuarantinedPage(List<String> keys, String nextCursor) {
+        public QuarantinedPage {
+            keys = List.copyOf(keys);
+        }
+    }
+
+    /**
+     * claim 한 번이 읽을 수 있는 색인 페이지 상한의 기본값. 상한 × (페이지 조회 + 건당 쓰기) 시간이
+     * 임대 시간(leaseDuration)보다 충분히 짧아야 한다(README "상한과 임대 시간").
+     */
+    public static final int DEFAULT_MAX_PAGES_PER_CLAIM = 10;
+
     private final DynamoDbClient client;
     private final DynamoTransactions transactions;
     private final String table;
@@ -99,9 +131,12 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
     private final int shardCount;
     private final OutboxPolicy policy;
     private final OutboxObserver observer;
+    private final int maxPagesPerClaim;
     private final AtomicInteger nextStartShard;
 
     /**
+     * 기본 페이지 상한({@link #DEFAULT_MAX_PAGES_PER_CLAIM})으로 만든다.
+     *
      * @param table 항목을 둘 테이블. 호출자 소유이며 이 모듈은 만들거나 바꾸지 않는다.
      * @param dueIndex 색인 속성(gsi_pk, gsi_sk)을 가진 보조 색인. 투영은 ALL이어야 한다.
      * @param shardCount 색인 샤드 수(1 이상).
@@ -110,15 +145,25 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
      */
     public DynamoOutboxAdapter(DynamoDbClient client, String table, String dueIndex, int shardCount,
                                OutboxPolicy policy, OutboxObserver observer) {
-        this(client, table, dueIndex, shardCount, policy, observer, ThreadLocalRandom.current().nextInt());
+        this(client, table, dueIndex, shardCount, policy, observer, DEFAULT_MAX_PAGES_PER_CLAIM);
     }
 
     /**
-     * 시작 샤드 시드를 주입한다. 시험에서 샤드 순서를 결정적으로 만들 때만 쓴다.
+     * @param maxPagesPerClaim claim 한 번이 읽는 색인 페이지 수의 상한(1 이상). 닿으면 그때까지 임대한 건만 돌려준다.
+     *                         상한 없는 claim은 깨진 항목이 많을 때 호출 시간을 늘리고 임대 만료 뒤 중복 발행을 만든다.
+     */
+    public DynamoOutboxAdapter(DynamoDbClient client, String table, String dueIndex, int shardCount,
+                               OutboxPolicy policy, OutboxObserver observer, int maxPagesPerClaim) {
+        this(client, table, dueIndex, shardCount, policy, observer, maxPagesPerClaim,
+                ThreadLocalRandom.current().nextInt());
+    }
+
+    /**
+     * 시작 샤드 시드까지 주입한다. 시험에서 샤드 순서를 결정적으로 만들 때만 쓴다.
      * 시작 샤드는 생성 시 정해지고 호출마다 한 칸씩 돈다(README 한계: 단발 실행에서는 확률적 완화다).
      */
     DynamoOutboxAdapter(DynamoDbClient client, String table, String dueIndex, int shardCount,
-                        OutboxPolicy policy, OutboxObserver observer, int startShardSeed) {
+                        OutboxPolicy policy, OutboxObserver observer, int maxPagesPerClaim, int startShardSeed) {
         this.nextStartShard = new AtomicInteger(startShardSeed);
         this.client = Objects.requireNonNull(client, "client");
         this.table = requireText(table, "table");
@@ -126,9 +171,13 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         if (shardCount < 1) {
             throw new IllegalArgumentException("shardCount must be at least 1 (no hidden default)");
         }
+        if (maxPagesPerClaim < 1) {
+            throw new IllegalArgumentException("maxPagesPerClaim must be at least 1 (an unbounded claim is not allowed)");
+        }
         this.shardCount = shardCount;
         this.policy = Objects.requireNonNull(policy, "policy");
         this.observer = Objects.requireNonNull(observer, "observer");
+        this.maxPagesPerClaim = maxPagesPerClaim;
         this.transactions = new DynamoTransactions(client, 0);
     }
 
@@ -174,11 +223,18 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         String bound = TIME.format(truncatedNow) + BOUND_SUFFIX;
         int start = Math.floorMod(nextStartShard.getAndIncrement(), shardCount);
         List<ClaimedEvent> claimed = new ArrayList<>();
+        int pagesRead = 0;
         try {
+            shards:
             for (int k = 0; k < shardCount && claimed.size() < limit; k++) {
                 int shard = (start + k) % shardCount;
                 Map<String, AttributeValue> startKey = null;
                 do {
+                    // 상한은 호출 전체의 페이지 수다. 닿으면 이미 임대한 건만 돌려주고, 남은 건은 다음 호출이 이어서 본다.
+                    if (pagesRead >= maxPagesPerClaim) {
+                        notifyPageLimitReached(pagesRead, claimed.size());
+                        break shards;
+                    }
                     QueryRequest.Builder request = QueryRequest.builder()
                             .tableName(table)
                             .indexName(dueIndex)
@@ -192,6 +248,7 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                         request.exclusiveStartKey(startKey);
                     }
                     QueryResponse page = client.query(request.build());
+                    pagesRead++;
                     for (Map<String, AttributeValue> item : page.items()) {
                         if (claimed.size() >= limit) {
                             break;
@@ -216,6 +273,7 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
             record = fromItem(item);
         } catch (RuntimeException corrupt) {
             notifySkipped(itemKey(item), corrupt);
+            quarantine(item, now);
             return;
         }
         if (!isClaimable(record, now)) {
@@ -307,6 +365,36 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         return new DeadPage(records, next);
     }
 
+    /**
+     * 격리된 항목의 키를 커서 기준으로 한 페이지 본다. 진단용이며 claim은 이 목록을 읽지 않는다.
+     * 커서 규칙은 {@link #listDead}와 같다(응답의 LastEvaluatedKey 기준). 원본 항목은 그대로 남아 있다.
+     */
+    public QuarantinedPage listQuarantined(String cursor, int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("limit must be at least 1");
+        }
+        QueryRequest.Builder request = QueryRequest.builder()
+                .tableName(table)
+                .indexName(dueIndex)
+                .limit(limit);
+        if (cursor == null) {
+            request.keyConditionExpression("#gp = :q")
+                    .expressionAttributeNames(Map.of("#gp", "gsi_pk"))
+                    .expressionAttributeValues(Map.of(":q", s(QUARANTINE_PARTITION)));
+        } else {
+            request.keyConditionExpression("#gp = :q AND #gs > :cursor")
+                    .expressionAttributeNames(Map.of("#gp", "gsi_pk", "#gs", "gsi_sk"))
+                    .expressionAttributeValues(Map.of(":q", s(QUARANTINE_PARTITION), ":cursor", s(cursor)));
+        }
+        QueryResponse page = client.query(request.build());
+        List<String> keys = new ArrayList<>();
+        for (Map<String, AttributeValue> item : page.items()) {
+            keys.add(itemKey(item));
+        }
+        String next = page.hasLastEvaluatedKey() ? str(page.lastEvaluatedKey(), "gsi_sk") : null;
+        return new QuarantinedPage(keys, next);
+    }
+
     @Override
     public boolean requeueDead(String eventId, long expectedFence, Instant now) {
         Instant at = now.truncatedTo(ChronoUnit.MILLIS);
@@ -378,6 +466,52 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                         ":expDue", s(TIME.format(record.dueAt()))));
     }
 
+    /**
+     * 깨진 항목을 가져가기 색인에서 격리 파티션으로 옮긴다. 원본 속성은 그대로 둔다.
+     * 조건은 "읽은 시점의 색인 키와 상태 속성이 그대로일 때만"이다. 다른 워커가 먼저 바꿨거나 낡은 색인 후보였다면
+     * 쓰지 않고 다음 claim이 다시 판단한다. 정상 건을 실수로 옮기지 않기 위한 조건이다.
+     * 저장소 실패는 관측자에 알리고 삼킨다. claim 전체를 멈추지 않는다.
+     */
+    private void quarantine(Map<String, AttributeValue> item, Instant now) {
+        AttributeValue pk = item.get(ATTR_PK);
+        AttributeValue sk = item.get(ATTR_SK);
+        if (pk == null || pk.s() == null || sk == null) {
+            // 기본 키가 없으면 항목의 주소를 만들 수 없다. 색인에 남고 itemSkipped로만 드러난다.
+            return;
+        }
+        try {
+            Map<String, String> names = new HashMap<>();
+            Map<String, AttributeValue> values = new HashMap<>();
+            List<String> conditions = new ArrayList<>();
+            names.put("#pk", ATTR_PK);
+            conditions.add("attribute_exists(#pk)");
+            for (int i = 0; i < GUARD_ATTRS.size(); i++) {
+                String name = "#g" + i;
+                names.put(name, GUARD_ATTRS.get(i));
+                AttributeValue read = item.get(GUARD_ATTRS.get(i));
+                if (read == null) {
+                    conditions.add("attribute_not_exists(" + name + ")");
+                } else {
+                    String value = ":g" + i;
+                    values.put(value, read);
+                    conditions.add(name + " = " + value);
+                }
+            }
+            String eventIdPart = pk.s().startsWith(KEY_PREFIX) ? pk.s().substring(KEY_PREFIX.length()) : pk.s();
+            names.put("#qgp", "gsi_pk");
+            names.put("#qgs", "gsi_sk");
+            values.put(":qp", s(QUARANTINE_PARTITION));
+            values.put(":qs", s(OutboxSortKey.of(now, eventIdPart)));
+            casUpdate(DynamoTransactions.update(table,
+                    Map.of(ATTR_PK, pk, ATTR_SK, sk),
+                    "SET #qgp = :qp, #qgs = :qs",
+                    String.join(" AND ", conditions),
+                    names, values));
+        } catch (RuntimeException failure) {
+            notifyQuarantineFailed(pk.s(), failure);
+        }
+    }
+
     private TransactWriteItem leaseUpdate(OutboxRecord record, Instant leaseUntil, String relayId) {
         String leaseKey = TIME.format(leaseUntil);
         return DynamoTransactions.update(table,
@@ -411,6 +545,22 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
     private void notifyStopped(RuntimeException cause, int claimedSoFar) {
         try {
             observer.claimStopped(cause, claimedSoFar);
+        } catch (RuntimeException ignoredByContract) {
+            // 관측자 예외는 claim 결과를 바꾸지 않는다(Javadoc 계약).
+        }
+    }
+
+    private void notifyQuarantineFailed(String key, RuntimeException cause) {
+        try {
+            observer.quarantineFailed(key, cause);
+        } catch (RuntimeException ignoredByContract) {
+            // 관측자 예외는 claim 결과를 바꾸지 않는다(Javadoc 계약).
+        }
+    }
+
+    private void notifyPageLimitReached(int pagesRead, int claimedSoFar) {
+        try {
+            observer.pageLimitReached(pagesRead, claimedSoFar);
         } catch (RuntimeException ignoredByContract) {
             // 관측자 예외는 claim 결과를 바꾸지 않는다(Javadoc 계약).
         }

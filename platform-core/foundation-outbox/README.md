@@ -76,6 +76,12 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 - `markPublished`가 false를 돌려주면 "인수당했다"는 뜻만은 아니다. 건이 이미 DEAD일 수도 있다. 그 경우 외부 발행은 이미 나갔을 수 있다.
 - **DEAD에는 이미 발행됐을 수 있는 건이 들어 있다.** 발행 후 완료 기록이 실패하거나 임대 만료 뒤 낡은 릴레이가 발행한 건도 DEAD가 될 수 있다. 재처리 전 소비자 멱등성을 확인해야 한다.
 
+## 상한과 임대 시간
+
+claim 한 번이 읽는 페이지 수는 `maxPagesPerClaim`(기본 `DEFAULT_MAX_PAGES_PER_CLAIM` = 10, 생성자에서 1 이상만 받는다)으로 제한한다. 임대는 건마다 저장되므로, 상한 × (페이지 조회 + 건당 쓰기 시간)이 `leaseDuration`보다 충분히 짧아야 한다. 그렇지 않으면 이 호출이 아직 끝나지 않은 사이에 먼저 임대한 건의 임대가 만료되고, 다른 릴레이가 같은 건을 다시 집어 중복 발행이 늘어난다. 예: 페이지 조회 20ms, 건당 쓰기 20ms, 한 페이지 50건이면 한 페이지는 약 1초이므로, 상한 10이면 최악 약 10초다. 임대가 60초라면 여유가 있다. 기본값은 호출자가 임대 시간을 고려해 낮출 수 있다. 상한을 올리려면 임대 시간을 함께 늘린다.
+
+상한에 닿으면 그때까지 임대한 건만 돌려주고 `pageLimitReached`로 알린다. 임대는 이미 커밋됐으므로 잃지 않는다. 깨진 항목은 격리되어 색인에서 빠지므로, 상한 때문에 뒤쪽 정상 건이 영구히 막히지는 않는다. 격리 쓰기가 계속 실패하면 같은 앞쪽 항목이 매 호출 상한을 쓰므로 뒤쪽 건은 그 샤드에서 굶는다. 다른 샤드는 회전으로 계속 처리된다(`quarantineFailed`로 알린다).
+
 ## 계약: 재기록 때 createdAt을 고정한다
 
 - `contentHash()`는 eventType·partitionKey·createdAt·payload를 모두 포함한다. 같은 eventId로 재기록할 때 createdAt이 바뀌면 `CONFLICT_DIFFERENT_CONTENT`가 된다.
@@ -88,7 +94,7 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 - 외부 발행의 성공 보장. 발행 실패는 재시도 또는 DEAD로만 기록된다. DEAD 건의 재처리는 운영자가 requeueDead로 명시 호출할 때만 일어난다.
 - 발행 후 자동 정리. 보존 기간과 TTL은 이 모듈이 정하지 않는다.
 - 시각 정밀도 밀리초 초과. 저장소 어댑터는 밀리초로 저장하며 `OutboxEvent`는 생성 시 밀리초로 자른다.
-- 완전한 한 번 읽기 보장. claim은 샤드 안에서 페이지를 따라 읽는다. 한 번의 claim이 `limit`보다 적게 돌려줄 수 있고, 다음 호출이 이어서 처리한다.
+- 완전한 한 번 읽기 보장. claim은 샤드 안에서 페이지를 따라 읽되 한 호출은 `maxPagesPerClaim` 페이지까지만 읽는다. 한 번의 claim이 `limit`보다 적게 돌려줄 수 있고, 다음 호출이 이어서 처리한다.
 - 샤드 기아. 시작 샤드는 생성 시 난수로 정하고 호출마다 한 칸씩 돈다. 호출마다 새 어댑터를 만드는 단발 실행(Lambda)에서는 호출 한 번으로 뒤 샤드 기아를 막지 못한다(확률적 완화, 알려진 한계).
 - DEAD 목록은 `listDead(cursor, limit)`로 페이지 조회하고, 재처리는 `requeueDead(eventId, expectedFence, now)`로 명시 호출한다. 자동 재처리는 없다.
 - 공정성의 상한은 샤드 수와 호출 빈도에 따른다. 결정적 근거는 `DynamoOutboxFairnessTest`(시드 주입)다. TCK의 공정성 시험은 새 건이 계속 들어오는 최소 조건만 본다.
@@ -99,17 +105,20 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 - 키: `pk = OUTBOX#<eventId>`, `sk = META`.
 - 색인 속성(집을 수 있는 상태에서만): `gsi_pk = DUE#<shard>`, `gsi_sk = <dueAt 밀리초 ISO>#<eventId>`.
 - DEAD 건: `gsi_pk = DEAD`, `gsi_sk = <DEAD 전환 시각>#<eventId>`. 같은 보조 색인을 써서 DEAD 목록을 Scan 없이 페이지로 읽는다. 별도 색인을 추가하지 않는다. 테이블·색인 정의는 인프라 소유자가 같은 이름으로 맞춰야 한다.
+- 격리 건: `gsi_pk = QUARANTINE`, `gsi_sk = <격리 시각>#<pk 값>`. 깨진 항목만 간다. 원본 속성(payload 등)은 그대로 둔다. 역직렬화가 되지 않는 항목을 claim 색인에서 빼기 위한 것이며, 같은 보조 색인을 쓴다.
 - 발행 완료 건은 두 속성을 지운다(희소 색인).
+- 격리 쓰기 조건: 읽은 시점의 `gsi_pk`·`gsi_sk`·`status`·`fence`·`attempt`·`due_at`이 그대로일 때만 옮긴다(없었던 속성은 `attribute_not_exists`로 확인). 다른 워커가 먼저 바꿨으면 쓰지 않고 다음 claim이 다시 판단한다. 정상 건을 실수로 격리하지 않기 위한 조건이다.
 - 보조 색인 이름, 샤드 수는 생성자 인자다. 투영은 ALL이어야 한다. 테이블·색인은 호출자(인프라 소유자)가 만든다. 이 모듈은 만들지 않는다.
 - 샤드는 `Math.floorMod(eventId.hashCode(), shardCount)`로 정한다. 샤드 수를 바꾸면 기존 항목의 색인 키가 맞지 않으므로 이주가 필요하다.
 
 ## 한계
 
 - DEAD 목록은 색인 파티션 `DEAD` 하나에 모인다. 건수가 많아지면 쓰기와 조회가 한 파티션에 몰린다. 현재 규모에서는 허용하고 한계로 기록한다.
-- 깨진 항목 이어 읽기에는 페이지 상한이 없다. 깨진 항목만 가득한 샤드는 한 claim 안에서 끝까지 읽는다(알려진 한계, 색인 격리는 아직 하지 않는다).
+- DEAD 목록(`listDead`)은 깨진 DEAD 항목을 조회 때마다 다시 읽고 건너뛴다. 격리는 claim 경로에만 적용한다(알려진 한계).
 - DEAD 목록을 페이지로 읽는 중 재처리를 하면 정렬 위치가 바뀌어 건이 빠지거나 두 번 보일 수 있다. 재처리 완료 확인은 처음부터 다시 조회한다.
 
-- 깨진 항목은 건너뛰고 관측자에 알린다. 깨진 항목이 많으면 한 claim 호출이 같은 샤드의 페이지를 더 읽는다(비용).
+- 격리 쓰기가 저장소 실패로 끝나면 항목은 색인에 남고 다음 claim에서 다시 읽힌다(`quarantineFailed`로 알린다).
+- 상한에 닿은 호출은 그 뒤 샤드와 페이지를 보지 않는다. 남은 건은 다음 호출이 이어서 본다. 상한에 자주 닿으면 `pageLimitReached`가 쌓인다. 색인에 낡은 임대·깨진 항목이 쌓였다는 신호다.
 
 - 모든 발행 결과 기록과 claim 갱신은 `TransactWriteItems`(단일 항목)로 쓴다. 쓰기 비용이 일반 UpdateItem보다 높다.
 - `ClientRequestToken`은 호출마다 새 값이다. 같은 토큰 재전송 멱등성은 이 모듈이 기대하지 않는다. 확인되지 않았다(아래 NOT_RUN).
@@ -137,5 +146,6 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 - `FoundationOutboxArchitectureTest`: 허용 의존 목록을 강제한다.
 - `dynamodb.DynamoOutboxFairnessTest`: Docker 없이 도는 공정성·페이지·관측자 시험. 앞 샤드에 새 건이 계속 있어도 뒤 샤드 건이 임대되는지, 깨진 항목 한 페이지 뒤의 정상 건이 전달되는지, 관측자 예외가 claim 결과를 바꾸지 않는지 본다.
 - `dynamodb.DynamoOutboxClaimFailureTest`: Docker 없이 도는 claim 실패 회귀 시험. 가짜 클라이언트가 N번째 쓰기에서 실패한다. 부분 임대 반환, 실패 0건 때 예외, 깨진 항목 격리를 확인한다.
+- `dynamodb.DynamoOutboxClaimBoundTest`: Docker 없이 도는 상한·격리 시험. 상한에서 끊어도 이미 임대한 건을 돌려주는지, 깨진 건이 상한 뒤의 정상 건을 막지 않는지, 격리 조건·실패 처리, 운영자 목록 커서를 본다. DynamoDB 전용이다. 인메모리 어댑터는 깨진 항목을 표현하지 않는다.
 - `dynamodb.DynamoOutboxContractIntegrationTest`(`@Tag("real-engine")`): 같은 TCK를 DynamoDB Local 2.5.2(Testcontainers)로 실행한다. Docker가 없으면 건너뛰지 않고 실패한다.
 - PostgreSQL 어댑터: 이번 범위에 없다(NOT_RUN). Docker 없이 검증할 수 없어 출하하지 않았다.
