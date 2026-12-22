@@ -1,11 +1,14 @@
 package com.ranikunlabs.platform.sharedai.adapters.model
 
 import com.ranikunlabs.platform.sharedai.core.ExecutionScope
+import com.ranikunlabs.platform.sharedai.ports.ModelCallDisposition
 import com.ranikunlabs.platform.sharedai.ports.ModelRequest
 import com.ranikunlabs.platform.sharedai.ports.ModelResult
 import com.ranikunlabs.platform.sharedai.ports.ModelUsage
+import com.ranikunlabs.platform.sharedai.ports.NormalizedUsage
 import com.ranikunlabs.platform.sharedai.ports.ProductFact
 import com.ranikunlabs.platform.sharedai.ports.RetrievedItem
+import com.ranikunlabs.platform.sharedai.ports.UsageMeasurementStatus
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.assertj.core.api.Assertions.assertThat
@@ -46,6 +49,13 @@ class SpringAiModelGatewayContractTest {
                 "openai:configured-model",
                 "interpreted",
                 ModelUsage(11, 7, 18),
+                // 이 응답에는 OpenAI 원본 사용량이 없어 과금 칸을 나눌 수 없다.
+                listOf(
+                    NormalizedUsage(
+                        1, "configured-model", "openai", null,
+                        ModelCallDisposition.RESPONDED, UsageMeasurementStatus.UNCONFIRMED, null, null, null, null, null,
+                    ),
+                ),
             ),
         )
 

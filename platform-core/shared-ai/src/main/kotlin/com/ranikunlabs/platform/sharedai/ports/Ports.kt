@@ -38,29 +38,18 @@ class ModelRequest(
     val retrievedItems: List<RetrievedItem> = java.util.List.copyOf(retrievedItems)
 }
 
-data class ModelResult(
+/**
+ * [usage]는 기존 응답 계약이 쓰는 합계다. [modelCalls]는 호출별 결과와 과금 칸이며, 모델을 부르지 않았으면 빈 목록이다.
+ */
+data class ModelResult @JvmOverloads constructor(
     val executionReference: String,
     val scope: ExecutionScope,
     val sourceReference: String,
     val producerReference: String,
     val interpretation: String,
     val usage: ModelUsage? = null,
-) {
-    constructor(
-        executionReference: String,
-        scope: ExecutionScope,
-        sourceReference: String,
-        producerReference: String,
-        interpretation: String,
-    ) : this(
-        executionReference,
-        scope,
-        sourceReference,
-        producerReference,
-        interpretation,
-        null,
-    )
-}
+    val modelCalls: List<NormalizedUsage> = emptyList(),
+)
 
 data class ModelUsage(
     val inputTokens: Int?,
@@ -68,6 +57,7 @@ data class ModelUsage(
     val totalTokens: Int?,
 )
 
+/** 호출이 실패하면 [ModelCallException]으로 호출 결과를 알린다. 다른 예외는 결과를 모르는 호출로 기록된다. */
 fun interface ModelGateway {
     fun interpret(request: ModelRequest): ModelResult
 }

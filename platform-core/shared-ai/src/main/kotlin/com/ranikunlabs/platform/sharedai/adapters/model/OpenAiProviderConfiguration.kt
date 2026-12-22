@@ -138,21 +138,35 @@ class OpenAiProviderConfiguration {
  * 요청 본문을 한 번만 보낼 수 있다고 표시해, OkHttp가 재사용 연결 실패 후 같은 요청을 다시 보내지 않게 한다.
  * 연결 풀 설정은 바꾸지 않는다. 적용 대상은 동기·비동기 호출이 공유하는 같은 OkHttp 클라이언트다.
  * 이 인터셉터는 애플리케이션 인터셉터로 등록되어, 재시도 계층이 보는 요청 본문에 표시가 남는다.
+ * 호출 기록([OpenAiCallTrace])이 열려 있으면 전송과 응답 여부도 여기서 적는다.
  */
 internal class OneShotRequestBodyInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        val body = request.body ?: return chain.proceed(request)
-        return chain.proceed(request.newBuilder().method(request.method, OneShotRequestBody(body)).build())
+        val trace = OpenAiCallTrace.current()
+        trace?.onRequest(request)
+        val oneShot = request.body?.let { body ->
+            request.newBuilder()
+                .method(request.method, OneShotRequestBody(body) { trace?.onBodyWrite(request) })
+                .build()
+        } ?: request
+        val response = chain.proceed(oneShot)
+        return trace?.onResponse(request, response) ?: response
     }
 }
 
-private class OneShotRequestBody(private val delegate: RequestBody) : RequestBody() {
+private class OneShotRequestBody(
+    private val delegate: RequestBody,
+    private val onWrite: () -> Unit,
+) : RequestBody() {
     override fun contentType(): MediaType? = delegate.contentType()
 
     override fun contentLength(): Long = delegate.contentLength()
 
-    override fun writeTo(sink: BufferedSink) = delegate.writeTo(sink)
+    override fun writeTo(sink: BufferedSink) {
+        onWrite()
+        delegate.writeTo(sink)
+    }
 
     override fun isOneShot(): Boolean = true
 }

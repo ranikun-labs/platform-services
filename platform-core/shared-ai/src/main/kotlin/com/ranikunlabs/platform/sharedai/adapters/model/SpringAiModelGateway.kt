@@ -1,9 +1,12 @@
 package com.ranikunlabs.platform.sharedai.adapters.model
 
+import com.openai.errors.OpenAIServiceException
+import com.openai.models.completions.CompletionUsage
 import com.ranikunlabs.platform.sharedai.ports.ModelGateway
 import com.ranikunlabs.platform.sharedai.ports.ModelRequest
 import com.ranikunlabs.platform.sharedai.ports.ModelResult
 import com.ranikunlabs.platform.sharedai.ports.ModelUsage
+import com.ranikunlabs.platform.sharedai.ports.NormalizedUsage
 import io.micrometer.core.instrument.MeterRegistry
 import org.springframework.ai.chat.client.ChatClient
 import org.springframework.ai.chat.metadata.EmptyUsage
@@ -23,12 +26,17 @@ class SpringAiModelGateway(
     }
 
     override fun interpret(request: ModelRequest): ModelResult {
+        val trace = OpenAiCallTrace()
         try {
-            val response = prompt(request).call().chatResponse()
-                ?: throw OpenAiProviderFailure(OpenAiFailureReason.INVALID_RESPONSE)
+            val response = OpenAiCallTrace.record(trace) { prompt(request).call().chatResponse() }
+                ?: throw OpenAiProviderFailure(
+                    OpenAiFailureReason.INVALID_RESPONSE,
+                    modelCalls = listOf(failedCall(trace, OpenAiFailureReason.INVALID_RESPONSE, null)),
+                )
+            val modelCalls = listOf(respondedCall(response.nativeUsage() ?: trace.usage))
             val interpretation = response.result?.output?.text
             if (interpretation.isNullOrBlank()) {
-                throw OpenAiProviderFailure(OpenAiFailureReason.EMPTY_TEXT)
+                throw OpenAiProviderFailure(OpenAiFailureReason.EMPTY_TEXT, modelCalls = modelCalls)
             }
 
             return ModelResult(
@@ -38,15 +46,42 @@ class SpringAiModelGateway(
                 "$providerReference:$modelReference",
                 interpretation,
                 response.toNeutralUsage(),
+                modelCalls,
             )
         } catch (failure: OpenAiProviderFailure) {
             recordProviderFailure(failure)
             throw failure
         } catch (failure: RuntimeException) {
-            val normalizedFailure = OpenAiProviderFailure(OpenAiProviderFailureMapper.map(failure), failure)
+            val reason = OpenAiProviderFailureMapper.map(failure, trace.stoppedAtTokenExchange)
+            val normalizedFailure = OpenAiProviderFailure(reason, failure, listOf(failedCall(trace, reason, failure)))
             recordProviderFailure(normalizedFailure)
             throw normalizedFailure
         }
+    }
+
+    /** 전송 지점의 기록을 먼저 믿는다. 기록이 없고 예외로도 알 수 없으면 결과를 모르는 호출로 둔다. */
+    private fun failedCall(
+        trace: OpenAiCallTrace,
+        reason: OpenAiFailureReason,
+        failure: Throwable?,
+    ): NormalizedUsage {
+        val causes = generateSequence(failure) { it.cause }.toList()
+        val stoppedAtCredential = reason == OpenAiFailureReason.CREDENTIAL_EXCHANGE && !trace.modelRequestSeen
+        return when {
+            trace.responded -> respondedCall(trace.usage)
+            stoppedAtCredential || trace.modelRequestNotSent ->
+                NormalizedUsage.notSent(NormalizedUsage.FIRST_CALL_SEQ, modelReference, providerReference)
+            causes.any { it is OpenAIServiceException } -> respondedCall(null)
+            else -> NormalizedUsage.unknownOutcome(NormalizedUsage.FIRST_CALL_SEQ, modelReference, providerReference)
+        }
+    }
+
+    private fun respondedCall(usage: CompletionUsage?): NormalizedUsage =
+        OpenAiUsageNormalizer.normalize(NormalizedUsage.FIRST_CALL_SEQ, modelReference, providerReference, usage)
+
+    private fun ChatResponse.nativeUsage(): CompletionUsage? {
+        val usage: Usage? = metadata.usage
+        return usage?.nativeUsage as? CompletionUsage
     }
 
     private fun prompt(request: ModelRequest): ChatClient.ChatClientRequestSpec = chatClient

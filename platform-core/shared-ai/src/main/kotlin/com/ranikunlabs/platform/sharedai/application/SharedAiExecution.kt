@@ -4,6 +4,7 @@ import com.ranikunlabs.platform.sharedai.core.Evidence
 import com.ranikunlabs.platform.sharedai.core.ExecutionContext
 import com.ranikunlabs.platform.sharedai.core.ExecutionScope
 import com.ranikunlabs.platform.sharedai.ports.ModelUsage
+import com.ranikunlabs.platform.sharedai.ports.NormalizedUsage
 import java.util.UUID
 
 data class SkillId(val value: String) {
@@ -72,26 +73,25 @@ enum class TechnicalFailureCategory {
 sealed interface ExecutionResult {
     val executionReference: String
 
-    class Success(
+    /** 이 실행에서 부른 모델 호출. 부르지 않았으면 빈 목록이다. 실패한 실행도 이미 부른 호출을 담는다. */
+    val modelCalls: List<NormalizedUsage>
+
+    class Success @JvmOverloads constructor(
         override val executionReference: String,
         val interpretation: String,
         val evidence: Evidence,
         warnings: List<String>,
         val usage: ModelUsage? = null,
+        modelCalls: List<NormalizedUsage> = emptyList(),
     ) : ExecutionResult {
         val warnings: List<String> = java.util.List.copyOf(warnings)
-
-        constructor(
-            executionReference: String,
-            interpretation: String,
-            evidence: Evidence,
-            warnings: List<String>,
-        ) : this(executionReference, interpretation, evidence, warnings, null)
+        override val modelCalls: List<NormalizedUsage> = java.util.List.copyOf(modelCalls)
     }
 
-    data class TechnicalFailure(
+    data class TechnicalFailure @JvmOverloads constructor(
         override val executionReference: String,
         val category: TechnicalFailureCategory,
+        override val modelCalls: List<NormalizedUsage> = emptyList(),
     ) : ExecutionResult
 }
 
@@ -159,25 +159,27 @@ class SharedAiExecutionService(
         }
         val result = handler.execute(command)
         if (result.executionReference != command.context.executionReference) {
-            return correlationFailure(command)
+            return correlationFailure(command, result.modelCalls)
         }
         if (result is ExecutionResult.Success) {
             if (result.evidence.context != command.context) {
-                return correlationFailure(command)
+                return correlationFailure(command, result.modelCalls)
             }
             if (result.interpretation.isBlank()) {
                 return ExecutionResult.TechnicalFailure(
                     command.context.executionReference,
                     TechnicalFailureCategory.MODEL_FAILURE,
+                    result.modelCalls,
                 )
             }
         }
         return result
     }
 
-    private fun correlationFailure(command: ExecutionCommand) =
+    private fun correlationFailure(command: ExecutionCommand, modelCalls: List<NormalizedUsage> = emptyList()) =
         ExecutionResult.TechnicalFailure(
             command.context.executionReference,
             TechnicalFailureCategory.CORRELATION_FAILURE,
+            modelCalls,
         )
 }
