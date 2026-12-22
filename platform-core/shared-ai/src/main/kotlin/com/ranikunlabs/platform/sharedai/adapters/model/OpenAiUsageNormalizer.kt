@@ -25,9 +25,10 @@ internal object OpenAiUsageNormalizer {
         val cached = promptDetails?._cachedTokens()?.count()
         val cacheWrite = promptDetails?._cacheWriteTokens()?.count()
 
-        // 캐시 쓰기와 음성 토큰은 입력 합계와의 포함 관계나 칸이 정해지지 않아, 있으면 나누지 않는다.
+        // 캐시 쓰기는 입력 합계에 포함되므로 합계 검산으로는 누락을 찾을 수 없다. Provider가 0이라고 알려준 때만
+        // 일반 입력을 나눈다. 음성 토큰은 해당하는 칸이 없어, 있으면 나누지 않는다.
         val inputSplittable = promptDetails != null &&
-            promptDetails._cacheWriteTokens().absentOrZero() &&
+            cacheWrite == 0L &&
             promptDetails._audioTokens().absentOrZero() &&
             promptDetails._additionalProperties().noUnknownTokens()
         val outputSplittable = usage != null &&
@@ -64,8 +65,7 @@ internal object OpenAiUsageNormalizer {
             measurementStatus = if (confirmed) UsageMeasurementStatus.CONFIRMED else UsageMeasurementStatus.UNCONFIRMED,
             inputUncached = inputUncached,
             inputCacheRead = cached,
-            // 검산이 맞으면 모든 토큰이 다른 세 칸에 배정됐으므로 0이 확정된다. 아니면 받은 값만 남긴다.
-            inputCacheWrite = if (confirmed) 0 else cacheWrite,
+            inputCacheWrite = cacheWrite,
             output = output,
             referenceTotal = total,
         )

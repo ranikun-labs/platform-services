@@ -17,7 +17,7 @@ class OpenAiUsageNormalizerTest {
     fun `splits cached input from uncached input without overlap`() {
         val usage = normalize(
             """{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130,
-               "prompt_tokens_details":{"cached_tokens":40,"audio_tokens":0},
+               "prompt_tokens_details":{"cached_tokens":40,"cache_write_tokens":0,"audio_tokens":0},
                "completion_tokens_details":{"reasoning_tokens":20,"audio_tokens":0}}""",
         )
 
@@ -31,7 +31,7 @@ class OpenAiUsageNormalizerTest {
 
     @Test
     fun `keeps a reported zero as confirmed zero`() {
-        val usage = normalize(body(0, 0, 0, """"cached_tokens":0"""))
+        val usage = normalize(body(0, 0, 0, """"cached_tokens":0,"cache_write_tokens":0"""))
 
         assertThat(usage.measurementStatus).isEqualTo(UsageMeasurementStatus.CONFIRMED)
         assertThat(usage.buckets()).containsExactly(0L, 0L, 0L, 0L)
@@ -46,40 +46,57 @@ class OpenAiUsageNormalizerTest {
             """{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130}""", null, null, null, 30, 130,
         )
         assertUnconfirmed(
-            """{"prompt_tokens":100,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":40}}""",
-            60, 40, null, 30, null,
+            """{"prompt_tokens":100,"completion_tokens":30,
+               "prompt_tokens_details":{"cached_tokens":40,"cache_write_tokens":0}}""",
+            60, 40, 0, 30, null,
         )
         assertUnconfirmed("{}", null, null, null, null, null)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["", ",\"cache_write_tokens\":null"])
+    fun `an unreported cache write leaves the input split unknown`(cacheWrite: String) {
+        assertUnconfirmed(
+            body(12000, 30, 12030, """"cached_tokens":4000$cacheWrite"""), null, 4000, null, 30, 12030,
+        )
+    }
+
+    @Test
+    fun `an explicit zero cache write confirms the input split`() {
+        val usage = normalize(body(12000, 30, 12030, """"cached_tokens":4000,"cache_write_tokens":0"""))
+
+        assertThat(usage.measurementStatus).isEqualTo(UsageMeasurementStatus.CONFIRMED)
+        assertThat(usage.buckets()).containsExactly(8000L, 4000L, 0L, 30L)
     }
 
     @Test
     fun `does not estimate when the arithmetic does not reconcile`() {
         // 합계 불일치
-        assertUnconfirmed(body(100, 30, 131, """"cached_tokens":40"""), 60, 40, null, 30, 131)
+        assertUnconfirmed(body(100, 30, 131, """"cached_tokens":40,"cache_write_tokens":0"""), 60, 40, 0, 30, 131)
         // 캐시가 입력보다 큼
-        assertUnconfirmed(body(100, 30, 130, """"cached_tokens":101"""), null, 101, null, 30, 130)
+        assertUnconfirmed(body(100, 30, 130, """"cached_tokens":101,"cache_write_tokens":0"""), null, 101, 0, 30, 130)
         // 음수
-        assertUnconfirmed(body(-1, 30, 29, """"cached_tokens":0"""), null, 0, null, 30, 29)
-        assertUnconfirmed(body(100, -30, 70, """"cached_tokens":0"""), 100, 0, null, null, 70)
-        assertUnconfirmed(body(100, 30, 130, """"cached_tokens":-1"""), null, null, null, 30, 130)
+        assertUnconfirmed(body(-1, 30, 29, """"cached_tokens":0,"cache_write_tokens":0"""), null, 0, 0, 30, 29)
+        assertUnconfirmed(body(100, -30, 70, """"cached_tokens":0,"cache_write_tokens":0"""), 100, 0, 0, null, 70)
+        assertUnconfirmed(body(100, 30, 130, """"cached_tokens":-1,"cache_write_tokens":0"""), null, null, 0, 30, 130)
         // 추론 토큰이 출력보다 큼
         assertUnconfirmed(
-            body(100, 30, 130, """"cached_tokens":40""", """"reasoning_tokens":31"""), 60, 40, null, 30, 130,
+            body(100, 30, 130, """"cached_tokens":40,"cache_write_tokens":0""", """"reasoning_tokens":31"""), 60, 40, 0, 30, 130,
         )
     }
 
     @Test
     fun `does not assign tokens that have no billing bucket`() {
         assertUnconfirmed(body(100, 30, 130, """"cached_tokens":40,"cache_write_tokens":10"""), null, 40, 10, 30, 130)
-        assertUnconfirmed(body(100, 30, 130, """"cached_tokens":40,"audio_tokens":5"""), null, 40, null, 30, 130)
-        assertUnconfirmed(body(100, 30, 130, """"cached_tokens":40,"new_kind_tokens":5"""), null, 40, null, 30, 130)
+        assertUnconfirmed(body(100, 30, 130, """"cached_tokens":40,"cache_write_tokens":0,"audio_tokens":5"""), null, 40, 0, 30, 130)
+        assertUnconfirmed(body(100, 30, 130, """"cached_tokens":40,"cache_write_tokens":0,"new_kind_tokens":5"""), null, 40, 0, 30, 130)
         assertUnconfirmed(
-            body(100, 30, 130, """"cached_tokens":40""", """"audio_tokens":5"""), 60, 40, null, null, 130,
+            body(100, 30, 130, """"cached_tokens":40,"cache_write_tokens":0""", """"audio_tokens":5"""), 60, 40, 0, null, 130,
         )
         assertUnconfirmed(
             """{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130,"new_kind_tokens":5,
-               "prompt_tokens_details":{"cached_tokens":40}}""",
-            60, 40, null, 30, 130,
+               "prompt_tokens_details":{"cached_tokens":40,"cache_write_tokens":0}}""",
+            60, 40, 0, 30, 130,
         )
     }
 
@@ -88,7 +105,7 @@ class OpenAiUsageNormalizerTest {
     fun `treats a malformed count as unknown`(prompt: String) {
         val usage = normalize(
             """{"prompt_tokens":$prompt,"completion_tokens":30,"total_tokens":130,
-               "prompt_tokens_details":{"cached_tokens":0}}""",
+               "prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}""",
         )
 
         assertThat(usage.measurementStatus).isEqualTo(UsageMeasurementStatus.UNCONFIRMED)
@@ -107,7 +124,7 @@ class OpenAiUsageNormalizerTest {
 
     @Test
     fun `contract type rejects contradictory measurements`() {
-        val confirmed = normalize(body(100, 30, 130, """"cached_tokens":40"""))
+        val confirmed = normalize(body(100, 30, 130, """"cached_tokens":40,"cache_write_tokens":0"""))
 
         assertThatThrownBy { confirmed.copy(inputCacheRead = null) }.isInstanceOf(IllegalArgumentException::class.java)
         assertThatThrownBy { confirmed.copy(output = -1) }.isInstanceOf(IllegalArgumentException::class.java)
