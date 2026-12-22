@@ -173,4 +173,43 @@ class DevAiAuthControllerTest {
         assertThat(new DevAiRefreshCookie("Lax").issue("v", 10)).contains("SameSite=Lax");
         assertThatThrownBy(() -> new DevAiRefreshCookie("none-ish")).isInstanceOf(IllegalArgumentException.class);
     }
+
+    /** 가입 스위치가 꺼지면 가입과 가입용 코드 발송만 막고, 로그인·인증 완료·갱신은 그대로 동작한다. */
+    @Test
+    void signupSwitchOffRefusesSignupAndCodeSendButKeepsLoginAndVerification() throws Exception {
+        var closed = mock(DevAiSignupService.class);
+        var closedVerification = mock(DevAiEmailVerificationService.class);
+        var closedSession = mock(DevAiSessionService.class);
+        var closedMvc = MockMvcBuilders.standaloneSetup(new DevAiAuthController(
+                closed, closedVerification, closedSession, new DevAiOriginPolicy(List.of(ORIGIN)),
+                new DevAiRefreshCookie("Lax"), false)).build();
+
+        // 가입 요청: 서비스를 부르지 않고, 계정 유무와 무관한 같은 오류 응답을 낸다.
+        closedMvc.perform(post(DevAiAuthController.SIGNUP).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"loginId\":\"a.dev\",\"email\":\"a@example.com\",\"password\":\"correct-horse\"}"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.error").value("temporarily_unavailable"))
+                .andExpect(jsonPath("$.status").doesNotExist());
+        verifyNoInteractions(closed);
+
+        // 가입용 이메일 코드 발송도 같은 방식으로 막고, 발송 서비스를 부르지 않는다.
+        closedMvc.perform(post(DevAiAuthController.VERIFY_REQUEST).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"loginId\":\"who.dev\"}"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.error").value("temporarily_unavailable"));
+        verifyNoInteractions(closedVerification);
+
+        // 인증 완료는 막지 않는다(기존 계정의 확인 절차).
+        when(closedVerification.confirm("who.dev", "123456")).thenReturn(DevAiEmailVerificationService.ConfirmOutcome.CONFIRMED);
+        closedMvc.perform(post(DevAiAuthController.VERIFY_CONFIRM).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"loginId\":\"who.dev\",\"code\":\"123456\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("verified"));
+
+        // 로그인은 정상이다(접근 판정은 서비스가 그대로 한다).
+        when(closedSession.login("alice.dev", "correct-horse")).thenReturn(new DevAiSessionService.LoginSuccess(
+                new IssuedDevAiAccessToken("access.jwt.value", Instant.parse("2030-01-01T00:30:00Z")), "raw-refresh", 2_592_000));
+        closedMvc.perform(post(DevAiAuthController.LOGIN).header("Origin", ORIGIN)
+                        .contentType(MediaType.APPLICATION_JSON).content(LOGIN_BODY))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.accessToken").value("access.jwt.value"));
+    }
 }

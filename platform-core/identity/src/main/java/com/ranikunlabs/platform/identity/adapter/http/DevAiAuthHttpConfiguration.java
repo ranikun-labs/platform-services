@@ -53,7 +53,8 @@ public class DevAiAuthHttpConfiguration {
     @Bean
     DevAiAuthController devAiAuthController(DevAiAuthConfiguration.DevAiAuthServices services, DevAiAuthProperties properties) {
         return new DevAiAuthController(services.signup(), services.verification(), services.session(),
-                new DevAiOriginPolicy(properties.allowedOrigins()), new DevAiRefreshCookie(properties.sameSite()));
+                new DevAiOriginPolicy(properties.allowedOrigins()), new DevAiRefreshCookie(properties.sameSite()),
+                properties.signupEnabled());
     }
 
     /** Google 로그인 경로(RPL-557). 플래그가 꺼져 있으면 Bean이 없어 두 경로는 404다. */
