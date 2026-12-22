@@ -51,8 +51,17 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 - `PENDING` → claim → `LEASED`(attempt+1, fence+1, 임대 만료 = now + leaseDuration)
 - `LEASED` → markPublished(fence 일치) → `PUBLISHED`
 - `LEASED` → markFailed(fence 일치, attempt < maxAttempts) → `RETRY_WAIT`(dueAt = now + backoff[attempt-1], 마지막 값 반복) → claim → `LEASED`
-- `LEASED` → markFailed(attempt ≥ maxAttempts) 또는 임대 만료 후 claim 시 attempt ≥ maxAttempts → `DEAD`
-- `PUBLISHED`·`DEAD`는 claim되지 않는다.
+- `LEASED` → markFailed(attempt ≥ maxAttempts) 또는 임대 만료 후 claim 시 attempt ≥ maxAttempts → `DEAD`(마지막 오류 문구는 실패 때 reason으로 고치고, claim 경로에서는 그대로 둔다)
+- `DEAD` → requeueDead(세대 일치) → `PENDING`(attempt = 0, fence+1, 마지막 오류 보존)
+- `PUBLISHED`는 claim되지 않는다. `DEAD`도 claim되지 않으며, 운영자 재처리(requeueDead)로만 다시 집힌다.
+
+## attempt와 오류 문구의 의미
+
+- `attempt`는 **커밋된 임대 횟수**다. 임대가 저장되면 발행을 시도했는지와 무관하게 1 오른다(크래시로 발행 전에 죽은 임대도 센다).
+- 임대 저장이 실패해 커밋되지 않았으면 세지 않는다.
+- 실패 기록(markFailed)은 attempt를 바꾸지 않는다. 한도 판정은 이 값으로 한다.
+- 재처리(requeueDead)는 attempt를 0으로 되돌린다. 새 주기의 시작이며, 주기 간 총 시도 수는 이 모듈이 세지 않는다.
+- `lastError`는 마지막 발행 실패의 문구다. claim 경로의 DEAD 전환은 고정 문구로 덮지 않고 기존 값을 둔다. 재처리 뒤에도 보존한다.
 
 ## 보장
 
@@ -65,6 +74,7 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 - 예외가 난 바로 그 건은 저장소에 실제로 커밋됐을 수 있다. 응답을 받지 못한 쓰기는 임대 1회를 소모한 것으로 본다. 반복 실패가 이 건을 DEAD로 만들 수 있다(한계).
 - 발행 완료 기록이 실패하면 같은 이벤트가 다시 발행된다. 소비자가 eventId로 중복을 흡수해야 한다.
 - `markPublished`가 false를 돌려주면 "인수당했다"는 뜻만은 아니다. 건이 이미 DEAD일 수도 있다. 그 경우 외부 발행은 이미 나갔을 수 있다.
+- **DEAD에는 이미 발행됐을 수 있는 건이 들어 있다.** 발행 후 완료 기록이 실패하거나 임대 만료 뒤 낡은 릴레이가 발행한 건도 DEAD가 될 수 있다. 재처리 전 소비자 멱등성을 확인해야 한다.
 
 ## 계약: 재기록 때 createdAt을 고정한다
 
@@ -75,22 +85,27 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 
 - 전역 순서. `partitionKey`는 힌트일 뿐이다. claim은 여러 샤드와 여러 릴레이에 걸쳐 있어 발행 순서가 기록 순서와 같다고 말할 수 없다. 재시도와 임대 만료도 순서를 바꾼다.
 - 정확히 한 번(exactly-once) 발행. 발행 후 기록 전 크래시나 임대 만료 뒤 낡은 릴레이의 외부 호출은 중복을 만든다. 소비자 멱등성이 필요하다.
-- 외부 발행의 성공 보장. 발행 실패는 재시도 또는 DEAD로만 기록된다. DEAD 건의 재처리는 이 모듈 범위가 아니다(운영 절차).
+- 외부 발행의 성공 보장. 발행 실패는 재시도 또는 DEAD로만 기록된다. DEAD 건의 재처리는 운영자가 requeueDead로 명시 호출할 때만 일어난다.
 - 발행 후 자동 정리. 보존 기간과 TTL은 이 모듈이 정하지 않는다.
 - 시각 정밀도 밀리초 초과. 저장소 어댑터는 밀리초로 저장하며 `OutboxEvent`는 생성 시 밀리초로 자른다.
 - 페이지네이션 완전성. DynamoDB claim은 샤드별 한 페이지만 읽는다. 한 번의 claim이 `limit`보다 적게 돌려줄 수 있고, 다음 호출이 이어서 처리한다.
 - 샤드 기아. claim은 항상 0번 샤드부터 읽는다. 앞 샤드에 건이 계속 있으면 뒤 샤드가 늦어질 수 있다(시작 샤드 회전은 아직 없다).
-- DEAD 건을 조회하거나 재처리하는 수단은 이 모듈에 없다. `find`로 개별 조회만 한다.
-- 관측 창구의 `lastError`는 RETRY_WAIT·DEAD 전이에서만 기록된다. 전이 방식에 따라 보존 차이가 있다.
+- DEAD 목록은 `listDead(cursor, limit)`로 페이지 조회하고, 재처리는 `requeueDead(eventId, expectedFence, now)`로 명시 호출한다. 자동 재처리는 없다.
+- 샤드 기아는 시작 샤드를 호출마다 한 칸씩 돌려 줄인다. 공정성의 상한은 샤드 수와 호출 빈도에 따른다.
+- 관측자(`OutboxObserver`) 호출의 예외는 어댑터가 삼킨다. 관측자는 던지지 말아야 하며, 던져도 claim 결과는 바뀌지 않는다.
 
 ## DynamoDB 항목 구조
 
 - 키: `pk = OUTBOX#<eventId>`, `sk = META`.
-- 색인 속성(집을 수 있는 상태에서만): `gsi_pk = DUE#<shard>`, `gsi_sk = <dueAt 밀리초 ISO>#<eventId>`. 발행 완료·DEAD가 되면 지운다(희소 색인).
+- 색인 속성(집을 수 있는 상태에서만): `gsi_pk = DUE#<shard>`, `gsi_sk = <dueAt 밀리초 ISO>#<eventId>`.
+- DEAD 건: `gsi_pk = DEAD`, `gsi_sk = <DEAD 전환 시각>#<eventId>`. 같은 보조 색인을 써서 DEAD 목록을 Scan 없이 페이지로 읽는다. 별도 색인을 추가하지 않는다. 테이블·색인 정의는 인프라 소유자가 같은 이름으로 맞춰야 한다.
+- 발행 완료 건은 두 속성을 지운다(희소 색인).
 - 보조 색인 이름, 샤드 수는 생성자 인자다. 투영은 ALL이어야 한다. 테이블·색인은 호출자(인프라 소유자)가 만든다. 이 모듈은 만들지 않는다.
 - 샤드는 `Math.floorMod(eventId.hashCode(), shardCount)`로 정한다. 샤드 수를 바꾸면 기존 항목의 색인 키가 맞지 않으므로 이주가 필요하다.
 
 ## 한계
+
+- 깨진 항목은 건너뛰고 관측자에 알린다. 깨진 항목이 많으면 한 claim 호출이 같은 샤드의 페이지를 더 읽는다(비용).
 
 - 모든 발행 결과 기록과 claim 갱신은 `TransactWriteItems`(단일 항목)로 쓴다. 쓰기 비용이 일반 UpdateItem보다 높다.
 - `ClientRequestToken`은 호출마다 새 값이다. 같은 토큰 재전송 멱등성은 이 모듈이 기대하지 않는다. 확인되지 않았다(아래 NOT_RUN).
@@ -116,6 +131,7 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 
 - `InMemoryOutboxContractTest`: TCK 17건을 인메모리 어댑터로 실행한다. 동시 claim은 두 스레드로 시험한다.
 - `FoundationOutboxArchitectureTest`: 허용 의존 목록을 강제한다.
+- `dynamodb.DynamoOutboxFairnessTest`: Docker 없이 도는 공정성·페이지·관측자 시험. 앞 샤드에 새 건이 계속 있어도 뒤 샤드 건이 임대되는지, 깨진 항목 한 페이지 뒤의 정상 건이 전달되는지, 관측자 예외가 claim 결과를 바꾸지 않는지 본다.
 - `dynamodb.DynamoOutboxClaimFailureTest`: Docker 없이 도는 claim 실패 회귀 시험. 가짜 클라이언트가 N번째 쓰기에서 실패한다. 부분 임대 반환, 실패 0건 때 예외, 깨진 항목 격리를 확인한다.
 - `dynamodb.DynamoOutboxContractIntegrationTest`(`@Tag("real-engine")`): 같은 TCK를 DynamoDB Local 2.5.2(Testcontainers)로 실행한다. Docker가 없으면 건너뛰지 않고 실패한다.
 - PostgreSQL 어댑터: 이번 범위에 없다(NOT_RUN). Docker 없이 검증할 수 없어 출하하지 않았다.

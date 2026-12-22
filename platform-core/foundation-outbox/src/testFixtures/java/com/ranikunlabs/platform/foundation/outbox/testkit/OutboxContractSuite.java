@@ -2,6 +2,8 @@ package com.ranikunlabs.platform.foundation.outbox.testkit;
 
 import com.ranikunlabs.platform.foundation.outbox.AppendOutcome;
 import com.ranikunlabs.platform.foundation.outbox.ClaimedEvent;
+import com.ranikunlabs.platform.foundation.outbox.DeadPage;
+import com.ranikunlabs.platform.foundation.outbox.OutboxRecord;
 import com.ranikunlabs.platform.foundation.outbox.FailureOutcome;
 import com.ranikunlabs.platform.foundation.outbox.OutboxConflictException;
 import com.ranikunlabs.platform.foundation.outbox.OutboxEvent;
@@ -309,5 +311,92 @@ public abstract class OutboxContractSuite {
         assertThat(s.relay().markFailed(forged, T0, "x")).isInstanceOf(FailureOutcome.LostLease.class);
         assertThat(s.relay().find(e.eventId())).hasValueSatisfying(r ->
                 assertThat(r.status()).isEqualTo(OutboxStatus.LEASED));
+    }
+
+    // ---- (5) 공정성: 샤드 기아 방지 ------------------------------------------------------------
+
+    @Test
+    public void oldRecordBehindABacklogIsNotStarvedByRepeatedSingleClaims() {
+        Subject s = subject();
+        int backlog = 12;
+        List<OutboxEvent> events = new ArrayList<>();
+        for (int i = 0; i < backlog; i++) {
+            events.add(event(freshId("BACK" + i), T0));
+        }
+        OutboxEvent old = event(freshId("OLD"), T0.minusMillis(60_000));
+        events.add(old);
+        s.appendInTransaction(events);
+
+        boolean claimed = false;
+        for (int call = 0; call <= backlog && !claimed; call++) {
+            List<ClaimedEvent> got = s.relay().claimDue(T0, 1, "relay-1");
+            assertThat(got).hasSizeLessThanOrEqualTo(1);
+            claimed = got.stream().anyMatch(c -> c.eventId().equals(old.eventId()));
+        }
+        assertThat(claimed).as("old record claimed within backlog+1 single claims").isTrue();
+    }
+
+    // ---- (4) DEAD 조회·재처리 ----------------------------------------------------------------
+
+    @Test
+    public void deadRecordsArePagedAndNeverClaimedUntilRequeued() {
+        Subject s = newSubject(new OutboxPolicy(1, List.of(Duration.ofSeconds(1)), Duration.ofSeconds(30)));
+        List<OutboxEvent> events = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            events.add(event(freshId("DEADP" + i), T0));
+        }
+        s.appendInTransaction(events);
+        for (int i = 0; i < 3; i++) {
+            ClaimedEvent c = s.relay().claimDue(T0, 1, "relay-1").get(0);
+            assertThat(s.relay().markFailed(c, T0, "boom")).isInstanceOf(FailureOutcome.Dead.class);
+        }
+
+        DeadPage first = s.relay().listDead(null, 2);
+        assertThat(first.records()).hasSize(2);
+        assertThat(first.nextCursor()).isNotNull();
+        DeadPage second = s.relay().listDead(first.nextCursor(), 2);
+        assertThat(second.records()).hasSize(1);
+        assertThat(second.nextCursor()).isNull();
+        Set<String> seen = new java.util.HashSet<>();
+        first.records().forEach(r -> seen.add(r.event().eventId()));
+        second.records().forEach(r -> seen.add(r.event().eventId()));
+        assertThat(seen).hasSize(3);
+        assertThat(first.records()).allMatch(r -> r.status() == OutboxStatus.DEAD);
+
+        assertThat(s.relay().claimDue(T0.plusSeconds(100_000), 10, "relay-1")).as("DEAD is never claimed").isEmpty();
+
+        OutboxRecord target = first.records().get(0);
+        assertThat(s.relay().requeueDead(target.event().eventId(), target.fence() + 1, T0)).as("stale fence").isFalse();
+        assertThat(s.relay().requeueDead(target.event().eventId(), target.fence(), T0.plusSeconds(5))).isTrue();
+        assertThat(s.relay().find(target.event().eventId())).hasValueSatisfying(r -> {
+            assertThat(r.status()).isEqualTo(OutboxStatus.PENDING);
+            assertThat(r.attempt()).as("requeue starts a new attempt cycle").isZero();
+            assertThat(r.fence()).isEqualTo(target.fence() + 1);
+            assertThat(r.lastError()).as("last error kept as evidence").isEqualTo("boom");
+        });
+        assertThat(s.relay().requeueDead(target.event().eventId(), target.fence(), T0)).as("not DEAD any more").isFalse();
+        List<ClaimedEvent> again = s.relay().claimDue(T0.plusSeconds(5), 10, "relay-2");
+        assertThat(again).extracting(ClaimedEvent::eventId).containsExactly(target.event().eventId());
+        assertThat(again.get(0).attempt()).isEqualTo(1);
+    }
+
+    // ---- (5) attempt와 lastError의 의미 ------------------------------------------------------
+
+    @Test
+    public void claimPathDeadKeepsTheLastErrorOfTheFailedPublish() {
+        Subject s = newSubject(new OutboxPolicy(2, List.of(Duration.ofSeconds(1)), Duration.ofSeconds(30)));
+        OutboxEvent e = event(freshId("LASTERR"), T0);
+        s.appendInTransaction(List.of(e));
+        ClaimedEvent first = s.relay().claimDue(T0, 1, "relay-1").get(0);
+        assertThat(s.relay().markFailed(first, T0, "boom-1")).isInstanceOf(FailureOutcome.RetryScheduled.class);
+        s.relay().claimDue(T0.plusSeconds(1), 1, "relay-2");
+
+        // 두 번째 임대가 만료됐고 한도(2)에 닿았다. claim 경로에서 DEAD가 되며 마지막 오류는 그대로여야 한다.
+        assertThat(s.relay().claimDue(T0.plusSeconds(32), 1, "relay-3")).isEmpty();
+        assertThat(s.relay().find(e.eventId())).hasValueSatisfying(r -> {
+            assertThat(r.status()).isEqualTo(OutboxStatus.DEAD);
+            assertThat(r.attempt()).as("attempt counts committed leases").isEqualTo(2);
+            assertThat(r.lastError()).isEqualTo("boom-1");
+        });
     }
 }
