@@ -98,10 +98,12 @@ class IdentityReverseRuntimeItemsLocalTest {
         runtime.markRevokePending(revoked);
         runtime.revoke(revoked);
         List<MigratedItem> items = new ArrayList<>(runtime.dump());
-        // 이 저장소의 지금 코드가 쓰지 않는 두 종류는 키 모양만 만든다.
+        // 이 저장소의 지금 코드가 쓰지 않는 종류는 키 모양만 만든다.
         items.add(new MigratedItem(Table.IDENTITY, "GRANT_PENDING#" + ann, "GRANT", Map.of()));
-        items.add(new MigratedItem(Table.IDENTITY, "EMAIL#synthetic-index", "CODESENDS",
-                Map.of("windowStart", RuntimeItemsFixture.NOW, "attemptCount", 1L)));
+        for (String counter : List.of("CODESENDS", "NOTICESENDS")) {
+            items.add(new MigratedItem(Table.IDENTITY, "EMAIL#synthetic-index", counter,
+                    Map.of("windowStart", RuntimeItemsFixture.NOW, "attemptCount", 1L)));
+        }
 
         ReverseResult result = reverse(items);
 
