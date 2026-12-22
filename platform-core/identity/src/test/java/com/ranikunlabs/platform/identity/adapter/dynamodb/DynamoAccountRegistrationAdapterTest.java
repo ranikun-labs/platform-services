@@ -70,7 +70,7 @@ class DynamoAccountRegistrationAdapterTest {
         assertThat(email.item().get("pk").s()).isEqualTo("EMAIL#alice@example.com");
         assertThat(email.item().get("pendingExpiresAt").n()).isEqualTo(Long.toString(NOW + 86_400));
         assertThat(email.conditionExpression())
-                .isEqualTo("attribute_not_exists(#pk) OR (attribute_not_exists(#va) AND #pe < :now)");
+                .isEqualTo("attribute_not_exists(#pk) OR (attribute_not_exists(#va) AND attribute_not_exists(#lu) AND #pe < :now)");
 
         assertThat(items.get(1).put().item().get("pk").s()).isEqualTo("LOGIN#alice");
         assertThat(items.get(2).put().item().get("sk").s()).isEqualTo("PROFILE");

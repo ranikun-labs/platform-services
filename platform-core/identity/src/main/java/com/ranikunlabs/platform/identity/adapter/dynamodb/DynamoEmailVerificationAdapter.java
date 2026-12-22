@@ -26,6 +26,7 @@ import java.util.UUID;
  *
  * <p>확인 Transact 항목 순서(고정): [0] 코드 소비 [1] account-status INACTIVE→ACTIVE(version+1, devAiAccess 미기록)
  * [2] EMAIL# 잠금 verifiedAt [3] 감사. 하나라도 조건이 어긋나면 전부 쓰지 않는다.
+ * [2]는 표식이 없는 잠금에만 쓴다. 표식이 있는 이메일 잠금은 이 경로로 인증 처리하지 않는다(RPL-562).
  * 이메일 가입은 자격(Beta 이용 권한)을 자동으로 주지 않는다. 부여 표식(GRANT_PENDING#)을 쓰지 않는다(RPL-446).
  * 권한은 운영자 부여 절차(DevAiAccessService.grant)로만 생긴다.
  */
@@ -230,8 +231,9 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
                                 ":readV", n(readVersion), ":now", n(now))),
                 DynamoTransactions.update(identityTable, Map.of("pk", s(emailPk), "sk", s("OWNER")),
                         "SET #va = :now",
-                        "#a = :acct AND attribute_not_exists(#va)",
-                        Map.of("#a", "accountId", "#va", "verifiedAt"),
+                        "#a = :acct AND attribute_not_exists(#va) AND attribute_not_exists(#lu)",
+                        Map.of("#a", "accountId", "#va", "verifiedAt",
+                                "#lu", DynamoAccountRegistrationAdapter.LEGACY_UNVERIFIED),
                         Map.of(":now", n(now), ":acct", s(acct))),
                 DynamoTransactions.put(identityTable, Map.of(
                                 "pk", s("ACCT#" + acct), "sk", s(DynamoAuditKeys.sk(now)),
