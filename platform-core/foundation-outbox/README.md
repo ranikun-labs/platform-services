@@ -1,0 +1,101 @@
+# foundation-outbox
+
+업무 쓰기와 "이벤트를 발행해야 한다"는 기록을 같은 트랜잭션에 남기고, 릴레이가 나중에 그 기록을 발행하는 공통 Outbox 라이브러리다.
+Notification(RPL-579)과 이후 제품 서비스가 같은 규칙을 재구현하지 않도록 저장소 중립 계약과 TCK를 한 곳에 둔다.
+
+이 모듈은 라이브러리다. 런타임 연결, Lambda·SQS 배포, 인프라, DB 마이그레이션은 포함하지 않는다.
+
+## 구성
+
+| 종류 | 타입 | 역할 |
+|---|---|---|
+| 모델 | `OutboxEvent` | eventId·eventType·partitionKey·payload·createdAt. eventId는 생성 시 정하고 바꾸지 않는다 |
+| 모델 | `OutboxPolicy` | maxAttempts, backoff 목록, leaseDuration. 모든 값은 호출자가 명시한다(기본값 없음) |
+| 기록 포트 | `OutboxAppendPort<T>` | `stage(T tx, event)`: 호출자 트랜잭션에 추가만 한다. `appendIdempotent(event)`: 단독 idempotent 기록 |
+| 릴레이 포트 | `OutboxRelayPort` | `claimDue`, `markPublished`, `markFailed`, `find` |
+| 결과 | `AppendOutcome`, `FailureOutcome`, `ClaimedEvent` | 재기록 결과, 실패 결과(재시도 예정·DEAD·임대 상실), 임대 증표(fence 포함) |
+| 어댑터 | `InMemoryOutboxAdapter` | 기준 구현. 운영용 아님 |
+| 어댑터 | `dynamodb.DynamoOutboxAdapter` | `foundation-dynamo`의 `DynamoTransactions`로 조건부 쓰기 |
+| 시험 | `testkit.OutboxContractSuite` (testFixtures) | 모든 어댑터가 상속해 통과해야 하는 TCK |
+
+## 사용 방식
+
+```java
+// 1) 업무 쓰기와 같은 트랜잭션에 기록한다 (DynamoDB 예)
+List<TransactWriteItem> tx = new ArrayList<>();
+tx.add(businessPut);                       // 업무 항목
+outbox.stage(tx, new OutboxEvent(id, "notification.requested", partitionKey, payloadJson, now));
+new DynamoTransactions(client, 0).execute(tx, UUID.randomUUID().toString()); // Committed 또는 ConditionFailed(index)
+
+// 2) 릴레이
+for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
+    try {
+        publish(c.event());                // 발행 (외부 호출)
+        relay.markPublished(c, now);       // false면 다른 릴레이가 인수했다
+    } catch (RuntimeException failure) {
+        relay.markFailed(c, now, failure.getMessage());
+    }
+}
+```
+
+## 상태와 전이
+
+- `PENDING` → claim → `LEASED`(attempt+1, fence+1, 임대 만료 = now + leaseDuration)
+- `LEASED` → markPublished(fence 일치) → `PUBLISHED`
+- `LEASED` → markFailed(fence 일치, attempt < maxAttempts) → `RETRY_WAIT`(dueAt = now + backoff[attempt-1], 마지막 값 반복) → claim → `LEASED`
+- `LEASED` → markFailed(attempt ≥ maxAttempts) 또는 임대 만료 후 claim 시 attempt ≥ maxAttempts → `DEAD`
+- `PUBLISHED`·`DEAD`는 claim되지 않는다.
+
+## 보장
+
+- 같은 eventId 재기록: 같은 내용이면 `ALREADY_PRESENT_SAME_CONTENT`이고 상태를 되돌리지 않는다. 다른 내용이면 `CONFLICT_DIFFERENT_CONTENT`이고 기존 기록을 바꾸지 않는다.
+- 트랜잭션 기록: 같은 eventId가 있으면 업무 쓰기를 포함한 전체가 취소된다(부분 기록 없음).
+- 동시 claim: 두 릴레이가 같은 시각에 claim해도 한 건을 둘 다 얻지 못한다. DynamoDB에서는 읽은 스냅샷(status·fence·due_at)이 같을 때만 갱신하는 조건부 쓰기로 보장한다.
+- 임대 만료 후 재claim: fence가 올라간다. 낡은 임대의 발행 완료·실패 기록은 fence 불일치로 버려진다.
+- 크래시(claim 후 발행 전): 임대 만료 뒤 다시 집힌다. 발행은 최소 한 번(at-least-once)이다.
+- 발행 완료 기록이 실패하면 같은 이벤트가 다시 발행된다. 소비자가 eventId로 중복을 흡수해야 한다.
+
+## 보장하지 않는 것
+
+- 전역 순서. `partitionKey`는 힌트일 뿐이다. claim은 여러 샤드와 여러 릴레이에 걸쳐 있어 발행 순서가 기록 순서와 같다고 말할 수 없다. 재시도와 임대 만료도 순서를 바꾼다.
+- 정확히 한 번(exactly-once) 발행. 발행 후 기록 전 크래시나 임대 만료 뒤 낡은 릴레이의 외부 호출은 중복을 만든다. 소비자 멱등성이 필요하다.
+- 외부 발행의 성공 보장. 발행 실패는 재시도 또는 DEAD로만 기록된다. DEAD 건의 재처리는 이 모듈 범위가 아니다(운영 절차).
+- 발행 후 자동 정리. 보존 기간과 TTL은 이 모듈이 정하지 않는다.
+- 시각 정밀도 밀리초 초과. 저장소 어댑터는 밀리초로 저장하며 `OutboxEvent`는 생성 시 밀리초로 자른다.
+- 페이지네이션 완전성. DynamoDB claim은 샤드별 한 페이지만 읽는다. 한 번의 claim이 `limit`보다 적게 돌려줄 수 있고, 다음 호출이 이어서 처리한다.
+
+## DynamoDB 항목 구조
+
+- 키: `pk = OUTBOX#<eventId>`, `sk = META`.
+- 색인 속성(집을 수 있는 상태에서만): `gsi_pk = DUE#<shard>`, `gsi_sk = <dueAt 밀리초 ISO>#<eventId>`. 발행 완료·DEAD가 되면 지운다(희소 색인).
+- 보조 색인 이름, 샤드 수는 생성자 인자다. 투영은 ALL이어야 한다. 테이블·색인은 호출자(인프라 소유자)가 만든다. 이 모듈은 만들지 않는다.
+- 샤드는 `Math.floorMod(eventId.hashCode(), shardCount)`로 정한다. 샤드 수를 바꾸면 기존 항목의 색인 키가 맞지 않으므로 이주가 필요하다.
+
+## 한계
+
+- 모든 발행 결과 기록과 claim 갱신은 `TransactWriteItems`(단일 항목)로 쓴다. 쓰기 비용이 일반 UpdateItem보다 높다.
+- `ClientRequestToken`은 호출마다 새 값이다. 같은 토큰 재전송 멱등성은 이 모듈이 기대하지 않는다. 확인되지 않았다(아래 NOT_RUN).
+- claim 충돌(`TransactionConflict`)은 그 건을 건너뛴다. 다음 claim이 최신 상태를 다시 읽는다.
+- 발행 완료·실패 기록의 충돌은 같은 요청으로 3회까지 재시도하고, 그래도 결과를 모르면 `TransactionStoreException`으로 끝낸다. 호출자는 중복 발행 가능성을 감안해야 한다.
+- 재시도 백오프에는 지터가 없다. 상세 설계의 "전체 지터"는 SES 발송 재시도용이며 Outbox 릴레이에는 적용하지 않았다.
+
+## 열린 질문(설계가 정하지 않은 값)
+
+- `maxAttempts`, `backoff`, `leaseDuration`: 설계 상세(shared-notification-detailed-design §7)는 발송 단계의 5회·1분~4시간 백오프와 60초 임대를 준다. Outbox 릴레이 전용 값은 주지 않았다. 호출자가 명시해야 한다.
+- DEAD 건의 보존 기간과 재처리 절차(Runbook): 설계 §4.6은 미발행 건에 TTL을 걸지 않는다고만 한다.
+- 발행된 건의 TTL(설계 §4.6은 7일 제안): 이 모듈은 정리를 하지 않는다.
+- 샤드 수: 설계는 DynamoDB Streams·GSI 샤드를 측정 전 고정하지 않는다고 한다.
+- payload 최대 크기와 형식: 호출자 계약이다.
+
+## 원본과 관계
+
+- 설계: `docs/architecture/backend-service-foundation/shared-notification-detailed-design.md` §4·§7 (Proposed, ADR-0027).
+- 조건부 쓰기 규칙: `foundation-dynamo`(DynamoTransactions, DynamoRequestMaps, TransactionStoreException).
+- 설계의 다섯 가지 미결 Owner 결정(이메일 재발송, Inbox 보존, 리마인더 소유, SES 발신자, 연락처 조회)은 이 모듈에서 정하지 않는다.
+
+## 시험
+
+- `InMemoryOutboxContractTest`: TCK 17건을 인메모리 어댑터로 실행한다. 동시 claim은 두 스레드로 시험한다.
+- `FoundationOutboxArchitectureTest`: 허용 의존 목록을 강제한다.
+- `dynamodb.DynamoOutboxContractIntegrationTest`(`@Tag("real-engine")`): 같은 TCK를 DynamoDB Local 2.5.2(Testcontainers)로 실행한다. Docker가 없으면 건너뛰지 않고 실패한다.
+- PostgreSQL 어댑터: 이번 범위에 없다(NOT_RUN). Docker 없이 검증할 수 없어 출하하지 않았다.
