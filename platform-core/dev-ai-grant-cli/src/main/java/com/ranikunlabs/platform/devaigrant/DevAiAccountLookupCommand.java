@@ -139,6 +139,9 @@ public final class DevAiAccountLookupCommand {
             Optional<EmailLock> lock = port.findEmailLock(email.get());
             if (lock.isEmpty()) {
                 out.println("결과: NOT_FOUND");
+                // 색인 키가 서비스와 다르면 계정이 있어도 여기서 없음으로 나온다.
+                out.println("확인: 이메일 색인 키(" + ENV_EMAIL_KEY_SECRET_ID + ", " + ENV_EMAIL_KEY_ID
+                        + ")가 서비스 설정과 다르면 계정이 있어도 없음으로 나올 수 있다.");
                 return EXIT_NOT_FOUND;
             }
             UUID accountId = lock.get().accountId();

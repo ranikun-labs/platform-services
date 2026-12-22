@@ -60,6 +60,8 @@ import java.util.List;
 @EnableConfigurationProperties({DevAiAuthProperties.class, IdentityAccountStatusProperties.class, DevAiIpRateLimitProperties.class})
 public class DevAiAuthConfiguration {
 
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DevAiAuthConfiguration.class);
+
     private static final long CONFLICT_RETRY_DELAY_MILLIS = 40;
 
     /** 한 번에 만드는 Dev AI 서비스 묶음. DEV 우편함은 여기에 싣지 않고 sender=dev일 때만 별도 Bean으로 둔다. */
@@ -92,6 +94,8 @@ public class DevAiAuthConfiguration {
     ) {
         properties.requireCompleteWhenEnabled();
         accountStatus.requireCompleteWhenEnabled();
+        // 빈 값이나 이름 오타면 기본 true로 남는다. 적용된 값을 기동 로그 한 줄로 남긴다(비밀값 없음).
+        LOG.info("dev-ai signup switch applied: signupEnabled={}", properties.signupEnabled());
         Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);
         String identity = properties.identityTable();
         String statusTable = accountStatus.accountStatusTable();
