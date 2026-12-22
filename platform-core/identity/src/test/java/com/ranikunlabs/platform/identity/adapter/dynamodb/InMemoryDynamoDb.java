@@ -10,6 +10,7 @@ import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.PutItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.ReturnValue;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsResponse;
@@ -179,11 +180,15 @@ final class InMemoryDynamoDb implements DynamoDbClient {
                 && !evaluator.condition(request.conditionExpression(), current)) {
             throw ConditionalCheckFailedException.builder().message("condition failed").build();
         }
+        // ReturnValues=ALL_OLD면 갱신 전 항목을 돌려준다(실제 엔진과 같다). 행이 없었으면 속성이 없다.
+        Map<String, AttributeValue> old = current == null ? Map.of() : Map.copyOf(current);
         Map<String, AttributeValue> target = current == null ? new HashMap<>(request.key()) : current;
         evaluator.applySet(request.updateExpression(), target);
         tables.computeIfAbsent(table, t -> new HashMap<>()).put(key, target);
         record(table, key);
-        return UpdateItemResponse.builder().build();
+        return request.returnValues() == ReturnValue.ALL_OLD
+                ? UpdateItemResponse.builder().attributes(old).build()
+                : UpdateItemResponse.builder().build();
     }
 
     @Override
