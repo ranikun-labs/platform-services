@@ -294,6 +294,8 @@ class IdentityPersistenceRepositoryTest {
         assertThat(coordinator.register(key, login, "mail@example.test", "password", "Name"))
                 .isEqualTo(Outcome.COMPLETED);
         assertThat(calls).hasValue(2);
+        // Dev AI Open Beta 자격은 Carelog 가입 계정에 생기지 않는다(RPL-446).
+        assertThat(platformAccountRepository.findById(accountId).orElseThrow().getDevAiAccess()).isNull();
         new JdbcTemplate(dataSource).update("update identity.platform_accounts set primary_email = ? where id = ?", "changed@example.test", accountId);
         assertThat(coordinator.register(key, login, "changed@example.test", "password", "Name"))
                 .isEqualTo(Outcome.CONFLICT);
