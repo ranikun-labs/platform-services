@@ -30,6 +30,24 @@ public interface OutboxRelayPort {
     List<ClaimedEvent> claimDue(Instant now, int limit, String relayId);
 
     /**
+     * claim 한 번의 결과와 "조회 상한에 걸려 끝까지 읽지 못했는지"다. 빈 결과가 "끝까지 읽음"인지
+     * "상한에 걸려 멈춤"인지 실행기가 구분하게 하려고 둔다. {@code pageLimitReached}가 true면 빈 결과도 전체가 비었다는 뜻이 아니다.
+     */
+    record ClaimBatch(List<ClaimedEvent> claimed, boolean pageLimitReached) {
+        public ClaimBatch {
+            claimed = List.copyOf(claimed);
+        }
+    }
+
+    /**
+     * {@link #claimDue}와 같되 상한 도달 여부를 함께 준다. 기본 구현은 상한 도달을 알 수 없으므로 false다.
+     * 상한이 있는 구현은 재정의한다.
+     */
+    default ClaimBatch claimBatch(Instant now, int limit, String relayId) {
+        return new ClaimBatch(claimDue(now, limit, relayId), false);
+    }
+
+    /**
      * 발행 완료를 기록한다. 임대 세대가 저장소 값과 같을 때만 PUBLISHED로 바꾸고 true를 돌려준다.
      * 임대 만료 시각이 지났어도 아무도 인수하지 않았다면 받아들인다(이미 외부로 나간 발행을 버리지 않기 위해서다).
      * false는 "다른 릴레이가 인수했다" 또는 "이미 DEAD다"일 수 있다. DEAD인 경우 외부 발행은 이미 나갔을 수 있다.

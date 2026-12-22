@@ -194,9 +194,11 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         if (maxPagesPerClaim < 1) {
             throw new IllegalArgumentException("maxPagesPerClaim must be at least 1 (an unbounded claim is not allowed)");
         }
-        if (maxPagesPerClaim < shardCount) {
-            // 샤드마다 최소 한 페이지를 읽어야 빈 샤드도 확인된다. 상한이 샤드 수보다 작으면 뒤 샤드가 매번 밀린다.
-            throw new IllegalArgumentException("maxPagesPerClaim must be at least shardCount (each shard needs one page)");
+        if (maxPagesPerClaim <= shardCount) {
+            // 샤드마다 첫 페이지(1단계)를 읽고, 재개 위치로 이어 읽을 예산(상한 − 샤드 수)이 최소 1 있어야 한다.
+            // 상한이 샤드 수와 같으면 예산이 0이라 샤드 앞쪽에 막힌 항목이 있으면 뒤 정상 건에 영원히 닿지 못한다.
+            throw new IllegalArgumentException("maxPagesPerClaim must be at least shardCount + 1 (each shard needs its first"
+                    + " page and at least one more page to resume into; with equal values the resume walk has no budget)");
         }
         this.shardCount = shardCount;
         this.policy = Objects.requireNonNull(policy, "policy");
@@ -238,6 +240,11 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
 
     @Override
     public List<ClaimedEvent> claimDue(Instant now, int limit, String relayId) {
+        return claimBatch(now, limit, relayId).claimed();
+    }
+
+    @Override
+    public ClaimBatch claimBatch(Instant now, int limit, String relayId) {
         Objects.requireNonNull(now, "now");
         Objects.requireNonNull(relayId, "relayId");
         if (limit < 1) {
@@ -254,9 +261,10 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         // 이번 호출 안의 샤드별 "첫 페이지 다음" 위치. 1단계에서만 채운다.
         Map<Integer, Map<String, AttributeValue>> firstPageNext = new HashMap<>();
         boolean[] exhausted = new boolean[shardCount];
+        boolean capped = false;
         try {
             // 1단계: 샤드마다 첫 페이지를 항상 처음부터 읽는다. 앞쪽에 새로 온 정상 건을 매 호출 본다.
-            // 생성자가 상한 ≥ 샤드 수를 강제하므로 이 단계는 상한 안에 항상 들어간다.
+            // 생성자가 상한 ≥ 샤드 수 + 1을 강제하므로 이 단계는 상한 안에 항상 들어가고 2단계 예산이 남는다.
             for (int k = 0; k < shardCount && claimed.size() < limit; k++) {
                 int shard = (start + k) % shardCount;
                 QueryResponse page = queryShard(shard, bound, null, pageSize);
@@ -286,10 +294,16 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                     }
                     // 상한은 호출 전체의 페이지 수다. 닿으면 이미 임대한 건만 돌려주고 알린다.
                     if (pagesRead >= maxPagesPerClaim) {
+                        capped = true;
                         notifyPageLimitReached(pagesRead, claimed.size());
                         break rounds;
                     }
                     Map<String, AttributeValue> from = resumeAt.get(shard);
+                    if (from != null && from.get("gsi_sk").s().compareTo(bound) > 0) {
+                        // 저장한 위치가 이번 호출의 시각 상한보다 뒤다. 색인 조건 밖의 시작 키는 저장소가 거부하므로 버린다.
+                        resumeAt.remove(shard);
+                        from = null;
+                    }
                     if (from == null) {
                         from = firstPageNext.get(shard);
                     }
@@ -330,7 +344,7 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
             }
             notifyStopped(storageFailure, claimed.size());
         }
-        return claimed;
+        return new ClaimBatch(claimed, capped);
     }
 
     /** 색인의 한 샤드·한 페이지를 읽는다. 시작 위치가 null이면 샤드의 처음부터다. */

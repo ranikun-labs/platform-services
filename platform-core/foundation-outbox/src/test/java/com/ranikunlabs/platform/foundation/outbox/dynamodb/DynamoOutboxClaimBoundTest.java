@@ -299,14 +299,28 @@ class DynamoOutboxClaimBoundTest {
     }
 
     @Test
-    void aCapBelowTheShardCountIsRejectedAtConstruction() {
+    void aCapNotAboveTheShardCountIsRejectedAtConstruction() {
         DynamoDbClient client = mock(DynamoDbClient.class);
         RecordingObserver observer = new RecordingObserver();
 
         assertThatThrownBy(() -> new DynamoOutboxAdapter(client, "t", "outbox-due", 4, POLICY, observer, 3))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("shardCount");
-        new DynamoOutboxAdapter(client, "t", "outbox-due", 4, POLICY, observer, 4);
+                .hasMessageContaining("shardCount + 1");
+        // 상한이 샤드 수와 같으면 재개 예산이 0이라 거부한다(경계). 한 페이지 위부터 허용한다.
+        assertThatThrownBy(() -> new DynamoOutboxAdapter(client, "t", "outbox-due", 4, POLICY, observer, 4))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("resume");
+        new DynamoOutboxAdapter(client, "t", "outbox-due", 4, POLICY, observer, 5);
+    }
+
+    @Test
+    void theDefaultCapIsRejectedWhenTheShardCountReachesIt() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        RecordingObserver observer = new RecordingObserver();
+
+        assertThatThrownBy(() -> new DynamoOutboxAdapter(client, "t", "outbox-due", 10, POLICY, observer))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("shardCount + 1");
     }
 
     // ---- 격리: 재확인과 조건 ----------------------------------------------------------------
