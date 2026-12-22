@@ -46,11 +46,37 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
       - name: Configure Testcontainers API version
         shell: bash
         run: |
           mkdir -p gateway-app/src/test/resources
           printf 'api.version=1.44\n' > gateway-app/src/test/resources/docker-java.properties
+      - name: Resolve Gateway Gradle dependencies
+        # Retries only this resolve/compile step, and only for registry 429/5xx or timeouts.
+        # Real build errors fail on the first attempt. Tests and deploy steps are never retried.
+        shell: bash
+        run: |
+          set -uo pipefail
+          max_attempts=3
+          attempt=1
+          while :; do
+            log="$RUNNER_TEMP/gradle-resolve-gateway-$attempt.log"
+            status=0
+            ./gradlew -p gateway-app testClasses --no-daemon --console=plain > "$log" 2>&1 || status=$?
+            cat "$log"
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -ge "$max_attempts" ] || ! grep -Eq 'status code (429|5[0-9][0-9])|Too Many Requests|Read timed out|Connect timed out|Connection reset' "$log"; then
+              echo "::error::Gateway dependency resolution failed on attempt $attempt of $max_attempts (not a retryable registry error, or retries exhausted)." >&2
+              exit "$status"
+            fi
+            delay=$((attempt * 30))
+            echo "::warning::Registry rate limit or timeout while resolving Gateway dependencies (attempt $attempt of $max_attempts). Retrying in ${delay}s."
+            sleep "$delay"
+            attempt=$((attempt + 1))
+          done
       - name: Test Gateway
         run: ./gradlew -p gateway-app test --no-daemon --stacktrace --console=plain
       - name: Record tested SHA
@@ -82,12 +108,37 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
       - name: Configure Testcontainers API version
         shell: bash
         run: |
           for module in app identity; do
             mkdir -p "platform-core/$module/src/test/resources"
             printf 'api.version=1.44\n' > "platform-core/$module/src/test/resources/docker-java.properties"
+          done
+      - name: Resolve Core Gradle dependencies
+        # Same bounded policy as the Gateway resolve step: registry 429/5xx or timeouts only, max 3 attempts.
+        shell: bash
+        run: |
+          set -uo pipefail
+          max_attempts=3
+          attempt=1
+          while :; do
+            log="$RUNNER_TEMP/gradle-resolve-core-$attempt.log"
+            status=0
+            ./gradlew -p platform-core testClasses --no-daemon --console=plain > "$log" 2>&1 || status=$?
+            cat "$log"
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -ge "$max_attempts" ] || ! grep -Eq 'status code (429|5[0-9][0-9])|Too Many Requests|Read timed out|Connect timed out|Connection reset' "$log"; then
+              echo "::error::Core dependency resolution failed on attempt $attempt of $max_attempts (not a retryable registry error, or retries exhausted)." >&2
+              exit "$status"
+            fi
+            delay=$((attempt * 30))
+            echo "::warning::Registry rate limit or timeout while resolving Core dependencies (attempt $attempt of $max_attempts). Retrying in ${delay}s."
+            sleep "$delay"
+            attempt=$((attempt + 1))
           done
       - name: Test Core
         run: ./gradlew -p platform-core test --no-daemon --stacktrace --console=plain

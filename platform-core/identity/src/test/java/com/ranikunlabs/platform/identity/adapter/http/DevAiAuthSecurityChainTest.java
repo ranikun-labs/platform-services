@@ -2,6 +2,8 @@ package com.ranikunlabs.platform.identity.adapter.http;
 
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration.DevAiAuthServices;
 import com.ranikunlabs.platform.identity.DevAiAuthProperties;
+import com.ranikunlabs.platform.identity.DevAiIpRateLimitProperties;
+import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSignupService;
@@ -39,7 +41,7 @@ class DevAiAuthSecurityChainTest {
 
     /** 기능이 켜진 상태를 흉내 낸다: 서비스 묶음 Bean과 설정. 별도 구성 클래스라 @ConditionalOnBean이 보인다. */
     @Configuration(proxyBeanMethods = false)
-    @EnableConfigurationProperties(DevAiAuthProperties.class)
+    @EnableConfigurationProperties({DevAiAuthProperties.class, DevAiIpRateLimitProperties.class})
     static class FeatureOn {
         @Bean
         DevAiAuthServices services() {
@@ -62,10 +64,15 @@ class DevAiAuthSecurityChainTest {
     }
 
     private static WebApplicationContextRunner runner(boolean on) {
+        return runner(on, DevAiIpRateLimiter.ALLOW_ALL);
+    }
+
+    private static WebApplicationContextRunner runner(boolean on, DevAiIpRateLimiter limiter) {
         WebApplicationContextRunner runner = new WebApplicationContextRunner();
         runner = on
                 ? runner.withUserConfiguration(FeatureOn.class, DevAiAuthHttpConfiguration.class, BearerLikeFallback.class)
                 : runner.withUserConfiguration(DevAiAuthHttpConfiguration.class, BearerLikeFallback.class);
+        runner = runner.withBean(DevAiIpRateLimiter.class, () -> limiter);
         return runner.withPropertyValues(
                 "platform.identity.dev-ai-auth.allowed-origins[0]=" + ORIGIN,
                 "platform.identity.dev-ai-auth.same-site=Lax");
@@ -77,10 +84,81 @@ class DevAiAuthSecurityChainTest {
     }
 
     @Test
-    void approvedOriginPreflightPassesWithoutAuthAndCarriesCredentialsAndVary() {
+    void rateLimitedLoginGets429WithRetryAfterBeforeReachingTheController() {
+        DevAiIpRateLimiter deny = (bucket, address, limit, windowSeconds) -> new DevAiIpRateLimiter.Decision(false, 7);
+        runner(true, deny).run(context -> {
+            assertThat(context).hasNotFailed();
+            mvc(context).perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                            .post("/api/v1/auth/dev-ai/session/login")
+                            .contentType(MediaType.APPLICATION_JSON).content("{}").header("Origin", ORIGIN))
+                    .andExpect(status().isTooManyRequests())
+                    .andExpect(header().string("Retry-After", "7"))
+                    .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
+                            .string("{\"error\":\"RATE_LIMITED\"}"));
+        });
+    }
+
+    /**
+     * 실제 체인 회귀(RPL-450 MAJOR-1, MINOR-3). URI.create로 원시 경로를 그대로 보낸다(post(String)는 템플릿 확장으로
+     * %를 한 번 더 인코딩한다). 인코딩 변형은 디스패처가 실제로 여는 핸들러에 맞춰 제한되고, 판정 불가 변형은 핸들러 전에 거부된다.
+     */
+    @Test
+    void chainRateLimitsEncodedVariantsAndRejectsUndeterminableOnes() {
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        DevAiIpRateLimiter deny = (bucket, address, limit, windowSeconds) -> {
+            calls.incrementAndGet();
+            return new DevAiIpRateLimiter.Decision(false, 7);
+        };
+        runner(true, deny).run(context -> {
+            assertThat(context).hasNotFailed();
+            for (String raw : List.of("/api/v1/auth/dev-ai/session/%6Cogin", "/api/v1/auth/dev-ai/%73ignup",
+                    "/api/v1/auth/dev-ai/email-verification/%72equest")) {
+                calls.set(0);
+                var response = mvc(context).perform(post(java.net.URI.create(raw))
+                                .contentType(MediaType.APPLICATION_JSON).content("{}").header("Origin", ORIGIN))
+                        .andReturn().getResponse();
+                assertThat(response.getStatus()).as(raw).isEqualTo(429);
+                assertThat(response.getHeader("Retry-After")).as(raw).isEqualTo("7");
+                assertThat(calls.get()).as(raw).isEqualTo(1);
+            }
+            for (String raw : List.of("/api/v1/auth/dev-ai/session/login;x=1", "//api/v1/auth/dev-ai/session/login",
+                    "/api/v1/auth/dev-ai/session%2Flogin", "/api/v1/auth/dev-ai/session/./login")) {
+                calls.set(0);
+                var result = mvc(context).perform(post(java.net.URI.create(raw))
+                                .contentType(MediaType.APPLICATION_JSON).content("{}").header("Origin", ORIGIN))
+                        .andReturn();
+                // 방화벽 거부는 400 또는 403으로 끝난다('//'는 403). 핵심은 핸들러 미도달·제한기 미호출이다.
+                assertThat(result.getResponse().getStatus()).as(raw).isIn(400, 403);
+                assertThat(result.getHandler()).as(raw).isNull();
+                assertThat(calls.get()).as(raw).isZero();
+            }
+        });
+    }
+
+    /** logout은 제한 대상이 아니다: 제한기를 거치지 않고 핸들러에 도달한다. */
+    @Test
+    void logoutReachesTheHandlerWithoutBeingCounted() {
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        DevAiIpRateLimiter deny = (bucket, address, limit, windowSeconds) -> {
+            calls.incrementAndGet();
+            return new DevAiIpRateLimiter.Decision(false, 7);
+        };
+        runner(true, deny).run(context -> {
+            var result = mvc(context).perform(post(java.net.URI.create("/api/v1/auth/dev-ai/session/logout"))
+                            .contentType(MediaType.APPLICATION_JSON).content("{}").header("Origin", ORIGIN))
+                    .andReturn();
+            assertThat(result.getResponse().getStatus()).isNotEqualTo(429);
+            assertThat(result.getHandler()).isNotNull();
+            assertThat(calls.get()).isZero();
+        });
+    }
+
+    /** session 3경로(login·refresh·logout)만 credentials=true다(계약 J.1). */
+    @Test
+    void sessionPathPreflightPassesWithoutAuthAndCarriesCredentialsAndVary() {
         runner(true).run(context -> {
             assertThat(context).hasNotFailed();
-            for (String path : List.of("/api/v1/auth/dev-ai/signup", "/api/v1/auth/dev-ai/session/login",
+            for (String path : List.of("/api/v1/auth/dev-ai/session/login",
                     "/api/v1/auth/dev-ai/session/refresh", "/api/v1/auth/dev-ai/session/logout")) {
                 mvc(context).perform(options(path).header("Origin", ORIGIN)
                                 .header("Access-Control-Request-Method", "POST")
@@ -90,6 +168,31 @@ class DevAiAuthSecurityChainTest {
                         .andExpect(header().string("Access-Control-Allow-Credentials", "true"))
                         .andExpect(header().string("Access-Control-Allow-Methods", "POST,OPTIONS"))
                         .andExpect(header().stringValues("Vary", org.hamcrest.Matchers.hasItem("Origin")));
+            }
+        });
+    }
+
+    /**
+     * 가입·인증 메일·Google 경로는 credentials 헤더가 없어야 한다(RPL-450 결함 수정). ACAO는 승인 Origin과 정확히 일치해야 하고
+     * wildcard면 안 된다. preflight 자체는 인증 없이 통과한다.
+     */
+    @Test
+    void nonSessionPathPreflightHasNoCredentialsHeaderButKeepsExactOrigin() {
+        runner(true).run(context -> {
+            assertThat(context).hasNotFailed();
+            for (String path : List.of("/api/v1/auth/dev-ai/signup",
+                    "/api/v1/auth/dev-ai/email-verification/request", "/api/v1/auth/dev-ai/email-verification/confirm",
+                    "/api/v1/auth/dev-ai/google/start", "/api/v1/auth/dev-ai/google/callback")) {
+                var response = mvc(context).perform(options(path).header("Origin", ORIGIN)
+                                .header("Access-Control-Request-Method", "POST")
+                                .header("Access-Control-Request-Headers", "content-type,authorization"))
+                        .andReturn().getResponse();
+                assertThat(response.getStatus()).as(path).isEqualTo(200);
+                assertThat(response.getHeader("Access-Control-Allow-Origin")).as(path).isEqualTo(ORIGIN);
+                assertThat(response.getHeader("Access-Control-Allow-Origin")).as(path).isNotEqualTo("*");
+                assertThat(response.getHeader("Access-Control-Allow-Credentials")).as(path).isNull();
+                assertThat(response.getHeader("Access-Control-Allow-Methods")).as(path).isEqualTo("POST,OPTIONS");
+                assertThat(response.getHeaders("Vary")).as(path).contains("Origin");
             }
         });
     }

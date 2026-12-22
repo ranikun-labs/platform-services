@@ -1,0 +1,27 @@
+# Common base for the execution-unit profiles (lambda-shared-ai, lambda-reclaim). Loaded only through
+# spring.config.import from those profiles. The exclusion list must match application-lambda.yml exactly;
+# ExecutionUnitCommonConfigTest pins that so the two cannot drift apart.
+spring:
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration
+      - org.springframework.boot.jdbc.autoconfigure.DataSourceInitializationAutoConfiguration
+      - org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerAutoConfiguration
+      - org.springframework.boot.jdbc.autoconfigure.JdbcTemplateAutoConfiguration
+      - org.springframework.boot.jdbc.autoconfigure.JdbcClientAutoConfiguration
+      - org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration
+      - org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration
+
+# Same single-context rules as the lambda profile: no listening port, no management child context, health only.
+server:
+  port: 0
+management:
+  server:
+    port:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never

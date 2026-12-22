@@ -1,0 +1,7 @@
+# Shared AI-only execution unit. Activate it alone with spring.profiles.active=lambda-shared-ai.
+# Never combine it with lambda (ExecutionUnitProfileGuard fails startup). Identity is not imported by
+# SharedAiExecutionUnitConfiguration, so this profile configures no Identity store, Redis, or DataSource.
+# The model provider stays off unless SHARED_AI_SPRING_AI_ENABLED is set in the environment.
+spring:
+  config:
+    import: classpath:execution-unit-common.yml

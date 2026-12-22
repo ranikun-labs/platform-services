@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.identity.accountstatus;
 
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.RegrantResult;
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorRevokeResult;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.RevokeResult;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorConflictException;
@@ -15,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -371,6 +373,208 @@ class AccountStatusCommandServiceTest {
         assertThat(store.row(account).devAiAccess()).isEqualTo("REVOKED");
     }
 
+    private static final String OPERATOR = "arn:aws:sts::123456789012:assumed-role/ops/alice";
+    private static final String REASON = "승인 티켓 기준 회수";
+
+    @Test
+    void operatorRevokeWritesRevokedAndOneAuditInTheSameWrite() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON))
+                .isEqualTo(OperatorRevokeResult.REVOKED);
+
+        AccountStatusMirror after = store.row(account);
+        assertThat(after.devAiAccess()).isEqualTo("REVOKED");
+        assertThat(after.version()).isEqualTo(6);
+        assertThat(after.mcpRevokedAfter()).isEqualTo(NOW + SKEW);
+        assertThat(after.status()).isEqualTo(AccountStatus.ACTIVE);
+        assertThat(store.audits).hasSize(1);
+        assertThat(store.audits.get(0).action()).isEqualTo("DEV_AI_REVOKE");
+        assertThat(store.audits.get(0).actor()).isEqualTo(OPERATOR);
+        assertThat(store.audits.get(0).reason()).isEqualTo(REASON);
+    }
+
+    @Test
+    void operatorRevokeFailureWritesNeitherTheRevokeNorTheAudit() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        store.failNextOperatorWrite = true;
+
+        assertThatThrownBy(() -> service(store).revokeDevAiByOperator(account, OPERATOR, REASON))
+                .isInstanceOf(AccountStatusStoreException.class);
+        assertThat(store.row(account).devAiAccess()).isEqualTo("GRANTED");
+        assertThat(store.audits).isEmpty();
+    }
+
+    @Test
+    void operatorRevokeTwiceIsIdempotentAndWritesNoSecondAudit() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        AccountStatusCommandService service = service(store);
+
+        assertThat(service.revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.REVOKED);
+        int writesAfterFirst = store.writes;
+        assertThat(service.revokeDevAiByOperator(account, OPERATOR, REASON))
+                .isEqualTo(OperatorRevokeResult.ALREADY_REVOKED);
+        assertThat(store.writes).isEqualTo(writesAfterFirst);
+        assertThat(store.audits).hasSize(1);
+        assertThat(store.row(account).version()).isEqualTo(6);
+    }
+
+    @Test
+    void operatorRevokeOfMissingAccountCreatesNothingAndWritesNothing() {
+        FakeStore store = new FakeStore();
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.NOT_FOUND);
+        assertThat(store.row(account)).isNull();
+        assertThat(store.writes).isZero();
+        assertThat(store.audits).isEmpty();
+        assertThat(store.pendingOpen(account)).isFalse();
+    }
+
+    @Test
+    void operatorRevokeOfNeverGrantedAccountIsNotGrantedAndWritesNothing() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, null));
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.NOT_GRANTED);
+        assertThat(store.row(account).devAiAccess()).isNull();
+        assertThat(store.writes).isZero();
+        assertThat(store.audits).isEmpty();
+    }
+
+    @Test
+    void operatorRevokeRacingAnotherRevokeEndsAlreadyRevokedWithoutSecondAudit() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        // 읽은 뒤 쓰기 직전에 다른 회수가 먼저 끝난 상황을 만든다. 조건이 실패하고 재읽기에서 REVOKED로 끝난다.
+        store.beforeNextWrite = () -> store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 6, null, NOW, "REVOKED"));
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON))
+                .isEqualTo(OperatorRevokeResult.ALREADY_REVOKED);
+        assertThat(store.audits).isEmpty();
+    }
+
+    @Test
+    void operatorRevokeRetriesWhenVersionMovesWhileStillGranted() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        store.beforeNextWrite = () -> store.bumpVersionWithoutStatusChange(account);
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.REVOKED);
+        assertThat(store.writes).isEqualTo(2);
+        assertThat(store.audits).hasSize(1);
+        assertThat(store.row(account).devAiAccess()).isEqualTo("REVOKED");
+    }
+
+    @Test
+    void operatorRevokeGivesUpAfterTheAttemptLimitWithoutAudit() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        store.alwaysBumpBeforeWrite = true;
+
+        assertThatThrownBy(() -> service(store).revokeDevAiByOperator(account, OPERATOR, REASON))
+                .isInstanceOf(AccountStatusMirrorConflictException.class);
+        assertThat(store.writes).isEqualTo(AccountStatusCommandService.MAX_CONDITION_ATTEMPTS);
+        assertThat(store.audits).isEmpty();
+    }
+
+    @Test
+    void operatorRevokeRejectsBadOperatorOrReasonBeforeAnyRead() {
+        FakeStore store = new FakeStore();
+        store.failReads = true;
+        AccountStatusCommandService service = service(store);
+
+        assertThatThrownBy(() -> service.revokeDevAiByOperator(account, "alice", REASON))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.revokeDevAiByOperator(account, OPERATOR, "  "))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.revokeDevAiByOperator(account, OPERATOR, "줄\n바꿈"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.revokeDevAiByOperator(account, OPERATOR, "가".repeat(201)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(store.writes).isZero();
+    }
+
+    @Test
+    void operatorRevokeWhoseCloseFailsDoesNotCreateAMarkSoRegrantIsStillPossible() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        // 회수 쓰기는 성공하지만 표식 닫기 요청만 거부된다.
+        store.failNextResolve = true;
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.REVOKED);
+        assertThat(store.row(account).devAiAccess()).isEqualTo("REVOKED");
+        assertThat(store.pendingOpen(account)).isFalse();
+        assertThat(service(store).regrantDevAi(account)).isEqualTo(RegrantResult.REGRANTED);
+    }
+
+    @Test
+    void operatorRevokeWhoseCloseFailsKeepsAnExistingMarkUntilTheRerunCloses() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        store.markPendingOpen(account);
+        store.failNextResolve = true;
+        AccountStatusCommandService service = service(store);
+
+        assertThat(service.revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.REVOKED);
+        assertThat(store.pendingOpen(account)).isTrue();
+        assertThat(service.revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.ALREADY_REVOKED);
+        assertThat(store.pendingOpen(account)).isFalse();
+    }
+
+    @Test
+    void operatorRevokeNeverLowersAnExistingFutureMcpMarker() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, FAR_FUTURE, "GRANTED"));
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.REVOKED);
+        assertThat(store.row(account).mcpRevokedAfter()).isEqualTo(FAR_FUTURE);
+    }
+
+    @Test
+    void operatorRerunClosesPendingMarkSoRegrantIsNotBlocked() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 6, null, NOW, "REVOKED"));
+        store.markPendingOpen(account);
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON))
+                .isEqualTo(OperatorRevokeResult.ALREADY_REVOKED);
+        assertThat(store.pendingOpen(account)).isFalse();
+        assertThat(store.audits).isEmpty();
+        assertThat(service(store).regrantDevAi(account)).isEqualTo(RegrantResult.REGRANTED);
+    }
+
+    @Test
+    void operatorRerunRereadsWhenThePendingCloseSeesAMovedVersion() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 6, null, NOW, "REVOKED"));
+        store.markPendingOpen(account);
+        // 첫 종결 시도 직전에 version이 움직인다. 첫 종결은 KEPT_OPEN이고 재읽기 후 다시 닫는다.
+        store.beforeNextResolve = () -> store.bumpVersionWithoutStatusChange(account);
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON))
+                .isEqualTo(OperatorRevokeResult.ALREADY_REVOKED);
+        assertThat(store.pendingOpen(account)).isFalse();
+        assertThat(store.row(account).version()).isEqualTo(7);
+    }
+
+    @Test
+    void operatorReasonRejectsAtSignAndBidiAndLineSeparatorCharacters() {
+        FakeStore store = new FakeStore();
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
+        AccountStatusCommandService service = service(store);
+
+        for (String bad : List.of("a@b", "줄\u2028바꿈", "문단\u2029", "x\u202Ey", "x\u2066y", "x\u2069y")) {
+            assertThatThrownBy(() -> service.revokeDevAiByOperator(account, OPERATOR, bad))
+                    .as("reason %s", bad)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(store.writes).isZero();
+        assertThat(store.audits).isEmpty();
+    }
+
     @Test
     void negativeSkewIsRejected() {
         assertThatThrownBy(() -> new AccountStatusCommandService(new FakeStore(), clock, -1))
@@ -407,6 +611,8 @@ class AccountStatusCommandServiceTest {
         Runnable beforeNextResolve;
         boolean failNextResolve;
         boolean failNextMark;
+        boolean failNextOperatorWrite;
+        final List<AccountStatusStorePort.Audit> audits = new ArrayList<>();
 
         synchronized void put(UUID id, AccountStatusMirror row) {
             rows.put(id, row);
@@ -474,6 +680,26 @@ class AccountStatusCommandServiceTest {
             AccountStatusMirror current = rows.get(accountId);
             rows.put(accountId, new AccountStatusMirror(current.status(), newVersion, current.revokedAfter(),
                     newMcpRevokedAfter, "REVOKED"));
+            return WriteResult.COMMITTED;
+        }
+
+        @Override
+        public synchronized WriteResult revokeDevAiByOperator(UUID accountId, AccountStatusMirror expected, long newVersion,
+                                                              long newMcpRevokedAfter, Audit audit) {
+            beforeWrite();
+            writes++;
+            if (failNextOperatorWrite) {
+                failNextOperatorWrite = false;
+                throw new AccountStatusStoreException("injected operator revoke failure", null);
+            }
+            AccountStatusMirror current = rows.get(accountId);
+            // 조건: GRANTED, 읽은 version, 마커. 회수와 감사는 같은 쓰기에서 함께 남는다.
+            if (!matches(accountId, expected) || !"GRANTED".equals(current.devAiAccess())) {
+                return WriteResult.CONDITION_FAILED;
+            }
+            rows.put(accountId, new AccountStatusMirror(current.status(), newVersion, current.revokedAfter(),
+                    newMcpRevokedAfter, "REVOKED"));
+            audits.add(audit);
             return WriteResult.COMMITTED;
         }
 

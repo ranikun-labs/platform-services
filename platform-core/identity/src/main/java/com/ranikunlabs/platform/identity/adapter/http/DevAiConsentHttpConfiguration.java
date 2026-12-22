@@ -2,9 +2,11 @@ package com.ranikunlabs.platform.identity.adapter.http;
 
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration;
 import com.ranikunlabs.platform.identity.DevAiAuthProperties;
+import com.ranikunlabs.platform.identity.DevAiIpRateLimitProperties;
 import com.ranikunlabs.platform.identity.adapter.devai.DevAiAccessTokenVerifier;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRevokePendingAdapter;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
+import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.application.port.devai.RevokePendingPort;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -23,6 +25,7 @@ import org.springframework.web.filter.CorsFilter;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 
 import java.time.Clock;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -76,11 +79,16 @@ public class DevAiConsentHttpConfiguration {
     @Order(2)
     SecurityFilterChain devAiConsentSecurityFilterChain(
             HttpSecurity http, DevAiAuthProperties properties, DevAiAccessTokenVerifier verifier,
-            AccountStatusMirrorPort accountStatus, RevokePendingPort revokePending) throws Exception {
+            AccountStatusMirrorPort accountStatus, RevokePendingPort revokePending,
+            DevAiIpRateLimiter limiter, DevAiIpRateLimitProperties rateLimit) throws Exception {
         http
                 .securityMatcher(PATHS.toArray(String[]::new))
                 .cors(cors -> cors.configurationSource(DevAiAuthHttpConfiguration.corsSource(properties.allowedOrigins(), PATHS, false)))
                 .addFilterAfter(new DevAiRequestBodyLimitFilter(), CorsFilter.class)
+                .addFilterAfter(new DevAiIpRateLimitFilter(Map.of(
+                        DevAiConsentTokenController.PATH, DevAiAuthHttpConfiguration.bucket("consent", rateLimit.consent()),
+                        DevAiConsentConfirmController.PATH, DevAiAuthHttpConfiguration.bucket("consent", rateLimit.consent())),
+                        Set.of(), limiter, rateLimit.requireClientIp()), CorsFilter.class)
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(authorize -> authorize

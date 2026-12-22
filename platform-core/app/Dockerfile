@@ -1,6 +1,7 @@
 FROM gradle:8.14.3-jdk21 AS build
 
 WORKDIR /workspace
+COPY app/docker/gradle-retry.sh /usr/local/bin/gradle-retry.sh
 COPY settings.gradle.kts build.gradle.kts ./
 COPY gradle ./gradle
 COPY app/build.gradle.kts app/build.gradle.kts
@@ -39,7 +40,7 @@ RUN --mount=type=secret,id=proxy_ca,required=false \
         printf 'systemProp.javax.net.ssl.trustStore=%s\nsystemProp.javax.net.ssl.trustStorePassword=changeit\n' \
             "$truststore" >> "$gradle_properties"; \
     fi; \
-    gradle --no-daemon :app:bootJar
+    sh /usr/local/bin/gradle-retry.sh --no-daemon :app:bootJar
 
 FROM eclipse-temurin:21-jre
 
