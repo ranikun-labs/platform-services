@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -91,6 +92,10 @@ class OutboxRelayThroughputTest {
 
         /** SET와 REMOVE 갱신만 적용한다. 조건은 평가하지 않는다. */
         void apply(TransactWriteItemsRequest request) {
+            // 인터럽트 상태에서는 저장소 쓰기가 실패한다고 가정한다(실제 SDK 호출도 인터럽트에 민감하다).
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IllegalStateException("write attempted while interrupted");
+            }
             for (TransactWriteItem write : request.transactItems()) {
                 Update update = write.update();
                 if (update == null) {
@@ -236,6 +241,142 @@ class OutboxRelayThroughputTest {
         assertThat(published).doesNotHaveDuplicates();
         assertThat(published).allMatch(id -> id.startsWith("N"));
         assertThat(index.countStatus("DEAD")).isZero();
+    }
+
+    /**
+     * 앞쪽 {@code blockedShards}개 샤드는 임대 불가 항목으로 막고, 나머지 샤드에만 정상 건을 둔다.
+     * 막히지 않은 샤드의 정상 건이 상한 때문에 밀려나는지 본다.
+     */
+    private static FakeIndex blockedAndCleanShards(int blockedShards, int blockedPerShard, int normalPerCleanShard) {
+        FakeIndex index = new FakeIndex();
+        int seq = 1;
+        for (int shard = 0; shard < 4; shard++) {
+            if (shard < blockedShards) {
+                for (int i = 0; i < blockedPerShard; i++) {
+                    index.items.add(item("B" + shard + "-" + i, shard, seq++, BLOCKED_STATUS));
+                }
+            } else {
+                for (int i = 0; i < normalPerCleanShard; i++) {
+                    index.items.add(item("N" + shard + "-" + i, shard, seq++, "PENDING"));
+                }
+            }
+        }
+        return index;
+    }
+
+    /** 막히지 않은 샤드의 정상 건이 실행마다 limit(50)만큼 정확히 한 번씩 나가는지 본다. */
+    private static void assertCleanShardsFlowEveryRun(int blockedShards, int blockedPerShard) {
+        int cleanShards = 4 - blockedShards;
+        int normalPerCleanShard = 100;
+        FakeIndex index = blockedAndCleanShards(blockedShards, blockedPerShard, normalPerCleanShard);
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        List<String> published = new ArrayList<>();
+        OutboxPublisher publisher = event -> {
+            published.add(event.eventId());
+            return new OutboxPublisher.Published();
+        };
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, publisher, () -> NOW,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+
+        int runs = cleanShards * normalPerCleanShard / 50;
+        for (int run = 1; run <= runs; run++) {
+            OutboxRelayRunner.RunSummary summary = runner.runOnce(50, "relay-1");
+            assertThat(summary.claimed()).as("run %d claimed", run).isEqualTo(50);
+            assertThat(summary.published()).as("run %d published", run).isEqualTo(50);
+        }
+
+        assertThat(published).hasSize(cleanShards * normalPerCleanShard);
+        assertThat(published).doesNotHaveDuplicates();
+        assertThat(published).allMatch(id -> id.startsWith("N"));
+        assertThat(index.countStatus("DEAD")).isZero();
+    }
+
+    @Test
+    void oneShardWith250BlockedItemsDoesNotStarveTheOtherShards() {
+        assertCleanShardsFlowEveryRun(1, 250);
+    }
+
+    @Test
+    void oneShardWith300BlockedItemsDoesNotStarveTheOtherShards() {
+        assertCleanShardsFlowEveryRun(1, 300);
+    }
+
+    @Test
+    void threeShardsWith84BlockedItemsEachDoNotStarveTheCleanShard() {
+        assertCleanShardsFlowEveryRun(3, 84);
+    }
+
+    @Test
+    void threeShardsWith250BlockedItemsEachDoNotStarveTheCleanShard() {
+        assertCleanShardsFlowEveryRun(3, 250);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void sneakyThrow(Throwable t) throws E {
+        throw (E) t;
+    }
+
+    /** 발행 실패 기록의 시각은 현재 시각과 기한 중 늦은 쪽이다. 기한 전에 실패해도 기한 + 대기로 잡혀야 한다. */
+    @Test
+    void aFailureBeforeTheDeadlineIsStampedAtTheDeadline() {
+        FakeIndex index = new FakeIndex();
+        index.items.add(item("E1", 0, 1, "PENDING"));
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        OutboxPublisher fast = event -> new OutboxPublisher.RetryableFailure("fast");
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, fast, () -> NOW,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+
+        runner.runOnce(1, "relay-1");
+
+        Instant nextAt = Instant.parse(index.byId("E1").get("due_at").s());
+        assertThat(nextAt).isAfterOrEqualTo(NOW.plusSeconds(30));
+    }
+
+    /** 인터럽트 상태는 실패 기록이 끝난 뒤에 복원한다. 기록 전에 복원하면 쓰기가 막혀 기록이 실패한다. */
+    @Test
+    void interruptIsRestoredOnlyAfterTheFailureIsRecorded() {
+        FakeIndex index = new FakeIndex();
+        index.items.add(item("I1", 0, 1, "PENDING"));
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        OutboxPublisher interrupted = event -> {
+            sneakyThrow(new InterruptedException("stop"));
+            return null;
+        };
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, interrupted, () -> NOW,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+        try {
+            OutboxRelayRunner.RunSummary summary = runner.runOnce(1, "relay-1");
+
+            assertThat(summary.failureRecordFailed()).isZero();
+            assertThat(index.byId("I1").get("status").s()).isEqualTo("RETRY_WAIT");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    /** Error 경로도 실패 시각을 현재와 기한 중 늦은 쪽으로 잡는다. 발행이 기한을 넘겼으면 현재 시각이 기준이다. */
+    @Test
+    void theErrorPathUsesTheSameFailureTimeAfterAnOverrun() {
+        AtomicReference<Instant> clock = new AtomicReference<>(NOW);
+        FakeIndex index = new FakeIndex();
+        index.items.add(item("R1", 0, 1, "PENDING"));
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        OutboxPublisher overrunThenError = event -> {
+            clock.updateAndGet(now -> now.plusSeconds(25));
+            throw new AssertionError("boom");
+        };
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, overrunThenError, clock::get,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+
+        assertThatThrownBy(() -> runner.runOnce(1, "relay-1")).isInstanceOf(AssertionError.class);
+
+        Instant nextAt = Instant.parse(index.byId("R1").get("due_at").s());
+        assertThat(nextAt).isAfterOrEqualTo(NOW.plusSeconds(35));
     }
 
     @Test

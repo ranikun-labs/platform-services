@@ -245,17 +245,24 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         List<ClaimedEvent> claimed = new ArrayList<>();
         int pagesRead = 0;
         ClaimCall call = new ClaimCall();
+        // 샤드마다 한 페이지씩 돌아가며 읽는다(라운드 로빈). 생성자가 상한 ≥ 샤드 수를 강제하므로 매 호출이
+        // 모든 샤드의 첫 페이지를 본다. 한 샤드의 임대 불가 항목이 다른 샤드의 몫을 상한으로 밀어내지 못한다.
+        // 재개 위치는 두지 않는다. 다음 호출은 샤드를 처음부터 다시 읽는다(README 한계).
+        Map<Integer, Map<String, AttributeValue>> cursors = new HashMap<>();
+        boolean[] exhausted = new boolean[shardCount];
         try {
-            shards:
-            for (int k = 0; k < shardCount && claimed.size() < limit; k++) {
-                int shard = (start + k) % shardCount;
-                // 재개 위치는 두지 않는다. 샤드는 매 호출 처음부터 읽는다. 한계는 README에 적는다.
-                Map<String, AttributeValue> startKey = null;
-                do {
+            rounds:
+            while (claimed.size() < limit) {
+                boolean readAny = false;
+                for (int k = 0; k < shardCount && claimed.size() < limit; k++) {
+                    int shard = (start + k) % shardCount;
+                    if (exhausted[shard]) {
+                        continue;
+                    }
                     // 상한은 호출 전체의 페이지 수다. 닿으면 이미 임대한 건만 돌려주고 알린다.
                     if (pagesRead >= maxPagesPerClaim) {
                         notifyPageLimitReached(pagesRead, claimed.size());
-                        break shards;
+                        break rounds;
                     }
                     QueryRequest.Builder request = QueryRequest.builder()
                             .tableName(table)
@@ -266,19 +273,28 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                                     ":gp", s(SHARD_PREFIX + shard),
                                     ":bound", s(bound)))
                             .limit(pageSize);
+                    Map<String, AttributeValue> startKey = cursors.remove(shard);
                     if (startKey != null) {
                         request.exclusiveStartKey(startKey);
                     }
                     QueryResponse page = client.query(request.build());
                     pagesRead++;
+                    readAny = true;
                     for (Map<String, AttributeValue> item : page.items()) {
                         if (claimed.size() >= limit) {
                             break;
                         }
                         leaseOrSkip(item, truncatedNow, relayId, claimed, call);
                     }
-                    startKey = page.hasLastEvaluatedKey() ? page.lastEvaluatedKey() : null;
-                } while (startKey != null && claimed.size() < limit);
+                    if (page.hasLastEvaluatedKey()) {
+                        cursors.put(shard, page.lastEvaluatedKey());
+                    } else {
+                        exhausted[shard] = true;
+                    }
+                }
+                if (!readAny) {
+                    break;
+                }
             }
         } catch (RuntimeException storageFailure) {
             if (claimed.isEmpty()) {
