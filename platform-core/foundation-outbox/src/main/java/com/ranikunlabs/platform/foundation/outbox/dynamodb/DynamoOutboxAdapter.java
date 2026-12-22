@@ -8,12 +8,14 @@ import com.ranikunlabs.platform.foundation.dynamo.DynamoTransactions.Outcome;
 import com.ranikunlabs.platform.foundation.dynamo.TransactionStoreException;
 import com.ranikunlabs.platform.foundation.outbox.AppendOutcome;
 import com.ranikunlabs.platform.foundation.outbox.ClaimedEvent;
+import com.ranikunlabs.platform.foundation.outbox.DeadPage;
 import com.ranikunlabs.platform.foundation.outbox.FailureOutcome;
 import com.ranikunlabs.platform.foundation.outbox.OutboxAppendPort;
 import com.ranikunlabs.platform.foundation.outbox.OutboxEvent;
 import com.ranikunlabs.platform.foundation.outbox.OutboxPolicy;
 import com.ranikunlabs.platform.foundation.outbox.OutboxRecord;
 import com.ranikunlabs.platform.foundation.outbox.OutboxRelayPort;
+import com.ranikunlabs.platform.foundation.outbox.OutboxSortKey;
 import com.ranikunlabs.platform.foundation.outbox.OutboxStatus;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
@@ -33,23 +35,30 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * DynamoDB 저장소의 Outbox 어댑터. 조건부 쓰기 규칙은 {@code foundation-dynamo}의 {@link DynamoTransactions}를 쓴다.
  *
  * <h2>항목 구조</h2>
- * <p>키는 {@code pk = OUTBOX#<eventId>}, {@code sk = META}다. 집을 수 있는 건(PENDING·RETRY_WAIT·LEASED)만
- * 희소 색인 속성 {@code gsi_pk = DUE#<shard>}, {@code gsi_sk = <dueAt 밀리초 ISO>#<eventId>}를 가진다.
- * 발행 완료·DEAD가 되면 두 속성과 {@code due_at}을 지운다. 색인 이름과 샤드 수는 호출자가 명시한다.
+ * <p>키는 {@code pk = OUTBOX#<eventId>}, {@code sk = META}다. 색인 속성 {@code gsi_pk}·{@code gsi_sk}를 다음처럼 쓴다.
+ * <ul>
+ *   <li>집을 수 있는 건(PENDING·RETRY_WAIT·LEASED): {@code gsi_pk = DUE#<shard>}, {@code gsi_sk = <dueAt>#<eventId>}</li>
+ *   <li>DEAD 건: {@code gsi_pk = DEAD}, {@code gsi_sk = <DEAD 전환 시각>#<eventId>}. 같은 보조 색인을 쓰므로 Scan이 없다</li>
+ *   <li>PUBLISHED 건: 두 속성 없음(희소)</li>
+ * </ul>
+ * 색인 이름과 샤드 수는 호출자가 명시한다. 기본값은 없다.
  *
  * <h2>기록</h2>
- * <p>{@link #stage}는 호출자의 {@code TransactWriteItems} 목록에 Put을 더한다. 커밋은 호출자가 업무 쓰기와 함께 한다.
- * 같은 eventId가 있으면 {@code attribute_not_exists} 조건이 트랜잭션 전체를 취소한다.
+ * <p>{@link #stage}는 호출자의 {@code TransactWriteItems} 목록에 Put을 더한다. 같은 eventId가 있으면 조건이 전체를 취소한다.
  *
  * <h2>임대·세대</h2>
- * <p>claim·발행 완료·실패 기록은 모두 "읽은 스냅샷과 같은가"를 조건으로 건 단일 항목 트랜잭션이다.
- * claim은 {@code status·fence·due_at}이 읽은 값과 같을 때만 세대를 올린다. 그래서 두 릴레이가 같은 건을 둘 다 얻지 못한다.
- * 색인 조회는 최종 일관성이라 낡은 후보가 나올 수 있다. 그 후보는 조건에서 실패하여 건너뛴다.
+ * <p>claim·발행 완료·실패·재처리는 모두 "읽은 스냅샷과 같은가"를 조건으로 건 단일 항목 트랜잭션이다.
+ * 색인 조회는 최종 일관성이라 낡은 후보가 나올 수 있다. 그 후보는 조건에서 실패해 건너뛴다.
+ *
+ * <h2>claim 순회</h2>
+ * <p>시작 샤드는 호출마다 한 칸씩 돈다(샤드 기아 방지). 샤드 안에서는 페이지를 따라 읽으므로, 깨진 항목이 많아도
+ * 뒤의 정상 건이 가려지지 않는다. 저장소 오류는 부분 반환 규칙을 따른다({@link OutboxRelayPort#claimDue}).
  */
 public final class DynamoOutboxAdapter implements OutboxAppendPort<List<TransactWriteItem>>, OutboxRelayPort {
 
@@ -58,16 +67,29 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
     private static final String SK_META = "META";
     private static final String KEY_PREFIX = "OUTBOX#";
     private static final String SHARD_PREFIX = "DUE#";
+    private static final String DEAD_PARTITION = "DEAD";
     private static final int REASON_MAX_CHARS = 512;
 
     private static final DateTimeFormatter TIME = DateTimeFormatter
             .ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
             .withZone(ZoneOffset.UTC);
-    /**
-     * 정렬 키 상한. 허용 eventId 문자는 모두 '~'(0x7E)보다 작으므로 "시각#~"는 같은 시각의 모든 항목보다 크고
-     * 다른 시각의 항목과는 시각 문자열로만 갈린다. 시각은 고정폭 밀리초 형식이라 사전순이 곧 시간순이다.
-     */
+    /** 정렬 키 상한. 허용 eventId 문자는 모두 '~'(0x7E)보다 작으므로 "시각#~"는 같은 시각의 모든 항목보다 크다. */
     private static final String BOUND_SUFFIX = "#~";
+
+    /** 건너뛴 항목과 중단된 claim을 호출자가 관측하는 창구. 조용히 삼키지 않기 위해 필수다. */
+    public interface OutboxObserver {
+        /**
+         * 항목이 깨져 건너뛰었다(예: payload 없음). 뒤 항목과 뒤 샤드는 계속 처리한다.
+         * 이 메서드는 예외를 던지지 말 것. 던져도 claim 결과에는 영향이 없도록 어댑터가 삼킨다.
+         */
+        void itemSkipped(String key, RuntimeException cause);
+
+        /**
+         * 저장소 예외로 claim을 멈췄다. 이미 임대한 {@code claimedSoFar}건은 호출자에게 돌려준다.
+         * 이 메서드는 예외를 던지지 말 것. 던져도 claim 결과에는 영향이 없도록 어댑터가 삼킨다.
+         */
+        void claimStopped(RuntimeException cause, int claimedSoFar);
+    }
 
     private final DynamoDbClient client;
     private final DynamoTransactions transactions;
@@ -76,20 +98,12 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
     private final int shardCount;
     private final OutboxPolicy policy;
     private final OutboxObserver observer;
-
-    /** 건너뛴 항목과 중단된 claim을 호출자가 관측하는 창구. 조용히 삼키지 않기 위해 필수다. */
-    public interface OutboxObserver {
-        /** 항목이 깨져 건너뛰었다(예: payload 없음). 뒤 항목과 뒤 샤드는 계속 처리한다. */
-        void itemSkipped(String key, RuntimeException cause);
-
-        /** 저장소 예외로 claim을 멈췄다. 이미 임대한 {@code claimedSoFar}건은 호출자에게 돌려준다. */
-        void claimStopped(RuntimeException cause, int claimedSoFar);
-    }
+    private final AtomicInteger nextStartShard = new AtomicInteger();
 
     /**
      * @param table 항목을 둘 테이블. 호출자 소유이며 이 모듈은 만들거나 바꾸지 않는다.
-     * @param dueIndex 희소 색인(gsi_pk, gsi_sk)을 가진 보조 색인. 투영은 ALL이어야 한다.
-     * @param shardCount 색인 샤드 수(1 이상). claim은 샤드를 차례로 조회하므로 키우면 조회 비용이 는다.
+     * @param dueIndex 색인 속성(gsi_pk, gsi_sk)을 가진 보조 색인. 투영은 ALL이어야 한다.
+     * @param shardCount 색인 샤드 수(1 이상).
      * @param policy 재시도·임대 정책. 모든 값은 호출자가 명시한다.
      * @param observer 건너뛴 항목과 중단된 claim을 받는다. 필수다.
      */
@@ -104,7 +118,6 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         this.shardCount = shardCount;
         this.policy = Objects.requireNonNull(policy, "policy");
         this.observer = Objects.requireNonNull(observer, "observer");
-        // 재시도 간격 0. 충돌 재시도는 발행 완료·실패 기록에만 쓴다(runMark).
         this.transactions = new DynamoTransactions(client, 0);
     }
 
@@ -134,7 +147,6 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                     ? AppendOutcome.ALREADY_PRESENT_SAME_CONTENT
                     : AppendOutcome.CONFLICT_DIFFERENT_CONTENT;
         }
-        // 충돌은 아무 것도 쓰지 않았지만 이 호출은 재시도하지 않는다. 결과를 확정하지 못했으므로 실패로 끝낸다.
         throw new TransactionStoreException("append conflicted and was not retried; outcome not determined", null);
     }
 
@@ -149,59 +161,64 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         }
         Instant truncatedNow = now.truncatedTo(ChronoUnit.MILLIS);
         String bound = TIME.format(truncatedNow) + BOUND_SUFFIX;
-        // 건마다 저장소에 커밋되므로(임대 기록) 이미 임대한 건을 잃지 않도록 예외 시 지금까지의 결과를 돌려준다.
+        int start = Math.floorMod(nextStartShard.getAndIncrement(), shardCount);
         List<ClaimedEvent> claimed = new ArrayList<>();
         try {
-            for (int shard = 0; shard < shardCount && claimed.size() < limit; shard++) {
-                QueryResponse page = client.query(QueryRequest.builder()
-                        .tableName(table)
-                        .indexName(dueIndex)
-                        .keyConditionExpression("#gp = :gp AND #gs <= :bound")
-                        .expressionAttributeNames(Map.of("#gp", "gsi_pk", "#gs", "gsi_sk"))
-                        .expressionAttributeValues(Map.of(
-                                ":gp", s(SHARD_PREFIX + shard),
-                                ":bound", s(bound)))
-                        .limit(limit - claimed.size())
-                        .build());
-                for (Map<String, AttributeValue> item : page.items()) {
-                    if (claimed.size() >= limit) {
-                        break;
+            for (int k = 0; k < shardCount && claimed.size() < limit; k++) {
+                int shard = (start + k) % shardCount;
+                Map<String, AttributeValue> startKey = null;
+                do {
+                    QueryRequest.Builder request = QueryRequest.builder()
+                            .tableName(table)
+                            .indexName(dueIndex)
+                            .keyConditionExpression("#gp = :gp AND #gs <= :bound")
+                            .expressionAttributeNames(Map.of("#gp", "gsi_pk", "#gs", "gsi_sk"))
+                            .expressionAttributeValues(Map.of(
+                                    ":gp", s(SHARD_PREFIX + shard),
+                                    ":bound", s(bound)))
+                            .limit(limit);
+                    if (startKey != null) {
+                        request.exclusiveStartKey(startKey);
                     }
-                    OutboxRecord record;
-                    try {
-                        record = fromItem(item);
-                    } catch (RuntimeException corrupt) {
-                        // 깨진 항목 한 건만 건너뛴다. 뒤 항목과 뒤 샤드는 막지 않는다. 관측 창구로 알린다.
-                        observer.itemSkipped(itemKey(item), corrupt);
-                        continue;
+                    QueryResponse page = client.query(request.build());
+                    for (Map<String, AttributeValue> item : page.items()) {
+                        if (claimed.size() >= limit) {
+                            break;
+                        }
+                        leaseOrSkip(item, truncatedNow, relayId, claimed);
                     }
-                    if (!isClaimable(record, truncatedNow)) {
-                        continue;
-                    }
-                    if (record.attempt() >= policy.maxAttempts()) {
-                        // 한도에 닿은 만료 임대는 다시 주지 않고 DEAD로 끝낸다. 조건 실패면 다른 실행이 이미 바꾼 것이다.
-                        casUpdate(deadUpdate(record, "attempt limit reached before lease expiry"));
-                        continue;
-                    }
-                    Instant leaseUntil = truncatedNow.plus(policy.leaseDuration()).truncatedTo(ChronoUnit.MILLIS);
-                    if (casUpdate(leaseUpdate(record, leaseUntil, relayId))) {
-                        claimed.add(new ClaimedEvent(record.event(), record.fence() + 1, record.attempt() + 1, leaseUntil));
-                    }
-                }
+                    startKey = page.hasLastEvaluatedKey() ? page.lastEvaluatedKey() : null;
+                } while (startKey != null && claimed.size() < limit);
             }
         } catch (RuntimeException storageFailure) {
             if (claimed.isEmpty()) {
-                // 한 건도 임대하지 못했다면 실패를 그대로 알린다. 호출자는 다시 시도할 수 있다.
                 throw storageFailure;
             }
-            observer.claimStopped(storageFailure, claimed.size());
+            notifyStopped(storageFailure, claimed.size());
         }
         return claimed;
     }
 
-    private static String itemKey(Map<String, AttributeValue> item) {
-        AttributeValue pk = item.get(ATTR_PK);
-        return pk == null || pk.s() == null ? "<pk 없음>" : pk.s();
+    private void leaseOrSkip(Map<String, AttributeValue> item, Instant now, String relayId, List<ClaimedEvent> claimed) {
+        OutboxRecord record;
+        try {
+            record = fromItem(item);
+        } catch (RuntimeException corrupt) {
+            notifySkipped(itemKey(item), corrupt);
+            return;
+        }
+        if (!isClaimable(record, now)) {
+            return;
+        }
+        if (record.attempt() >= policy.maxAttempts()) {
+            // 한도에 닿은 만료 임대는 다시 주지 않고 DEAD로 끝낸다. 마지막 오류 문구는 보존한다.
+            casUpdate(deadOnClaimUpdate(record, now));
+            return;
+        }
+        Instant leaseUntil = now.plus(policy.leaseDuration()).truncatedTo(ChronoUnit.MILLIS);
+        if (casUpdate(leaseUpdate(record, leaseUntil, relayId))) {
+            claimed.add(new ClaimedEvent(record.event(), record.fence() + 1, record.attempt() + 1, leaseUntil));
+        }
     }
 
     @Override
@@ -215,8 +232,7 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                 Map.of("#st", "status", "#pubAt", "published_at", "#due", "due_at",
                         "#gp", "gsi_pk", "#gs", "gsi_sk", "#fence", "fence"),
                 Map.of(":pub", s(OutboxStatus.PUBLISHED.name()), ":at", s(TIME.format(at)),
-                        ":expSt", s(OutboxStatus.LEASED.name()), ":expFence", n(claimed.fence()))
-        ));
+                        ":expSt", s(OutboxStatus.LEASED.name()), ":expFence", n(claimed.fence()))));
         return outcome instanceof Committed;
     }
 
@@ -226,15 +242,7 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         Instant at = now.truncatedTo(ChronoUnit.MILLIS);
         String clipped = clip(reason);
         if (claimed.attempt() >= policy.maxAttempts()) {
-            Outcome outcome = runMark(DynamoTransactions.update(table,
-                    keyOf(claimed.eventId()),
-                    "SET #st = :dead, #err = :err REMOVE #due, #gp, #gs",
-                    "#st = :expSt AND #fence = :expFence",
-                    Map.of("#st", "status", "#err", "last_error", "#due", "due_at",
-                            "#gp", "gsi_pk", "#gs", "gsi_sk", "#fence", "fence"),
-                    Map.of(":dead", s(OutboxStatus.DEAD.name()), ":err", s(clipped),
-                            ":expSt", s(OutboxStatus.LEASED.name()), ":expFence", n(claimed.fence()))
-            ));
+            Outcome outcome = runMark(deadOnFailureUpdate(claimed.eventId(), at, clipped, claimed.fence()));
             return outcome instanceof Committed ? new FailureOutcome.Dead() : new FailureOutcome.LostLease();
         }
         Instant nextAt = at.plus(policy.backoffAfterFailure(claimed.attempt())).truncatedTo(ChronoUnit.MILLIS);
@@ -247,12 +255,59 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                 Map.of(":rw", s(OutboxStatus.RETRY_WAIT.name()), ":next", s(TIME.format(nextAt)),
                         ":err", s(clipped),
                         ":gp", s(shardKey(claimed.eventId())),
-                        ":gs", s(TIME.format(nextAt) + "#" + claimed.eventId()),
-                        ":expSt", s(OutboxStatus.LEASED.name()), ":expFence", n(claimed.fence()))
-        ));
+                        ":gs", s(OutboxSortKey.of(nextAt, claimed.eventId())),
+                        ":expSt", s(OutboxStatus.LEASED.name()), ":expFence", n(claimed.fence()))));
         return outcome instanceof Committed
                 ? new FailureOutcome.RetryScheduled(nextAt)
                 : new FailureOutcome.LostLease();
+    }
+
+    @Override
+    public DeadPage listDead(String cursor, int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("limit must be at least 1");
+        }
+        QueryRequest.Builder request = QueryRequest.builder()
+                .tableName(table)
+                .indexName(dueIndex)
+                .limit(limit);
+        if (cursor == null) {
+            request.keyConditionExpression("#gp = :dead")
+                    .expressionAttributeNames(Map.of("#gp", "gsi_pk"))
+                    .expressionAttributeValues(Map.of(":dead", s(DEAD_PARTITION)));
+        } else {
+            request.keyConditionExpression("#gp = :dead AND #gs > :cursor")
+                    .expressionAttributeNames(Map.of("#gp", "gsi_pk", "#gs", "gsi_sk"))
+                    .expressionAttributeValues(Map.of(":dead", s(DEAD_PARTITION), ":cursor", s(cursor)));
+        }
+        List<Map<String, AttributeValue>> rawItems = client.query(request.build()).items();
+        List<OutboxRecord> records = new ArrayList<>();
+        for (Map<String, AttributeValue> item : rawItems) {
+            try {
+                records.add(fromItem(item));
+            } catch (RuntimeException corrupt) {
+                notifySkipped(itemKey(item), corrupt);
+            }
+        }
+        // 페이지가 가득 찼을 때만 다음 커서를 준다. 마지막 원시 항목의 정렬 키가 커서다(깨진 항목도 위치는 지나간다).
+        String next = rawItems.size() == limit ? str(rawItems.get(rawItems.size() - 1), "gsi_sk") : null;
+        return new DeadPage(records, next);
+    }
+
+    @Override
+    public boolean requeueDead(String eventId, long expectedFence, Instant now) {
+        Instant at = now.truncatedTo(ChronoUnit.MILLIS);
+        Outcome outcome = transactions.execute(List.of(DynamoTransactions.update(table,
+                keyOf(eventId),
+                "SET #st = :pend, #due = :at, #att = :zero, #fence = :newFence, #gp = :gp, #gs = :gs",
+                "#st = :dead AND #fence = :expFence",
+                Map.of("#st", "status", "#due", "due_at", "#att", "attempt", "#fence", "fence",
+                        "#gp", "gsi_pk", "#gs", "gsi_sk"),
+                Map.of(":pend", s(OutboxStatus.PENDING.name()), ":at", s(TIME.format(at)),
+                        ":zero", n(0), ":newFence", n(expectedFence + 1),
+                        ":gp", s(shardKey(eventId)), ":gs", s(OutboxSortKey.of(at, eventId)),
+                        ":dead", s(OutboxStatus.DEAD.name()), ":expFence", n(expectedFence)))), newToken());
+        return outcome instanceof Committed;
     }
 
     @Override
@@ -267,24 +322,47 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
 
     // ---- 내부: 조건부 갱신 ------------------------------------------------------------------
 
-    /**
-     * 읽은 스냅샷과 같을 때만 갱신한다. 조건 실패와 충돌은 "쓰지 않았다"는 뜻이므로 false로 건너뛴다.
-     * claim 경로에서만 쓴다. 충돌을 다시 시도하지 않는 이유는 다음 claim이 최신 상태를 다시 읽기 때문이다.
-     */
+    /** 읽은 스냅샷과 같을 때만 갱신한다. 조건 실패와 충돌은 "쓰지 않았다"는 뜻이므로 false로 건너뛴다. */
     private boolean casUpdate(TransactWriteItem item) {
-        Outcome outcome = transactions.execute(List.of(item), newToken());
-        return outcome instanceof Committed;
+        return transactions.execute(List.of(item), newToken()) instanceof Committed;
     }
 
-    /**
-     * 발행 완료·실패 기록. 충돌은 같은 요청으로 재시도하고, 그래도 확정하지 못하면 예외로 끝낸다(거짓 결과 금지).
-     */
+    /** 발행 완료·실패 기록. 충돌은 같은 요청으로 재시도하고, 그래도 확정하지 못하면 예외로 끝낸다(거짓 결과 금지). */
     private Outcome runMark(TransactWriteItem item) {
         Outcome outcome = transactions.executeWithRetry(List.of(item), newToken());
         if (outcome instanceof Conflict) {
             throw new TransactionStoreException("outbox mark conflicted after retries; outcome not determined", null);
         }
         return outcome;
+    }
+
+    /** 발행 실패 기록에서 DEAD로 바꾼다. 마지막 오류 문구는 이 실패의 reason으로 고친다. */
+    private TransactWriteItem deadOnFailureUpdate(String eventId, Instant at, String reason, long expectedFence) {
+        return DynamoTransactions.update(table,
+                keyOf(eventId),
+                "SET #st = :dead, #err = :err, #due = :at, #gp = :gp, #gs = :gs",
+                "#st = :expSt AND #fence = :expFence",
+                Map.of("#st", "status", "#err", "last_error", "#due", "due_at", "#gp", "gsi_pk", "#gs", "gsi_sk",
+                        "#fence", "fence"),
+                Map.of(":dead", s(OutboxStatus.DEAD.name()), ":err", s(reason),
+                        ":at", s(TIME.format(at)), ":gp", s(DEAD_PARTITION),
+                        ":gs", s(OutboxSortKey.of(at, eventId)),
+                        ":expSt", s(OutboxStatus.LEASED.name()), ":expFence", n(expectedFence)));
+    }
+
+    /** claim 경로의 DEAD 전환. 마지막 오류 문구는 건드리지 않는다(고정 문구로 덮지 않는다). */
+    private TransactWriteItem deadOnClaimUpdate(OutboxRecord record, Instant at) {
+        return DynamoTransactions.update(table,
+                keyOf(record.event().eventId()),
+                "SET #st = :dead, #due = :at, #gp = :gp, #gs = :gs",
+                "#st = :expSt AND #fence = :expFence AND #due = :expDue",
+                Map.of("#st", "status", "#due", "due_at", "#gp", "gsi_pk", "#gs", "gsi_sk", "#fence", "fence"),
+                Map.of(":dead", s(OutboxStatus.DEAD.name()),
+                        ":at", s(TIME.format(at)), ":gp", s(DEAD_PARTITION),
+                        ":gs", s(OutboxSortKey.of(at, record.event().eventId())),
+                        ":expSt", s(record.status().name()),
+                        ":expFence", n(record.fence()),
+                        ":expDue", s(TIME.format(record.dueAt()))));
     }
 
     private TransactWriteItem leaseUpdate(OutboxRecord record, Instant leaseUntil, String relayId) {
@@ -301,25 +379,28 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
                         ":due", s(leaseKey),
                         ":owner", s(relayId),
                         ":gp", s(shardKey(record.event().eventId())),
-                        ":gs", s(leaseKey + "#" + record.event().eventId()),
+                        ":gs", s(OutboxSortKey.of(leaseUntil, record.event().eventId())),
                         ":expSt", s(record.status().name()),
                         ":expFence", n(record.fence()),
-                        ":expDue", s(TIME.format(record.dueAt())))
-        );
+                        ":expDue", s(TIME.format(record.dueAt()))));
     }
 
-    private TransactWriteItem deadUpdate(OutboxRecord record, String reason) {
-        return DynamoTransactions.update(table,
-                keyOf(record.event().eventId()),
-                "SET #st = :dead, #err = :err REMOVE #due, #gp, #gs",
-                "#st = :expSt AND #fence = :expFence AND #due = :expDue",
-                Map.of("#st", "status", "#err", "last_error", "#fence", "fence", "#due", "due_at",
-                        "#gp", "gsi_pk", "#gs", "gsi_sk"),
-                Map.of(":dead", s(OutboxStatus.DEAD.name()), ":err", s(clip(reason)),
-                        ":expSt", s(record.status().name()),
-                        ":expFence", n(record.fence()),
-                        ":expDue", s(TIME.format(record.dueAt())))
-        );
+    // ---- 내부: 관측자 호출 (예외는 삼킨다) ----------------------------------------------------
+
+    private void notifySkipped(String key, RuntimeException cause) {
+        try {
+            observer.itemSkipped(key, cause);
+        } catch (RuntimeException ignoredByContract) {
+            // 관측자 예외는 claim 결과를 바꾸지 않는다(Javadoc 계약).
+        }
+    }
+
+    private void notifyStopped(RuntimeException cause, int claimedSoFar) {
+        try {
+            observer.claimStopped(cause, claimedSoFar);
+        } catch (RuntimeException ignoredByContract) {
+            // 관측자 예외는 claim 결과를 바꾸지 않는다(Javadoc 계약).
+        }
     }
 
     // ---- 내부: 항목 모양 ---------------------------------------------------------------------
@@ -340,7 +421,7 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         if (dueAt != null) {
             item.put("due_at", s(TIME.format(dueAt)));
             item.put("gsi_pk", s(shardKey(event.eventId())));
-            item.put("gsi_sk", s(TIME.format(dueAt) + "#" + event.eventId()));
+            item.put("gsi_sk", s(OutboxSortKey.of(dueAt, event.eventId())));
         }
         if (publishedAt != null) {
             item.put("published_at", s(TIME.format(publishedAt)));
@@ -385,7 +466,6 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
     private static String str(Map<String, AttributeValue> item, String key) {
         String value = optionalStr(item, key);
         if (value == null) {
-            // 항목이 깨졌다면 추측하지 않는다(fail-closed).
             throw new TransactionStoreException("corrupt outbox item: missing " + key, null);
         }
         return value;
@@ -397,6 +477,11 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
             throw new TransactionStoreException("corrupt outbox item: missing number " + key, null);
         }
         return value.n();
+    }
+
+    private static String itemKey(Map<String, AttributeValue> item) {
+        AttributeValue pk = item.get(ATTR_PK);
+        return pk == null || pk.s() == null ? "<pk 없음>" : pk.s();
     }
 
     // ---- 내부: 판정·키 ----------------------------------------------------------------------
