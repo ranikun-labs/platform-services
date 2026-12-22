@@ -445,6 +445,30 @@ class AccountStatusCommandServiceTest {
     }
 
     @Test
+    void operatorRevokeOfAnUnknownValueIsNotGrantedAndWritesNothing() {
+        FakeStore store = new FakeStore();
+        store.devAiProfiles.add(account);
+        store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "SOMETHING_ELSE"));
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.NOT_GRANTED);
+        assertThat(store.row(account).devAiAccess()).isEqualTo("SOMETHING_ELSE");
+        assertThat(store.writes).isZero();
+    }
+
+    @Test
+    void operatorRevokeOfAnEmptyDevAiAccountRereadsWhenAGrantLandsFirst() {
+        FakeStore store = new FakeStore();
+        store.devAiProfiles.add(account);
+        store.put(account, new AccountStatusMirror(AccountStatus.INACTIVE, 1, null, null, null));
+        store.beforeNextWrite = () -> store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 2, null, null, "GRANTED"));
+
+        assertThat(service(store).revokeDevAiByOperator(account, OPERATOR, REASON)).isEqualTo(OperatorRevokeResult.REVOKED);
+        assertThat(store.row(account).devAiAccess()).isEqualTo("REVOKED");
+        assertThat(store.row(account).version()).isEqualTo(3);
+        assertThat(store.audits).hasSize(1);
+    }
+
+    @Test
     void operatorRevokeRacingAnotherRevokeEndsAlreadyRevokedWithoutSecondAudit() {
         FakeStore store = new FakeStore();
         store.put(account, new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED"));
@@ -613,6 +637,8 @@ class AccountStatusCommandServiceTest {
         boolean failNextMark;
         boolean failNextOperatorWrite;
         final List<AccountStatusStorePort.Audit> audits = new ArrayList<>();
+        /** Dev AI 가입 기록(identity PROFILE)이 있는 계정. */
+        final java.util.Set<UUID> devAiProfiles = new java.util.HashSet<>();
 
         synchronized void put(UUID id, AccountStatusMirror row) {
             rows.put(id, row);
@@ -687,14 +713,19 @@ class AccountStatusCommandServiceTest {
         public synchronized WriteResult revokeDevAiByOperator(UUID accountId, AccountStatusMirror expected, long newVersion,
                                                               long newMcpRevokedAfter, Audit audit) {
             beforeWrite();
-            writes++;
             if (failNextOperatorWrite) {
                 failNextOperatorWrite = false;
                 throw new AccountStatusStoreException("injected operator revoke failure", null);
             }
             AccountStatusMirror current = rows.get(accountId);
-            // 조건: GRANTED, 읽은 version, 마커. 회수와 감사는 같은 쓰기에서 함께 남는다.
-            if (!matches(accountId, expected) || !"GRANTED".equals(current.devAiAccess())) {
+            boolean empty = expected.devAiAccess() == null;
+            // 조건: 읽은 자격 값(GRANTED 또는 없음), 읽은 version, 마커. 회수와 감사는 같은 쓰기에서 함께 남는다.
+            if (matches(accountId, expected) && empty && current.devAiAccess() == null && !devAiProfiles.contains(accountId)) {
+                return WriteResult.NOT_DEV_AI_ACCOUNT;
+            }
+            writes++;
+            if (!matches(accountId, expected)
+                    || !(empty ? current.devAiAccess() == null : "GRANTED".equals(current.devAiAccess()))) {
                 return WriteResult.CONDITION_FAILED;
             }
             rows.put(accountId, new AccountStatusMirror(current.status(), newVersion, current.revokedAfter(),

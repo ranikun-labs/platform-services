@@ -199,7 +199,7 @@ class DevAiDynamoLocalIntegrationTest {
     }
 
     @Test
-    void concurrentVerificationAndRevokeNeverLeavesAUsableGrantOnTheRealEngine() {
+    void concurrentVerificationAndOperatorRevokeAlwaysEndRevokedOnTheRealEngine() {
         withServices((services, clock) -> {
             var revoker = new com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService(
                     new DynamoAccountStatusStoreAdapter(client, STATUS, IDENTITY, clock), clock, 30);
@@ -219,7 +219,18 @@ class DevAiDynamoLocalIntegrationTest {
                     });
                     var revoke = pool.submit(() -> {
                         start.await();
-                        return revoker.revokeDevAi(account);
+                        // CLI(revoke --execute)와 같은 호출이다. 경합 상한(종료 코드 7)이면 운영자처럼 다시 실행한다.
+                        for (int run = 1; ; run++) {
+                            try {
+                                return revoker.revokeDevAiByOperator(account,
+                                        "arn:aws:sts::123456789012:assumed-role/ops/session-1", "승인 티켓 기준 회수");
+                            } catch (com.ranikunlabs.platform.identity.application.port.accountstatus
+                                    .AccountStatusMirrorConflictException conflict) {
+                                if (run == 5) {
+                                    throw conflict;
+                                }
+                            }
+                        }
                     });
                     start.countDown();
                     try {
@@ -230,7 +241,7 @@ class DevAiDynamoLocalIntegrationTest {
                                 com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException.class);
                     }
                     revoke.get();
-                    // 회수가 끝났으면 값이 REVOKED이고, 끝나지 않았으면 표식이 열려 있다. 어느 쪽이든 로그인은 거부된다.
+                    assertThat(item(STATUS, Map.of("accountId", s(account.toString()))).get("devAiAccess").s()).isEqualTo("REVOKED");
                     assertThat(services.session().login(loginId, "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
                 }
             } finally {
