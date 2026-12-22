@@ -130,7 +130,7 @@ public final class OutboxRelayRunner {
         Objects.requireNonNull(relayId, "relayId");
         Instant deadline = clock.get().plus(callDeadline);
         Tally tally = new Tally();
-        for (int i = 0; i < limit; i++) {
+        while (tally.claimed < limit) {
             Instant now = clock.get();
             if (!now.isBefore(deadline)) {
                 tally.deadlineReached = true;
@@ -158,7 +158,7 @@ public final class OutboxRelayRunner {
         return tally.summary();
     }
 
-    /** 한 건을 발행하고 기록한다. 계속해도 되면 true, 인터럽트로 멈춰야 하면 false. */
+    /** 한 건을 발행하고 기록한다. 계속해도 되면 true. 인터럽트면 기록 뒤에 상태를 복원하고 false. */
     private boolean handle(ClaimedEvent claimed, Instant deadline, Tally tally) {
         OutboxPublisher.PublishOutcome outcome;
         boolean interrupted = false;
@@ -168,10 +168,7 @@ public final class OutboxRelayRunner {
             recordFailureBeforeRethrow(claimed, deadline, error);
             throw error;
         } catch (Exception failure) {
-            if (failure instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-                interrupted = true;
-            }
+            interrupted = failure instanceof InterruptedException;
             outcome = new OutboxPublisher.RetryableFailure(reasonOf(failure));
         }
         if (outcome == null) {
@@ -186,36 +183,50 @@ public final class OutboxRelayRunner {
             } catch (RuntimeException recordFailure) {
                 tally.publishedRecordFailed++;
             }
-            return !interrupted && !Thread.currentThread().isInterrupted();
-        }
-        String reason;
-        if (outcome instanceof OutboxPublisher.PermanentFailure permanentFailure) {
-            tally.permanentFailed++;
-            reason = permanentFailure.reason();
-        } else if (outcome instanceof OutboxPublisher.RetryableFailure retryable) {
-            reason = retryable.reason();
         } else {
-            reason = "UnknownOutcome";
-        }
-        try {
-            FailureOutcome result = port.markFailed(claimed, deadline, reason == null ? "" : reason);
-            if (result instanceof FailureOutcome.Dead) {
-                tally.dead++;
-            } else if (result instanceof FailureOutcome.LostLease) {
-                tally.leaseLostAfterFailure++;
+            String reason;
+            if (outcome instanceof OutboxPublisher.PermanentFailure permanentFailure) {
+                tally.permanentFailed++;
+                reason = permanentFailure.reason();
+            } else if (outcome instanceof OutboxPublisher.RetryableFailure retryable) {
+                reason = retryable.reason();
             } else {
-                tally.retried++;
+                reason = "UnknownOutcome";
             }
-        } catch (RuntimeException recordFailure) {
-            tally.failureRecordFailed++;
+            try {
+                FailureOutcome result = port.markFailed(claimed, failureAt(deadline), reason == null ? "" : reason);
+                if (result instanceof FailureOutcome.Dead) {
+                    tally.dead++;
+                } else if (result instanceof FailureOutcome.LostLease) {
+                    tally.leaseLostAfterFailure++;
+                } else {
+                    tally.retried++;
+                }
+            } catch (RuntimeException recordFailure) {
+                tally.failureRecordFailed++;
+            }
+        }
+        // 인터럽트 상태는 기록이 끝난 뒤에 복원한다. 복원된 상태에서 기록을 시도하면 저장소 호출이 막힐 수 있다.
+        if (interrupted) {
+            Thread.currentThread().interrupt();
         }
         return !interrupted && !Thread.currentThread().isInterrupted();
+    }
+
+    /**
+     * 실패 기록의 시각. 호출 기한보다 늦게 끝났으면 현재 시각, 아니면 기한 시각이다.
+     * 같은 호출의 claim은 기한 이전에만 일어나므로, 이 시각 이후로 기록된 재시도 대기는 이 호출에서 다시 집히지 않는다.
+     * 현재 시각을 쓰면 기한을 넘긴 발행 뒤의 대기 시간이 과거 시각이 되는 문제를 막는다.
+     */
+    private Instant failureAt(Instant deadline) {
+        Instant now = clock.get();
+        return now.isAfter(deadline) ? now : deadline;
     }
 
     /** 발행기가 Error를 던졌다. 그 건에 실패를 기록하고 원래 Error를 살린다. 기록 실패는 suppressed로 붙인다. */
     private void recordFailureBeforeRethrow(ClaimedEvent claimed, Instant deadline, Error error) {
         try {
-            port.markFailed(claimed, deadline, reasonOf(error));
+            port.markFailed(claimed, failureAt(deadline), reasonOf(error));
         } catch (RuntimeException recordFailure) {
             error.addSuppressed(recordFailure);
         }
