@@ -217,7 +217,7 @@ public class AccountStatusCommandService {
     /**
      * 사유 검사. 한 줄에 한 사실만 남도록 줄바꿈·글자 방향 제어 문자를 막고, 개인 식별 가능한 이메일 기호 {@code @}를 막는다.
      */
-    static String checkReason(String reason) {
+    public static String checkReason(String reason) {
         if (reason == null) {
             throw new IllegalArgumentException("reason is required");
         }

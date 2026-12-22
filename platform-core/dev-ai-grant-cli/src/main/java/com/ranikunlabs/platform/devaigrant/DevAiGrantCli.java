@@ -42,6 +42,15 @@ public final class DevAiGrantCli {
                         DynamoAccountLookupPort.factory(),
                         System.out,
                         System.err).run(args, env);
+            } else if (args != null && args.length > 0 && DevAiRevokeCommand.COMMAND.equals(args[0])) {
+                // Operator revoke (RPL-611). Confirm mode by default. Only --execute writes, through the identity service.
+                exitCode = new DevAiRevokeCommand(
+                        new StsCallerIdentityAdapter(sts),
+                        new SpringRevokeExecutor(),
+                        new Slf4jDevAiAuditAdapter(),
+                        parameters,
+                        System.out,
+                        System.err).run(args, env);
             } else {
                 DevAiGrantCommand command = new DevAiGrantCommand(
                         new StsCallerIdentityAdapter(sts),

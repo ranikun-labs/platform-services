@@ -106,6 +106,21 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
 4. 실패한 회수는 같은 `revoke`를 다시 실행해 종결한다. 재실행은 멱등이다(I3, I4).
 5. 회수 중에는 다른 자격 전이를 시작하지 않는다.
 
+### 3-1. 운영자 회수 CLI (`revoke`, RPL-611)
+
+운영자가 승인된 절차로 계정의 Dev AI 자격(GRANTED)을 회수하는 CLI 경로다. 서버의 `AccountStatusCommandService.revokeDevAiByOperator`만 호출한다.
+
+- 확인 모드(기본): `<dev-ai-grant-cli 실행 파일> revoke --account-id <UUID> --reason <사유>`. 계정 ID, `accountStatus`, `devAiGranted`를 출력한다. 아무것도 쓰지 않는다.
+- 실행: 같은 명령 끝에 `--execute`를 붙인다. 이때만 DynamoDB에 쓴다. 확인 모드 출력을 보고 대상이 맞는지 확인한 뒤 실행한다.
+- 실행 전제: §2-2와 같은 DynamoDB 모드 환경 변수와 SSM 고정 경로, 운영자 역할, `PLATFORM_ENVIRONMENT=dev`, `PLATFORM_IDENTITY_ACCOUNT_STATUS_ENABLED=true`.
+- 사유: 1~200자. `@`, 줄·문단 구분 문자, 글자 방향 제어 문자는 쓸 수 없다(종료 코드 2). 사유는 출력하지 않으며 감사 기록에만 남는다.
+- 종료 코드: 0 회수됨(확인 모드 포함), 1 실패(저장소 장애, 같은 명령 재실행 가능), 2 입력 오류, 3 거부(주체·계정·환경·설정), 4 대상 없음, 5 이미 회수됨, 6 부여된 적 없음, 7 경합으로 실패(쓰기 미성립, 재실행 안전).
+- 멱등: 이미 회수된 계정은 5로 끝나고 감사 기록을 늘리지 않는다. 이때 이전 회수가 남긴 미완료 회수 표식이 있으면 함께 닫는다.
+- 감사: 실제 회수가 성립하면 identity 테이블에 `action=DEV_AI_REVOKE` 항목이 같은 쓰기에서 남는다. 항목에는 검증된 실행 주체 ARN과 사유가 들어간다. 계정은 UUID로만 식별하고 이메일은 넣지 않는다. 확인 모드, 이미 회수됨, 대상 없음, 부여된 적 없음은 감사 항목을 남기지 않는다.
+- 되돌리기(재부여): 회수된 계정은 §2 `grant --account-id <UUID>`를 다시 실행해 부여한다. 재부여는 계정이 ACTIVE이고 REVOKED일 때만 쓴다. 미완료 회수 표식이 열려 있으면 거부(종료 코드 1)되므로, 회수 명령을 한 번 더 실행해 표식을 닫은 뒤 재부여한다.
+- 회수가 바꾸는 것: 계정 항목의 `devAiAccess`를 REVOKED로 바꾸고 `mcpRevokedAfter` 마커를 현재 시각 + O-2 이상으로 올린다. 마커 값은 줄어들지 않는다. `accountStatus`와 `revokedAfter`는 바꾸지 않는다.
+- 이 경로가 하지 않는 것: refresh 토큰 family는 회수 명령이 닫지 않는다. 이 항목은 다음 갱신 때 거부된다. 이미 발급된 access 토큰이 어떤 시점까지 유효한지는 이 문서에 확정해 적지 않았다(확인 필요, UNKNOWN).
+
 ## 4. 감사 기록
 
 - 형식: `dev_ai_audit operationId=<uuid> operation=<GRANT|REVOKE|RECONCILE_REVOKE> accountRef=<32자 hex> outcome=<결과> operator=<검증된 AWS 주체 ARN 또는 ->`.
