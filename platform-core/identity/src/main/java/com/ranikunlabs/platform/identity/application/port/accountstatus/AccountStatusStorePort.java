@@ -21,7 +21,9 @@ public interface AccountStatusStorePort {
         COMMITTED,
         CONDITION_FAILED,
         /** 부여 Transact에서 회수 표식(REVOKE_PENDING#)이 미완료라서 막힌 경우. 계정 조건 실패와 구분한다. */
-        PENDING_OPEN
+        PENDING_OPEN,
+        /** 자격 값이 없는 계정의 운영자 회수에서 Dev AI 가입 기록(identity PROFILE)이 없어 막힌 경우. 다른 제품 계정이다. */
+        NOT_DEV_AI_ACCOUNT
     }
 
     /** 자동 부여는 devAiAccess가 비어 있을 때만, 운영자 재부여는 REVOKED일 때만 허용한다. */
@@ -61,9 +63,10 @@ public interface AccountStatusStorePort {
     WriteResult revokeDevAi(UUID accountId, AccountStatusMirror expected, long newVersion, long newMcpRevokedAfter);
 
     /**
-     * 운영자 회수 한 번의 Transact: [0] 계정 항목을 devAiAccess = GRANTED이고 version = readVersion인 조건에서
-     * REVOKED로 바꾸고 mcpRevokedAfter를 올린다, [1] 같은 감사 기록을 Put한다. 두 쓰기는 함께 남거나 함께 실패한다.
-     * 이미 REVOKED이거나 부여된 적이 없으면 조건 실패로 쓰지 않는다. 회수 미완료 표식은 보지 않는다(회수 우선).
+     * 운영자 회수 한 번의 Transact: [0] 계정 항목을 devAiAccess가 읽은 값 그대로(GRANTED 또는 없음)이고 version = readVersion인
+     * 조건에서 REVOKED로 바꾸고 mcpRevokedAfter를 올린다, [1] 같은 감사 기록을 Put한다. 두 쓰기는 함께 남거나 함께 실패한다.
+     * 값이 없던 계정은 [2] Dev AI 가입 기록이 있어야 한다. 없으면 {@link WriteResult#NOT_DEV_AI_ACCOUNT}이고 쓰지 않는다.
+     * 이미 REVOKED이면 조건 실패로 쓰지 않는다. 회수 미완료 표식은 보지 않는다(회수 우선).
      */
     WriteResult revokeDevAiByOperator(UUID accountId, AccountStatusMirror expected, long newVersion,
                                       long newMcpRevokedAfter, Audit audit);

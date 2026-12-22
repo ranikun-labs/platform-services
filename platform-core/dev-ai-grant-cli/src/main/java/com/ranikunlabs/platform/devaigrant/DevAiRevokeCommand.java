@@ -28,6 +28,8 @@ import java.util.regex.Pattern;
  *
  * <p>Exit codes: 0 REVOKED (confirm mode: GRANTED, a revoke would apply), 1 FAILED (storage failure), 2 usage or input,
  * 3 denied, 4 NOT_FOUND, 5 ALREADY_REVOKED, 6 NOT_GRANTED, 7 CONFLICT (condition retries exhausted, rerun is safe).
+ * An empty value of a Dev AI account (for example before email verification) is also revoked by {@code --execute} and exits 0.
+ * Execute-mode 6 means nothing was recorded: another product's account, or an unknown value.
  * Each execute result is also written as one {@code dev_ai_audit} line with a grant-style outcome.
  */
 public final class DevAiRevokeCommand {
@@ -138,8 +140,8 @@ public final class DevAiRevokeCommand {
     }
 
     /**
-     * Read-only. Exit 0 means GRANTED (a revoke would change it). 5 means already REVOKED, 6 means no grant record, 4 means
-     * no account row. None of these writes. A target mismatch is denied (3) and audited, as in execute mode.
+     * Read-only. Exit 0 means GRANTED (a revoke would change it). 5 means already REVOKED, 6 means no grant record (execute
+     * still records the revoke when it is a Dev AI account), 4 means no account row. None of these writes. A target mismatch is denied (3) and audited, as in execute mode.
      */
     private int confirm(UUID accountId, String operator, TrustedDevTarget target) {
         Optional<AccountStatusMirror> row;
@@ -170,7 +172,12 @@ public final class DevAiRevokeCommand {
             out.println("확인 모드: 쓰지 않았습니다.");
             return EXIT_ALREADY_REVOKED;
         }
-        out.println("상태: 부여 기록 없음. 회수 대상이 아닙니다.");
+        if (mirror.devAiAccess() == null) {
+            out.println("상태: 부여 기록 없음. Dev AI 가입 계정이면 " + FLAG_EXECUTE
+                    + "로 회수를 기록할 수 있고, 이후 이메일 인증을 해도 자격이 생기지 않습니다.");
+        } else {
+            out.println("상태: 부여 기록 없음(알 수 없는 값). 회수 대상이 아닙니다.");
+        }
         out.println("확인 모드: 쓰지 않았습니다.");
         return EXIT_NOT_GRANTED;
     }

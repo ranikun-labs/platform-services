@@ -104,7 +104,7 @@ class DevAiRevokeCommandTest {
         setUp();
         executor.row = Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 3, null, null, null));
         assertThat(command().run(REVOKE_ARGS, env())).isEqualTo(DevAiRevokeCommand.EXIT_NOT_GRANTED);
-        assertThat(out.toString(StandardCharsets.UTF_8)).contains("부여 기록 없음", "쓰지 않았습니다");
+        assertThat(out.toString(StandardCharsets.UTF_8)).contains("부여 기록 없음", "쓰지 않았습니다", "--execute");
         assertThat(executor.revokes).isZero();
         assertThat(audit.records).isEmpty();
     }

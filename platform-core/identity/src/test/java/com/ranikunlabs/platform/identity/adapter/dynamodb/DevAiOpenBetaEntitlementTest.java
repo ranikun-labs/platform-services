@@ -5,6 +5,7 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.Env;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.InMemoryDynamoDb.Fault;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.InMemoryDynamoDb.FaultKind;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService;
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorRevokeResult;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.RevokeResult;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginNotGranted;
@@ -253,6 +254,83 @@ class DevAiOpenBetaEntitlementTest {
             assertThat(env.status(env.accountOf(LOGIN))).doesNotContainKey("devAiAccess");
             assertThat(services.session().login(LOGIN, PASSWORD)).isInstanceOf(LoginNotGranted.class);
         });
+    }
+
+    // ---- 운영자 회수(CLI가 쓰는 revokeDevAiByOperator)와 인증의 순서 -----------------------
+
+    private OperatorRevokeResult operatorRevoke() {
+        return revoker().revokeDevAiByOperator(env.accountOf(LOGIN),
+                "arn:aws:sts::123456789012:assumed-role/ops/session-1", "승인 티켓 기준 회수");
+    }
+
+    private long revokeAudits() {
+        return audits(env.accountOf(LOGIN)).stream().filter(i -> i.get("action").s().equals("DEV_AI_REVOKE")).count();
+    }
+
+    @Test
+    void anOperatorRevokeBeforeVerificationIsRecordedAndSurvivesTheVerification() {
+        env.with(services -> {
+            String code = signupAndRequest(services);
+
+            assertThat(operatorRevoke()).isEqualTo(OperatorRevokeResult.REVOKED);
+            assertThat(env.status(env.accountOf(LOGIN)).get("accountStatus").s()).isEqualTo("INACTIVE");
+            assertThat(revokeAudits()).isEqualTo(1);
+            assertThat(operatorRevoke()).as("멱등").isEqualTo(OperatorRevokeResult.ALREADY_REVOKED);
+            assertThat(revokeAudits()).isEqualTo(1);
+
+            assertThat(services.verification().confirm(LOGIN, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
+            assertVerifiedAndRevoked(services);
+        });
+    }
+
+    @Test
+    void anOperatorRevokeInsideTheVerificationWinsWhicheverCommitsFirst() {
+        env.with(services -> {
+            String code = signupAndRequest(services);
+            // 인증이 읽은 뒤 쓰기 전에 회수가 먼저 커밋된다.
+            env.db.inject(new Fault(FaultKind.CONFLICT, null,
+                    () -> assertThat(operatorRevoke()).isEqualTo(OperatorRevokeResult.REVOKED)));
+            assertThat(services.verification().confirm(LOGIN, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
+            assertVerifiedAndRevoked(services);
+        });
+    }
+
+    @Test
+    void aVerificationInsideTheOperatorRevokeIsStillRevoked() {
+        env.with(services -> {
+            String code = signupAndRequest(services);
+            // 회수가 값 없음을 읽은 뒤 쓰기 전에 인증이 먼저 커밋되어 GRANTED가 된다. 회수는 다시 읽어 이긴다.
+            env.db.inject(new Fault(FaultKind.CONFLICT, null, () -> {
+                assertThat(services.verification().confirm(LOGIN, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
+                assertThat(env.status(env.accountOf(LOGIN)).get("devAiAccess").s()).isEqualTo("GRANTED");
+            }));
+            assertThat(operatorRevoke()).isEqualTo(OperatorRevokeResult.REVOKED);
+            assertThat(revokeAudits()).isEqualTo(1);
+            assertThat(env.status(env.accountOf(LOGIN)).get("devAiAccess").s()).isEqualTo("REVOKED");
+            assertThat(services.session().login(LOGIN, PASSWORD)).isInstanceOf(LoginNotGranted.class);
+        });
+    }
+
+    @Test
+    void anOperatorRevokeOfAnEmptyValueAlsoClosesAnOpenMarker() {
+        env.with(services -> {
+            String code = signupAndRequest(services);
+            openRevokePending();
+
+            assertThat(operatorRevoke()).isEqualTo(OperatorRevokeResult.REVOKED);
+
+            assertThat(env.db.item(IDENTITY, pendingKey())).containsKey("resolvedAt");
+            assertThat(services.verification().confirm(LOGIN, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
+            assertVerifiedAndRevoked(services);
+        });
+    }
+
+    private void assertVerifiedAndRevoked(DevAiAuthServices services) {
+        UUID account = env.accountOf(LOGIN);
+        assertThat(env.status(account).get("accountStatus").s()).isEqualTo("ACTIVE");
+        assertThat(env.status(account).get("devAiAccess").s()).isEqualTo("REVOKED");
+        assertThat(revokeAudits()).isEqualTo(1);
+        assertThat(services.session().login(LOGIN, PASSWORD)).isInstanceOf(LoginNotGranted.class);
     }
 
     // ---- Google 가입 -------------------------------------------------------------
