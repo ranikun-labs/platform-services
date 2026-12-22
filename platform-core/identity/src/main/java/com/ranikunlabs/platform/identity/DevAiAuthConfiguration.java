@@ -188,7 +188,7 @@ public class DevAiAuthConfiguration {
                 new DynamoOAuthStateAdapter(dynamo, identity),
                 GoogleTokenClient.create(googleClientId, clientSecret),
                 new DynamoGoogleAccountAdapter(dynamo, identity, accountStatus.accountStatusTable(), clock,
-                        new HmacEmailIndexKeyer(emailKeys), CONFLICT_RETRY_DELAY_MILLIS),
+                        new HmacEmailIndexKeyer(emailKeys), CONFLICT_RETRY_DELAY_MILLIS, properties.signupEnabled()),
                 services.session(), clock, googleClientId, googleRedirectUri, properties.tokenClockSkewSeconds());
     }
 }

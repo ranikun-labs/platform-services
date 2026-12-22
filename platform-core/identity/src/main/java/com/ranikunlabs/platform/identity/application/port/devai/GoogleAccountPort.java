@@ -20,7 +20,7 @@ public interface GoogleAccountPort {
      */
     Resolution resolve(String sub, String normalizedEmail, UUID candidateAccountId, long now, boolean emailAuthoritative);
 
-    sealed interface Resolution permits Linked, Created, EmailInUse, NotAuthoritative {
+    sealed interface Resolution permits Linked, Created, EmailInUse, NotAuthoritative, SignupClosed {
     }
 
     record Linked(UUID accountId) implements Resolution {
@@ -34,5 +34,12 @@ public interface GoogleAccountPort {
 
     /** 이메일 권위가 없어 가입·인수·이메일 중복 판정을 하지 않았다. 쓰기는 없었다. */
     record NotAuthoritative() implements Resolution {
+    }
+
+    /**
+     * 가입 스위치가 꺼져 있어 새 계정을 만들지 않았다(platform.identity.dev-ai-auth.signup-enabled=false). 쓰기는 없었다.
+     * 기존 계정(외부 계정 잠금으로 연결된 계정)의 로그인은 이 결과가 되지 않는다. 그 판정은 {@link Linked}가 먼저 한다.
+     */
+    record SignupClosed() implements Resolution {
     }
 }
