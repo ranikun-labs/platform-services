@@ -436,12 +436,16 @@ public final class DynamoOutboxAdapter implements OutboxAppendPort<List<Transact
         Map<String, String> names = new HashMap<>(guard.names());
         names.put("#rgp", "gsi_pk");
         names.put("#rgs", "gsi_sk");
+        names.put("#rdue", "due_at");
         Map<String, AttributeValue> values = new HashMap<>(guard.values());
         values.put(":rp", s(shardKey(eventId)));
         values.put(":rs", s(OutboxSortKey.of(record.dueAt(), eventId)));
+        // 밀리초 없이 적힌 due_at은 임대 조건(밀리초 형식 비교)과 맞지 않아 영영 임대되지 않는다. 같은 형식으로 고쳐 쓴다.
+        // 조건(guard)은 읽은 원래 due_at 값에 묶여 있으므로 그 사이의 변경은 쓰기를 막는다.
+        values.put(":rd", s(TIME.format(record.dueAt())));
         return casUpdate(DynamoTransactions.update(table,
                 keyOf(eventId),
-                "SET #rgp = :rp, #rgs = :rs",
+                "SET #rgp = :rp, #rgs = :rs, #rdue = :rd",
                 guard.condition(),
                 names, values));
     }

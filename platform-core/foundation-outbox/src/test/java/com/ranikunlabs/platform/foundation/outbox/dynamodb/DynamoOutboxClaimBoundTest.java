@@ -31,6 +31,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -330,6 +331,8 @@ class DynamoOutboxClaimBoundTest {
                 .contains("attribute_exists(#pk)")
                 .contains("attribute_not_exists(#j3)")   // payload: 다시 읽을 때 없었다
                 .contains("#j5 = :j5")                   // status
+                .contains("#j6 = :j6")                   // attempt
+                .contains("#j7 = :j7")                   // fence
                 .contains("#j10 = :j10")                 // gsi_pk
                 .contains("#j11 = :j11")                 // gsi_sk
                 .contains("attribute_not_exists(#j8)");  // due_at: 다시 읽을 때 없었다
@@ -507,5 +510,93 @@ class DynamoOutboxClaimBoundTest {
         assertThat(adapter.releaseQuarantined("Q")).isFalse();
         assertThat(index.byId("Q").get("gsi_pk").s()).isEqualTo("QUARANTINE");
         assertThat(index.updates).hasSize((int) writesBefore);
+    }
+
+    @Test
+    void theRereadForAQuarantineDecisionIsAConsistentRead() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        Map<String, AttributeValue> b = broken("C1", 1);
+        when(client.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder().items(List.of(b)).build());
+        when(client.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(b).build());
+        when(client.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenReturn(TransactWriteItemsResponse.builder().build());
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, "t", "outbox-due", 1, POLICY,
+                new RecordingObserver());
+
+        adapter.claimDue(NOW, 10, "relay-1");
+
+        ArgumentCaptor<GetItemRequest> captor = ArgumentCaptor.forClass(GetItemRequest.class);
+        verify(client).getItem(captor.capture());
+        assertThat(captor.getValue().consistentRead()).isTrue();
+    }
+
+    @Test
+    void aReadFailureDuringTheRecheckIsReportedAndTheClaimStillLeasesTheNeighbour() {
+        // 포트 계약: 격리 재확인 실패는 claim 예외가 아니다. quarantineFailed로만 드러나고 뒤 건은 임대된다.
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        when(client.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder()
+                .items(List.of(broken("BROKEN", 1), valid("OK", 2))).build());
+        when(client.getItem(any(GetItemRequest.class))).thenThrow(SdkClientException.create("simulated read failure"));
+        when(client.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenReturn(TransactWriteItemsResponse.builder().build());
+        RecordingObserver observer = new RecordingObserver();
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, "t", "outbox-due", 1, POLICY, observer);
+
+        List<ClaimedEvent> claimed = adapter.claimDue(NOW, 10, "relay-1");
+
+        assertThat(claimed).extracting(ClaimedEvent::eventId).containsExactly("OK");
+        assertThat(observer.quarantineFailed).containsExactly("OUTBOX#BROKEN");
+        verify(client, never()).transactWriteItems(ArgumentMatchers.argThat((TransactWriteItemsRequest r) ->
+                r.transactItems().get(0).update() != null
+                        && r.transactItems().get(0).update().updateExpression().contains("#qgp")));
+    }
+
+    @Test
+    void releaseRefusesAHealthyItemThatIsNotInTheQuarantinePartition() {
+        FakeIndex index = new FakeIndex();
+        index.items.add(valid("V", 1));
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 1, POLICY,
+                new RecordingObserver());
+        long before = index.updates.size();
+
+        assertThat(adapter.releaseQuarantined("V")).isFalse();
+        assertThat(index.updates).hasSize((int) before);
+        assertThat(index.byId("V").get("gsi_pk").s()).isEqualTo("DUE#0");
+    }
+
+    @Test
+    void releaseRewritesAMillisecondLessDueAtInTheLeaseFormat() {
+        // 밀리초 없는 due_at은 임대 조건과 맞지 않아 영영 임대되지 않는다. 복구 때 같은 형식으로 고쳐 쓴다.
+        FakeIndex index = new FakeIndex();
+        index.items.add(broken("Q", 1));
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 1, POLICY,
+                new RecordingObserver());
+        adapter.claimDue(NOW, 1, "relay-1");
+        index.byId("Q").put("payload", s("{}"));
+        index.byId("Q").put("due_at", s("2026-12-21T23:00:01Z"));
+
+        assertThat(adapter.releaseQuarantined("Q")).isTrue();
+        assertThat(index.byId("Q").get("due_at").s()).isEqualTo("2026-12-21T23:00:01.000Z");
+        assertThat(index.byId("Q").get("gsi_sk").s()).isEqualTo("2026-12-21T23:00:01.000Z#Q");
+    }
+
+    @Test
+    void theOperatorListingPagesQuarantinedKeysWithTheDeadCursorRule() {
+        DynamoDbClient client = mock(DynamoDbClient.class);
+        Map<String, AttributeValue> lastKey = Map.of("pk", s("OUTBOX#Q1"), "sk", s("META"),
+                "gsi_pk", s("QUARANTINE"), "gsi_sk", s("2026-12-22T00:00:00.000Z#Q1"));
+        when(client.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder()
+                .items(List.of(broken("Q1", 1))).lastEvaluatedKey(lastKey).build());
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(client, "t", "outbox-due", 1, POLICY,
+                new RecordingObserver());
+
+        DynamoOutboxAdapter.QuarantinedPage page = adapter.listQuarantined(null, 5);
+
+        assertThat(page.keys()).containsExactly("OUTBOX#Q1");
+        assertThat(page.nextCursor()).isEqualTo("2026-12-22T00:00:00.000Z#Q1");
+        verify(client).query(ArgumentMatchers.argThat((QueryRequest r) ->
+                r.expressionAttributeValues().get(":q").s().equals("QUARANTINE")
+                        && !r.hasExclusiveStartKey()));
+        verify(client, never()).transactWriteItems(any(TransactWriteItemsRequest.class));
     }
 }
