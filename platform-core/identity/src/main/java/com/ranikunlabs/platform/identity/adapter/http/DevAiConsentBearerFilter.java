@@ -6,11 +6,13 @@ import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountS
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.devai.RevokePendingPort;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.security.authentication.AbstractAuthenticationToken;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.filter.OncePerRequestFilter;
 
@@ -36,11 +38,13 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
     static final class DevAiConsentAuthentication extends AbstractAuthenticationToken {
         private final String accountId;
         private final String jti;
+        private final LoginEvidence login;
 
-        DevAiConsentAuthentication(String accountId, String jti) {
+        DevAiConsentAuthentication(String accountId, String jti, LoginEvidence login) {
             super(List.of());
             this.accountId = accountId;
             this.jti = jti;
+            this.login = login;
             setAuthenticated(true);
         }
 
@@ -62,6 +66,11 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
         public String getName() {
             return accountId;
         }
+    }
+
+    /** 이 필터가 검증한 Access의 로그인 증거. 다른 인증(제품 Bearer)에는 서버가 기록한 증거가 없으므로 NONE이고 동의에서 거부된다. */
+    static LoginEvidence loginOf(Authentication authentication) {
+        return authentication instanceof DevAiConsentAuthentication devAi ? devAi.login : LoginEvidence.NONE;
     }
 
     private final DevAiAccessTokenVerifier verifier;
@@ -149,7 +158,8 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
             reject(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "unavailable");
             return;
         }
-        SecurityContextHolder.getContext().setAuthentication(new DevAiConsentAuthentication(token.accountId().toString(), token.jti()));
+        SecurityContextHolder.getContext().setAuthentication(new DevAiConsentAuthentication(
+                token.accountId().toString(), token.jti(), token.login()));
         try {
             chain.doFilter(request, response);
         } finally {

@@ -113,7 +113,7 @@ public class DynamoGoogleSignupPendingAdapter implements GoogleSignupPendingPort
                 // [3] 동의 기록, [4] 감사
                 items.add(DynamoTermsConsent.put(identityTable, accountId, consent));
                 items.add(DynamoTransactions.put(identityTable,
-                        DynamoGoogleAccountAdapter.auditItem(accountId, "DEV_AI_TERMS_REAGREED", entry, "SUCCESS", now),
+                        DynamoGoogleAccountAdapter.auditItem(accountId, "DEV_AI_TERMS_REAGREED", entry, "SUCCESS", null, now),
                         "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
             }
             switch (transactions.executeWithRetry(items, SecureTokenGenerator.uuidV4().toString())) {
@@ -137,7 +137,7 @@ public class DynamoGoogleSignupPendingAdapter implements GoogleSignupPendingPort
 
     @Override
     public void recordDisconnectAccess(UUID accountId, String entry, long now) {
-        putNew(DynamoGoogleAccountAdapter.auditItem(accountId, "DEV_AI_DISCONNECT_ACCESS_ISSUED", entry, "SUCCESS", now),
+        putNew(DynamoGoogleAccountAdapter.auditItem(accountId, "DEV_AI_DISCONNECT_ACCESS_ISSUED", entry, "SUCCESS", null, now),
                 "disconnect access audit write failed");
     }
 

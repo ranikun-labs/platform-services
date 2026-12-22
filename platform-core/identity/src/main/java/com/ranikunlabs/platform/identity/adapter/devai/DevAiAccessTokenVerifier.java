@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.adapter.devai;
 
 import com.ranikunlabs.platform.identity.application.port.devai.SigningKeyProvider;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jws;
 import io.jsonwebtoken.JwtException;
@@ -38,8 +39,8 @@ public final class DevAiAccessTokenVerifier {
         }
     }
 
-    /** 검증을 통과한 토큰의 계정, jti, 발급 시각(epoch 초). */
-    public record Verified(UUID accountId, String jti, long issuedAt) {
+    /** 검증을 통과한 토큰의 계정, jti, 발급 시각(epoch 초), 로그인 증거. 증거가 없거나 형식이 틀리면 그 값만 비운다(토큰 자체는 유효하다). */
+    public record Verified(UUID accountId, String jti, long issuedAt, LoginEvidence login) {
     }
 
     private final SigningKeyProvider keys;
@@ -103,9 +104,25 @@ public final class DevAiAccessTokenVerifier {
                 return Optional.empty();
             }
             return Optional.of(new Verified(UUID.fromString(claims.getSubject()), claims.getId(),
-                    claims.getIssuedAt().toInstant().getEpochSecond()));
+                    claims.getIssuedAt().toInstant().getEpochSecond(), login(claims)));
         } catch (JwtException | IllegalArgumentException | IllegalStateException invalid) {
             return Optional.empty();
         }
+    }
+
+    /** 이전 Access에는 이 클레임이 없다. 형식이 다르면 없는 것으로 보고, 연결 동의 판정이 거부한다. */
+    private static LoginEvidence login(Claims claims) {
+        return new LoginEvidence(text(claims, DevAiJwtAccessTokenIssuer.LOGIN_METHOD), seconds(claims, DevAiJwtAccessTokenIssuer.LOGIN_AT),
+                text(claims, DevAiJwtAccessTokenIssuer.LOGIN_INTERACTION), text(claims, DevAiJwtAccessTokenIssuer.LOGIN_REF),
+                seconds(claims, DevAiJwtAccessTokenIssuer.LOGIN_COMPLETED_AT));
+    }
+
+    private static String text(Claims claims, String name) {
+        return claims.get(name) instanceof String value ? value : null;
+    }
+
+    private static Long seconds(Claims claims, String name) {
+        Object value = claims.get(name);
+        return value instanceof Integer || value instanceof Long ? (Long) ((Number) value).longValue() : null;
     }
 }

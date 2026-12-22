@@ -97,7 +97,7 @@ public final class GoogleTokenClient implements GoogleTokenExchangePort {
                 text(claims, "nonce"), text(claims, "email"),
                 verified != null && verified.isBoolean() ? verified.booleanValue() : null,
                 number(claims, "exp"), number(claims, "iat"),
-                text(claims, "hd"), number(claims, "auth_time"));
+                text(claims, "hd"), authTime(claims.get("auth_time")));
     }
 
     private String secret() {
@@ -115,6 +115,10 @@ public final class GoogleTokenClient implements GoogleTokenExchangePort {
     private static String text(JsonNode node, String field) {
         JsonNode value = node.get(field);
         return value == null || !value.isString() ? null : value.asString();
+    }
+
+    private static Long authTime(JsonNode value) {
+        return value != null && value.isIntegralNumber() && value.canConvertToLong() ? (Long) value.longValue() : null;
     }
 
     private static Long number(JsonNode node, String field) {

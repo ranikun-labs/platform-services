@@ -46,6 +46,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -86,7 +87,8 @@ class DevAiConsentConfirmControllerTest {
         when(store.putIfAbsent(any())).thenReturn(true);
         when(tokens.consume(any())).thenReturn(ConsentConfirmTokenPort.Outcome.CONSUMED);
         mvc = MockMvcBuilders.webAppContextSetup(context)
-                .addFilter(new DelegatingFilterProxy("springSecurityFilterChain", context)).build();
+                .addFilters(new DelegatingFilterProxy("springSecurityFilterChain", context),
+                        RecentLoginTestFilter.with(1_800_000_000L, "interaction-uid-0001")).build();
     }
 
     private MockHttpServletRequestBuilder confirm(String body) {
@@ -210,6 +212,17 @@ class DevAiConsentConfirmControllerTest {
 
     private long clockNow() {
         return NOW;
+    }
+
+    /** 제품 Bearer에는 서버가 기록한 로그인 증거가 없다. 화면을 거치지 않은 직접 호출도 같은 기준으로 거부한다. */
+    @Test
+    void aBearerWithoutServerRecordedLoginNeedsARecentLogin() throws Exception {
+        MockMvc plain = MockMvcBuilders.webAppContextSetup(context)
+                .addFilter(new DelegatingFilterProxy("springSecurityFilterChain", context)).build();
+        plain.perform(authenticated(BODY)).andExpect(status().isForbidden())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().json("{\"error\":\"RECENT_LOGIN_REQUIRED\"}", true));
+        verifyNoInteractions(tokens, store);
     }
 
     @Configuration(proxyBeanMethods = false)

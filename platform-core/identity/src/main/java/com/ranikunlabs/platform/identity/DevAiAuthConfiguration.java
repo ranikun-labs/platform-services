@@ -154,7 +154,8 @@ public class DevAiAuthConfiguration {
                 new DynamoCredentialAdapter(dynamo, identity, passwordEncoder, clock,
                         properties.loginFailureLimit(), properties.loginLockoutSeconds(), emailKeys), entitlement,
                 new DynamoRefreshTokenAdapter(dynamo, identity, statusTable, clock, CONFLICT_RETRY_DELAY_MILLIS),
-                new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock), clock, floor);
+                new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock),
+                new DynamoDevAiAccountDirectory(dynamo, identity, hmac), clock, floor);
         return new DevAiAuthServices(signup, verification, session, signingKeys);
     }
 

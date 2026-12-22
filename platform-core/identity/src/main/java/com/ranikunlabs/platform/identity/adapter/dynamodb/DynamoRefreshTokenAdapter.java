@@ -6,6 +6,7 @@ import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilySto
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial;
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshTokenLifetime;
 import com.ranikunlabs.platform.identity.application.port.devai.SessionOpening;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
@@ -23,6 +24,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
@@ -71,6 +73,12 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
     static final String EXPIRES_AT = "expiresAt";
     static final String FAMILY_CREATED_AT = "familyCreatedAt";
     static final String CREATED_AT = "createdAt";
+    /** 로그인 증거(부록 M.3). family를 만들 때만 쓰고 회전은 바꾸지 않는다. 증거가 없으면 속성도 없다(createdAt으로 대신하지 않는다). */
+    static final String AUTHENTICATED_AT = "authenticatedAt";
+    static final String LOGIN_INTERACTION = "loginInteractionUid";
+    static final String LOGIN_METHOD = "loginMethod";
+    static final String LOGIN_REF = "loginRef";
+    static final String LOGIN_COMPLETED_AT = "loginCompletedAt";
     static final String ABSOLUTE_EXPIRES_AT = "absoluteExpiresAt";
     static final String REVOKED_AT = "revokedAt";
     static final String REVOKE_REASON = "revokeReason";
@@ -131,9 +139,18 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
             long now = nowSeconds();
             long absolute = now + RefreshTokenLifetime.ABSOLUTE.getSeconds();
             String familyId = SecureTokenGenerator.uuidV4().toString();
-            Map<String, AttributeValue> family = Map.of(
+            Map<String, AttributeValue> family = new HashMap<>(Map.of(
                     PK, s(ACCOUNT_PREFIX + accountId), SK, s(FAMILY_PREFIX + familyId),
-                    CREATED_AT, n(now), ABSOLUTE_EXPIRES_AT, n(absolute), SCHEMA_VERSION, n(RefreshTokenLifetime.SCHEMA_VERSION));
+                    CREATED_AT, n(now), ABSOLUTE_EXPIRES_AT, n(absolute), SCHEMA_VERSION, n(RefreshTokenLifetime.SCHEMA_VERSION)));
+            if (opening.login().authenticatedAt() != null) {
+                family.put(AUTHENTICATED_AT, n(opening.login().authenticatedAt()));
+            }
+            if (opening.login().completedAt() != null) {
+                family.put(LOGIN_COMPLETED_AT, n(opening.login().completedAt()));
+            }
+            putText(family, LOGIN_INTERACTION, opening.login().interactionUid());
+            putText(family, LOGIN_METHOD, opening.login().method());
+            putText(family, LOGIN_REF, opening.login().ref());
             List<TransactWriteItem> items = new ArrayList<>(List.of(
                     DynamoTransactions.put(identityTable, family, NOT_EXISTS_PK, NAMES_PK, Map.of()),
                     DynamoTransactions.put(identityTable,
@@ -144,7 +161,7 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
             if (opening.audit() != null) {
                 // [4] 로그인 감사. 못 쓰면 세션도 열리지 않는다.
                 items.add(DynamoTransactions.put(identityTable, DynamoGoogleAccountAdapter.auditItem(
-                                accountId, opening.audit().action(), opening.audit().entry(), "SUCCESS", now),
+                                accountId, opening.audit().action(), opening.audit().entry(), "SUCCESS", opening.audit().reason(), now),
                         NOT_EXISTS_PK, NAMES_PK, Map.of()));
             }
             // [마지막] 비밀번호 로그인: 확인할 때 읽은 자격증명 버전 그대로여야 한다(부록 P.5).
@@ -244,7 +261,8 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
                     // [4] 회수 표식이 미완료면 거부한다.
                     pendingCheck(accountId));
 
-            return toRotationResult(rotateTransact(items, presented.tokenHash()), accountId, familyId, absolute);
+            return toRotationResult(rotateTransact(items, presented.tokenHash()), accountId, familyId, absolute,
+                    loginOf(family));
         } catch (AccountStatusStoreException | RefreshFamilyStoreException failure) {
             return new RotationResult.Unavailable();
         }
@@ -329,9 +347,10 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
         return outcome;
     }
 
-    private RotationResult toRotationResult(DynamoTransactions.Outcome outcome, UUID accountId, String familyId, long absolute) {
+    private RotationResult toRotationResult(DynamoTransactions.Outcome outcome, UUID accountId, String familyId, long absolute,
+                                            LoginEvidence login) {
         return switch (outcome) {
-            case DynamoTransactions.Committed ignored -> new RotationResult.Rotated(accountId, familyId, absolute);
+            case DynamoTransactions.Committed ignored -> new RotationResult.Rotated(accountId, familyId, absolute, login);
             case DynamoTransactions.Conflict ignored -> new RotationResult.Unavailable();
             case DynamoTransactions.ConditionFailed failed -> switch (failed.index()) {
                 case 0 -> reuse(accountId, familyId, AuditKind.CONCURRENT_LOSER);
@@ -466,6 +485,27 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
             throw new RefreshFamilyStoreException("refresh row attribute is missing: " + name);
         }
         return value.s();
+    }
+
+    /** 이 속성이 없는 이전 family는 증거가 없는 로그인이다. */
+    private static LoginEvidence loginOf(Map<String, AttributeValue> family) {
+        return new LoginEvidence(textOrNull(family, LOGIN_METHOD), numberOrNull(family, AUTHENTICATED_AT),
+                textOrNull(family, LOGIN_INTERACTION), textOrNull(family, LOGIN_REF), numberOrNull(family, LOGIN_COMPLETED_AT));
+    }
+
+    private static void putText(Map<String, AttributeValue> item, String name, String value) {
+        if (value != null) {
+            item.put(name, s(value));
+        }
+    }
+
+    private static String textOrNull(Map<String, AttributeValue> item, String name) {
+        AttributeValue value = item.get(name);
+        return value == null ? null : value.s();
+    }
+
+    private static Long numberOrNull(Map<String, AttributeValue> item, String name) {
+        return item.containsKey(name) ? (Long) num(item, name) : null;
     }
 
     private static UUID uuid(Map<String, AttributeValue> item, String name) {
