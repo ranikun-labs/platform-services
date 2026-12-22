@@ -30,8 +30,15 @@ public interface AccountStatusStorePort {
         OPERATOR_REGRANT
     }
 
-    /** 상태 전이와 같은 Transact로 남기는 감사 기록. 식별자는 어댑터가 무작위로 만든다. */
-    record Audit(String action, Instant at) {
+    /**
+     * 상태 전이·회수와 같은 Transact로 남기는 감사 기록. 식별자는 어댑터가 무작위로 만든다.
+     * actor·reason은 운영자 경로만 채운다(null이면 감사 항목에 쓰지 않는다). 계정 식별은 UUID만 쓰고 이메일은 넣지 않는다.
+     */
+    record Audit(String action, Instant at, String actor, String reason) {
+
+        public Audit(String action, Instant at) {
+            this(action, at, null, null);
+        }
     }
 
     Optional<AccountStatusMirror> read(UUID accountId);
@@ -52,6 +59,14 @@ public interface AccountStatusStorePort {
 
     /** Dev AI 회수: devAiAccess=REVOKED, version, mcpRevokedAfter만 쓴다. accountStatus·revokedAfter는 건드리지 않는다. */
     WriteResult revokeDevAi(UUID accountId, AccountStatusMirror expected, long newVersion, long newMcpRevokedAfter);
+
+    /**
+     * 운영자 회수 한 번의 Transact: [0] 계정 항목을 devAiAccess = GRANTED이고 version = readVersion인 조건에서
+     * REVOKED로 바꾸고 mcpRevokedAfter를 올린다, [1] 같은 감사 기록을 Put한다. 두 쓰기는 함께 남거나 함께 실패한다.
+     * 이미 REVOKED이거나 부여된 적이 없으면 조건 실패로 쓰지 않는다. 회수 미완료 표식은 보지 않는다(회수 우선).
+     */
+    WriteResult revokeDevAiByOperator(UUID accountId, AccountStatusMirror expected, long newVersion,
+                                      long newMcpRevokedAfter, Audit audit);
 
     /**
      * Dev AI 부여(Transact). 계정 항목은 version = readVersion, accountStatus = ACTIVE 이고 mode에 맞는
