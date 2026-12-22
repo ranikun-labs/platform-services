@@ -44,6 +44,17 @@ public class AccountStatusCommandService {
 
     private static final Logger log = LoggerFactory.getLogger(AccountStatusCommandService.class);
     private static final String REVOKED = "REVOKED";
+    private static final String GRANTED = "GRANTED";
+    static final String OPERATOR_REVOKE_ACTION = "DEV_AI_REVOKE";
+    static final int MAX_REASON_LENGTH = 200;
+
+    /** 운영자 회수 결과. 조건 충돌 재시도는 서비스 안에서 끝나고, 저장소 장애만 예외로 나간다. */
+    public enum OperatorRevokeResult {
+        REVOKED,
+        ALREADY_REVOKED,
+        NOT_GRANTED,
+        NOT_FOUND
+    }
 
     /** 운영자 재부여 결과. PENDING_REVOKE_OPEN은 미완료 회수 표식 때문에 거부됐다는 뜻이다. */
     public enum RegrantResult {
@@ -140,6 +151,66 @@ public class AccountStatusCommandService {
         }
         markPendingOrAlarm(accountId);
         return RevokeResult.FAILED;
+    }
+
+    /**
+     * 운영자 회수 진입점(DynamoDB 저장소). CLI는 이 메서드만 부른다.
+     *
+     * <p>입력 검증은 부여 서비스와 같다. 운영자는 검증된 principal ARN이어야 하고, 사유는 1~200자의 제어 문자 없는 문장이다.
+     * 검증은 저장소를 읽기 전에 한다. 계정을 읽은 뒤 GRANTED일 때만 회수 Transact를 쓴다. 쓰기가 조건으로 실패하면 다시 읽고
+     * 상한까지 재시도한다. 회수와 감사는 한 Transact라 함께 남거나 함께 실패한다.
+     *
+     * <ul>
+     *   <li>{@link OperatorRevokeResult#REVOKED}: 이번 호출이 회수했다(감사 1건).</li>
+     *   <li>{@link OperatorRevokeResult#ALREADY_REVOKED}: 이미 회수된 상태다. 쓰지 않고 감사도 남기지 않는다(멱등).</li>
+     *   <li>{@link OperatorRevokeResult#NOT_GRANTED}: 부여된 적이 없다(값 없음 또는 알 수 없는 값). 쓰지 않는다.</li>
+     *   <li>{@link OperatorRevokeResult#NOT_FOUND}: 계정 항목이 없다. 만들지 않는다.</li>
+     * </ul>
+     *
+     * <p>저장소 장애는 예외로 보낸다. 쓰기 결과를 모를 수 있어도 같은 명령을 다시 실행하면 ALREADY_REVOKED로 끝난다.
+     *
+     * @throws IllegalArgumentException 운영자 ARN 형식 또는 사유가 맞지 않을 때(저장소를 읽기 전에 던진다)
+     * @throws AccountStatusMirrorConflictException 조건 재시도가 상한을 넘을 때(503 대상)
+     */
+    public OperatorRevokeResult revokeDevAiByOperator(UUID accountId, String operator, String reason) {
+        Objects.requireNonNull(accountId);
+        if (!DevAiAccessService.isValidOperator(operator)) {
+            throw new IllegalArgumentException("operator must be a verified principal ARN");
+        }
+        String checkedReason = checkReason(reason);
+        for (int attempt = 1; attempt <= MAX_CONDITION_ATTEMPTS; attempt++) {
+            Optional<AccountStatusMirror> read = store.read(accountId);
+            if (read.isEmpty()) {
+                return OperatorRevokeResult.NOT_FOUND;
+            }
+            AccountStatusMirror stored = read.get();
+            if (REVOKED.equals(stored.devAiAccess())) {
+                return OperatorRevokeResult.ALREADY_REVOKED;
+            }
+            if (!GRANTED.equals(stored.devAiAccess())) {
+                return OperatorRevokeResult.NOT_GRANTED;
+            }
+            long newMcpRevokedAfter = Math.max(orZero(stored.mcpRevokedAfter()), target());
+            WriteResult result = store.revokeDevAiByOperator(accountId, stored, stored.version() + 1, newMcpRevokedAfter,
+                    new Audit(OPERATOR_REVOKE_ACTION, clock.instant(), operator, checkedReason));
+            if (result == WriteResult.COMMITTED) {
+                return OperatorRevokeResult.REVOKED;
+            }
+            // 조건 실패는 부여·회수·버전 변화 중 하나다. 다시 읽어 판정한다.
+        }
+        log.error("dev AI operator revoke kept conflicting; attempts={} accountRef={}", MAX_CONDITION_ATTEMPTS, accountRef(accountId));
+        throw new AccountStatusMirrorConflictException(MAX_CONDITION_ATTEMPTS);
+    }
+
+    private static String checkReason(String reason) {
+        if (reason == null) {
+            throw new IllegalArgumentException("reason is required");
+        }
+        String trimmed = reason.strip();
+        if (trimmed.isEmpty() || trimmed.length() > MAX_REASON_LENGTH || trimmed.chars().anyMatch(Character::isISOControl)) {
+            throw new IllegalArgumentException("reason must be 1-" + MAX_REASON_LENGTH + " characters without control characters");
+        }
+        return trimmed;
     }
 
     /**
