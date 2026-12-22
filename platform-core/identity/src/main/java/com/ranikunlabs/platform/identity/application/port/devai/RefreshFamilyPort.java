@@ -21,8 +21,16 @@ public interface RefreshFamilyPort {
      */
     java.util.Optional<FamilyRef> resolveFamily(RefreshMaterial presented);
 
-    /** 로그인 시 family를 새로 만든다. 계정 상태·회수 표식 조건을 같은 트랜잭션에서 확인한다. */
-    OpenResult open(UUID accountId, RefreshMaterial initial);
+    /**
+     * 로그인 시 family를 새로 만든다. 계정 상태·회수 표식 조건을 같은 트랜잭션에서 확인한다. opening의 감사도 같은
+     * 트랜잭션이라 감사를 못 쓰면 세션이 열리지 않는다.
+     */
+    OpenResult open(UUID accountId, RefreshMaterial initial, SessionOpening opening);
+
+    /** 추가 감사가 없는 로그인. */
+    default OpenResult open(UUID accountId, RefreshMaterial initial) {
+        return open(accountId, initial, SessionOpening.PLAIN);
+    }
 
     /**
      * 제시된 토큰을 소비하고 새 토큰으로 바꾼다. 소비·family 상태·계정 상태·회수 표식은 한 트랜잭션에서 조건으로 확인한다.

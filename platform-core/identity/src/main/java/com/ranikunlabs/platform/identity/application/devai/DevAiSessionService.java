@@ -13,6 +13,7 @@ import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPor
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyStoreException;
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial;
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshTokenLifetime;
+import com.ranikunlabs.platform.identity.application.port.devai.SessionOpening;
 import com.ranikunlabs.platform.identity.core.DevAiLoginId;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 
@@ -154,14 +155,19 @@ public class DevAiSessionService {
      * 이메일 로그인과 같다. 비밀번호 확인만 건너뛴다.
      */
     public LoginResult openSession(UUID accountId) {
+        return openSession(accountId, SessionOpening.PLAIN);
+    }
+
+    /** @param opening 세션과 함께 기록할 감사 */
+    public LoginResult openSession(UUID accountId, SessionOpening opening) {
         try {
-            return openSessionOrDeny(accountId);
+            return openSessionOrDeny(accountId, opening);
         } catch (AccountStatusStoreException | RefreshFamilyStoreException | IllegalStateException unavailable) {
             return new LoginUnavailable();
         }
     }
 
-    private LoginResult openSessionOrDeny(UUID accountId) {
+    private LoginResult openSessionOrDeny(UUID accountId, SessionOpening opening) {
         DevAiEntitlementService.Result entitled = entitlement.ensureGranted(accountId);
         if (entitled == DevAiEntitlementService.Result.UNAVAILABLE) {
             return new LoginUnavailable();
@@ -171,7 +177,7 @@ public class DevAiSessionService {
         }
         accessTokens.ensureReady();
         String raw = SecureTokenGenerator.urlToken();
-        OpenResult opened = families.open(accountId, RefreshMaterial.fromRawToken(raw));
+        OpenResult opened = families.open(accountId, RefreshMaterial.fromRawToken(raw), opening);
         return switch (opened) {
             case OpenResult.Opened ok -> new LoginSuccess(
                     accessTokens.issue(accountId), raw, maxAge(ok.absoluteExpiresAt()));

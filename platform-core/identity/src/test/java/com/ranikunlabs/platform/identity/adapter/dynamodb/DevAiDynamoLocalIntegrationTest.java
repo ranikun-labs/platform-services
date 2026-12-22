@@ -458,4 +458,74 @@ class DevAiDynamoLocalIntegrationTest {
         assertThat(handoff.putIfAbsent(HandoffRecord.loginBridge(nonceHash, account, "b".repeat(64), 1L, 61L,
                 Instant.now().getEpochSecond() + 3600, 1L, "client-42", "interaction-uid-0001", "read write"))).isFalse();
     }
+
+    /** 인수 조건(상태·자격·회수 표식)이 실제 엔진에서도 같은 트랜잭션으로 판정된다. 정지가 먼저면 인수가 없고, 정지는 항상 남는다. */
+    @Test
+    void takeoverAndSuspensionAtTheSameTimeKeepTheSuspensionOnTheRealEngine() {
+        withServices((services, clock) -> {
+            var iam = new IamBoundedDynamoDb(client);
+            for (int round = 0; round < 10; round++) {
+                String loginId = unique("take");
+                String email = loginId + "@gmail.com";
+                services.signup().signup(loginId, email, "correct-horse");
+                UUID earlier = accountOf(loginId);
+                String index = "k9#" + UUID.randomUUID();
+                var lockKey = Map.of("pk", s("EMAIL#" + index), "sk", s("OWNER"));
+                client.putItem(b -> b.tableName(IDENTITY).item(Map.of("pk", lockKey.get("pk"), "sk", lockKey.get("sk"),
+                        "accountId", s(earlier.toString()))));
+                var google = new DynamoGoogleAccountAdapter(iam.client(), IDENTITY, STATUS, clock, e -> index, 5);
+                String sub = UUID.randomUUID().toString();
+                UUID candidate = UUID.randomUUID();
+                long now = clock.instant().getEpochSecond();
+                boolean suspendFirst = round == 0;
+                Runnable suspend = () -> client.updateItem(b -> b.tableName(STATUS).key(Map.of("accountId", s(earlier.toString())))
+                        .updateExpression("SET accountStatus = :s").expressionAttributeValues(Map.of(":s", s("SUSPENDED"))));
+                if (suspendFirst) {
+                    suspend.run();
+                }
+                try (var pool = Executors.newFixedThreadPool(2)) {
+                    var taken = pool.submit(() -> google.resolve(sub, email, candidate, now, true));
+                    var suspended = pool.submit(suspend);
+                    boolean created;
+                    try {
+                        created = taken.get() instanceof com.ranikunlabs.platform.identity.application.port.devai.GoogleAccountPort.Created;
+                    } catch (java.util.concurrent.ExecutionException conflict) {
+                        assertThat(conflict).hasCauseInstanceOf(
+                                com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException.class);
+                        created = false;
+                    }
+                    try {
+                        suspended.get();
+                    } catch (java.util.concurrent.ExecutionException conflict) {
+                        // 단일 UpdateItem이 트랜잭션과 부딪히면 엔진이 거부할 수 있다. 운영자처럼 다시 실행한다.
+                        suspend.run();
+                    }
+                    if (suspendFirst) {
+                        assertThat(created).isFalse();
+                    }
+                    assertThat(item(IDENTITY, lockKey).get("accountId").s()).isEqualTo((created ? candidate : earlier).toString());
+                    assertThat(item(IDENTITY, Map.of("pk", s("EXT#google#" + sub), "sk", s("OWNER"))).isEmpty()).isNotEqualTo(created);
+                    assertThat(item(STATUS, Map.of("accountId", s(earlier.toString()))).get("accountStatus").s()).isEqualTo("SUSPENDED");
+                }
+            }
+        });
+    }
+
+    /** 감사가 함께 들어가는 세션 트랜잭션이 실제 엔진에서 통과한다. */
+    @Test
+    void googleSessionWithAuditOpensOnTheRealEngine() {
+        withServices((services, clock) -> {
+            var iam = new IamBoundedDynamoDb(client);
+            UUID account = UUID.randomUUID();
+            String sub = UUID.randomUUID().toString();
+            new DynamoGoogleAccountAdapter(iam.client(), IDENTITY, STATUS, clock, e -> "k9#" + sub, 5)
+                    .resolve(sub, "real@gmail.com", account, clock.instant().getEpochSecond(), true);
+            var families = new DynamoRefreshTokenAdapter(iam.client(), IDENTITY, STATUS, clock, 5);
+            var first = com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-1");
+            assertThat(families.open(account, first, new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening(new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening.Audit("DEV_AI_GOOGLE_LOGIN", "connect"))))
+                    .isInstanceOf(com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.OpenResult.Opened.class);
+            assertThat(families.rotate(first, com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-2")))
+                    .isInstanceOf(com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.RotationResult.Rotated.class);
+        });
+    }
 }

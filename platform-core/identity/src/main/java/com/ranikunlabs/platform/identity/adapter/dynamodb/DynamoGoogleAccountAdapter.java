@@ -7,6 +7,7 @@ import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 
@@ -28,6 +29,8 @@ import java.util.UUID;
  *
  * <p>[0]의 조건은 "잠금이 없거나 인증 완료가 아님"이다. 인증 전 잠금(비밀번호 가입의 pending)은 Google 검증 소유자가 인수한다.
  * 인수된 잠금의 기존 가입은 이메일 확인 Transact의 {@code accountId = :acct} 조건 때문에 나중에 실패한다(선점 무력화).
+ * 인수는 그 가입이 INACTIVE이고, 이용 자격이 회수되지 않았고, 회수 미완료 표식이 없을 때만 한다. 같은 Transact의 조건이라
+ * 운영자의 정지·회수와 동시에 실행돼도 둘 중 하나만 성립한다. 조건이 어긋나면 {@link GoogleAccountPort.TakeoverRefused}다.
  * [1]이 실패하면 같은 sub의 동시 가입이므로 다시 읽는다. 그 밖의 실패는 장애로 끝낸다.
  */
 public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
@@ -82,7 +85,7 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
             Map<String, AttributeValue> emailOwner = get(identityTable, Map.of("pk", s(emailPk), "sk", s("OWNER")));
             if (!emailOwner.isEmpty() && emailOwner.containsKey("verifiedAt")) {
                 // 같은 이메일의 인증 완료 계정이 있다. 자동 연결하지 않는다.
-                return new EmailInUse();
+                return new EmailInUse(UUID.fromString(emailOwner.get("accountId").s()));
             }
             if (!signupEnabled) {
                 // 새 계정이 만들어질 자리다. 스위치가 꺼졌으면 아무것도 쓰지 않고 끝낸다(인수 포함).
@@ -155,6 +158,12 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
                             "action", s("DEV_AI_GOOGLE_PENDING_TAKEOVER"), "at", n(now),
                             "takenOverBy", s(acct)),
                     "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
+            // [7][8] 인수당할 가입이 아직 인증 전 그대로이고 운영자가 정지·회수하지 않았어야 한다.
+            items.add(DynamoTransactions.check(accountStatusTable, Map.of("accountId", s(pendingOwner)),
+                    "#s = :inactive AND (attribute_not_exists(#d) OR #d <> :revoked)",
+                    Map.of("#s", "accountStatus", "#d", DynamoAccountStatusStoreAdapter.DEV_AI_ACCESS),
+                    Map.of(":inactive", s("INACTIVE"), ":revoked", s("REVOKED"))));
+            items.add(DynamoAccountStatusStoreAdapter.pendingCheck(identityTable, UUID.fromString(pendingOwner)));
         }
         // [마지막] 회수 미완료 표식이 열려 있으면 계정과 자격을 만들지 않는다(전체 실패).
         items.add(DynamoAccountStatusStoreAdapter.pendingCheck(identityTable, accountId));
@@ -165,11 +174,31 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
             // [0] 실패는 누가 잠금을 바꿨다는 뜻이다. 다시 읽으면 인증 완료면 EmailInUse, 아니면 새 pending을 본다.
             case DynamoTransactions.ConditionFailed failed when failed.index() == 0 -> null;
             case DynamoTransactions.ConditionFailed failed when failed.index() == 1 -> null;
+            case DynamoTransactions.ConditionFailed failed when pendingOwner != null
+                    && (failed.index() == 7 || failed.index() == 8) -> new TakeoverRefused();
             case DynamoTransactions.ConditionFailed failed ->
                     throw new AccountStatusStoreException("google registration collided", new IllegalStateException("index " + failed.index()));
             case DynamoTransactions.Conflict ignored ->
                     throw new AccountStatusStoreException("google registration kept conflicting", new IllegalStateException("conflict"));
         };
+    }
+
+    @Override
+    public void recordRefusal(UUID accountId, String action, String entry, long now) {
+        try {
+            dynamo.putItem(PutItemRequest.builder().tableName(identityTable)
+                    .item(auditItem(accountId, action, entry, "REFUSED", now))
+                    .conditionExpression("attribute_not_exists(#pk)")
+                    .expressionAttributeNames(Map.of("#pk", "pk")).build());
+        } catch (SdkException failure) {
+            throw new AccountStatusStoreException("google audit write failed", failure);
+        }
+    }
+
+    /** 부록 M.4의 감사 항목. 계정은 pk에만 있고 이메일·sub·토큰·연결 요청 값은 넣지 않는다. */
+    static Map<String, AttributeValue> auditItem(UUID accountId, String action, String entry, String result, long now) {
+        return Map.of("pk", s("ACCT#" + accountId), "sk", s("AUDIT#" + now + "#" + SecureTokenGenerator.uuidV4()),
+                "action", s(action), "at", n(now), "result", s(result), "entry", s(entry));
     }
 
     private Map<String, AttributeValue> get(String table, Map<String, AttributeValue> key) {
