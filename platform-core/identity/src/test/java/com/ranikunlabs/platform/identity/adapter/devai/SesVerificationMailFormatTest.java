@@ -46,7 +46,9 @@ class SesVerificationMailFormatTest {
 
     /** 설정을 추가하기 전에 보내던 요청 그대로다. */
     private static SendEmailRequest textRequest(String code, long minutes) {
+        // 인증 코드 메일은 RPL-621의 제한 시간(3초)을 함께 건다. 내용·발신·수신은 그대로다.
         return SendEmailRequest.builder()
+                .overrideConfiguration(o -> o.apiCallTimeout(SesVerificationCodeSender.CODE_SEND_TIMEOUT))
                 .fromEmailAddress(FROM)
                 .destination(to -> to.toAddresses(TO))
                 .content(content -> content.simple(message -> message
