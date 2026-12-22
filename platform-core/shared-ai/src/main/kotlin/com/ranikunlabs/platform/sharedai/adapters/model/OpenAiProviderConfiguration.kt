@@ -1,9 +1,15 @@
 package com.ranikunlabs.platform.sharedai.adapters.model
 
 import io.micrometer.observation.ObservationRegistry
+import okhttp3.Interceptor
+import okhttp3.MediaType
+import okhttp3.RequestBody
+import okhttp3.Response
+import okio.BufferedSink
 import org.springframework.ai.chat.client.ChatClient
 import org.springframework.ai.openai.OpenAiChatModel
 import org.springframework.ai.openai.OpenAiChatOptions
+import org.springframework.ai.openai.http.okhttp.OpenAiHttpClientBuilderCustomizer
 import org.springframework.beans.factory.ObjectProvider
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression
 import org.springframework.boot.context.properties.ConfigurationProperties
@@ -123,6 +129,30 @@ class OpenAiProviderConfiguration {
         return OpenAiChatModel.builder()
             .options(optionsBuilder.build())
             .observationRegistry(observationRegistry)
+            .httpClientBuilderCustomizer(OpenAiHttpClientBuilderCustomizer { it.interceptor(OneShotRequestBodyInterceptor()) })
             .build()
     }
+}
+
+/**
+ * 요청 본문을 한 번만 보낼 수 있다고 표시해, OkHttp가 재사용 연결 실패 후 같은 요청을 다시 보내지 않게 한다.
+ * 연결 풀 설정은 바꾸지 않는다. 적용 대상은 동기·비동기 호출이 공유하는 같은 OkHttp 클라이언트다.
+ * 이 인터셉터는 애플리케이션 인터셉터로 등록되어, 재시도 계층이 보는 요청 본문에 표시가 남는다.
+ */
+internal class OneShotRequestBodyInterceptor : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val body = request.body ?: return chain.proceed(request)
+        return chain.proceed(request.newBuilder().method(request.method, OneShotRequestBody(body)).build())
+    }
+}
+
+private class OneShotRequestBody(private val delegate: RequestBody) : RequestBody() {
+    override fun contentType(): MediaType? = delegate.contentType()
+
+    override fun contentLength(): Long = delegate.contentLength()
+
+    override fun writeTo(sink: BufferedSink) = delegate.writeTo(sink)
+
+    override fun isOneShot(): Boolean = true
 }

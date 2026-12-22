@@ -34,10 +34,13 @@ Timeout order is checked at startup only. `total-timeout` is **not enforced yet*
 an execution when it expires. Enforcement is follow-up work. The 18s and 21s values are not measured.
 
 The exact GPT model is intentionally deferred and has no production default.
-Retries are disabled for this first slice (`maxRetries(0)`). The contract test
-`OpenAiSingleAttemptContractTest` points the real provider configuration at a local HTTP server and asserts
-that 200, 401, 429, 500, a response slower than the timeout, and a dropped connection each send exactly one model
-request. It makes no external call. The library uses
+SDK retries are disabled for this first slice (`maxRetries(0)`), and the OkHttp transport is told that the request
+body is one-shot so it does not resend after a failed reused connection. The contract test
+`OpenAiSingleAttemptContractTest` points the real provider configuration at a local HTTP server. Within one process,
+one Shared AI call sends at most one model request at the SDK and HTTP layers. It covers 200, 401, 429, 500, a
+response slower than the timeout, a dropped connection, and a reused connection that drops after the full request
+(sync and streaming). It makes no external call. Retransmission by network intermediaries or by the provider is out
+of this scope and is not guaranteed. The library uses
 the Spring AI `spring-ai-openai` model artifact, not the OpenAI starter; there
 is no global `spring.ai.model.*` suppression in the host configuration.
 
