@@ -4,6 +4,7 @@ import com.ranikunlabs.platform.identity.application.port.devai.DevAiAccessToken
 import com.ranikunlabs.platform.identity.application.port.devai.DisconnectAccessPort;
 import com.ranikunlabs.platform.identity.application.port.devai.IssuedDevAiAccessToken;
 import com.ranikunlabs.platform.identity.application.port.devai.SigningKeyProvider;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 
@@ -44,7 +45,8 @@ public final class DevAiDisconnectAccessIssuer implements DisconnectAccessPort {
                 .issuer(issuer).audience().single(audience)
                 .subject(accountId.toString()).id(UUID.randomUUID().toString())
                 .issuedAt(Date.from(issuedAt)).expiration(Date.from(expiresAt))
-                .claim("login_method", "google").claim("login_completed_at", loginCompletedAt)
+                .claim(DevAiJwtAccessTokenIssuer.LOGIN_METHOD, LoginEvidence.GOOGLE)
+                .claim(DevAiJwtAccessTokenIssuer.LOGIN_COMPLETED_AT, loginCompletedAt)
                 .signWith(Keys.hmacShaKeyFor(keys.signingKey()), Jwts.SIG.HS256).compact();
         return new IssuedDevAiAccessToken(token, expiresAt);
     }

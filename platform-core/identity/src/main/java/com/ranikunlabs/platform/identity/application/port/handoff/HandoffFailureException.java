@@ -13,6 +13,8 @@ public class HandoffFailureException extends RuntimeException {
         ACCOUNT_NOT_ACTIVE,
         /** Dev AI eligibility is not exactly GRANTED (contract §3.10). Absent, REVOKED, and other values are refused. */
         DEV_AI_NOT_GRANTED,
+        /** 이 연결 요청에 쓸 수 있는 최근 로그인이 아니다(부록 M.3). 이유는 응답에서 구분하지 않는다. */
+        RECENT_LOGIN_REQUIRED,
         NONCE_COLLISION,
         /** The disconnect feature switch is OFF (contract §10.2.b rollout rule). Nothing is written. */
         DISCONNECT_DISABLED,

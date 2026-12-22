@@ -8,6 +8,7 @@ import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailure
 import com.ranikunlabs.platform.identity.application.port.handoff.HandoffFailureException.Reason;
 import com.ranikunlabs.platform.identity.application.port.handoff.IdentityHandoffStorePort;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -48,6 +49,7 @@ class ConsentTokenBearerBindingTest {
     private static final String ACCESS_TOKEN_1 = "access-token-before-refresh";
     private static final String ACCESS_TOKEN_2 = "access-token-after-refresh";
 
+    private static final LoginEvidence LOGIN = LoginEvidence.password(NOW, INTERACTION, "login-ref");
     private final UUID account = UUID.randomUUID();
     private final Map<String, String> redisValues = new HashMap<>();
     private IdentityHandoffStorePort handoffStore;
@@ -91,7 +93,7 @@ class ConsentTokenBearerBindingTest {
 
     private Reason confirmReason(String token, String accessToken) {
         try {
-            service.createHandoff(account, CLIENT, INTERACTION, BINDING, token, bearerHash(accessToken), "read write");
+            service.createHandoff(account, CLIENT, INTERACTION, BINDING, token, bearerHash(accessToken), "read write", LOGIN);
         } catch (HandoffFailureException refused) {
             return refused.reason();
         }
@@ -100,7 +102,7 @@ class ConsentTokenBearerBindingTest {
 
     @Test
     void aDifferentBearerOfTheSameAccountIsRefusedWritesNoHandoffAndBurnsTheToken() {
-        String token = service.issueConsentToken(account, CLIENT, INTERACTION, bearerHash(ACCESS_TOKEN_1), "read write");
+        String token = service.issueConsentToken(account, CLIENT, INTERACTION, bearerHash(ACCESS_TOKEN_1), "read write", LOGIN);
 
         assertThat(confirmReason(token, ACCESS_TOKEN_2)).isEqualTo(Reason.CONSENT_TOKEN_INVALID);
         verify(handoffStore, never()).putIfAbsent(any());
@@ -114,7 +116,7 @@ class ConsentTokenBearerBindingTest {
     void aRefreshedAccessTokenMakesTheIssuedConfirmTokenFailClosed() {
         // The consent screen got its token under ACCESS_TOKEN_1. A refresh then changed the Bearer to ACCESS_TOKEN_2.
         // The user must reopen the consent screen to receive a new token. This is the intended fail-closed flow.
-        String token = service.issueConsentToken(account, CLIENT, INTERACTION, bearerHash(ACCESS_TOKEN_1), "read write");
+        String token = service.issueConsentToken(account, CLIENT, INTERACTION, bearerHash(ACCESS_TOKEN_1), "read write", LOGIN);
 
         assertThat(confirmReason(token, ACCESS_TOKEN_2)).isEqualTo(Reason.CONSENT_TOKEN_INVALID);
         verify(handoffStore, never()).putIfAbsent(any());
@@ -123,9 +125,9 @@ class ConsentTokenBearerBindingTest {
     @Test
     void theSameBearerConsumesTheTokenOnceAndWritesOneHandoff() {
         when(handoffStore.putIfAbsent(any())).thenReturn(true);
-        String token = service.issueConsentToken(account, CLIENT, INTERACTION, bearerHash(ACCESS_TOKEN_1), "read write");
+        String token = service.issueConsentToken(account, CLIENT, INTERACTION, bearerHash(ACCESS_TOKEN_1), "read write", LOGIN);
 
-        service.createHandoff(account, CLIENT, INTERACTION, BINDING, token, bearerHash(ACCESS_TOKEN_1), "read write");
+        service.createHandoff(account, CLIENT, INTERACTION, BINDING, token, bearerHash(ACCESS_TOKEN_1), "read write", LOGIN);
 
         verify(handoffStore).putIfAbsent(any());
         assertThat(confirmReason(token, ACCESS_TOKEN_1)).isEqualTo(Reason.CONSENT_TOKEN_INVALID);
@@ -133,7 +135,7 @@ class ConsentTokenBearerBindingTest {
 
     @Test
     void theStoreHoldsOnlyHashesAndNeverTheRawBearerOrToken() {
-        String token = service.issueConsentToken(account, CLIENT, INTERACTION, bearerHash(ACCESS_TOKEN_1), "read write");
+        String token = service.issueConsentToken(account, CLIENT, INTERACTION, bearerHash(ACCESS_TOKEN_1), "read write", LOGIN);
 
         for (Map.Entry<String, String> entry : redisValues.entrySet()) {
             assertThat(entry.getKey()).doesNotContain(token).doesNotContain(ACCESS_TOKEN_1);
@@ -146,6 +148,6 @@ class ConsentTokenBearerBindingTest {
         String token = adapter.issue(account, CLIENT, INTERACTION, bearerHash(ACCESS_TOKEN_1), "read write");
 
         assertThat(adapter.consume(new ConsentConfirmTokenPort.Claim(token, account, CLIENT, INTERACTION,
-                bearerHash(ACCESS_TOKEN_2), "read write"))).isEqualTo(ConsentConfirmTokenPort.Outcome.INVALID);
+                bearerHash(ACCESS_TOKEN_2), "read write", com.ranikunlabs.platform.identity.core.LoginEvidence.password(1_800_000_000L, "interaction", "r")))).isEqualTo(ConsentConfirmTokenPort.Outcome.INVALID);
     }
 }

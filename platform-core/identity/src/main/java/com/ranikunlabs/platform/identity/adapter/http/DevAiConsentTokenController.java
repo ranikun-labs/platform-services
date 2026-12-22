@@ -82,7 +82,7 @@ final class DevAiConsentTokenController {
         // G5: 미등록 clientId·상한 초과 scope는 400(목록이 비어 있으면 모두 400).
         DevAiConsentClients.Client client = clients.require(request.clientId(), request.scope());
         String consentToken = handoffService.issueConsentToken(accountId, request.clientId(), request.interactionUid(), bearerSha256,
-                request.scope());
+                request.scope(), DevAiConsentBearerFilter.loginOf(authentication));
         return response(HttpStatus.OK,
                 new TokenResponse(consentToken, IdentityBridgeHandoffService.CONSENT_TOKEN_LIFETIME_SECONDS,
                         new ClientView(client.name(), request.scope())));
@@ -97,6 +97,8 @@ final class DevAiConsentTokenController {
     ResponseEntity<Object> refused(HandoffFailureException refused) {
         return switch (refused.reason()) {
             case ACCOUNT_NOT_ACTIVE, DEV_AI_NOT_GRANTED -> error(HttpStatus.FORBIDDEN, "DEV_AI_NOT_GRANTED");
+            // 401이 아니다. 401이면 화면이 토큰 갱신으로 처리해 같은 거부를 되풀이할 수 있다(부록 M.3).
+            case RECENT_LOGIN_REQUIRED -> error(HttpStatus.FORBIDDEN, "RECENT_LOGIN_REQUIRED");
             case INVALID_CLIENT, INVALID_INTERACTION, INVALID_SCOPE -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
             default -> error(HttpStatus.SERVICE_UNAVAILABLE, "unavailable");
         };

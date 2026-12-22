@@ -81,7 +81,7 @@ class RedisConsentConfirmTokenAdapterIntegrationTest {
     }
 
     private static Claim claim(String token, UUID account, String client, String interaction) {
-        return new Claim(token, account, client, interaction, BEARER, "read write");
+        return new Claim(token, account, client, interaction, BEARER, "read write", com.ranikunlabs.platform.identity.core.LoginEvidence.password(1_800_000_000L, "interaction", "r"));
     }
 
     @Test

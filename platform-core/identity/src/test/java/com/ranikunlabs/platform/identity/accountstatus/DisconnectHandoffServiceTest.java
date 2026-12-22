@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.accountstatus;
 
 import com.ranikunlabs.platform.identity.application.handoff.IdentityBridgeHandoffService;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
@@ -65,7 +66,7 @@ class DisconnectHandoffServiceTest {
         Clock clock = Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC);
         var off = new IdentityBridgeHandoffService(mirror, store, clock, SKEW, new SecureRandom());
 
-        assertThatThrownBy(() -> off.createDisconnectHandoff(account, "client", KEY, BINDING, UID))
+        assertThatThrownBy(() -> off.createDisconnectHandoff(account, "client", KEY, BINDING, UID, LoginEvidence.NONE))
                 .isInstanceOfSatisfying(HandoffFailureException.class,
                         e -> assertThat(e.reason()).isEqualTo(Reason.DISCONNECT_DISABLED));
         verifyNoInteractions(mirror, store);
@@ -73,7 +74,7 @@ class DisconnectHandoffServiceTest {
 
     @Test
     void disconnectRecordBindsAccountClientKeyBindingAndInteractionWithoutConsent() throws Exception {
-        HandoffGrant grant = enabled.createDisconnectHandoff(account, "client-42", KEY, BINDING, UID);
+        HandoffGrant grant = enabled.createDisconnectHandoff(account, "client-42", KEY, BINDING, UID, LoginEvidence.NONE);
 
         var captor = forClass(HandoffRecord.class);
         verify(store).putIfAbsent(captor.capture());
@@ -110,7 +111,7 @@ class DisconnectHandoffServiceTest {
     @ParameterizedTest
     @MethodSource("badKeys")
     void missingOrMalformedDisconnectKeyIsRefusedBeforeAnyStorageCall(String key) {
-        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", key, BINDING, UID))
+        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", key, BINDING, UID, LoginEvidence.NONE))
                 .isInstanceOfSatisfying(HandoffFailureException.class,
                         e -> assertThat(e.reason()).isEqualTo(Reason.INVALID_DISCONNECT_KEY));
         verifyNoInteractions(mirror, store);
@@ -119,7 +120,7 @@ class DisconnectHandoffServiceTest {
     @ParameterizedTest
     @MethodSource("badUids")
     void missingOrMalformedInteractionIsRefused(String uid) {
-        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, BINDING, uid))
+        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, BINDING, uid, LoginEvidence.NONE))
                 .isInstanceOfSatisfying(HandoffFailureException.class,
                         e -> assertThat(e.reason()).isEqualTo(Reason.INVALID_INTERACTION));
         verifyNoInteractions(mirror, store);
@@ -128,7 +129,7 @@ class DisconnectHandoffServiceTest {
     @ParameterizedTest
     @MethodSource("badBindings")
     void bindingHashMustBeLowercaseSha256Hex(String binding) {
-        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, binding, UID))
+        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, binding, UID, LoginEvidence.NONE))
                 .isInstanceOfSatisfying(HandoffFailureException.class,
                         e -> assertThat(e.reason()).isEqualTo(Reason.INVALID_BINDING));
         verifyNoInteractions(mirror, store);
@@ -136,7 +137,7 @@ class DisconnectHandoffServiceTest {
 
     @Test
     void blankClientIsRefused() {
-        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, " ", KEY, BINDING, UID))
+        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, " ", KEY, BINDING, UID, LoginEvidence.NONE))
                 .isInstanceOfSatisfying(HandoffFailureException.class,
                         e -> assertThat(e.reason()).isEqualTo(Reason.INVALID_CLIENT));
         verifyNoInteractions(mirror, store);
@@ -145,17 +146,17 @@ class DisconnectHandoffServiceTest {
     @Test
     void nonActiveOrMissingAccountsAreRefusedAndMirrorFailureFailsClosed() {
         when(mirror.read(account)).thenReturn(Optional.empty());
-        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, BINDING, UID))
+        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, BINDING, UID, LoginEvidence.NONE))
                 .isInstanceOfSatisfying(HandoffFailureException.class,
                         e -> assertThat(e.reason()).isEqualTo(Reason.ACCOUNT_NOT_ACTIVE));
 
         when(mirror.read(account)).thenReturn(Optional.of(new AccountStatusMirror(AccountStatus.SUSPENDED, 2, NOW, NOW)));
-        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, BINDING, UID))
+        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, BINDING, UID, LoginEvidence.NONE))
                 .isInstanceOfSatisfying(HandoffFailureException.class,
                         e -> assertThat(e.reason()).isEqualTo(Reason.ACCOUNT_NOT_ACTIVE));
 
         when(mirror.read(account)).thenThrow(new AccountStatusStoreException("throttled", null));
-        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, BINDING, UID))
+        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, BINDING, UID, LoginEvidence.NONE))
                 .isInstanceOf(AccountStatusStoreException.class);
         verifyNoInteractions(store);
     }
@@ -163,8 +164,24 @@ class DisconnectHandoffServiceTest {
     @Test
     void nonceCollisionIsReported() {
         when(store.putIfAbsent(any())).thenReturn(false);
-        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, BINDING, UID))
+        assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, BINDING, UID, LoginEvidence.NONE))
                 .isInstanceOfSatisfying(HandoffFailureException.class,
                         e -> assertThat(e.reason()).isEqualTo(Reason.NONCE_COLLISION));
+    }
+
+    /** Google 로그인은 콜백을 끝낸 지 600초 안에만 해제할 수 있다(M-T55). 비밀번호 로그인에는 이 조건이 없다. */
+    @Test
+    void aGoogleLoginMustHaveCompletedWithinTheLastTenMinutes() {
+        long now = NOW;
+        for (long ok : new long[] {now, now - 600, now + 10}) {
+            assertThat(enabled.createDisconnectHandoff(account, "client", KEY, BINDING, UID, LoginEvidence.google(ok, null, "r"))).isNotNull();
+        }
+        for (Long bad : new Long[] {now - 601, now + 11, null}) {
+            var login = new LoginEvidence(LoginEvidence.GOOGLE, now, UID, "r", bad);
+            assertThatThrownBy(() -> enabled.createDisconnectHandoff(account, "client", KEY, BINDING, UID, login))
+                    .isInstanceOfSatisfying(HandoffFailureException.class,
+                            e -> assertThat(e.reason()).isEqualTo(HandoffFailureException.Reason.RECENT_LOGIN_REQUIRED));
+        }
+        assertThat(enabled.createDisconnectHandoff(account, "client", KEY, BINDING, UID, LoginEvidence.password(now - 1700, null, "r"))).isNotNull();
     }
 }

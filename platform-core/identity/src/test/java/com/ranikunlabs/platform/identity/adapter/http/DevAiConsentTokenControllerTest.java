@@ -90,7 +90,8 @@ class DevAiConsentTokenControllerTest {
         when(mirror.read(account)).thenReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null, "GRANTED")));
         when(issuer.issue(any(), any(), any(), any(), any())).thenReturn(ISSUED);
         mvc = MockMvcBuilders.webAppContextSetup(context)
-                .addFilter(new DelegatingFilterProxy("springSecurityFilterChain", context)).build();
+                .addFilters(new DelegatingFilterProxy("springSecurityFilterChain", context),
+                        RecentLoginTestFilter.with(1_800_000_000L, "interaction-uid-0001")).build();
     }
 
     private MockHttpServletRequestBuilder issue(String body) {
@@ -128,7 +129,7 @@ class DevAiConsentTokenControllerTest {
                 .andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(header().string("Referrer-Policy", "no-referrer"));
 
-        verify(issuer).issue(eq(account), eq("client-42"), eq("interaction-uid-0001"), eq(sha256Hex(TOKEN)), eq("read write"));
+        verify(issuer).issue(eq(account), eq("client-42"), eq("interaction-uid-0001"), eq(sha256Hex("devai-jti:" + RecentLoginTestFilter.JTI)), eq("read write"));
     }
 
     @Test
@@ -176,6 +177,17 @@ class DevAiConsentTokenControllerTest {
         when(issuer.issue(any(), any(), any(), any(), any())).thenThrow(new ConsentConfirmTokenStoreUnavailableException("down", null));
         mvc.perform(authenticated(BODY)).andExpect(status().isServiceUnavailable())
                 .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("consentToken"))));
+    }
+
+    /** 제품 Bearer에는 서버가 기록한 로그인 증거가 없다. 화면을 거치지 않은 직접 호출도 같은 기준으로 거부한다. */
+    @Test
+    void aBearerWithoutServerRecordedLoginNeedsARecentLogin() throws Exception {
+        MockMvc plain = MockMvcBuilders.webAppContextSetup(context)
+                .addFilter(new DelegatingFilterProxy("springSecurityFilterChain", context)).build();
+        plain.perform(authenticated(BODY)).andExpect(status().isForbidden())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().json("{\"error\":\"RECENT_LOGIN_REQUIRED\"}", true));
+        verifyNoInteractions(issuer);
     }
 
     @Configuration(proxyBeanMethods = false)
