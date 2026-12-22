@@ -68,6 +68,10 @@ class OutboxRelayThroughputTest {
             matching.sort(Comparator.comparing(item -> item.get("gsi_sk").s()));
             if (request.hasExclusiveStartKey()) {
                 String after = request.exclusiveStartKey().get("gsi_sk").s();
+                // 실제 엔진은 색인 조건 밖의 시작 키를 거부한다. 그 경우를 흉내 낸다.
+                if (after.compareTo(bound) > 0) {
+                    throw new IllegalArgumentException("ExclusiveStartKey is outside the key condition");
+                }
                 matching.removeIf(item -> item.get("gsi_sk").s().compareTo(after) <= 0);
             }
             int limit = request.limit();
@@ -499,6 +503,120 @@ class OutboxRelayThroughputTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    /**
+     * 실행마다 새 어댑터를 만든다(Lambda 콜드 스타트 모델). 재개 위치는 실행 사이에 남지 않으므로 한 실행 안에서 끝까지 가야 한다.
+     */
+    private static void assertFreshAdapterEachRunDrains(FakeIndex index, int runsCap, int expectedPublished) {
+        List<String> published = new ArrayList<>();
+        OutboxPublisher publisher = event -> {
+            published.add(event.eventId());
+            return new OutboxPublisher.Published();
+        };
+        int runs = 0;
+        while (published.size() < expectedPublished && runs < runsCap) {
+            runs++;
+            DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                    new NoopObserver());
+            new OutboxRelayRunner(adapter, publisher, () -> NOW, Duration.ofSeconds(20), Duration.ofSeconds(5))
+                    .runOnce(50, "relay-1");
+        }
+        assertThat(published).as("published within %d fresh-adapter runs", runsCap).hasSize(expectedPublished);
+        assertThat(published).doesNotHaveDuplicates();
+        assertThat(published).allMatch(id -> id.startsWith("N"));
+    }
+
+    @Test
+    void freshAdapterEachRunDrainsAllShardsWith75BlockedItems() {
+        assertFreshAdapterEachRunDrains(shardedIndex(4, 75), 20, 200);
+    }
+
+    @Test
+    void freshAdapterEachRunDrainsAllShardsWith249BlockedItems() {
+        assertFreshAdapterEachRunDrains(shardedIndex(4, 249), 20, 200);
+    }
+
+    @Test
+    void freshAdapterEachRunDrainsAllShardsWith300BlockedItems() {
+        assertFreshAdapterEachRunDrains(shardedIndex(4, 300), 20, 200);
+    }
+
+    @Test
+    void freshAdapterEachRunDrainsOneShardWith200BlockedItems() {
+        assertFreshAdapterEachRunDrains(blockedAndCleanShards(1, 200, 50), 20, 150);
+    }
+
+    /** 빈 큐는 샤드마다 한 번씩만 읽고 끝난다(조회 4). */
+    @Test
+    void anEmptyQueueCostsOneQueryPerShardAndOneCallPerRun() {
+        FakeIndex index = new FakeIndex();
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, event -> new OutboxPublisher.Published(), () -> NOW,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+
+        runner.runOnce(50, "relay-1");
+
+        assertThat(index.queries).isEqualTo(4);
+    }
+
+    /**
+     * 정상 200건 큐를 한 실행으로 비우는 조회 수는 dev 기준 어댑터와 같다(이 하네스에서 둘 다 200, 측정값).
+     * 임대 수에 닿으면 끝나므로 마지막 빈 호출이 없다. 검수 표의 204는 다른 하네스(마지막 빈 호출 포함) 값이다.
+     */
+    @Test
+    void aHealthyQueueKeepsTheQueryCountOfTheBaseline() {
+        FakeIndex index = shardedIndex(0, 0);
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        List<String> published = new ArrayList<>();
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, event -> {
+            published.add(event.eventId());
+            return new OutboxPublisher.Published();
+        }, () -> NOW, Duration.ofSeconds(20), Duration.ofSeconds(5));
+
+        runner.runOnce(200, "relay-1");
+
+        assertThat(published).hasSize(200);
+        assertThat(index.queries).isEqualTo(200);
+    }
+
+    /** 전부 막혔어도 실행은 호출 상한(64회) 안에서 끝난다. 조회는 호출 수 × 페이지 상한을 넘지 않는다. */
+    @Test
+    void aRunEndsWithinItsCallBudgetWhenEverythingIsBlocked() {
+        FakeIndex index = shardedIndex(4, 5000);
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+        OutboxRelayRunner runner = new OutboxRelayRunner(adapter, event -> new OutboxPublisher.Published(), () -> NOW,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+
+        runner.runOnce(50, "relay-1");
+
+        // 반복 상한 = 임대 수(50) + 빈 상한 호출 수(64). 호출당 조회는 페이지 상한 이하다.
+        assertThat(index.queries).isLessThanOrEqualTo((50 + OutboxRelayRunner.MAX_EMPTY_CAPPED_CLAIM_CALLS_PER_RUN)
+                * DynamoOutboxAdapter.DEFAULT_MAX_PAGES_PER_CLAIM);
+    }
+
+    /**
+     * 저장한 재개 위치가 이번 호출의 시각 상한보다 뒤이면 버린다. 실제 엔진은 그런 시작 키를 거부한다.
+     * 첫 호출은 22:03 근처까지 재개 위치를 남기고, 둘째 호출은 22:00:30 시각 상한으로 읽는다.
+     */
+    @Test
+    void aResumePositionBeyondTheNewBoundIsDroppedNotSentToTheEngine() {
+        FakeIndex index = new FakeIndex();
+        for (int seq = 60; seq < 240; seq++) {
+            index.items.add(item("B-" + seq, 0, seq, BLOCKED_STATUS));
+        }
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 4, POLICY,
+                new NoopObserver());
+
+        adapter.claimDue(NOW, 1, "relay-1");
+        // 첫 호출 뒤에 샤드 맨 앞에 정상 건이 새로 온다. 둘째 호출의 첫 페이지가 이를 집어야 한다.
+        index.items.add(item("N-EARLY", 0, 0, "PENDING"));
+        List<ClaimedEvent> second = adapter.claimDue(Instant.parse("2026-12-21T22:00:30.000Z"), 1, "relay-1");
+
+        assertThat(second).extracting(ClaimedEvent::eventId).containsExactly("N-EARLY");
     }
 
     @SuppressWarnings("unchecked")

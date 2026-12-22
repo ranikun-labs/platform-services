@@ -118,6 +118,14 @@ public final class OutboxRelayRunner {
     }
 
     /**
+     * 한 실행이 허용하는 "빈 결과 + 상한 도달" claim 호출의 수. 빈 결과가 상한 때문이면 다음 호출이 재개 위치에서
+     * 이어 읽도록 계속 부른다. 임대에 성공한 호출은 세지 않는다(임대 수 {@code limit}이 따로 막는다).
+     * 종료 증명: 루프의 매 반복은 (a) 임대 1건을 늘리거나 (b) 이 값을 1 늘리거나 (c) 빈 결과로 끝낸다.
+     * 따라서 반복 수는 limit + 이 값을 넘지 않는다. 실행당 최대 조회 페이지 = (limit + 이 값) × 어댑터 페이지 상한 이하다.
+     */
+    public static final int MAX_EMPTY_CAPPED_CLAIM_CALLS_PER_RUN = 64;
+
+    /**
      * 최대 {@code limit}건을 한 건씩 임대해 발행하고 건마다 결과를 기록한다.
      * 임대할 건이 없으면 전부 0인 요약을 돌려준다.
      *
@@ -130,7 +138,8 @@ public final class OutboxRelayRunner {
         Objects.requireNonNull(relayId, "relayId");
         Instant deadline = clock.get().plus(callDeadline);
         Tally tally = new Tally();
-        while (tally.claimed < limit) {
+        int emptyCappedCalls = 0;
+        while (tally.claimed < limit && emptyCappedCalls < MAX_EMPTY_CAPPED_CLAIM_CALLS_PER_RUN) {
             Instant now = clock.get();
             if (!now.isBefore(deadline)) {
                 tally.deadlineReached = true;
@@ -139,11 +148,17 @@ public final class OutboxRelayRunner {
             if (Thread.currentThread().isInterrupted()) {
                 break;
             }
-            List<ClaimedEvent> batch = port.claimDue(now.minusMillis(1), 1, relayId);
-            if (batch.isEmpty()) {
-                break;
+            OutboxRelayPort.ClaimBatch result = port.claimBatch(now.minusMillis(1), 1, relayId);
+            if (result.claimed().isEmpty()) {
+                if (!result.pageLimitReached()) {
+                    // 색인을 끝까지 읽고도 비었다. 지금 임대할 건이 없다.
+                    break;
+                }
+                // 상한 때문에 비었다. 어댑터가 재개 위치를 가지고 있으므로 다음 호출이 뒤쪽을 이어 읽는다.
+                emptyCappedCalls++;
+                continue;
             }
-            ClaimedEvent claimed = batch.get(0);
+            ClaimedEvent claimed = result.claimed().get(0);
             tally.claimed++;
             Instant afterClaim = clock.get();
             if (!claimed.leaseUntil().isAfter(afterClaim.plus(leaseMargin))) {
