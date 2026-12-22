@@ -32,6 +32,7 @@ class TrustedAwsEndpointTest {
     private static final URI SSM_OFFICIAL = URI.create("https://ssm.ap-northeast-2.amazonaws.com");
     private static final URI STS_OFFICIAL = URI.create("https://sts.ap-northeast-2.amazonaws.com");
     private static final URI DYNAMODB_OFFICIAL = URI.create("https://dynamodb.ap-northeast-2.amazonaws.com");
+    private static final URI SECRETS_OFFICIAL = URI.create("https://secretsmanager.ap-northeast-2.amazonaws.com");
 
     @TempDir
     Path dir;
@@ -82,6 +83,14 @@ class TrustedAwsEndpointTest {
     void ssmClientUsesTheOfficialEndpointNotTheConfigFileEndpoint() {
         try (SsmClient client = DevAiGrantCli.newSsmClient(Region.AP_NORTHEAST_2)) {
             assertThat(client.serviceClientConfiguration().endpointOverride()).contains(SSM_OFFICIAL);
+        }
+    }
+
+    @Test
+    void secretsManagerClientUsesTheOfficialEndpointNotTheConfigFileEndpoint() {
+        try (software.amazon.awssdk.services.secretsmanager.SecretsManagerClient client =
+                     DynamoAccountLookupPort.newSecretsManagerClient()) {
+            assertThat(client.serviceClientConfiguration().endpointOverride()).contains(SECRETS_OFFICIAL);
         }
     }
 

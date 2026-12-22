@@ -125,7 +125,7 @@ class DevAiAccountLookupCommandTest {
     void noMatchExitsFourWithoutEchoingTheEmail() {
         lock = Optional.empty();
         assertThat(run(FIND)).isEqualTo(DevAiAccountLookupCommand.EXIT_NOT_FOUND);
-        assertThat(stdout()).isEqualTo("결과: NOT_FOUND\n");
+        assertThat(stdout()).startsWith("결과: NOT_FOUND\n").contains("색인 키");
         assertNoEmailOrKeyLeak();
         assertThat(audits).isEmpty();
     }

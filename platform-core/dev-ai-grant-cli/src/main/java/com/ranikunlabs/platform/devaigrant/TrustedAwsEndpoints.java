@@ -24,6 +24,8 @@ final class TrustedAwsEndpoints {
     static final URI SSM = URI.create("https://ssm.ap-northeast-2.amazonaws.com");
     static final URI STS = URI.create("https://sts.ap-northeast-2.amazonaws.com");
     static final URI DYNAMODB = URI.create("https://dynamodb.ap-northeast-2.amazonaws.com");
+    /** Email HMAC key read for find-account (RPL-537). Pinned on the builder like the other clients. */
+    static final URI SECRETS_MANAGER = URI.create("https://secretsmanager.ap-northeast-2.amazonaws.com");
 
     private TrustedAwsEndpoints() {
     }

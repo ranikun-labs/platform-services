@@ -45,12 +45,18 @@ final class DynamoAccountLookupPort implements DevAiAccountLookupCommand.Port {
                     .region(TrustedAwsEndpoints.REGION)
                     .endpointOverride(TrustedAwsEndpoints.DYNAMODB)
                     .build();
-            var fetcher = new SecretsManagerSecretFetcher(() -> SecretsManagerClient.builder()
-                    .region(TrustedAwsEndpoints.REGION)
-                    .build());
+            var fetcher = new SecretsManagerSecretFetcher(DynamoAccountLookupPort::newSecretsManagerClient);
             var keyer = new HmacEmailIndexKeyer(LazySecretKeyProvider.forEmailIndex(emailKeySecretId, emailKeyId, fetcher));
             return new DynamoAccountLookupPort(dynamo, target.identityTable(), target.accountStatusTable(), keyer);
         };
+    }
+
+    /** Official regional endpoint set on the builder, so a shared config endpoint_url cannot redirect the key read. */
+    static SecretsManagerClient newSecretsManagerClient() {
+        return SecretsManagerClient.builder()
+                .region(TrustedAwsEndpoints.REGION)
+                .endpointOverride(TrustedAwsEndpoints.SECRETS_MANAGER)
+                .build();
     }
 
     @Override
