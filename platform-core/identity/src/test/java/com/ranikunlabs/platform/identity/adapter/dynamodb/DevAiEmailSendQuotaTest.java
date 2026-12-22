@@ -213,7 +213,7 @@ class DevAiEmailSendQuotaTest {
             var broken = service(sender(sends::incrementAndGet), email -> {
                 throw new AccountStatusStoreException("down", null);
             });
-            assertThatThrownBy(() -> broken.request(LOGIN)).isInstanceOf(AccountStatusStoreException.class);
+            assertThat(broken.request(LOGIN)).isEqualTo(RequestResult.ACCEPTED);
             assertThat(sends).hasValue(0);
             assertThat(codeRow(LOGIN)).isEqualTo(before);
         });
