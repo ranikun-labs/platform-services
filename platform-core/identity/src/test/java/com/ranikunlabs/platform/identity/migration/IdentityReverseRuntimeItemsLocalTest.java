@@ -10,8 +10,10 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Issue;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.MigratedItem;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
+import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.ExistingRows;
 import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.Loss;
 import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.ReverseResult;
+import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.RevocationMarkers;
 import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.Target;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
@@ -20,6 +22,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 
@@ -36,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -179,11 +183,15 @@ class IdentityReverseRuntimeItemsLocalTest {
 
     // ---- 계정 단위 거부 --------------------------------------------------------------
 
-    @Test
-    void DynamoDB가_거부하는_계정은_되돌린_뒤에도_통과하지_않는다() {
-        // 상태와 자격의 모든 조합(없는 값과 모르는 값 포함), 상태 행이 없는 계정, 회수 뒤 다시 부여한 계정.
+    /**
+     * 되돌리기 전 판정과 되돌린 뒤 판정을 같은 발급 시각으로 비교한다. 되돌린 뒤 판정은 Aurora 행과 account_status 테이블의
+     * 마커를 함께 본다. 마커는 방식에 따라 그대로 두거나(보존) 현재 시각 + 허용 오차로 올린다(상향).
+     */
+    @ParameterizedTest
+    @EnumSource(RevocationMarkers.class)
+    void DynamoDB가_거부하는_계정은_되돌린_뒤에도_통과하지_않는다(RevocationMarkers markers) {
+        // 상태와 자격의 모든 조합(없는 값과 모르는 값 포함), 상태 행이 없는 계정, 다시 부여한 계정, 정지를 푼 계정.
         List<UUID> all = new ArrayList<>();
-        List<UUID> denied = new ArrayList<>();
         int number = 0;
         for (String status : new String[] {"ACTIVE", "INACTIVE", "SUSPENDED", "WITHDRAWN", "MYSTERY", null}) {
             for (String access : new String[] {"GRANTED", "REVOKED", "MYSTERY", null}) {
@@ -194,29 +202,97 @@ class IdentityReverseRuntimeItemsLocalTest {
         }
         UUID noRow = runtime.signUpVerified("norow", "norow@example.test");
         runtime.deleteStatus(noRow);
-        all.add(noRow);
-        UUID regranted = runtime.signUpVerified("regranted", "regranted@example.test");
-        runtime.grant(regranted);
-        runtime.revoke(regranted);
-        runtime.regrant(regranted);
-        all.add(regranted);
-        for (UUID id : all) {
-            if (!runtime.dynamoAllowsDevAi(id)) {
-                denied.add(id);
+        UUID regranted = regranted("regranted");
+        UUID unblocked = unblocked("unblocked");
+        all.addAll(List.of(noRow, regranted, unblocked));
+        List<MigratedItem> items = runtime.dump();
+
+        ReverseResult result = reverse(items, new Target(LATEST, markers, new ExistingRows.ConfirmedEmpty()));
+
+        assertThat(result.issues()).contains(Issue.of(Code.MISSING_ITEM, "account-status", noRow.toString()));
+        long marker = RuntimeItemsFixture.NOW + 10;
+        // 마커 이전, 마커와 같은 시각, 마커 이후에 발급한 경우.
+        for (long issuedAt : new long[] {RuntimeItemsFixture.NOW, marker, marker + 1}) {
+            List<UUID> before = all.stream().filter(id -> runtime.dynamoAllowsDevAi(id, issuedAt)).toList();
+            List<UUID> after = result.snapshot().accounts().stream()
+                    .filter(a -> "ACTIVE".equals(a.status()) && "GRANTED".equals(a.devAiAccess())
+                            && issuedAt > markerAfterRollback(items, a.id(), markers, marker))
+                    .map(AccountRow::id).toList();
+            assertThat(before).hasSize(issuedAt > marker ? 3 : 1);
+            assertThat(before).containsAll(after);
+            if (issuedAt > marker) {
+                assertThat(after).hasSize(markers == RevocationMarkers.NOT_CONFIRMED ? 1 : 3);
             }
         }
-        // 대조가 비어 있지 않은지 확인한다: 26개 중 통과는 ACTIVE·GRANTED 하나뿐이다.
-        assertThat(all).hasSize(26);
-        assertThat(denied).hasSize(25);
+    }
 
-        ReverseResult result = reverse(runtime.dump());
+    /** 되돌린 뒤 account_status 테이블에 있을 마커. 확인되지 않은 방식은 마커가 없다고 본다. */
+    private static long markerAfterRollback(List<MigratedItem> items, UUID id, RevocationMarkers markers, long raised) {
+        MigratedItem row = items.stream().filter(i -> i.table() == Table.ACCOUNT_STATUS && i.pk().equals(id.toString()))
+                .findFirst().orElseThrow();
+        long kept = Math.max(row.has("revokedAfter") ? (Long) row.attribute("revokedAfter") : 0L,
+                row.has("mcpRevokedAfter") ? (Long) row.attribute("mcpRevokedAfter") : 0L);
+        return switch (markers) {
+            case EXISTING_TABLE_PRESERVED -> kept;
+            case NEW_TABLE_MARKERS_RAISED -> Math.max(kept, raised);
+            case NOT_CONFIRMED -> 0L;
+        };
+    }
 
-        List<UUID> allowedAfter = result.snapshot().accounts().stream()
-                .filter(a -> "ACTIVE".equals(a.status()) && "GRANTED".equals(a.devAiAccess())).map(AccountRow::id).toList();
-        assertThat(allowedAfter).hasSize(1).doesNotContainAnyElementsOf(denied);
-        assertThat(result.passed()).isFalse();
-        assertThat(result.issues()).contains(Issue.of(Code.REVOCATION_NOT_PRESERVED, "mcpRevokedAfter", regranted.toString()),
-                Issue.of(Code.MISSING_ITEM, "account-status", noRow.toString()));
+    private static UUID regranted(String loginId) {
+        UUID id = runtime.signUpVerified(loginId, loginId + "@example.test");
+        runtime.grant(id);
+        runtime.revoke(id);
+        runtime.regrant(id);
+        return id;
+    }
+
+    private static UUID unblocked(String loginId) {
+        UUID id = runtime.signUpVerified(loginId, loginId + "@example.test");
+        runtime.grant(id);
+        runtime.block(id);
+        runtime.unblock(id);
+        return id;
+    }
+
+    @ParameterizedTest
+    @EnumSource(RevocationMarkers.class)
+    void 다시_부여한_계정과_정지를_푼_계정은_마커를_지킨다고_확인됐을_때만_되돌린다(RevocationMarkers markers) {
+        UUID regranted = regranted("regranted");
+        UUID unblocked = unblocked("unblocked");
+
+        ReverseResult result = reverse(runtime.dump(), new Target(LATEST, markers, new ExistingRows.ConfirmedEmpty()));
+
+        if (markers == RevocationMarkers.NOT_CONFIRMED) {
+            assertThat(result.snapshot().accounts()).isEmpty();
+            assertThat(result.issues()).containsExactlyInAnyOrder(
+                    Issue.of(Code.REVOCATION_NOT_PRESERVED, "mcpRevokedAfter", regranted.toString()),
+                    Issue.of(Code.REVOCATION_NOT_PRESERVED, "revokedAfter", unblocked.toString()),
+                    Issue.of(Code.REVOCATION_NOT_PRESERVED, "mcpRevokedAfter", unblocked.toString()));
+            return;
+        }
+        assertThat(result.issues()).isEmpty();
+        assertThat(statusAndAccess(result)).containsExactlyInAnyOrderEntriesOf(
+                Map.of(regranted, "ACTIVE/GRANTED", unblocked, "ACTIVE/GRANTED"));
+        assertThat(result.losses()).containsEntry(Loss.REVOKED_AFTER, 1).containsEntry(Loss.MCP_REVOKED_AFTER, 2);
+    }
+
+    @Test
+    void 자격과_로그인_잠금이_함께_빠진_이메일_가입은_Google_전용으로_보지_않는다() {
+        UUID ann = runtime.signUpVerified("ann", "ann@example.test");
+        UUID google = runtime.googleSignUp("synthetic-subject", "goo@gmail.com");
+        // 이메일 가입 계정에 Google 연결이 있는 모양을 만들고, 자격과 로그인 ID 잠금을 함께 뺀다.
+        List<MigratedItem> items = new ArrayList<>(runtime.dump().stream()
+                .filter(i -> !"CRED#PASSWORD".equals(i.sk()) && !i.pk().startsWith("LOGIN#")).toList());
+        items.add(new MigratedItem(Table.IDENTITY, "EXT#GOOGLE#linked", "OWNER",
+                Map.of("accountId", ann.toString(), "createdAt", RuntimeItemsFixture.NOW)));
+        items.add(new MigratedItem(Table.IDENTITY, "ACCT#" + ann, "EXT#GOOGLE#linked",
+                Map.of("linkedAt", RuntimeItemsFixture.NOW)));
+
+        ReverseResult result = reverse(items);
+
+        assertThat(result.issues()).contains(Issue.of(Code.MISSING_ITEM, "CRED#PASSWORD", ann.toString()));
+        assertThat(statusAndAccess(result)).containsOnlyKeys(google);
     }
 
     @Test
@@ -257,24 +333,24 @@ class IdentityReverseRuntimeItemsLocalTest {
         runtime.revoke(revoked);
         List<MigratedItem> items = runtime.dump();
 
-        ReverseResult beforeV4 = reverse(items, Target.empty(3));
+        ReverseResult beforeV4 = reverse(items, emptyTarget(3));
         assertThat(beforeV4.snapshot().accounts()).isEmpty();
         assertThat(beforeV4.issues()).contains(
                 Issue.of(Code.TARGET_SCHEMA_UNSUPPORTED, "accountStatus", blocked.toString()),
                 Issue.of(Code.TARGET_SCHEMA_UNSUPPORTED, "devAiAccess", revoked.toString()));
 
-        ReverseResult beforeV5 = reverse(items, Target.empty(4));
+        ReverseResult beforeV5 = reverse(items, emptyTarget(4));
         assertThat(beforeV5.issues()).containsExactly(
                 Issue.of(Code.TARGET_SCHEMA_UNSUPPORTED, "devAiAccess", revoked.toString()));
         assertThat(statusAndAccess(beforeV5)).containsOnlyKeys(blocked);
 
-        assertThat(reverse(items, Target.empty(5)).passed()).isTrue();
+        assertThat(reverse(items, emptyTarget(5)).passed()).isTrue();
     }
 
     @ParameterizedTest
     @ValueSource(ints = {0, LATEST_PLUS_ONE})
     void 모르는_스키마_버전은_받지_않는다(int version) {
-        assertThatThrownBy(() -> Target.empty(version)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> emptyTarget(version)).isInstanceOf(IllegalArgumentException.class);
     }
 
     private static final int LATEST_PLUS_ONE = IdentityReverseItemConverter.LATEST_SCHEMA_VERSION + 1;
@@ -298,7 +374,7 @@ class IdentityReverseRuntimeItemsLocalTest {
         String hash = restored.credentials().get(0).passwordHash();
         CredentialRow existing = new CredentialRow(ann, "ann", samePassword ? hash : "$2a$SYNTHETIC-OLD", 2L);
 
-        ReverseResult result = reverse(items, new Target(LATEST, List.of(existing)));
+        ReverseResult result = reverse(items, existing(Set.of(ann), List.of(existing)));
 
         assertThat(result.passed()).isEqualTo(reachable);
         if (!reachable) {
@@ -307,6 +383,41 @@ class IdentityReverseRuntimeItemsLocalTest {
         // 실제 트리거: 비밀번호를 먼저, 번호를 다음 UPDATE로 바꾼다.
         insert(new Snapshot(restored.accounts(), List.of(existing), List.of()));
         assertThat(updateInTwoSteps(ann, hash, revision)).isEqualTo(reachable);
+    }
+
+    @Test
+    void 자격이_없는_계정인데_기존_비밀번호_행이_있으면_실패다() {
+        UUID google = runtime.googleSignUp("synthetic-subject", "goo@gmail.com");
+        CredentialRow leftover = new CredentialRow(google, "old", "$2a$SYNTHETIC-OLD", 1L);
+
+        assertRefused(reverse(runtime.dump(), existing(Set.of(google), List.of(leftover))),
+                Issue.of(Code.TARGET_CREDENTIAL_CONFLICT, "password_credentials", google.toString()));
+        assertThat(reverse(runtime.dump(), existing(Set.of(google), List.of())).passed()).isTrue();
+    }
+
+    @Test
+    void 입력에_없는_기존_계정은_건수로_보고하고_실패로_끝낸다() {
+        UUID ann = runtime.signUpVerified("ann", "ann@example.test");
+        UUID onlyInTarget = UUID.randomUUID();
+
+        ReverseResult result = reverse(runtime.dump(), existing(Set.of(ann, onlyInTarget, UUID.randomUUID()), List.of()));
+
+        assertThat(result.passed()).isFalse();
+        assertThat(result.targetOnlyAccounts()).isEqualTo(2);
+        assertThat(result.issues()).containsExactly(Issue.of(Code.TARGET_ONLY_ACCOUNT, "platform_accounts"));
+        assertThat(result.toString()).doesNotContain(onlyInTarget.toString());
+    }
+
+    @Test
+    void 대상의_상태를_빠뜨리거나_덜_넘기면_받지_않는다() {
+        CredentialRow row = new CredentialRow(UUID.randomUUID(), "ann", "synthetic", 1L);
+        assertThatThrownBy(() -> new Target(LATEST, null, new ExistingRows.ConfirmedEmpty()))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> new Target(LATEST, RevocationMarkers.EXISTING_TABLE_PRESERVED, null))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> new ExistingRows.AllRows(Set.of(), List.of())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ExistingRows.AllRows(Set.of(UUID.randomUUID()), List.of(row)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -323,7 +434,16 @@ class IdentityReverseRuntimeItemsLocalTest {
     // ---- 도우미 ----------------------------------------------------------------------
 
     private static ReverseResult reverse(List<MigratedItem> items) {
-        return reverse(items, Target.empty(LATEST));
+        return reverse(items, emptyTarget(LATEST));
+    }
+
+    /** 가장 엄격한 방식(마커 확인 안 됨)을 기본으로 시험한다. */
+    private static Target emptyTarget(int version) {
+        return new Target(version, RevocationMarkers.NOT_CONFIRMED, new ExistingRows.ConfirmedEmpty());
+    }
+
+    private static Target existing(Set<UUID> accounts, List<CredentialRow> credentials) {
+        return new Target(LATEST, RevocationMarkers.NOT_CONFIRMED, new ExistingRows.AllRows(accounts, credentials));
     }
 
     private static ReverseResult reverse(List<MigratedItem> items, Target target) {

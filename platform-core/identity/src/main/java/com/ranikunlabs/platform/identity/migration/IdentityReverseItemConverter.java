@@ -39,7 +39,7 @@ import java.util.regex.Pattern;
  *   <li>Google로만 가입한 계정: 비밀번호 자격 없이 되돌린다(Aurora의 password_credentials 행은 필수가 아니다).</li>
  *   <li>인증 전에 이메일이 다른 가입으로 넘어간 INACTIVE 계정: INACTIVE 그대로 되돌린다.</li>
  * </ul>
- * 차단·회수 상태를 대상 스키마에 담을 수 없거나 되돌린 상태만으로 회수가 유지되지 않으면 실패로 끝낸다.
+ * 차단·회수 상태를 대상 스키마에 담을 수 없거나 회수가 유지된다고 확인되지 않으면 실패로 끝낸다.
  *
  * <p>시각: 정방향이 쓴 마이크로초 보조 속성({@code <속성>Micros})을 읽어 원천 마이크로초를 복원한다(RPL-565).
  * 보조 속성이 없는 항목(구 형식, 또는 런타임 UpdateItem이 초 속성만 갱신하고 보조 속성을 REMOVE한 뒤의 항목)은
@@ -78,23 +78,66 @@ public final class IdentityReverseItemConverter {
             IdentityItemKind.EXTERNAL_BACKREF, Set.of("linkedAt", "linkedAtMicros"));
 
     /**
-     * 되돌릴 데이터베이스의 현재 모습.
+     * 되돌릴 데이터베이스와 회수 마커의 상태. 셋 다 반드시 정해서 넘긴다. 기본값은 없다.
      *
-     * @param schemaVersion       실제로 적용된 Identity 마이그레이션 버전. 모르는 버전은 받지 않는다
-     * @param existingCredentials 이미 들어 있는 password_credentials 행. V3 트리거는 비밀번호가 바뀌는 UPDATE의 재발급 번호를
-     *                            "기존 + 1"로 정하고, 번호가 줄어드는 UPDATE를 거부한다. 그래서 기존 행이 있으면 맞출 수 있는지 먼저 본다
+     * <p>이 값은 호출자의 선언일 뿐이다. 변환기는 순수 함수라 실제 테이블을 볼 수 없다. 실행 절차가 실제 데이터베이스와
+     * account_status 테이블을 읽어 선언이 맞는지 확인해야 하고, 확인하기 전에는 쓰기를 열지 않는다.
+     *
+     * @param schemaVersion 실제로 적용된 Identity 마이그레이션 버전. 모르는 버전은 받지 않는다
+     * @param markers       회수 마커를 지키는 방식
+     * @param existingRows  이미 들어 있는 행
      */
-    public record Target(int schemaVersion, List<CredentialRow> existingCredentials) {
+    public record Target(int schemaVersion, RevocationMarkers markers, ExistingRows existingRows) {
         public Target {
             if (schemaVersion < 1 || schemaVersion > LATEST_SCHEMA_VERSION) {
                 throw new IllegalArgumentException("unknown identity schema version: " + schemaVersion);
             }
-            existingCredentials = List.copyOf(existingCredentials);
+            Objects.requireNonNull(markers, "markers");
+            Objects.requireNonNull(existingRows, "existingRows");
+        }
+    }
+
+    /**
+     * 회수 마커(revokedAfter·mcpRevokedAfter)를 되돌린 뒤 어떻게 지키는지. Aurora에는 담을 열이 없으므로
+     * 되돌린 뒤에도 account_status 테이블이 마커를 가지고 있어야 한다.
+     */
+    public enum RevocationMarkers {
+        /** 기존 account_status 테이블과 두 마커를 지우거나 낮추지 않고 그대로 쓴다. */
+        EXISTING_TABLE_PRESERVED,
+        /** 테이블을 새로 만들었고, 상태 행이 있는 모든 계정의 두 마커를 규칙대로 올리는 일을 마쳤다. */
+        NEW_TABLE_MARKERS_RAISED,
+        /** 확인하지 못했다. 마커가 있고 접근이 허용된 계정이 있으면 실패로 끝낸다. */
+        NOT_CONFIRMED
+    }
+
+    /** 되돌릴 데이터베이스에 이미 들어 있는 행. "비어 있음"과 "전체 목록"을 구분해 빠뜨린 목록이 빈 목록처럼 보이지 않게 한다. */
+    public sealed interface ExistingRows {
+
+        /** platform_accounts와 password_credentials가 모두 비어 있음을 확인했다. */
+        record ConfirmedEmpty() implements ExistingRows {
         }
 
-        /** 비어 있는 데이터베이스. */
-        public static Target empty(int schemaVersion) {
-            return new Target(schemaVersion, List.of());
+        /**
+         * 두 테이블의 모든 행. 일부만 넘기면 안 된다. 둘 다 비어 있으면 {@link ConfirmedEmpty}를 써야 한다.
+         *
+         * @param allAccountIds  platform_accounts의 모든 계정
+         * @param allCredentials password_credentials의 모든 행. V3 트리거는 비밀번호가 바뀌는 UPDATE의 재발급 번호를 "기존 + 1"로
+         *                       정하고, 번호가 줄어드는 UPDATE를 거부한다. 그래서 맞출 수 있는지 먼저 본다
+         */
+        record AllRows(Set<UUID> allAccountIds, List<CredentialRow> allCredentials) implements ExistingRows {
+            public AllRows {
+                allAccountIds = Set.copyOf(allAccountIds);
+                allCredentials = List.copyOf(allCredentials);
+                if (allAccountIds.isEmpty()) {
+                    throw new IllegalArgumentException("no existing accounts: confirm the tables are empty instead");
+                }
+                for (CredentialRow row : allCredentials) {
+                    // password_credentials.account_id는 외래 키다. 계정이 없으면 목록이 덜 온 것이다.
+                    if (!allAccountIds.contains(row.accountId())) {
+                        throw new IllegalArgumentException("existing accounts are incomplete");
+                    }
+                }
+            }
         }
     }
 
@@ -106,9 +149,9 @@ public final class IdentityReverseItemConverter {
         EMAIL_PENDING_EXPIRES_AT,
         /** 이메일이 다른 가입으로 넘어갔다는 사실. 되돌린 두 계정은 같은 primary_email을 가진다. */
         EMAIL_TAKEN_OVER,
-        /** 전체 회수 기준 시각. 되돌린 상태가 접근을 막는 계정만 센다. 나머지는 실패로 끝낸다. */
+        /** 전체 회수 기준 시각. Aurora에 열이 없어 account_status 테이블에만 남는다. */
         REVOKED_AFTER,
-        /** Dev AI 회수 기준 시각. 되돌린 상태가 접근을 막는 계정만 센다. 나머지는 실패로 끝낸다. */
+        /** Dev AI 회수 기준 시각. Aurora에 열이 없어 account_status 테이블에만 남는다. */
         MCP_REVOKED_AFTER,
         /** password_credentials의 created_at·updated_at. DynamoDB에 값이 없어 적재할 때 따로 정해야 한다. */
         CREDENTIAL_TIMESTAMPS,
@@ -121,9 +164,10 @@ public final class IdentityReverseItemConverter {
      *
      * @param kinds  입력 항목의 종류별 건수. 합은 입력 항목 수와 같다. 버린 종류와 멈춘 종류도 들어 있다
      * @param losses 되돌리지 못한 값의 종류별 건수
+     * @param targetOnlyAccounts 되돌릴 데이터베이스에만 있고 입력에 없는 계정 수. 0이 아니면 실패다
      */
     public record ReverseResult(Snapshot snapshot, List<Issue> issues, Map<IdentityItemKind, Integer> kinds,
-                                Map<Loss, Integer> losses) {
+                                Map<Loss, Integer> losses, int targetOnlyAccounts) {
         public ReverseResult {
             Objects.requireNonNull(snapshot, "snapshot");
             issues = List.copyOf(issues);
@@ -153,8 +197,18 @@ public final class IdentityReverseItemConverter {
         if (kinds.containsKey(IdentityItemKind.REVOKE_PENDING_OPEN)) {
             issues.add(Issue.of(Code.REVOKE_NOT_FINISHED, "REVOKE_PENDING#"));
         }
-        if (!issues.isEmpty()) {
-            return new ReverseResult(new Snapshot(List.of(), List.of(), List.of()), issues, kinds, losses);
+        boolean stop = !issues.isEmpty();
+        Map<UUID, CredentialRow> existingCredentials = new HashMap<>();
+        int targetOnly = 0;
+        if (target.existingRows() instanceof ExistingRows.AllRows rows) {
+            rows.allCredentials().forEach(row -> existingCredentials.put(row.accountId(), row));
+            targetOnly = countTargetOnly(items, rows.allAccountIds());
+        }
+        if (targetOnly > 0) {
+            issues.add(Issue.of(Code.TARGET_ONLY_ACCOUNT, "platform_accounts"));
+        }
+        if (stop) {
+            return new ReverseResult(new Snapshot(List.of(), List.of(), List.of()), issues, kinds, losses, targetOnly);
         }
         Set<String> excluded = new TreeSet<>();
 
@@ -243,8 +297,6 @@ public final class IdentityReverseItemConverter {
                 lockedEmails.add(profiles.get(id).attribute("primaryEmail"));
             }
         }
-        Map<UUID, CredentialRow> existingCredentials = new HashMap<>();
-        target.existingCredentials().forEach(row -> existingCredentials.put(row.accountId(), row));
 
         // 3. 계정별로 짝을 맞춘다. 하나라도 어긋나면 그 계정은 복원하지 않는다.
         List<AccountRow> accounts = new ArrayList<>();
@@ -263,12 +315,17 @@ public final class IdentityReverseItemConverter {
             if (status == null) {
                 own.add(Issue.of(Code.MISSING_ITEM, "account-status", id));
             }
-            // 비밀번호 자격이 원래 없는 계정은 Google 가입뿐이다. 로그인 ID나 이전 표식이 남아 있으면 자격이 빠진 것이다.
+            // 비밀번호 자격이 원래 없는 계정은 Google 가입뿐이다. Google 가입의 이메일 잠금은 처음부터 인증돼 있고 만료 시각이 없다.
+            // 이메일 가입은 인증한 뒤에도 만료 시각이 남으므로, 자격과 로그인 ID 잠금이 함께 빠져도 구분된다.
             MigratedItem emailLock = emailLocks.get(id);
             boolean googleOnly = externalAccounts.contains(id) && !loginOwners.contains(id)
-                    && emailLock != null && !emailLock.has("legacyUnverified");
+                    && emailLock != null && emailLock.has("verifiedAt") && !emailLock.has("pendingExpiresAt")
+                    && !emailLock.has("legacyUnverified");
             if (cred == null && !googleOnly) {
                 own.add(Issue.of(Code.MISSING_ITEM, "CRED#PASSWORD", id));
+            }
+            if (cred == null && existingCredentials.containsKey(UUID.fromString(id))) {
+                own.add(Issue.of(Code.TARGET_CREDENTIAL_CONFLICT, "password_credentials", id));
             }
             boolean emailTakenOver = emailLock == null && profile != null && status != null
                     && "INACTIVE".equals(status.attribute("accountStatus"))
@@ -298,7 +355,7 @@ public final class IdentityReverseItemConverter {
                 if (status.has("devAiAccess")) {
                     devAiAccess = enumAttr(status, "devAiAccess", IdentityItemConverter.DEV_AI_ACCESS_VALUES, id, own);
                 }
-                checkRevocation(status, accountStatus, devAiAccess, id, own);
+                checkRevocation(status, accountStatus, devAiAccess, target.markers(), id, own);
             }
 
             String loginId = null;
@@ -404,7 +461,21 @@ public final class IdentityReverseItemConverter {
                 .thenComparing(ExternalRow::provider)
                 .thenComparing(ExternalRow::providerSubject));
 
-        return new ReverseResult(new Snapshot(accounts, creds, externals), issues, kinds, losses);
+        return new ReverseResult(new Snapshot(accounts, creds, externals), issues, kinds, losses, targetOnly);
+    }
+
+    /** 입력에 항목이 하나도 없는 기존 계정 수. */
+    private static int countTargetOnly(List<MigratedItem> items, Set<UUID> existingAccounts) {
+        Set<String> source = new HashSet<>();
+        for (MigratedItem item : items) {
+            switch (IdentityItemKind.of(item)) {
+                case PROFILE, ACCOUNT_STATUS, PASSWORD_CREDENTIAL -> source.add(ownerIdOf(item));
+                default -> {
+                    // 계정이 있다는 근거가 아니다.
+                }
+            }
+        }
+        return (int) existingAccounts.stream().filter(id -> !source.contains(id.toString())).count();
     }
 
     /**
@@ -422,17 +493,22 @@ public final class IdentityReverseItemConverter {
     }
 
     /**
-     * 회수 기준 시각(revokedAfter·mcpRevokedAfter)은 Aurora에 열이 없다. 되돌린 상태가 접근을 막으면 시각이 없어도
-     * 회수가 유지된다. 접근을 허용하는 상태면 회수가 유지된다고 볼 수 없으므로 실패로 보고한다.
+     * 회수 기준 시각(revokedAfter·mcpRevokedAfter)은 Aurora에 열이 없다. 회수 뒤 다시 부여하거나 정지를 푼 계정은
+     * "허용 + 예전 마커"가 정상 상태이므로, 되돌린 뒤에도 마커를 지킨다고 확인됐으면 되돌린다.
+     * 확인되지 않았으면 접근을 허용하는 상태의 계정은 실패로 보고한다. 값의 형식은 방식과 상관없이 본다.
      */
-    private static void checkRevocation(MigratedItem status, String accountStatus, String devAiAccess, String id,
-                                        List<Issue> own) {
+    private static void checkRevocation(MigratedItem status, String accountStatus, String devAiAccess,
+                                        RevocationMarkers markers, String id, List<Issue> own) {
+        boolean kept = switch (markers) {
+            case EXISTING_TABLE_PRESERVED, NEW_TABLE_MARKERS_RAISED -> true;
+            case NOT_CONFIRMED -> false;
+        };
         boolean active = "ACTIVE".equals(accountStatus);
-        if (status.has("revokedAfter") && longAttr(status, "revokedAfter", id, own) != null && active) {
+        if (status.has("revokedAfter") && longAttr(status, "revokedAfter", id, own) != null && active && !kept) {
             own.add(Issue.of(Code.REVOCATION_NOT_PRESERVED, "revokedAfter", id));
         }
         if (status.has("mcpRevokedAfter") && longAttr(status, "mcpRevokedAfter", id, own) != null
-                && active && "GRANTED".equals(devAiAccess)) {
+                && active && "GRANTED".equals(devAiAccess) && !kept) {
             own.add(Issue.of(Code.REVOCATION_NOT_PRESERVED, "mcpRevokedAfter", id));
         }
     }

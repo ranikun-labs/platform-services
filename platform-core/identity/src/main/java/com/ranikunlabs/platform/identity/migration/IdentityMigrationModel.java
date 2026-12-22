@@ -132,10 +132,14 @@ public final class IdentityMigrationModel {
         REVOKE_NOT_FINISHED,
         /** 값을 담을 열이 되돌릴 데이터베이스의 스키마에 없다(역변환). 속성 이름만 보고한다. */
         TARGET_SCHEMA_UNSUPPORTED,
-        /** 회수 기준 시각을 담을 열이 없고, 되돌린 상태만으로는 회수가 유지되지 않는다(역변환). */
+        /** 회수 기준 시각이 있는 계정인데 그 시각을 어떻게 지키는지 확인되지 않았다(역변환). */
         REVOCATION_NOT_PRESERVED,
         /** 이미 있는 password_credentials 행을 이 재발급 번호로 맞출 수 없다(역변환). */
         CREDENTIAL_REVISION_CONFLICT,
+        /** 자격이 없는 계정인데 되돌릴 데이터베이스에 그 계정의 password_credentials 행이 있다(역변환). */
+        TARGET_CREDENTIAL_CONFLICT,
+        /** 되돌릴 데이터베이스에만 있는 계정이 있다. 건수만 보고하고 계정은 싣지 않는다(역변환). */
+        TARGET_ONLY_ACCOUNT,
         /** 뜻을 모르는 속성이 있다. 버리면 무엇을 잃는지 알 수 없어 되돌리지 않는다(역변환). */
         UNKNOWN_ATTRIBUTE
     }

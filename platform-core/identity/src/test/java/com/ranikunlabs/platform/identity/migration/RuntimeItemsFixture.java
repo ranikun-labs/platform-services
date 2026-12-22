@@ -4,6 +4,7 @@ import com.amazonaws.services.dynamodbv2.local.main.ServerRunner;
 import com.amazonaws.services.dynamodbv2.local.server.DynamoDBProxyServer;
 import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountRegistrationAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusMirrorAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusStoreAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoConsentConfirmTokenAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
@@ -188,6 +189,13 @@ final class RuntimeItemsFixture implements AutoCloseable {
         statusService.block(id);
     }
 
+    /** 정지를 푼다. 런타임처럼 상태와 버전만 바꾸고 마커는 그대로 둔다. */
+    void unblock(UUID id) {
+        DynamoAccountStatusMirrorAdapter mirror = new DynamoAccountStatusMirrorAdapter(client, STATUS, CLOCK);
+        long version = mirror.read(id).orElseThrow().version();
+        assertThat(mirror.activateIfSuspended(id, version, version + 1)).isTrue();
+    }
+
     void markRevokePending(UUID id) {
         new DynamoAccountStatusStoreAdapter(client, STATUS, IDENTITY, CLOCK).markRevokePending(id);
     }
@@ -210,9 +218,14 @@ final class RuntimeItemsFixture implements AutoCloseable {
         client.deleteItem(b -> b.tableName(STATUS).key(Map.of("accountId", AttributeValue.fromS(id.toString()))));
     }
 
-    /** 런타임의 Dev AI 판정: 새 세션을 열 수 있으면 통과다. */
     boolean dynamoAllowsDevAi(UUID id) {
-        return new DynamoRefreshTokenAdapter(client, IDENTITY, STATUS, CLOCK, 0)
+        return dynamoAllowsDevAi(id, NOW);
+    }
+
+    /** 런타임의 Dev AI 판정: 그 시각에 새 세션을 열 수 있으면 통과다. */
+    boolean dynamoAllowsDevAi(UUID id, long issuedAt) {
+        Clock clock = Clock.fixed(Instant.ofEpochSecond(issuedAt), ZoneOffset.UTC);
+        return new DynamoRefreshTokenAdapter(client, IDENTITY, STATUS, clock, 0)
                 .open(id, RefreshMaterial.fromRawToken("probe-" + UUID.randomUUID())) instanceof OpenResult.Opened;
     }
 
