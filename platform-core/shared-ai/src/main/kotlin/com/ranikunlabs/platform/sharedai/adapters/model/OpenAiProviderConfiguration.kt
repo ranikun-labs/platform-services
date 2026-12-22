@@ -61,6 +61,19 @@ class SharedAiExecutionProperties {
     }
 }
 
+/**
+ * OpenAI SDK 진단 로그는 끈 상태로 고정한다.
+ * Spring AI가 SDK의 환경 변수 기본값을 그대로 쓰므로, 이 변수가 비어 있지 않고 off가 아니면 기동을 실패시킨다.
+ */
+internal const val SDK_LOG_ENV = "OPENAI_LOG"
+
+internal fun requireSdkDiagnosticsOff(getenv: (String) -> String?) {
+    val value = getenv(SDK_LOG_ENV)?.trim()
+    require(value.isNullOrEmpty() || value.equals("off", ignoreCase = true)) {
+        "$SDK_LOG_ENV must be unset or off in Shared AI Spring AI mode"
+    }
+}
+
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(OpenAiProviderProperties::class, SharedAiExecutionProperties::class)
 @ConditionalOnExpression(
@@ -89,12 +102,15 @@ class OpenAiProviderConfiguration {
      * 운영 Bean과 시험이 같은 생성 경로를 쓰도록 분리한 내부 함수다.
      * [baseUrlOverride]는 모듈 내부 시험에서만 로컬 서버를 향하게 하며, 설정 키로 노출하지 않는다.
      * 운영 Bean은 항상 null을 넘기므로 SDK 기본 주소를 쓴다.
+     * 진단 로그는 끈 상태로 고정한다. 환경 변수 값 판정은 [getenv]로 주입해 시험한다.
      */
     internal fun createChatModel(
         properties: OpenAiProviderProperties,
         observationRegistry: ObservationRegistry,
         baseUrlOverride: String?,
+        getenv: (String) -> String? = System::getenv,
     ): OpenAiChatModel {
+        requireSdkDiagnosticsOff(getenv)
         val optionsBuilder = OpenAiChatOptions.builder()
             .apiKey(properties.apiKey)
             .model(properties.model)

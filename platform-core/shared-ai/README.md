@@ -50,6 +50,9 @@ markers inside untrusted content are deterministically backslash-escaped.
 Adapter-local failure reasons are observable through the existing Micrometer
 telemetry seam only, and never become application or Product result fields.
 
+The OpenAI SDK diagnostic log is pinned off: Spring AI mode fails startup when `OPENAI_LOG` is set to a
+non-empty value other than `off`, because the SDK would otherwise write request and response bodies to stderr.
+
 API keys are never logged or included in provider properties' diagnostic
 representation. The host exposes only health/info Actuator endpoints by
 default; if environment/configuration diagnostics are deliberately enabled,

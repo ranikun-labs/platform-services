@@ -107,6 +107,22 @@ class OpenAiSingleAttemptContractTest {
         assertSingleModelRequest()
     }
 
+    @Test
+    fun `SDK diagnostic output stays empty for a fake question`() {
+        behavior = { respond(it, 200, SUCCESS_BODY) }
+        val originalErr = System.err
+        val captured = java.io.ByteArrayOutputStream()
+        System.setErr(java.io.PrintStream(captured, true, Charsets.UTF_8))
+        try {
+            gateway().interpret(request(query = FAKE_QUESTION))
+        } finally {
+            System.setErr(originalErr)
+        }
+
+        assertSingleModelRequest()
+        assertThat(captured.toString(Charsets.UTF_8)).isEmpty()
+    }
+
     /** 운영과 같은 생성 경로(OpenAiProviderConfiguration)로 만든 Gateway를 로컬 서버로 향하게 한다. */
     private fun gateway(): SpringAiModelGateway {
         val properties = OpenAiProviderProperties().apply {
@@ -137,10 +153,10 @@ class OpenAiSingleAttemptContractTest {
         assertThat(receivedPaths.single()).endsWith("/chat/completions")
     }
 
-    private fun request(): ModelRequest = ModelRequest(
+    private fun request(query: String = "review"): ModelRequest = ModelRequest(
         "execution-a",
         scope,
-        "review",
+        query,
         ProductFact("execution-a", scope, "tool:fact", "tool:producer", "count", "3"),
         listOf(RetrievedItem("execution-a", scope, "retriever:doc", "retriever:producer", "approved guidance")),
     )
@@ -154,6 +170,7 @@ class OpenAiSingleAttemptContractTest {
 
     private companion object {
         const val SLOW_RESPONSE_MILLIS = 3_000L
+        const val FAKE_QUESTION = "FAKE-QUESTION-MARKER-7f3a"
         const val SUCCESS_BODY = """{"id":"chatcmpl-1","object":"chat.completion","created":1,""" +
             """"model":"test-model-id","choices":[{"index":0,"message":{"role":"assistant",""" +
             """"content":"interpreted"},"finish_reason":"stop"}],""" +
