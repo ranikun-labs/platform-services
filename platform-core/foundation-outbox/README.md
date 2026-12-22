@@ -88,10 +88,10 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 - 외부 발행의 성공 보장. 발행 실패는 재시도 또는 DEAD로만 기록된다. DEAD 건의 재처리는 운영자가 requeueDead로 명시 호출할 때만 일어난다.
 - 발행 후 자동 정리. 보존 기간과 TTL은 이 모듈이 정하지 않는다.
 - 시각 정밀도 밀리초 초과. 저장소 어댑터는 밀리초로 저장하며 `OutboxEvent`는 생성 시 밀리초로 자른다.
-- 페이지네이션 완전성. DynamoDB claim은 샤드별 한 페이지만 읽는다. 한 번의 claim이 `limit`보다 적게 돌려줄 수 있고, 다음 호출이 이어서 처리한다.
-- 샤드 기아. claim은 항상 0번 샤드부터 읽는다. 앞 샤드에 건이 계속 있으면 뒤 샤드가 늦어질 수 있다(시작 샤드 회전은 아직 없다).
+- 완전한 한 번 읽기 보장. claim은 샤드 안에서 페이지를 따라 읽는다. 한 번의 claim이 `limit`보다 적게 돌려줄 수 있고, 다음 호출이 이어서 처리한다.
+- 샤드 기아. 시작 샤드는 생성 시 난수로 정하고 호출마다 한 칸씩 돈다. 호출마다 새 어댑터를 만드는 단발 실행(Lambda)에서는 호출 한 번으로 뒤 샤드 기아를 막지 못한다(확률적 완화, 알려진 한계).
 - DEAD 목록은 `listDead(cursor, limit)`로 페이지 조회하고, 재처리는 `requeueDead(eventId, expectedFence, now)`로 명시 호출한다. 자동 재처리는 없다.
-- 샤드 기아는 시작 샤드를 호출마다 한 칸씩 돌려 줄인다. 공정성의 상한은 샤드 수와 호출 빈도에 따른다.
+- 공정성의 상한은 샤드 수와 호출 빈도에 따른다. 결정적 근거는 `DynamoOutboxFairnessTest`(시드 주입)다. TCK의 공정성 시험은 새 건이 계속 들어오는 최소 조건만 본다.
 - 관측자(`OutboxObserver`) 호출의 예외는 어댑터가 삼킨다. 관측자는 던지지 말아야 하며, 던져도 claim 결과는 바뀌지 않는다.
 
 ## DynamoDB 항목 구조
@@ -104,6 +104,10 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 - 샤드는 `Math.floorMod(eventId.hashCode(), shardCount)`로 정한다. 샤드 수를 바꾸면 기존 항목의 색인 키가 맞지 않으므로 이주가 필요하다.
 
 ## 한계
+
+- DEAD 목록은 색인 파티션 `DEAD` 하나에 모인다. 건수가 많아지면 쓰기와 조회가 한 파티션에 몰린다. 현재 규모에서는 허용하고 한계로 기록한다.
+- 깨진 항목 이어 읽기에는 페이지 상한이 없다. 깨진 항목만 가득한 샤드는 한 claim 안에서 끝까지 읽는다(알려진 한계, 색인 격리는 아직 하지 않는다).
+- DEAD 목록을 페이지로 읽는 중 재처리를 하면 정렬 위치가 바뀌어 건이 빠지거나 두 번 보일 수 있다. 재처리 완료 확인은 처음부터 다시 조회한다.
 
 - 깨진 항목은 건너뛰고 관측자에 알린다. 깨진 항목이 많으면 한 claim 호출이 같은 샤드의 페이지를 더 읽는다(비용).
 
@@ -129,7 +133,7 @@ for (ClaimedEvent c : relay.claimDue(now, 50, "relay-1")) {
 
 ## 시험
 
-- `InMemoryOutboxContractTest`: TCK 17건을 인메모리 어댑터로 실행한다. 동시 claim은 두 스레드로 시험한다.
+- `InMemoryOutboxContractTest`: TCK 21건을 인메모리 어댑터로 실행한다. 동시 claim은 두 스레드로 시험한다. DynamoDB Local 어댑터도 같은 TCK를 상속해 CI에서 돈다.
 - `FoundationOutboxArchitectureTest`: 허용 의존 목록을 강제한다.
 - `dynamodb.DynamoOutboxFairnessTest`: Docker 없이 도는 공정성·페이지·관측자 시험. 앞 샤드에 새 건이 계속 있어도 뒤 샤드 건이 임대되는지, 깨진 항목 한 페이지 뒤의 정상 건이 전달되는지, 관측자 예외가 claim 결과를 바꾸지 않는지 본다.
 - `dynamodb.DynamoOutboxClaimFailureTest`: Docker 없이 도는 claim 실패 회귀 시험. 가짜 클라이언트가 N번째 쓰기에서 실패한다. 부분 임대 반환, 실패 0건 때 예외, 깨진 항목 격리를 확인한다.

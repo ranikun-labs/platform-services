@@ -315,8 +315,12 @@ public abstract class OutboxContractSuite {
 
     // ---- (5) 공정성: 샤드 기아 방지 ------------------------------------------------------------
 
+    /**
+     * 공정성의 최소 조건: 새 건이 계속 들어와도 오래된 건은 적체 건수+1번 안에 임대된다.
+     * 샤드 기아의 결정적 시험은 DynamoOutboxFairnessTest다(인메모리는 샤드가 없다).
+     */
     @Test
-    public void oldRecordBehindABacklogIsNotStarvedByRepeatedSingleClaims() {
+    public void oldRecordBehindABacklogIsNotStarvedWhileNewWorkKeepsArriving() {
         Subject s = subject();
         int backlog = 12;
         List<OutboxEvent> events = new ArrayList<>();
@@ -332,8 +336,10 @@ public abstract class OutboxContractSuite {
             List<ClaimedEvent> got = s.relay().claimDue(T0, 1, "relay-1");
             assertThat(got).hasSizeLessThanOrEqualTo(1);
             claimed = got.stream().anyMatch(c -> c.eventId().equals(old.eventId()));
+            // 새 건을 계속 넣어 적체가 줄지 않게 한다.
+            s.appendInTransaction(List.of(event(freshId("IN" + call), T0)));
         }
-        assertThat(claimed).as("old record claimed within backlog+1 single claims").isTrue();
+        assertThat(claimed).as("old record claimed within backlog+1 single claims under inflow").isTrue();
     }
 
     // ---- (4) DEAD 조회·재처리 ----------------------------------------------------------------
@@ -398,5 +404,36 @@ public abstract class OutboxContractSuite {
             assertThat(r.attempt()).as("attempt counts committed leases").isEqualTo(2);
             assertThat(r.lastError()).isEqualTo("boom-1");
         });
+    }
+
+    // ---- (4) 1MB를 넘는 DEAD 목록 ------------------------------------------------------------
+
+    @Test
+    public void deadRecordsLargerThanOneResponsePageAreAllReachedUntilTheCursorIsNull() {
+        Subject s = newSubject(new OutboxPolicy(1, List.of(Duration.ofSeconds(1)), Duration.ofSeconds(30)));
+        String bigPayload = "x".repeat(40_000);
+        int count = 30;
+        List<OutboxEvent> events = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            events.add(new OutboxEvent(freshId("BIG" + i), "notification.requested", "account-1", bigPayload, T0));
+        }
+        s.appendInTransaction(events);
+        for (int i = 0; i < count; i++) {
+            ClaimedEvent c = s.relay().claimDue(T0, 1, "relay-1").get(0);
+            assertThat(s.relay().markFailed(c, T0, "boom")).isInstanceOf(FailureOutcome.Dead.class);
+        }
+
+        // 한 응답의 합계가 1MB를 넘도록 limit을 크게 잡는다. 개수가 limit보다 적은 페이지가 나와도 커서가 null일 때까지 읽는다.
+        Set<String> seen = new java.util.HashSet<>();
+        String cursor = null;
+        for (int page = 0; page < 100; page++) {
+            DeadPage result = s.relay().listDead(cursor, count);
+            result.records().forEach(r -> seen.add(r.event().eventId()));
+            cursor = result.nextCursor();
+            if (cursor == null) {
+                break;
+            }
+        }
+        assertThat(seen).as("every DEAD record reached before the cursor is null").hasSize(count);
     }
 }
