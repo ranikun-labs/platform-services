@@ -39,7 +39,7 @@ import java.util.regex.Pattern;
  *   <li>Google로만 가입한 계정: 비밀번호 자격 없이 되돌린다(Aurora의 password_credentials 행은 필수가 아니다).</li>
  *   <li>인증 전에 이메일이 다른 가입으로 넘어간 INACTIVE 계정: INACTIVE 그대로 되돌린다.</li>
  * </ul>
- * 차단·회수 상태를 대상 스키마에 담을 수 없거나 회수가 유지된다고 확인되지 않으면 실패로 끝낸다.
+ * 차단·회수 상태를 대상 스키마에 담을 수 없으면 실패로 끝낸다. 회수가 유지된다고 확인되지 않은 실행은 성공으로 끝나지 않는다.
  *
  * <p>시각: 정방향이 쓴 마이크로초 보조 속성({@code <속성>Micros})을 읽어 원천 마이크로초를 복원한다(RPL-565).
  * 보조 속성이 없는 항목(구 형식, 또는 런타임 UpdateItem이 초 속성만 갱신하고 보조 속성을 REMOVE한 뒤의 항목)은
@@ -106,7 +106,7 @@ public final class IdentityReverseItemConverter {
         EXISTING_TABLE_PRESERVED,
         /** 테이블을 새로 만들었고, 상태 행이 있는 모든 계정의 두 마커를 규칙대로 올리는 일을 마쳤다. */
         NEW_TABLE_MARKERS_RAISED,
-        /** 확인하지 못했다. 마커가 있고 접근이 허용된 계정이 있으면 실패로 끝낸다. */
+        /** 확인하지 못했다. 사전 점검으로만 쓰며 성공으로 끝나지 않는다({@link Outcome#PRECHECK_ONLY}). */
         NOT_CONFIRMED
     }
 
@@ -159,24 +159,44 @@ public final class IdentityReverseItemConverter {
         EXTERNAL_COLUMNS
     }
 
+    /** 전체 결과. 성공은 {@link #PASSED} 하나뿐이다. */
+    public enum Outcome {
+        /** 문제가 없고 마커를 지키는 방식도 확인됐다. */
+        PASSED,
+        /** 찾은 문제는 없지만 마커를 지키는 방식을 확인하지 못했다. 성공이 아니다. 이 결과로 적재하거나 쓰기를 열지 않는다. */
+        PRECHECK_ONLY,
+        /** 문제가 하나 이상 있다. 마커 확인 여부와 상관없다. */
+        FAILED
+    }
+
     /**
-     * 복원 결과. 문제가 하나라도 있으면 {@link #passed()}는 거짓이고, 문제 계정의 데이터는 snapshot에 없다.
+     * 복원 결과. 문제가 하나라도 있거나 마커를 지키는 방식을 확인하지 못했으면 {@link #passed()}는 거짓이다.
+     * 문제 계정의 데이터는 snapshot에 없다.
      *
+     * @param markers 호출자가 선언한 마커 처리 방식. 전체 결과를 정하는 데 쓴다
      * @param kinds  입력 항목의 종류별 건수. 합은 입력 항목 수와 같다. 버린 종류와 멈춘 종류도 들어 있다
      * @param losses 되돌리지 못한 값의 종류별 건수
      * @param targetOnlyAccounts 되돌릴 데이터베이스에만 있고 입력에 없는 계정 수. 0이 아니면 실패다
      */
-    public record ReverseResult(Snapshot snapshot, List<Issue> issues, Map<IdentityItemKind, Integer> kinds,
-                                Map<Loss, Integer> losses, int targetOnlyAccounts) {
+    public record ReverseResult(RevocationMarkers markers, Snapshot snapshot, List<Issue> issues,
+                                Map<IdentityItemKind, Integer> kinds, Map<Loss, Integer> losses, int targetOnlyAccounts) {
         public ReverseResult {
+            Objects.requireNonNull(markers, "markers");
             Objects.requireNonNull(snapshot, "snapshot");
             issues = List.copyOf(issues);
             kinds = Collections.unmodifiableMap(new TreeMap<>(kinds));
             losses = Collections.unmodifiableMap(new TreeMap<>(losses));
         }
 
+        public Outcome outcome() {
+            if (!issues.isEmpty()) {
+                return Outcome.FAILED;
+            }
+            return markers == RevocationMarkers.NOT_CONFIRMED ? Outcome.PRECHECK_ONLY : Outcome.PASSED;
+        }
+
         public boolean passed() {
-            return issues.isEmpty();
+            return outcome() == Outcome.PASSED;
         }
     }
 
@@ -208,7 +228,8 @@ public final class IdentityReverseItemConverter {
             issues.add(Issue.of(Code.TARGET_ONLY_ACCOUNT, "platform_accounts"));
         }
         if (stop) {
-            return new ReverseResult(new Snapshot(List.of(), List.of(), List.of()), issues, kinds, losses, targetOnly);
+            return new ReverseResult(target.markers(), new Snapshot(List.of(), List.of(), List.of()), issues, kinds, losses,
+                    targetOnly);
         }
         Set<String> excluded = new TreeSet<>();
 
@@ -461,7 +482,7 @@ public final class IdentityReverseItemConverter {
                 .thenComparing(ExternalRow::provider)
                 .thenComparing(ExternalRow::providerSubject));
 
-        return new ReverseResult(new Snapshot(accounts, creds, externals), issues, kinds, losses, targetOnly);
+        return new ReverseResult(target.markers(), new Snapshot(accounts, creds, externals), issues, kinds, losses, targetOnly);
     }
 
     /** 입력에 항목이 하나도 없는 기존 계정 수. */

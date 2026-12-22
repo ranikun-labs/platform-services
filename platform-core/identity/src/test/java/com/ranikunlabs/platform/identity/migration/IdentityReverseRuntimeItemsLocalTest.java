@@ -12,6 +12,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapsh
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.ExistingRows;
 import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.Loss;
+import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.Outcome;
 import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.ReverseResult;
 import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.RevocationMarkers;
 import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.Target;
@@ -282,6 +283,38 @@ class IdentityReverseRuntimeItemsLocalTest {
         assertThat(result.losses()).containsEntry(Loss.REVOKED_AFTER, 1).containsEntry(Loss.MCP_REVOKED_AFTER, 2);
     }
 
+    /** 마커가 없는 계정뿐이거나 계정이 하나도 없어도, 확인하지 못한 실행은 성공으로 끝나지 않는다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void 마커_처리_방식을_확인하지_못하면_문제가_없어도_성공이_아니다(boolean withAccount) {
+        if (withAccount) {
+            runtime.signUpVerified("ann", "ann@example.test");
+        }
+
+        ReverseResult result = reverse(runtime.dump(), emptyTarget(LATEST));
+
+        assertThat(result.issues()).isEmpty();
+        assertThat(result.snapshot().accounts()).hasSize(withAccount ? 1 : 0);
+        assertThat(result.passed()).isFalse();
+        assertThat(result.outcome()).isEqualTo(Outcome.PRECHECK_ONLY);
+    }
+
+    @ParameterizedTest
+    @EnumSource(RevocationMarkers.class)
+    void 문제가_있으면_마커_확인_여부와_상관없이_실패다(RevocationMarkers markers) {
+        UUID ann = runtime.signUpVerified("ann", "ann@example.test");
+        List<MigratedItem> noCredential = runtime.dump().stream().filter(i -> !"CRED#PASSWORD".equals(i.sk())).toList();
+        Target target = new Target(LATEST, markers, new ExistingRows.ConfirmedEmpty());
+
+        ReverseResult result = reverse(noCredential, target);
+
+        assertThat(result.issues()).contains(Issue.of(Code.MISSING_ITEM, "CRED#PASSWORD", ann.toString()));
+        assertThat(result.outcome()).isEqualTo(Outcome.FAILED);
+        assertThat(result.passed()).isFalse();
+        assertThat(reverse(runtime.dump(), target).outcome())
+                .isEqualTo(markers == RevocationMarkers.NOT_CONFIRMED ? Outcome.PRECHECK_ONLY : Outcome.PASSED);
+    }
+
     @Test
     void 자격과_로그인_잠금이_함께_빠진_이메일_가입은_Google_전용으로_보지_않는다() {
         UUID ann = runtime.signUpVerified("ann", "ann@example.test");
@@ -349,7 +382,8 @@ class IdentityReverseRuntimeItemsLocalTest {
                 Issue.of(Code.TARGET_SCHEMA_UNSUPPORTED, "devAiAccess", revoked.toString()));
         assertThat(statusAndAccess(beforeV5)).containsOnlyKeys(blocked);
 
-        assertThat(reverse(items, emptyTarget(5)).passed()).isTrue();
+        assertThat(reverse(items, new Target(5, RevocationMarkers.EXISTING_TABLE_PRESERVED, new ExistingRows.ConfirmedEmpty()))
+                .passed()).isTrue();
     }
 
     @ParameterizedTest
@@ -448,7 +482,7 @@ class IdentityReverseRuntimeItemsLocalTest {
     }
 
     private static Target existing(Set<UUID> accounts, List<CredentialRow> credentials) {
-        return new Target(LATEST, RevocationMarkers.NOT_CONFIRMED, new ExistingRows.AllRows(accounts, credentials));
+        return new Target(LATEST, RevocationMarkers.EXISTING_TABLE_PRESERVED, new ExistingRows.AllRows(accounts, credentials));
     }
 
     private static ReverseResult reverse(List<MigratedItem> items, Target target) {
