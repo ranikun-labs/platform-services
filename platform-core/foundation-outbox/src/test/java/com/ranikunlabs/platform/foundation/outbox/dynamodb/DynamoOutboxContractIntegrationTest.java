@@ -181,6 +181,24 @@ class DynamoOutboxContractIntegrationTest extends OutboxContractSuite {
         assertThat(adapter.listQuarantined(null, 10).keys()).containsExactly("OUTBOX#C");
     }
 
+    /** 같은 샤드 앞쪽의 임대 불가 항목(모르는 상태값) 30건 뒤의 정상 건도 실제 색인 페이지를 넘어 한 호출 안에서 임대된다. */
+    @Test
+    void thirtyUnclaimableItemsInFrontOfAHealthyItemDoNotHideItFromTheSameShard() {
+        String table = createTable();
+        DynamoOutboxAdapter adapter = adapterOver(table, POLICY);
+        String shard = "DUE#0";
+        for (int i = 1; i <= 30; i++) {
+            Map<String, AttributeValue> item = rawItem("U" + i, i, shard, true);
+            item.put("status", s("FUTURE_STATUS"));
+            putRaw(table, item);
+        }
+        putRaw(table, rawItem("H", 31, shard, true));
+
+        List<ClaimedEvent> claimed = adapter.claimDue(NOW, 1, "relay-1");
+
+        assertThat(claimed).extracting(ClaimedEvent::eventId).containsExactly("H");
+    }
+
     private static String dueShard(String eventId) {
         return "DUE#" + Math.floorMod(eventId.hashCode(), SHARDS);
     }
