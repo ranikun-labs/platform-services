@@ -203,7 +203,7 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
         List<TransactWriteItem> items = List.of(
                 DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
                         update, condition, names, values),
-                pendingCheck(accountId));
+                pendingCheck(identityTable, accountId));
         return switch (transactions.execute(items, SecureTokenGenerator.uuidV4().toString())) {
             case DynamoTransactions.Committed ignored -> WriteResult.COMMITTED;
             // 인덱스 1은 회수 표식 확인이다. 계정 조건 실패(0)와 구분해 돌려준다.
@@ -239,7 +239,7 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
         List<TransactWriteItem> items = List.of(
                 DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
                         update, condition, names, values),
-                pendingCheck(accountId),
+                pendingCheck(identityTable, accountId),
                 DynamoTransactions.put(identityTable, auditItem, "attribute_not_exists(#pk)",
                         Map.of("#pk", "pk"), Map.of()));
         return switch (transactions.execute(items, SecureTokenGenerator.uuidV4().toString())) {
@@ -317,8 +317,8 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
     }
 
 
-    /** 미완료 회수 표식이 없어야 한다(종결된 항목은 허용). 부여 Transact의 두 번째 항목이다. */
-    private TransactWriteItem pendingCheck(UUID accountId) {
+    /** 미완료 회수 표식이 없어야 한다(종결된 항목은 허용). 운영자 부여와 이메일 인증 자동 부여가 같은 조건을 쓴다. */
+    static TransactWriteItem pendingCheck(String identityTable, UUID accountId) {
         return DynamoTransactions.check(identityTable, pendingKey(accountId),
                 "attribute_not_exists(#pk) OR attribute_exists(#res)",
                 Map.of("#pk", "pk", "#res", RESOLVED_AT), Map.of());

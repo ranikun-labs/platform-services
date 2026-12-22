@@ -9,10 +9,11 @@ import java.util.Objects;
 import java.util.UUID;
 
 /**
- * Dev AI 자격(Beta 이용 권한) 판정. 자동 부여는 하지 않는다(RPL-446, 2026-12-18 Owner 결정).
+ * Dev AI 자격(Beta 이용 권한) 판정. 이 클래스는 읽기만 한다.
  *
- * <p>가입·이메일 인증·로그인 어디서도 {@code devAiAccess}를 쓰지 않는다. 권한은 운영자 부여 절차
- * ({@code DevAiAccessService.grant}, CLI {@code grant --account-id})로만 생긴다. 이 클래스는 읽기만 한다.
+ * <p>자격은 계정을 검증하는 쓰기(이메일 인증 완료, Google 신규 가입)와 운영자 부여 절차
+ * ({@code DevAiAccessService.grant}, CLI {@code grant --account-id})에서만 생긴다(RPL-446, 2026-12-22 Owner 결정: Open Beta).
+ * 로그인·갱신·OAuth는 자격을 만들거나 복구하지 않는다.
  * 행 없음·비ACTIVE·{@code devAiAccess}가 GRANTED가 아닌 모든 값(없음·REVOKED·알 수 없는 값)은 NOT_GRANTED다(fail-closed).
  * 과거에 남아 있을 수 있는 부여 표식(GRANT_PENDING#)은 읽지 않으므로 권한을 만들지 못한다.
  */

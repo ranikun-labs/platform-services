@@ -6,9 +6,13 @@
 ## 1. 범위
 
 - 운영자 HTTP API는 만들지 않는다. 이 runbook은 승인된 절차로 Core 메서드를 호출할 때의 순서와 확인 항목만 정한다.
+- Open Beta(RPL-446, 2026-12-22 Owner 결정): 새 Dev AI 계정은 이메일 인증 완료 또는 Google 신규 가입 때 자격을 자동으로 받는다. 운영자 부여는 필요 없다.
+  - 값이 이미 있거나(`REVOKED` 등) 미완료 회수 표식이 열려 있으면 이메일 인증만 완료되고 자격은 생기지 않는다.
+  - 운영자 부여가 필요한 경우는 두 가지다: Open Beta 이전에 인증을 마쳐 값이 없는 계정, 회수 뒤 재부여할 계정. 이전 계정은 자동으로 소급하지 않으므로 §2-2로 계정마다 부여한다.
+  - Carelog·Finance 가입 계정에는 자격이 자동으로 생기지 않는다.
 - 부여 대상 메서드: `DevAiAccessService.grant(accountId)`. 운영자 CLI `grant --account-id`로만 호출한다.
 - 운영자 회수는 `revoke` 명령(§3-1)으로 실행한다. 서버 쪽 쓰기는 `AccountStatusCommandService.revokeDevAiByOperator` 한 곳이다.
-- 모든 호출은 감사 기록(`identity.dev-ai-audit` 로거, §4)을 남긴다.
+- 운영자 호출은 모두 감사 기록(`identity.dev-ai-audit` 로거, §4)을 남긴다.
 - 기능은 기본 OFF다. 판정은 사본의 `devAiAccess`가 정확히 `GRANTED`일 때만 허용한다.
 
 ## 2. 부여 (grant)
@@ -140,6 +144,7 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
 
 ## 4. 감사 기록
 
+- 자동 부여는 이 로거에 남지 않는다. identity 테이블의 계정 감사 항목(`action=EMAIL_VERIFIED` 또는 `DEV_AI_GOOGLE_SIGNUP`)에 `reason=OPEN_BETA_AUTO_GRANT`로 남는다. `reason`이 없는 `EMAIL_VERIFIED`는 자격을 주지 않은 인증이다. 운영자 부여는 `action=DEV_AI_GRANT`다.
 - 형식: `dev_ai_audit operationId=<uuid> operation=<GRANT|REVOKE|RECONCILE_REVOKE> accountRef=<32자 hex> outcome=<결과> operator=<검증된 AWS 주체 ARN 또는 ->`.
 - 원본 accountId는 로그에 남지 않는다. `accountRef`는 계정 UUID(소문자 정규형)의 SHA-256 앞 32자다. 키 없는 해시라서 후보 UUID를 가진 쪽은 같은 값을 계산해 대조할 수 있다(알려진 한계).
 - `operationId`는 호출마다 새로 만든 UUID다. 한 번의 부여·회수 호출을 로그 줄 단위로 추적할 때 쓴다.

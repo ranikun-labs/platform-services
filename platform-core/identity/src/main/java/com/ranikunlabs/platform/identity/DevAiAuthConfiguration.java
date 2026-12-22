@@ -108,7 +108,7 @@ public class DevAiAuthConfiguration {
         var hmac = new HmacEmailIndexKeyer(emailKeys);
 
         var statusStore = new DynamoAccountStatusStoreAdapter(dynamo, statusTable, identity, clock);
-        // 자동 부여 없음(RPL-446). 판정은 읽기만 한다. 부여 표식(GRANT_PENDING#)은 더 이상 쓰이지 않는다.
+        // 판정은 읽기만 한다. Open Beta 자격은 인증 완료·Google 신규 가입의 Transact가 쓴다(RPL-446). 부여 표식(GRANT_PENDING#)은 더 이상 쓰이지 않는다.
         var entitlement = new DevAiEntitlementService(statusStore);
 
         VerificationCodeSender sender;
