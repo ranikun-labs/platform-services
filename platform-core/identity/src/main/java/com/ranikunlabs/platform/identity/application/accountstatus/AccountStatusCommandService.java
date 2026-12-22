@@ -337,7 +337,7 @@ public class AccountStatusCommandService {
     }
 
     /** 로그용 계정 참조. 감사 어댑터(Slf4jDevAiAuditAdapter.accountRef)와 같은 방식이다(UUID 소문자 SHA-256 앞 32자리). */
-    static String accountRef(UUID accountId) {
+    public static String accountRef(UUID accountId) {
         String canonical = accountId.toString().toLowerCase(Locale.ROOT);
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));

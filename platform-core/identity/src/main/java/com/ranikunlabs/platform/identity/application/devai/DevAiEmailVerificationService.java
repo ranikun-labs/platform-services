@@ -1,8 +1,10 @@
 package com.ranikunlabs.platform.identity.application.devai;
 
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort;
 import com.ranikunlabs.platform.identity.application.port.devai.DevAiAccountDirectory;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailSendQuota;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore.ConfirmResult;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore.PendingCode;
@@ -67,6 +69,7 @@ public class DevAiEmailVerificationService {
     private final DevAiAccountDirectory directory;
     private final AccountStatusStorePort status;
     private final EmailVerificationStore store;
+    private final EmailSendQuota sendQuota;
     private final VerificationCodeHasher hasher;
     private final VerificationCodeSender sender;
     private final Clock clock;
@@ -74,12 +77,13 @@ public class DevAiEmailVerificationService {
     private final ResponseTimeFloor floor;
 
     public DevAiEmailVerificationService(
-            DevAiAccountDirectory directory, AccountStatusStorePort status, EmailVerificationStore store,
+            DevAiAccountDirectory directory, AccountStatusStorePort status, EmailVerificationStore store, EmailSendQuota sendQuota,
             VerificationCodeHasher hasher, VerificationCodeSender sender,
             Clock clock, Settings settings, ResponseTimeFloor floor) {
         this.directory = Objects.requireNonNull(directory);
         this.status = Objects.requireNonNull(status);
         this.store = Objects.requireNonNull(store);
+        this.sendQuota = Objects.requireNonNull(sendQuota);
         this.hasher = Objects.requireNonNull(hasher);
         this.sender = Objects.requireNonNull(sender);
         this.clock = Objects.requireNonNull(clock);
@@ -137,6 +141,11 @@ public class DevAiEmailVerificationService {
             written = 0;
             lastAttemptAt = 0;
         }
+        // 이 주소로 보낼 수 있는 하루 발송 수를 먼저 예약한다(RPL-450). 새 코드를 쓰기 전이라 상한에 닿아도 기존 코드는 그대로 유효하다.
+        // 이후 코드 쓰기나 발송이 실패해도 예약은 되돌리지 않는다. 응답은 같다.
+        if (!sendQuota.reserve(email.get())) {
+            return RequestResult.ACCEPTED;
+        }
         String code = newCode();
         if (!store.issue(id, hasher.hash(id, code), now, now + settings.codeTtlSeconds(), carried, written, lastAttemptAt,
                 existing.map(PendingCode::issuedAt).orElse(null))) {
@@ -146,7 +155,7 @@ public class DevAiEmailVerificationService {
             sender.send(email.get(), code, settings.codeTtlSeconds());
         } catch (VerificationCodeSender.SendFailedException failure) {
             // 발송 실패도 202로 통일한다(계정 존재 여부가 응답 코드로 드러나지 않게). 실패는 내부 로그에만 남기고 이메일은 싣지 않는다.
-            LOG.warn("verification code delivery failed (accountId={})", id);
+            LOG.warn("verification code delivery failed accountRef={}", AccountStatusCommandService.accountRef(id));
             return RequestResult.ACCEPTED;
         }
         return RequestResult.ACCEPTED;
