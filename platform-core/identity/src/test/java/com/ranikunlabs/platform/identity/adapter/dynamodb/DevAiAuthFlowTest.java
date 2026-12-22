@@ -180,7 +180,7 @@ class DevAiAuthFlowTest {
             LoginSuccess ok = (LoginSuccess) services.session().login("bob.dev", "correct-horse");
             Claims claims = Jwts.parser().verifyWith(Keys.hmacShaKeyFor(env.signingKey)).build()
                     .parseSignedClaims(ok.access().value()).getPayload();
-            assertThat(claims.keySet()).containsExactlyInAnyOrder("iss", "aud", "sub", "jti", "iat", "exp");
+            assertThat(claims.keySet()).containsExactlyInAnyOrder("iss", "aud", "sub", "jti", "iat", "exp", "login_at", "login_method", "login_ref");
             assertThat(claims.getIssuer()).isEqualTo(ISSUER);
             assertThat(claims.getAudience()).containsExactly(AUDIENCE);
             assertThat(claims.getSubject()).isEqualTo(env.accountOf("bob.dev").toString());

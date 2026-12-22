@@ -234,7 +234,7 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
     public void recordRefusal(UUID accountId, String action, String entry, long now) {
         try {
             dynamo.putItem(PutItemRequest.builder().tableName(identityTable)
-                    .item(auditItem(accountId, action, entry, "REFUSED", now))
+                    .item(auditItem(accountId, action, entry, "REFUSED", null, now))
                     .conditionExpression("attribute_not_exists(#pk)")
                     .expressionAttributeNames(Map.of("#pk", "pk")).build());
         } catch (SdkException failure) {
@@ -242,10 +242,15 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
         }
     }
 
-    /** 부록 M.4의 감사 항목. 계정은 pk에만 있고 이메일·sub·토큰·연결 요청 값은 넣지 않는다. */
-    static Map<String, AttributeValue> auditItem(UUID accountId, String action, String entry, String result, long now) {
-        return Map.of("pk", s("ACCT#" + accountId), "sk", s("AUDIT#" + now + "#" + SecureTokenGenerator.uuidV4()),
-                "action", s(action), "at", n(now), "result", s(result), "entry", s(entry));
+    /** 부록 M.4의 감사 항목. reason은 고정 사유 코드이고 없을 수 있다. 계정은 pk에만 있고 이메일·sub·토큰·연결 요청 값은 넣지 않는다. */
+    static Map<String, AttributeValue> auditItem(UUID accountId, String action, String entry, String result,
+                                                 String reason, long now) {
+        Map<String, AttributeValue> item = new java.util.HashMap<>(Map.of("pk", s("ACCT#" + accountId), "sk", s("AUDIT#" + now + "#" + SecureTokenGenerator.uuidV4()),
+                "action", s(action), "at", n(now), "result", s(result), "entry", s(entry)));
+        if (reason != null) {
+            item.put("reason", s(reason));
+        }
+        return item;
     }
 
     private Map<String, AttributeValue> get(String table, Map<String, AttributeValue> key) {

@@ -12,6 +12,9 @@ import com.ranikunlabs.platform.identity.application.port.handoff.HandoffRecord;
 import com.ranikunlabs.platform.identity.application.port.handoff.IdentityHandoffStorePort;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
 import com.ranikunlabs.platform.identity.core.DevAiScope;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -34,6 +37,8 @@ import java.util.regex.Pattern;
  * <p>Out of scope here: the consent screen, the HTTP endpoint, and the Dev AI entitlement check (O-18).
  */
 public class IdentityBridgeHandoffService {
+
+    private static final Logger LOG = LoggerFactory.getLogger(IdentityBridgeHandoffService.class);
 
     /** Maximum handoff lifetime (contract §10.3). */
     static final long HANDOFF_LIFETIME_SECONDS = 60L;
@@ -135,7 +140,7 @@ public class IdentityBridgeHandoffService {
     /**
      * Confirms consent and creates the one-time login bridge handoff (contract §10.2 G1, G2, G4).
      *
-     * <p>Order: format checks, mirror read (ACTIVE and Dev AI GRANTED), consent token consume, then one
+     * <p>Order: format checks, mirror read (ACTIVE and Dev AI GRANTED), recent login (M.3), consent token consume, then one
      * conditional PutItem. {@code consentedAt} is this Core's own server clock; the client never supplies it.
      * {@code consentedAt} is the consent marker, so no separate consent flag is written. The raw nonce is
      * returned once and never stored or logged.
@@ -156,7 +161,8 @@ public class IdentityBridgeHandoffService {
             String bindingHash,
             String consentToken,
             String bearerSha256,
-            String scope
+            String scope,
+            LoginEvidence login
     ) {
         Objects.requireNonNull(accountId);
         if (clientId == null || clientId.isBlank()) {
@@ -181,9 +187,13 @@ public class IdentityBridgeHandoffService {
         if (!stored.get().devAiGranted()) {
             throw new HandoffFailureException(Reason.DEV_AI_NOT_GRANTED);
         }
-        switch (consentTokens.consume(new ConsentConfirmTokenPort.Claim(consentToken, accountId, clientId, interactionUid, bearerSha256, scope))) {
+        // 동의 토큰을 소비하기 전에 본다. 여기서 거부하면 토큰도 핸드오프도 그대로다.
+        requireLoginFor(login, interactionUid);
+        switch (consentTokens.consume(new ConsentConfirmTokenPort.Claim(consentToken, accountId, clientId, interactionUid, bearerSha256, scope, login))) {
             case CONSUMED -> { }
             case EXPIRED -> throw new HandoffFailureException(Reason.CONSENT_TOKEN_EXPIRED);
+            // 같은 인증을 다른 연결 요청이 이미 썼다. 토큰은 소비되지 않았다.
+            case LOGIN_ALREADY_USED -> throw recentLoginRequired();
             case INVALID -> throw new HandoffFailureException(Reason.CONSENT_TOKEN_INVALID);
         }
 
@@ -218,7 +228,7 @@ public class IdentityBridgeHandoffService {
     /**
      * Issues the one-time G4 consent confirmation token for the consent screen (contract §10.2 G4, RPL-447).
      *
-     * <p>Order: format checks, mirror read (ACTIVE and Dev AI GRANTED), then the store issues the token bound to
+     * <p>Order: format checks, mirror read (ACTIVE and Dev AI GRANTED), recent login (M.3), then the store issues the token bound to
      * the account, interaction, and client. The raw token is returned once and never stored or logged.
      *
      * @param accountId      the account authenticated by the Bearer token (never read from the request body)
@@ -229,7 +239,7 @@ public class IdentityBridgeHandoffService {
      *         when the token store is down. Fail-closed, no token.
      */
     public String issueConsentToken(UUID accountId, String clientId, String interactionUid, String bearerSha256,
-                                    String scope) {
+                                    String scope, LoginEvidence login) {
         Objects.requireNonNull(accountId);
         requireBearerSha256(bearerSha256);
         requireCanonicalScope(scope);
@@ -246,6 +256,7 @@ public class IdentityBridgeHandoffService {
         if (!stored.get().devAiGranted()) {
             throw new HandoffFailureException(Reason.DEV_AI_NOT_GRANTED);
         }
+        requireLoginFor(login, interactionUid);
         return consentIssuer.issue(accountId, clientId, interactionUid, bearerSha256, scope);
     }
 
@@ -258,11 +269,14 @@ public class IdentityBridgeHandoffService {
      *
      * @param disconnectKey  the idempotency key the browser made before its first request (contract §10.2 (h))
      * @param interactionUid the disconnect interaction created by the OAuth Lambda
+     * @param login          what the server recorded at login. A Google login must have completed within the last 600 seconds
+     *                       (appendix M.7.6); other logins are not affected
      * @throws HandoffFailureException with a fixed reason for refusals
      */
     public HandoffGrant createDisconnectHandoff(UUID accountId, String clientId, String disconnectKey,
-                                                String bindingHash, String interactionUid) {
+                                                String bindingHash, String interactionUid, LoginEvidence login) {
         Objects.requireNonNull(accountId);
+        Objects.requireNonNull(login);
         if (!disconnectEnabled) {
             throw new HandoffFailureException(Reason.DISCONNECT_DISABLED);
         }
@@ -282,6 +296,9 @@ public class IdentityBridgeHandoffService {
         if (stored.isEmpty() || stored.get().status() != AccountStatus.ACTIVE) {
             throw new HandoffFailureException(Reason.ACCOUNT_NOT_ACTIVE);
         }
+        if (login.isGoogle() && !login.recentGoogle(clock.instant().getEpochSecond())) {
+            throw recentLoginRequired();
+        }
 
         String nonce = newNonce();
         long createdAt = clock.instant().getEpochSecond();
@@ -300,6 +317,21 @@ public class IdentityBridgeHandoffService {
             throw new HandoffFailureException(Reason.NONCE_COLLISION);
         }
         return new HandoffGrant(nonce, expiresAt);
+    }
+
+    /**
+     * 연결 동의에는 이 연결 요청으로 시작한 로그인이 필요하고, 비밀번호 로그인은 최근이어야 한다(부록 M.3). 발급과 확정이 각각 검사한다.
+     * 로그에는 식별자 없는 고정 코드만 남긴다.
+     */
+    private void requireLoginFor(LoginEvidence login, String interactionUid) {
+        if (login == null || !login.boundTo(interactionUid) || !login.recentPassword(clock.instant().getEpochSecond())) {
+            throw recentLoginRequired();
+        }
+    }
+
+    private static HandoffFailureException recentLoginRequired() {
+        LOG.info("dev ai request refused: reason=recent_login_required");
+        return new HandoffFailureException(Reason.RECENT_LOGIN_REQUIRED);
     }
 
     /** G5: only the canonical form is accepted. A scope that would change under normalization is refused, not repaired. */

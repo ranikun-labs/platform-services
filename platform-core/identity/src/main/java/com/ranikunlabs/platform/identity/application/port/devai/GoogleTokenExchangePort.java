@@ -16,7 +16,7 @@ public interface GoogleTokenExchangePort {
 
     /**
      * id_token payload의 검사 대상 claim. 값은 응답·로그에 되돌리지 않는다.
-     * hd는 Google Workspace 도메인(없으면 null), authTime은 auth_time(없으면 null)이다.
+     * hd는 Google Workspace 도메인(없으면 null), authTime은 auth_time(없거나 정수가 아니면 null)이다.
      */
     record GoogleIdToken(String iss, String sub, String aud, String azp, String nonce, String email,
                          Boolean emailVerified, Long exp, Long iat, String hd, Long authTime) {

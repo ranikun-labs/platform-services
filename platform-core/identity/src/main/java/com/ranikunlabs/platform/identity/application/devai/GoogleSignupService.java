@@ -15,6 +15,8 @@ import com.ranikunlabs.platform.identity.application.port.devai.SessionOpening;
 import com.ranikunlabs.platform.identity.application.port.devai.TermsConsent;
 import com.ranikunlabs.platform.identity.application.port.devai.TermsConsentPort;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
+import com.ranikunlabs.platform.identity.core.MaskedEmail;
 import com.ranikunlabs.platform.identity.core.TermsCatalog;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import org.slf4j.Logger;
@@ -149,7 +151,7 @@ public class GoogleSignupService {
             return Optional.empty();
         }
         String email = pending.kind() == Kind.SIGNUP ? pending.email() : directory.primaryEmail(pending.accountId()).orElse("");
-        return Optional.of(new View(pending.kind(), mask(email),
+        return Optional.of(new View(pending.kind(), MaskedEmail.of(email),
                 terms.current(now).map(TermsCatalog.Version::version).orElse(""), ageRequired(pending, now),
                 pending.expiresAt() - now.getEpochSecond()));
     }
@@ -182,7 +184,7 @@ public class GoogleSignupService {
         ConsentEntry entry = entryOf(pending);
         return switch (accounts.confirmSignup(GoogleOidcLoginService.sha256Hex(cookie), pending.sub(), pending.email(),
                 SecureTokenGenerator.uuidV4(), consent.at(), consent)) {
-            case GoogleAccountPort.Created created -> open(created.accountId(), entry);
+            case GoogleAccountPort.Created created -> open(created.accountId(), pending, entry);
             case GoogleAccountPort.PendingGone ignored -> refused("signup_expired", new Expired());
             case GoogleAccountPort.EmailInUse inUse -> {
                 audit(inUse.accountId(), GoogleOidcLoginService.AUDIT_EMAIL_IN_USE, entry);
@@ -197,7 +199,7 @@ public class GoogleSignupService {
         ConsentEntry entry = entryOf(pending);
         return switch (pendings.confirmReagreement(GoogleOidcLoginService.sha256Hex(cookie), pending.accountId(), pending.authenticatedAt(),
                 consent, GoogleOidcLoginService.entryKind(entry), consent.at())) {
-            case DONE -> open(pending.accountId(), entry);
+            case DONE -> open(pending.accountId(), pending, entry);
             case EXPIRED -> refused("signup_expired", new Expired());
             case NOT_GRANTED -> {
                 audit(pending.accountId(), GoogleOidcLoginService.AUDIT_NOT_GRANTED, entry);
@@ -207,8 +209,10 @@ public class GoogleSignupService {
     }
 
     /** 세션은 기존 로그인과 같은 판정으로 연다. 열지 못해도 만든 계정과 동의 기록은 남고, 다시 로그인하면 된다. */
-    private Result open(UUID accountId, ConsentEntry entry) {
-        var opening = new SessionOpening(new SessionOpening.Audit(GoogleOidcLoginService.AUDIT_LOGIN, GoogleOidcLoginService.entryKind(entry)));
+    private Result open(UUID accountId, Pending pending, ConsentEntry entry) {
+        var opening = new SessionOpening(// 로그인 완료 시각은 저장해 둔 콜백 시각이다. 확인 화면에서 보낸 시간만큼 늘어나지 않는다.
+                LoginEvidence.google(pending.authenticatedAt(), pending.interactionUid(), SecureTokenGenerator.urlToken()),
+                new SessionOpening.Audit(GoogleOidcLoginService.AUDIT_LOGIN, GoogleOidcLoginService.entryKind(entry), null));
         return switch (session.openSession(accountId, opening)) {
             case DevAiSessionService.LoginSuccess ok -> new Confirmed(ok.access(), ok.refreshToken(), ok.refreshMaxAgeSeconds(), entry);
             case DevAiSessionService.LoginNotGranted ignored -> {
@@ -275,11 +279,5 @@ public class GoogleSignupService {
 
     private static boolean before(Long marker, long authenticatedAt) {
         return marker == null || marker < authenticatedAt;
-    }
-
-    /** 첫 글자와 도메인만 보인다. */
-    static String mask(String email) {
-        int at = email.lastIndexOf('@');
-        return at < 1 ? "" : email.substring(0, email.offsetByCodePoints(0, 1)) + "***" + email.substring(at);
     }
 }

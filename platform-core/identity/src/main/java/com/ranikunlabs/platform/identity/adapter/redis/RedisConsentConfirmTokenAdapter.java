@@ -30,6 +30,9 @@ import java.util.UUID;
  * <p>Expiry is reported as {@link ConsentConfirmTokenPort.Outcome#INVALID}, not {@code EXPIRED}. {@code GETDEL}
  * returns nothing for both an expired key and a used key, so the two cannot be told apart without extra state.
  *
+ * <p>This adapter does not record the use of a login ({@code login}). It serves only product Bearers, which carry no login
+ * evidence and are refused before consume; Dev AI tokens always use the DynamoDB adapter.
+ *
  * <p>Every Redis failure is a {@link ConsentConfirmTokenStoreUnavailableException} (fail-closed).
  */
 public class RedisConsentConfirmTokenAdapter implements ConsentConfirmTokenIssuePort, ConsentConfirmTokenPort {

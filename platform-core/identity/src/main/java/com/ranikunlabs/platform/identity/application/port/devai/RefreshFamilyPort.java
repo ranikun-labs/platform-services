@@ -1,5 +1,7 @@
 package com.ranikunlabs.platform.identity.application.port.devai;
 
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
+
 import java.util.UUID;
 
 /**
@@ -22,12 +24,12 @@ public interface RefreshFamilyPort {
     java.util.Optional<FamilyRef> resolveFamily(RefreshMaterial presented);
 
     /**
-     * 로그인 시 family를 새로 만든다. 계정 상태·회수 표식 조건을 같은 트랜잭션에서 확인한다. opening의 감사도 같은
-     * 트랜잭션이라 감사를 못 쓰면 세션이 열리지 않는다.
+     * 로그인 시 family를 새로 만든다. 계정 상태·회수 표식 조건을 같은 트랜잭션에서 확인한다. 로그인 증거는 이때 한 번만
+     * 기록한다. opening의 감사도 같은 트랜잭션이라 감사를 못 쓰면 세션이 열리지 않는다.
      */
     OpenResult open(UUID accountId, RefreshMaterial initial, SessionOpening opening);
 
-    /** 추가 감사가 없는 로그인. */
+    /** 연결 동의에 쓸 증거를 남기지 않는 로그인. */
     default OpenResult open(UUID accountId, RefreshMaterial initial) {
         return open(accountId, initial, SessionOpening.PLAIN);
     }
@@ -70,7 +72,8 @@ public interface RefreshFamilyPort {
             RotationResult.Invalid, RotationResult.AccountDenied, RotationResult.EntitlementDenied,
             RotationResult.Unavailable {
 
-        record Rotated(UUID accountId, String familyId, long absoluteExpiresAt) implements RotationResult {
+        /** login은 family를 만들 때의 값 그대로다. 갱신은 로그인이 아니다. */
+        record Rotated(UUID accountId, String familyId, long absoluteExpiresAt, LoginEvidence login) implements RotationResult {
         }
 
         /** 소비된 토큰이 다시 왔다. family를 폐기했다. 401. */

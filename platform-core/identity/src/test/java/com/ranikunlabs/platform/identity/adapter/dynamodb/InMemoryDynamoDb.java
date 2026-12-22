@@ -50,6 +50,7 @@ final class InMemoryDynamoDb implements DynamoDbClient {
     private final Deque<Fault> faults = new ArrayDeque<>();
     private long sequence;
     private int transactCalls;
+    private String failingPutTable;
 
     /** @param keyAttributes 테이블 이름 → 키 속성 이름 목록 */
     InMemoryDynamoDb(Map<String, List<String>> keyAttributes) {
@@ -60,6 +61,11 @@ final class InMemoryDynamoDb implements DynamoDbClient {
 
     synchronized void inject(Fault fault) {
         faults.add(fault);
+    }
+
+    /** 이 테이블의 다음 단일 PutItem 한 번을 저장 전에 실패시킨다. */
+    synchronized void failNextPut(String table) {
+        failingPutTable = table;
     }
 
     synchronized int transactCalls() {
@@ -157,6 +163,10 @@ final class InMemoryDynamoDb implements DynamoDbClient {
         rejectEmptyExpressionMaps(request.hasExpressionAttributeNames(), request.expressionAttributeNames(),
                 request.hasExpressionAttributeValues(), request.expressionAttributeValues());
         String table = request.tableName();
+        if (table.equals(failingPutTable)) {
+            failingPutTable = null;
+            throw sdkFailure("put failed");
+        }
         String key = keyString(table, request.item());
         Map<String, AttributeValue> current = tables.getOrDefault(table, Map.of()).get(key);
         if (request.conditionExpression() != null && !new Evaluator(request.expressionAttributeNames(),
