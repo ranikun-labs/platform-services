@@ -69,6 +69,7 @@ class ApiGatewayIpRateLimitTest {
         set("platform.identity.dev-ai-auth.password-reset.enabled", "true");
         set("platform.identity.dev-ai-auth.password-reset.daily-mail-limit", "100");
         set("PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED", "true");
+        set("PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ACCESSMODE", "open");
         set("PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTID", "lambda-test-client");
         set("PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTSECRETID", "lambda-test/google");
         set("PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_REDIRECTURI", "https://api.example.invalid/callback");

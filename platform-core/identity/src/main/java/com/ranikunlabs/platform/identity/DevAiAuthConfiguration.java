@@ -31,6 +31,7 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoTermsConsent;
 import com.ranikunlabs.platform.identity.adapter.devai.DevAiDisconnectAccessIssuer;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoOAuthStateAdapter;
 import com.ranikunlabs.platform.identity.adapter.devai.GoogleTokenClient;
+import com.ranikunlabs.platform.identity.application.devai.GoogleAccessPolicy;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
 import com.ranikunlabs.platform.identity.application.devai.GoogleSignupService;
 import java.nio.charset.StandardCharsets;
@@ -246,9 +247,22 @@ public class DevAiAuthConfiguration {
                 fetcherProvider.getIfAvailable(SecretsManagerSecretFetcher::new)));
     }
 
+    /** Google을 켜면 이용 범위를 반드시 정해야 한다. 기본값이 없고, 값이 틀리면 기동에 실패한다. 이메일 키는 기동 때 읽지 않는다. */
+    @Bean
+    @ConditionalOnExpression("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED:false}")
+    GoogleAccessPolicy googleAccessPolicy(
+            DevAiAuthProperties properties,
+            ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
+            @Value("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ACCESSMODE:}") String mode,
+            @Value("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ALLOWEDEMAILHASHES:}") String allowedEmailHashes
+    ) {
+        return GoogleAccessPolicy.parse(mode, allowedEmailHashes, properties.emailKeyId(), googleEmailKeyer(properties, fetcherProvider));
+    }
+
     @Bean
     @ConditionalOnExpression("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED:false}")
     GoogleOidcLoginService googleOidcLoginService(
+            GoogleAccessPolicy googleAccess,
             DevAiAuthServices services,
             GoogleSignupService googleSignup,
             DevAiAuthProperties properties,
@@ -272,6 +286,7 @@ public class DevAiAuthConfiguration {
         return new GoogleOidcLoginService(
                 new DynamoOAuthStateAdapter(dynamo, identity),
                 GoogleTokenClient.create(googleClientId, clientSecret),
+                googleAccess,
                 new DynamoGoogleAccountAdapter(dynamo, identity, accountStatus.accountStatusTable(), clock,
                         googleEmailKeyer(properties, fetcherProvider), CONFLICT_RETRY_DELAY_MILLIS, properties.signupEnabled()),
                 services.session(), googleSignup, clock, googleClientId, googleRedirectUri, properties.tokenClockSkewSeconds());

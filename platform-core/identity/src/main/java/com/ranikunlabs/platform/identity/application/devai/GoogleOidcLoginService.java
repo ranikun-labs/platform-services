@@ -64,6 +64,8 @@ public class GoogleOidcLoginService {
     static final String REASON_EXCHANGE_FAILED = "exchange_failed";
     static final String REASON_STORE_UNAVAILABLE = "store_unavailable";
     static final String REASON_SIGNUP_CLOSED = "signup_closed";
+    static final String REASON_ACCESS_RESTRICTED = "access_restricted";
+    static final String REASON_ACCESS_CHECK_FAILED = "access_check_failed";
     static final String REASON_AUDIT_FAILED = "audit_failed";
 
     /** 감사 사건(계약 L.8, 부록 M.4). SIGNUP·PENDING_TAKEOVER는 가입 Transact가 쓴다. */
@@ -108,6 +110,7 @@ public class GoogleOidcLoginService {
 
     private final OAuthStatePort states;
     private final GoogleTokenExchangePort google;
+    private final GoogleAccessPolicy access;
     private final GoogleAccountPort accounts;
     private final DevAiSessionService session;
     private final GoogleSignupService signup;
@@ -116,11 +119,12 @@ public class GoogleOidcLoginService {
     private final String redirectUri;
     private final long clockSkewSeconds;
 
-    public GoogleOidcLoginService(OAuthStatePort states, GoogleTokenExchangePort google, GoogleAccountPort accounts,
+    public GoogleOidcLoginService(OAuthStatePort states, GoogleTokenExchangePort google, GoogleAccessPolicy access, GoogleAccountPort accounts,
                                   DevAiSessionService session, GoogleSignupService signup, Clock clock, String googleClientId, String redirectUri,
                                   long clockSkewSeconds) {
         this.states = Objects.requireNonNull(states);
         this.google = Objects.requireNonNull(google);
+        this.access = Objects.requireNonNull(access);
         this.accounts = Objects.requireNonNull(accounts);
         this.session = Objects.requireNonNull(session);
         this.signup = Objects.requireNonNull(signup);
@@ -207,6 +211,14 @@ public class GoogleOidcLoginService {
         Optional<String> email = DevAiEmail.normalize(token.email());
         if (email.isEmpty()) {
             return general(REASON_ID_TOKEN_INVALID, entry);
+        }
+        // 용도(로그인·가입·연결·해제)와 기존 연결 여부를 가리지 않고, 계정을 읽거나 쓰기 전에 판정한다.
+        try {
+            if (!access.allows(email.get())) {
+                return general(REASON_ACCESS_RESTRICTED, entry);
+            }
+        } catch (RuntimeException keyUnavailable) {
+            return general(REASON_ACCESS_CHECK_FAILED, entry);
         }
         LoginEvidence login = LoginEvidence.google(now, entry == null ? null : entry.interactionUid(), SecureTokenGenerator.urlToken());
         GoogleAccountPort.Resolution resolution;

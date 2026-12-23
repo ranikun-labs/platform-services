@@ -7,6 +7,7 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.Env;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginSuccess;
+import com.ranikunlabs.platform.identity.application.devai.GoogleAccessPolicy;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Callback;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.ConfirmRequired;
@@ -77,7 +78,7 @@ class DevAiGoogleLoginFlowTest {
                     return new GoogleIdToken("https://accounts.google.com", sub, CLIENT, CLIENT, nonce[0], EMAIL, true,
                             now + 600, now, null, now);
                 },
-                accounts(signupEnabled), services.session(), signup, env.clock, CLIENT, "https://api.example.test/callback", 10);
+                GoogleAccessPolicy.open(), accounts(signupEnabled), services.session(), signup, env.clock, CLIENT, "https://api.example.test/callback", 10);
         var started = service.start(entry);
         nonce[0] = param(started.authorizationUrl(), "nonce");
         Callback callback = service.complete("code", param(started.authorizationUrl(), "state"), null, started.bindingCookie());

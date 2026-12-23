@@ -14,6 +14,7 @@ import com.ranikunlabs.platform.identity.application.devai.DevAiConnectCodeServi
 import com.ranikunlabs.platform.identity.application.devai.DevAiConnectCodeService.Refused;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginSuccess;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.RefreshSuccess;
+import com.ranikunlabs.platform.identity.application.devai.GoogleAccessPolicy;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.ConfirmRequired;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.ConsentEntry;
@@ -80,6 +81,7 @@ class DevAiConnectCodeFlowTest {
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final String[] ON = {
             "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED=true",
+            "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ACCESSMODE=open",
             "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTID=google-client",
             "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTSECRETID=secret/google",
             "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_REDIRECTURI=https://api.example.test/callback",
@@ -140,6 +142,7 @@ class DevAiConnectCodeFlowTest {
         var google = new GoogleOidcLoginService(new DynamoOAuthStateAdapter(env.db, IDENTITY), (code, verifier, redirect) ->
                 new GoogleIdToken("https://accounts.google.com", "sub-1", "google-client", "google-client", nonce[0], EMAIL, true,
                         now() + 600, now(), null, null),
+                GoogleAccessPolicy.open(),
                 new DynamoGoogleAccountAdapter(env.db, IDENTITY, STATUS, env.clock, keyer(), 0, true), services.session(), signup, env.clock,
                 "google-client", "https://api.example.test/callback", 10);
         var started = google.start(uid == null ? null : new ConsentEntry("client-42", uid, BINDING, "read write"));

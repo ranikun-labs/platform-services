@@ -7,6 +7,7 @@ import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginServic
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Started;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Succeeded;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.application.port.devai.GoogleAccountPort;
 import com.ranikunlabs.platform.identity.application.port.devai.GoogleTokenExchangePort;
 import com.ranikunlabs.platform.identity.application.port.devai.GoogleTokenExchangePort.GoogleIdToken;
@@ -26,6 +27,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -33,6 +35,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class GoogleOidcLoginServiceTest {
@@ -63,7 +66,11 @@ class GoogleOidcLoginServiceTest {
     private final GoogleSignupService signup = mock(GoogleSignupService.class);
 
     private GoogleOidcLoginService service() {
-        return new GoogleOidcLoginService(states, google, accounts, session, signup, clock, CLIENT, REDIRECT, 10);
+        return service(GoogleAccessPolicy.open());
+    }
+
+    private GoogleOidcLoginService service(GoogleAccessPolicy access) {
+        return new GoogleOidcLoginService(states, google, access, accounts, session, signup, clock, CLIENT, REDIRECT, 10);
     }
 
     private static String param(String url, String name) {
@@ -303,5 +310,46 @@ class GoogleOidcLoginServiceTest {
         assertThat(service().complete("c", param(started.authorizationUrl(), "state"), null, started.bindingCookie()))
                 .isEqualTo(new Failed(GoogleOidcLoginService.EMAIL_IN_USE, ENTRY));
         verify(accounts).recordRefusal(any(), eq("DEV_AI_GOOGLE_EMAIL_IN_USE"), eq("connect"), anyLong());
+    }
+
+    // ---- 이용 범위 -------------------------------------------------------------------
+
+    private static final String LISTED = "k1#" + "a".repeat(64);
+    private static final String UNLISTED = "k1#" + "b".repeat(64);
+
+    private void assertRefusedBeforeAccountWork(EmailIndexKeyer keyer) {
+        Started started = start();
+        when(google.exchange(any(), any(), any())).thenReturn(validToken(param(started.authorizationUrl(), "nonce"), true));
+        assertThat(service(GoogleAccessPolicy.parse("restricted", LISTED, "k1", keyer))
+                .complete("c", param(started.authorizationUrl(), "state"), null, started.bindingCookie()))
+                .isEqualTo(new Failed(GoogleOidcLoginService.GENERAL_ERROR, ENTRY));
+        verifyNoInteractions(accounts, session, signup);
+    }
+
+    @Test
+    void anUnlistedEmailIsRefusedBeforeAnyAccountIsReadOrWritten() {
+        assertRefusedBeforeAccountWork(email -> UNLISTED);
+    }
+
+    @Test
+    void anEmailThatCannotBeCheckedIsRefused() {
+        assertRefusedBeforeAccountWork(email -> {
+            throw new IllegalStateException("secret could not be loaded");
+        });
+    }
+
+    @Test
+    void theAccessSettingHasNoDefaultAndErrorsDoNotShowTheValue() {
+        for (String mode : new String[] {null, "", " ", "OPEN", "restricted ", "allowlist"}) {
+            assertThatThrownBy(() -> GoogleAccessPolicy.parse(mode, LISTED, "k1", email -> LISTED)).isInstanceOf(IllegalStateException.class);
+        }
+        for (String list : new String[] {null, "", " ", ",", LISTED + ",", LISTED + ", " + UNLISTED, LISTED.toUpperCase(), LISTED + "a",
+                LISTED.replace("k1#", "k2#"), LISTED.substring(3), "user@gmail.com", LISTED + ",user@gmail.com"}) {
+            assertThatThrownBy(() -> GoogleAccessPolicy.parse("restricted", list, "k1", email -> LISTED))
+                    .isInstanceOf(IllegalStateException.class).message().doesNotContain("user@", "aaaa");
+        }
+        assertThatThrownBy(() -> GoogleAccessPolicy.parse("open", LISTED, "k1", email -> LISTED)).isInstanceOf(IllegalStateException.class);
+        assertThat(GoogleAccessPolicy.parse("open", "", "k1", email -> UNLISTED).allows("user@gmail.com")).isTrue();
+        assertThat(GoogleAccessPolicy.parse("restricted", LISTED + "," + LISTED, "k1", email -> LISTED).allows("user@gmail.com")).isTrue();
     }
 }

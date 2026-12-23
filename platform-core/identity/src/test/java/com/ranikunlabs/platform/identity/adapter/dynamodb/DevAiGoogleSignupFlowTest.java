@@ -2,8 +2,11 @@ package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration.DevAiAuthServices;
 import com.ranikunlabs.platform.identity.adapter.devai.DevAiAccessTokenVerifier;
+import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
+import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
 import com.ranikunlabs.platform.identity.adapter.http.DevAiGoogleSignupController;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService;
+import com.ranikunlabs.platform.identity.application.devai.GoogleAccessPolicy;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Callback;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.ConfirmRequired;
@@ -57,6 +60,7 @@ class DevAiGoogleSignupFlowTest {
     private static final ConsentEntry CONNECT = new ConsentEntry("client-42", "uid-A", "a".repeat(64), "read write");
     private static final String[] ON = {
             "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED=true",
+            "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ACCESSMODE=open",
             "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTID=google-client",
             "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTSECRETID=secret/google",
             "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_REDIRECTURI=https://api.example.test/callback",
@@ -71,7 +75,7 @@ class DevAiGoogleSignupFlowTest {
         void run(App app) throws Exception;
     }
 
-    private record App(MockMvc mvc, DevAiAuthServices services, GoogleSignupService signup, boolean signupEnabled) {
+    private record App(MockMvc mvc, DevAiAuthServices services, GoogleSignupService signup, GoogleAccessPolicy access, boolean signupEnabled) {
     }
 
     private void with(Body body, String... extra) {
@@ -79,7 +83,8 @@ class DevAiGoogleSignupFlowTest {
             assertThat(context).hasNotFailed();
             try {
                 body.run(new App(DevAiDisconnectDynamoFlowTest.mvc(context), DevMailboxes.services(context),
-                        context.getBean(GoogleSignupService.class), !List.of(extra).contains("platform.identity.dev-ai-auth.signup-enabled=false")));
+                        context.getBean(GoogleSignupService.class), context.getBean(GoogleAccessPolicy.class),
+                        !List.of(extra).contains("platform.identity.dev-ai-auth.signup-enabled=false")));
             } catch (Exception failure) {
                 throw new AssertionError(failure);
             }
@@ -94,7 +99,7 @@ class DevAiGoogleSignupFlowTest {
             long now = env.clock.instant().getEpochSecond();
             return new GoogleIdToken("https://accounts.google.com", sub, "google-client", "google-client", nonce[0], email, true,
                     now + 600, now, null, now);
-        }, new DynamoGoogleAccountAdapter(env.db, IDENTITY, STATUS, env.clock,
+        }, app.access(), new DynamoGoogleAccountAdapter(env.db, IDENTITY, STATUS, env.clock,
                 new com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer(
                         com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider.forEmailIndex("secret/email", "k1", id -> env.emailKey)),
                 0, app.signupEnabled()), app.services().session(), app.signup(), env.clock, "google-client", "https://api.example.test/callback", 10);
@@ -595,7 +600,7 @@ class DevAiGoogleSignupFlowTest {
                 .withUserConfiguration(com.ranikunlabs.platform.identity.adapter.http.DevAiConsentHttpConfiguration.class).run(context -> {
                     assertThat(context).hasNotFailed();
                     var app = new App(DevAiDisconnectDynamoFlowTest.mvc(context), DevMailboxes.services(context),
-                            context.getBean(GoogleSignupService.class), true);
+                            context.getBean(GoogleSignupService.class), context.getBean(GoogleAccessPolicy.class), true);
                     var signedUp = confirm(app, pending(app, true, CONNECT), AGREED);
                     dropConsents(account(SUB));
                     String narrow = disconnectAccess(app, pending(app, false, CONNECT)).getContentAsString();
@@ -640,7 +645,7 @@ class DevAiGoogleSignupFlowTest {
         env.runner("platform.identity.dev-ai.fe-origin=" + ORIGIN).run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(context).doesNotHaveBean(GoogleSignupService.class);
-            var app = new App(DevAiDisconnectDynamoFlowTest.mvc(context), null, null, true);
+            var app = new App(DevAiDisconnectDynamoFlowTest.mvc(context), null, null, null, true);
             assertThat(confirm(app, cookie[0], AGREED).getStatus()).isEqualTo(404);
             assertThat(view(app, cookie[0]).getStatus()).isEqualTo(404);
             assertThat(disconnectAccess(app, cookie[0]).getStatus()).isEqualTo(404);
@@ -690,5 +695,81 @@ class DevAiGoogleSignupFlowTest {
                 assertThat(other.getHeader("Access-Control-Allow-Origin")).isNull();
             }
         });
+    }
+
+    // ---- 이용 범위 -------------------------------------------------------------------
+
+    private static final String MODE = "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ACCESSMODE=";
+    private static final String LIST = "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ALLOWEDEMAILHASHES=";
+
+    private String hash(String email) {
+        return new HmacEmailIndexKeyer(LazySecretKeyProvider.forEmailIndex("secret/email", "k1", id -> env.emailKey)).indexKey(email);
+    }
+
+    /** 소비한 state 행을 뺀 모든 행. */
+    private List<Map<String, AttributeValue>> everythingButStates() {
+        List<Map<String, AttributeValue>> all = new ArrayList<>(env.db.items(STATUS));
+        env.db.items(IDENTITY).stream().filter(i -> !i.get("pk").s().startsWith("OAUTHSTATE#")).forEach(all::add);
+        return all;
+    }
+
+    private void assertRefusedWithoutATrace(App app, String email) {
+        for (ConsentEntry entry : new ConsentEntry[] {null, CONNECT}) {
+            var before = everythingButStates();
+            assertThat(callback(app, SUB, email, entry)).isEqualTo(new Failed("general_error", entry));
+            assertThat(everythingButStates()).containsExactlyInAnyOrderElementsOf(before);
+        }
+    }
+
+    @Test
+    void aListedEmailSignsUpLogsInConnectsAndReagreesInRestrictedMode() {
+        with(app -> {
+            assertThat(confirm(app, pending(app, true, CONNECT), AGREED).getStatus()).isEqualTo(200);
+            assertThat(callback(app, SUB, " Person@GMAIL.com", null)).isInstanceOf(Succeeded.class);
+            assertThat(callback(app, SUB, EMAIL, CONNECT)).isInstanceOf(Succeeded.class);
+            dropConsents(account(SUB));
+            assertThat(disconnectAccess(app, pending(app, false, null)).getStatus()).isEqualTo(200);
+            assertThat(confirm(app, pending(app, false, null), AGREED).getStatus()).isEqualTo(200);
+        }, MODE + "restricted", LIST + hash("other@gmail.com") + "," + hash(EMAIL));
+    }
+
+    @Test
+    void anUnlistedEmailIsRefusedTheSameWayForEveryPurposeAndLeavesNoRow() {
+        String[] restricted = {MODE + "restricted", LIST + hash("other@gmail.com")};
+        with(app -> {
+            assertRefusedWithoutATrace(app, EMAIL);
+            assertNoAccount();
+        }, restricted);
+        with(this::signedUp);
+        with(app -> assertRefusedWithoutATrace(app, EMAIL), restricted);
+        dropConsents(account(SUB));
+        with(app -> assertRefusedWithoutATrace(app, EMAIL), restricted);
+        // 이용이 끝난 계정도 상태를 드러내는 다른 코드가 아니라 같은 응답을 받는다.
+        status(account(SUB), "accountStatus", s("SUSPENDED"));
+        with(app -> assertRefusedWithoutATrace(app, EMAIL), restricted);
+    }
+
+    @Test
+    void emailSignupAndLoginDoNotDependOnTheGoogleAccessModeAndAListedEmailIsNotLinked() {
+        with(app -> {
+            app.services().signup().signup("person.dev", EMAIL, "correct-horse", DevMailboxes.AGREED);
+            app.services().verification().request("person.dev");
+            app.services().verification().confirm("person.dev", DevMailboxes.of(app.services()).peek(EMAIL).orElseThrow());
+            assertThat(app.services().session().login("person.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginSuccess.class);
+            assertRefusedWithoutATrace(app, EMAIL);
+        }, MODE + "restricted", LIST + hash("other@gmail.com"));
+        with(app -> {
+            assertThat(callback(app, SUB, EMAIL, null)).isEqualTo(new Failed("email_in_use", null));
+            assertThat(account(SUB)).isNull();
+        }, MODE + "restricted", LIST + hash(EMAIL));
+    }
+
+    @Test
+    void googleLoginDoesNotStartWithoutAnExplicitAndCompleteAccessSetting() {
+        for (String[] settings : List.of(new String[] {MODE}, new String[] {MODE + "restricted"},
+                new String[] {MODE + "restricted", LIST + EMAIL}, new String[] {MODE + "open", LIST + hash(EMAIL)})) {
+            env.runner(ON).withPropertyValues(settings).run(context -> assertThat(context).hasFailed());
+        }
+        env.runner().run(context -> assertThat(context).hasNotFailed().doesNotHaveBean(GoogleAccessPolicy.class));
     }
 }
