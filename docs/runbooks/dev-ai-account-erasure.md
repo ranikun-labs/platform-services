@@ -148,6 +148,7 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 | `ACCESS_CHANGE_NOT_FINISHED` | 회수·부여가 끝나지 않았다. 탈퇴한 계정이면 `withdraw`를 다시 실행해 종결한다 |
 | `SIGNUP_STILL_OPEN`, `SIGNUP_TIME_UNKNOWN` | 아직 기다려야 하거나 가입 시각을 읽을 수 없다. 뒤쪽은 사람이 확인한다 |
 | `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`, `UNVERIFIED_HAS_CONNECTION_RECORDS` | 인증 전 계정의 조건과 맞지 않는다. 지우지 않고 사람이 확인한다 |
+| `LEGACY_SIGNUP_NEEDS_REVIEW` | 이메일 잠금에 이관 표식(`legacyUnverified`)이 있다. `--mailbox-owner-confirmed`를 붙여도 지우지 않는다. 표식을 손으로 지우지 말고 Owner에게 알린다 |
 | `UNKNOWN_ROWS_FOUND` | 이 계정 번호가 든 모르는 종류의 기록이다. 지우지 않고 개발 세션에 알린다 |
 | `TOO_MANY_ROWS` | 한 트랜잭션에 담을 수 없다. 나누지 않고 사람이 확인한다 |
 | `FINISH_BLOCKED` | §4의 표를 본다 |

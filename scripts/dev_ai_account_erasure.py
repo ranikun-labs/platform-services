@@ -57,6 +57,8 @@ APPROVAL_RE = re.compile(r"[A-Z]{2,10}-[0-9]{1,6}(:[0-9]{1,10})?")
 OK, FAILED, USAGE, REFUSED, NOTHING, CHANGED, LEFTOVER = 0, 1, 2, 3, 4, 7, 8
 WITHDRAWN, UNVERIFIED = "WITHDRAWN", "INACTIVE"
 
+# 이메일 잠금의 이관 표식. 인증하지 않은 예전 가입이라는 뜻이며, 있으면 어떤 확인을 지정해도 지우지 않고 사람이 정한다.
+LEGACY_MARK = "legacyUnverified"
 # 연령 확인과 약관 동의 기록(버전마다 한 행). 가입 동의 구현(RPL-557)과 같은 이름이다.
 # 동의 확인 토큰은 다른 파티션(pk가 CONSENT#...)이고 이것은 ACCT#<accountId> 아래의 sk라 겹치지 않는다.
 # 버전에는 #이 없다. 접두 뒤에 #이 더 있으면 다른 제품의 동의(CONSENT_TERMS#<제품>#<버전>, 부록 R.5)이고, 이 도구는 지우지 않고 멈춘다.
@@ -199,7 +201,7 @@ class Inventory:
         self.signup, self.history, self.final, self.seen = [], [], [], []
         self.retained = Counter()
         self.foreign = self.unknown = self.same_email = self.open_markers = self.live_tokens = 0
-        self.lock_verified = False
+        self.lock_verified = self.lock_marked = False
         self.signed_up_at = None
         self.waiting_until = 0  # 가입 대기 기한과 인증 코드 만료 중 늦은 쪽(N.3 U3)
 
@@ -264,6 +266,7 @@ def read_identity(rows, account, found):
             elif kind == "email_lock":
                 owned_email_keys.add(pk)
                 found.lock_verified = "verifiedAt" in item
+                found.lock_marked |= LEGACY_MARK in item
                 found.waiting_until = max(found.waiting_until, epoch(item, "pendingExpiresAt", sys.maxsize))
             elif kind == "email_code":
                 found.waiting_until = max(found.waiting_until, epoch(item, "expiresAt", sys.maxsize))
@@ -368,6 +371,8 @@ def require_unverified(status, found, min_days, mailbox_confirmed):
 
 
 def require_eligible(status, found, mailbox_confirmed=False, min_days=UNVERIFIED_DAYS):
+    if found.lock_marked:
+        raise Stop("LEGACY_SIGNUP_NEEDS_REVIEW", REFUSED)
     if status and status["state"] == UNVERIFIED:
         require_unverified(status, found, min_days, mailbox_confirmed)
     else:
@@ -457,10 +462,14 @@ def require_unchanged(plan, hasher, found):
 def unchanged_delete(target, item):
     """읽은 속성이 모두 그대로일 때만 지우는 Delete. 이메일·아이디 잠금의 주인(accountId)도 여기서 함께 확인된다."""
     names = sorted(item)
+    same = [f"#n{i} = :v{i}" for i in range(len(names))]
+    aliases = {f"#n{i}": name for i, name in enumerate(names)}
+    if text(item, "pk").startswith("EMAIL#") and LEGACY_MARK not in item:  # 읽은 뒤 표식이 생겼으면 지우지 않는다.
+        same.append("attribute_not_exists(#mark)")
+        aliases["#mark"] = LEGACY_MARK
     return {"Delete": {
         "TableName": target.tables["identity"], "Key": key_of("identity", item),
-        "ConditionExpression": " AND ".join(f"#n{i} = :v{i}" for i in range(len(names))),
-        "ExpressionAttributeNames": {f"#n{i}": name for i, name in enumerate(names)},
+        "ConditionExpression": " AND ".join(same), "ExpressionAttributeNames": aliases,
         "ExpressionAttributeValues": {f":v{i}": item[name] for i, name in enumerate(names)}}}
 
 

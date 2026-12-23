@@ -1003,6 +1003,29 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(self.run_tool(me, *self.execute_args(lines[0]))[0], tool.OK)
         self.assertIsNone(tool.read_status(self.target, me.id))
 
+    def test_a_marked_email_lock_always_needs_a_person(self):
+        """표식이 있는 이메일 잠금의 계정은 메일함 확인을 지정해도 지우지 않는다. 계획 뒤에 생긴 표식도 같다."""
+        for verified in (False, True):
+            for value in (True, False):  # 값이 아니라 속성이 있는지를 본다.
+                with self.subTest(verified=verified, value=value):
+                    me = self.add(Person("me", verified=verified))
+                    marked = {**me.identity[0], "legacyUnverified": value}
+                    self.put("identity", marked)
+                    for extra in ([], ["--mailbox-owner-confirmed"]):
+                        self.refuses(me, tool.REFUSED, "LEGACY_SIGNUP_NEEDS_REVIEW", [*self.plan_args(), *extra])
+                    self.put("identity", me.identity[0])
+                    plan = self.make_plan(me)
+                    self.put("identity", marked)
+                    self.refuses(me, tool.REFUSED, "LEGACY_SIGNUP_NEEDS_REVIEW", self.execute_args(plan))
+                    before = self.dump()
+                    self.put("identity", me.identity[0])
+                    code, lines = self.during_erase(me, plan, lambda: self.put("identity", marked))
+                    self.assertEqual((code, lines[-1]["stopped"]), (tool.CHANGED, "ROW_CHANGED_DURING_ERASE"), lines)
+                    self.assertEqual(self.dump(), before, "읽은 뒤 표식이 생겨도 아무것도 지우지 않아야 한다")
+                    self.plan_file.unlink()
+                    for row in me.identity:
+                        self.drop("identity", row)
+
     def cleanup_args(self, confirm=None, *extra):
         return ["cleanup-unverified", *BASE, *extra] + (
             ["--ticket", TICKET, "--ledger", str(self.ledger), "--approval", APPROVAL, "--confirm", confirm, "--execute"]
