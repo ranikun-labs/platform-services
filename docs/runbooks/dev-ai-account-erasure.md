@@ -65,7 +65,7 @@ SSM 고정 경로 `/dev/platform/devai-grant/`의 값과 다르면 거부한다.
      printf '{"accountId":null,"step":"restore_markers_raised","ticket":"<복원 작업 Jira 키>","at":"%s","revokedAfter":<값>,"mcpRevokedAfter":<값>}\n' "$(date -u +%FT%TZ)" >> <대장>
      ```
    - 복원 시점 뒤에 한 정지와 회수를 작업 기록에서 찾아 다시 적용한다([`dev-ai-access-operator.md`](dev-ai-access-operator.md) §3-1, §3-2).
-   - 탈퇴 처리 전 시점으로 복원된 계정은 `start` 뒤에 `withdraw`를 복원용 입력과 함께 다시 한다(같은 문서 §3-2). 시각은 대장에서 이 계정의 줄 가운데 `withdrawn_at`이 비어 있지 않은 **첫 줄**의 값이다. 91일과 100일은 그 시각부터 센다. 그 값이 한 번도 없으면 임의로 정하지 않고 Owner에게 알린다.
+   - 탈퇴 처리 전 시점으로 복원된 계정은 `start` 뒤에 `withdraw`를 복원용 입력과 함께 다시 한다(같은 문서 §3-2). 시각은 대장에서 이 계정의 줄 가운데 `withdrawn_at`이 비어 있지 않은 **첫 줄**의 값이다. 91일과 100일은 그 시각부터 센다. 그 값이 한 번도 없으면 임의로 정하지 않고 Owner에게 알린다. 대장에 처음 탈퇴 시각이 있는 복원 계정이 `start`에서 거부되면 서비스를 열지 말고 Owner에게 알린다.
 5. **대장의 완료 계정과 진행 중 계정을 모두 다시 지운다.** 계정마다 `start`, §4-1, `plan`, `execute` 순서로 하고, 91일이 지났으면 `finish`까지 한다. `plan`이 `NOTHING_TO_ERASE`로 끝나면 `execute`는 건너뛴다. 대장에 `completed`가 있는 계정이 `STATUS_ROW_MISSING`으로 멈추면 복원 시점에 이미 지워진 계정이므로 6번으로 간다. 인증 전 계정은 §5-2로 한다. 회수 시각이 올라간 인증 전 계정은 `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`로 멈춘다. 지우지 않고 사람이 확인한다.
 6. **대장의 계정마다 0건을 확인한 뒤에 트래픽을 연다.** 5번에서 지운 계정은 마지막 출력의 `remaining`이 0이어야 한다. 이미 지워져 있어 5번을 건너뛴 계정은 `inventory`(읽기만)로 확인한다.
 
