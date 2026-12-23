@@ -15,10 +15,11 @@
 | `history_rows` | 로그인 묶음, 종결된 회수·부여 표식, 감사 행 | 가입 정보 0건을 확인한 뒤 같은 `execute`에서 삭제. 묶음이 먼저다 | 위에 포함. 로그인 묶음이 있으면 거부 |
 | `finish_rows` | 연결 해제 요청 기록, 로그인 연결 기록, 계정 상태 행 | 91일 뒤 `finish`에서 삭제. 상태 행이 마지막이다 | 연결 기록이 있으면 거부 |
 | `retained` | 외부 AI 연결의 동의·허가·이력·토큰·폐기 표식·세션, 로그인 유지 토큰, 이메일별 횟수, 재설정 코드·연결 확인 등 단기 기록 | 지우지 않는다. `ttl`로 만료된다. 폐기 재시도 표식은 기존 예약 실행이 끝낸다 | 이메일별 횟수만 남는다 |
-| `undecided` | 일반 로그인 세션(`GSESS#`)과 그 토큰 기록(`GSESS_TOKEN#`), Finance 이용 자격(`ENT#FINANCE_HARNESS`, 회수된 것 포함), Finance 동의(`CONSENT_TERMS#FINANCE_HARNESS#<버전>`) | 하나라도 있으면 아무것도 지우지 않고 `PRODUCT_RECORDS_FOUND`로 멈춘다 | 같다 |
+| `undecided` | 일반 로그인 세션(`GSESS#`)과 그 토큰 기록(`GSESS_TOKEN#`), Finance 이용 자격(`ENT#FINANCE_HARNESS`, 회수된 것 포함), Finance 동의(`CONSENT_TERMS#FINANCE_HARNESS#<버전>`) | 하나라도 있으면 `PRODUCT_RECORDS_FOUND`로 멈춘다. 삭제를 시작하기 전이면 아무것도 지우지 않는다 | 같다 |
 
 - `undecided`는 삭제할 때의 처리를 계약이 정하지 않은 기록이다. 다른 제품의 이용 정보가 있는 계정은 이 절차의 대상이 아니다.
   이용 자격은 회수 사실을 남겨야 하는지와 회수 목록의 보관 위치(O-28)를 먼저 정해야 한다.
+- `execute`가 이력(`history_rows`)을 지우는 도중에 이런 기록을 만나 멈추면 가입 정보는 이미 지워진 뒤다. 대장에 `history_erase`가 있으면 이 경우다.
 - 이메일별 횟수는 이메일 잠금으로만 이을 수 있어 삭제 뒤 `verify`에는 나오지 않는다.
 - 약관 동의 기록의 키는 `ACCT#<accountId>` 아래 `CONSENT_TERMS#<버전>`이다(도구의 `TERMS_CONSENT_PREFIX`). **이 기록의 저장보다 이 도구를 먼저 준비한다.** 저장하는 쪽의 이름이 바뀌면 도구도 함께 바꾼다.
 - 그 밖의 `CONSENT_TERMS#<제품>#<버전>`은 모르는 제품의 동의 기록이다. 하나라도 있으면 `UNKNOWN_ROWS_FOUND`로 멈춘다.
@@ -70,10 +71,10 @@ SSM 고정 경로 `/dev/platform/devai-grant/`의 값과 다르면 거부한다.
 
    | 대장의 상태 | `inventory`에서 확인할 값 |
    |---|---|
-   | `completed` | `account_status`가 `null`, `rows`·`history_rows`·`finish_rows`가 모두 비어 있고 `unknown_rows`가 0 |
-   | 진행 중(91일을 기다리는 탈퇴 계정) | `account_status`가 `WITHDRAWN`, `rows`와 `history_rows`가 비어 있고 `unknown_rows`가 0. `finish_rows`는 남아 있는 것이 맞다 |
+   | `completed` | `account_status`가 `null`, `rows`·`history_rows`·`finish_rows`가 모두 비어 있고 `unknown_rows`와 `product_records`가 0 |
+   | 진행 중(91일을 기다리는 탈퇴 계정) | `account_status`가 `WITHDRAWN`, `rows`와 `history_rows`가 비어 있고 `unknown_rows`와 `product_records`가 0. `finish_rows`는 남아 있는 것이 맞다 |
 
-   하나라도 다르면 열지 않고 5번부터 다시 한다. `unknown_rows`가 0이 아니면 지우지 않고 개발 세션에 알린다.
+   하나라도 다르면 열지 않고 5번부터 다시 한다. `unknown_rows`가 0이 아니면 지우지 않고 개발 세션에 알린다. `product_records`가 0이 아니면 서비스를 열지 않고 Owner에게 알린다.
 7. **연결 해제는 끈 채로 둔다.** 백링크 점검이 PASS한 뒤에만 켠다.
 
 ## 4. 탈퇴한 계정
@@ -95,6 +96,8 @@ python3 $T finish    <공통 인자> <기록>                            # 미�
 python3 $T finish    <공통 인자> <기록> --confirm "FINISH <접수 번호> <건수>" --execute   # W6, W7
 ```
 
+- **`inventory`의 `undecided`가 비어 있지 않으면 `withdraw`를 하지 않는다.** 탈퇴 처리는 되돌릴 수 없고, 삭제는 끝낼 수 없다. Owner에게 알린다.
+- 첫 `start`는 `undecided`, 모르는 기록, 이관 표식이 있으면 거부한다. 거부되면 `withdraw`로 넘어가지 않는다. 이미 시작한 접수의 `start`는 막지 않으므로 `withdraw` 직전에 `inventory`를 다시 확인한다.
 - `withdraw` 뒤의 `start`가 `"withdrawal_time_recorded": true`를 출력해야 다음으로 간다. 여러 번 실행해도 시각은 한 줄만 남는다.
 - `other_accounts_with_same_email`이 0이 아니면 같은 이메일로 가입한 다른 계정이 있다. 이 계정을 지우기 **전에** 확인해 계정마다 따로 처리한다.
 - 계획은 30분 뒤 만료된다. `execute`는 끝에 확인을 한 번 한다. `remaining`이 0이면 가입 정보와 이력 삭제가 끝난 것이다. **모든 정보를 지웠다고 통지하지 않고** 남은 정보와 기간을 함께 알린다.
@@ -180,7 +183,7 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 - 한 번에 50개까지 지운다. `over_limit`이 0이 아니면 종료 코드 8로 끝난다. 갑자기 늘었으면 이유를 먼저 확인한다.
 - 그 사이 인증을 마친 계정은 지워지지 않고 `changed`로 센다.
 - 이 정리는 수신 거부 목록을 확인하지 않아 그 목록에 주소가 남을 수 있다. 실행 승인을 요청할 때 함께 알린다.
-- 도중에 멈췄으면 같은 접수 번호로 미리보기와 실행을 다시 한다. 지난 실행에서 끝을 확인하지 못한 계정도 함께 확인한다.
+- 도중에 멈췄으면 같은 접수 번호로 미리보기와 실행을 다시 한다. 지난 실행에서 끝을 확인하지 못한 계정도 함께 확인한다. 그 계정에 사람이 정해야 하는 기록이 있으면 더 지우지 않고 `stopped`에 이유를 출력하며 `unconfirmed`로 센다.
 
 ### 5-2. 한 계정만 (본인이 요청한 경우)
 
@@ -218,8 +221,8 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 | `ACCESS_CHANGE_NOT_FINISHED` | 회수·부여가 끝나지 않았다. 탈퇴한 계정이면 `withdraw`를 다시 실행해 종결한다 |
 | `SIGNUP_STILL_OPEN`, `SIGNUP_TIME_UNKNOWN` | 아직 기다려야 하거나 가입 시각을 읽을 수 없다. 뒤쪽은 사람이 확인한다 |
 | `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`, `UNVERIFIED_HAS_CONNECTION_RECORDS` | 인증 전 계정의 조건과 맞지 않는다. 지우지 않고 사람이 확인한다 |
-| `LEGACY_SIGNUP_NEEDS_REVIEW` | 이메일 잠금에 이관 표식(`legacyUnverified`)이 있다. `--mailbox-owner-confirmed`를 붙여도 지우지 않는다. 표식을 손으로 지우지 말고 Owner에게 알린다 |
-| `UNKNOWN_ROWS_FOUND` | 이 계정 번호가 든 모르는 종류의 기록이다. 지우지 않고 개발 세션에 알린다 |
+| `LEGACY_SIGNUP_NEEDS_REVIEW` | 이메일 잠금에 이관 표식(`legacyUnverified`)이 있다. `--mailbox-owner-confirmed`를 붙여도 더 지우지 않는다. 표식을 손으로 지우지 말고 Owner에게 알린다 |
+| `UNKNOWN_ROWS_FOUND` | 이 계정 번호가 든 모르는 종류의 기록이다. 더 지우지 않고 개발 세션에 알린다 |
 | `PRODUCT_RECORDS_FOUND` | 다른 제품의 이용 기록이 있다. `inventory`의 `undecided`로 종류를 확인하고 Owner에게 알린다. 손으로 지우고 다시 실행하지 않는다 |
 | `TOO_MANY_ROWS` | 한 트랜잭션에 담을 수 없다. 나누지 않고 사람이 확인한다 |
 | `MAIL_SUPPRESSION_NOT_CLEARED` | 수신 거부 목록을 정리하지 못했다. §4-1을 다시 한다. 아무것도 지우지 않았다 |

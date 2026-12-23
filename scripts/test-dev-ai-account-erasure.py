@@ -544,6 +544,26 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual([s["withdrawal_time_recorded"] for s in shown], [True] * 3)
         self.assertNotIn(str(NOW - 5), self.output)
 
+    def test_first_start_refuses_records_that_need_a_decision(self):
+        """탈퇴 처리는 되돌릴 수 없으므로 첫 접수에서 멈춘다. 이미 시작한 접수의 재실행은 막지 않는다."""
+        me = self.add(Person("me", state="ACTIVE", access="GRANTED"))
+        cases = [("PRODUCT_RECORDS_FOUND", row) for _, row in self.product_rows(me)] + [
+            ("UNKNOWN_ROWS_FOUND", {"pk": "ACCT#" + me.id, "sk": "SOMETHING_NEW"}),
+            ("LEGACY_SIGNUP_NEEDS_REVIEW", {**me.identity[0], "legacyUnverified": True})]
+        start = ["start", *BASE, "--ticket", TICKET, "--ledger", str(self.ledger), "--approval", APPROVAL]
+        for reason, row in cases:
+            with self.subTest(reason=reason, sk=row["sk"]):
+                self.put("identity", row)
+                self.refuses(me, tool.REFUSED, reason, start)
+                self.assertEqual(self.entries(), [], "거부한 접수는 대장에 남기지 않는다")
+                self.drop("identity", row)
+        self.put("identity", me.identity[0])
+        self.assertEqual(self.start(me)[0], tool.OK)
+        for _, row in cases:
+            self.put("identity", row)
+        code, lines = self.start(me)
+        self.assertEqual((code, lines[0]["already_started"]), (tool.OK, True), lines)
+
     def test_erasing_stops_when_the_withdrawal_time_differs_from_the_ledger(self):
         me = self.finishable(days=95)
         first = me.status["withdrawnAt"]
@@ -1187,6 +1207,19 @@ class ErasureTest(unittest.TestCase):
                          {(old.id, "completed"), (edge.id, "completed")})
         self.assert_no_personal_data(old, edge, connected)
 
+    def test_cleanup_skips_marked_locks_and_records_of_other_products(self):
+        plain, marked, product = self.signup("plain"), self.signup("marked"), self.signup("product")
+        self.put("identity", {**marked.identity[0], "legacyUnverified": True})
+        self.put("identity", self.product_rows(product)[-1][1])
+        before = self.dump()
+        lines = self.run_tool(None, *self.cleanup_args())[1]
+        self.assertEqual((lines[0]["ready"], lines[0]["skipped"]),
+                         (1, {"LEGACY_SIGNUP_NEEDS_REVIEW": 1, "PRODUCT_RECORDS_FOUND": 1}))
+        code, lines = self.run_tool(None, *self.cleanup_args(lines[0]["confirm"]))
+        self.assertEqual((code, lines[-1]["deleted"]), (tool.OK, 1), lines)
+        gone = self.keys_of(plain)
+        self.assertEqual(self.dump(), {k: v for k, v in before.items() if k not in gone})
+
     def test_cleanup_refuses_a_changed_batch_and_a_shorter_wait(self):
         self.signup("one")
         confirm = self.run_tool(None, *self.cleanup_args())[1][0]["confirm"]
@@ -1265,6 +1298,53 @@ class ErasureTest(unittest.TestCase):
                 self.assertNotEqual(self.entries()[-1]["step"], "completed")
                 self.assertEqual(self.run_tool(me, *args)[0], tool.OK)
                 self.assertEqual(self.entries()[-1]["step"], "completed")
+
+    def stops_when_continued(self, reason, *rows):
+        """상태 행까지 지운 뒤 이어서 실행할 때 rows가 있으면 아무것도 지우지 않는다. 치운 뒤에는 끝난다."""
+        real = tool.erase_signup
+
+        def lost(target, account, *rest):
+            real(target, account, *rest)
+            for row in rows:
+                self.put("identity", {k: v.replace("ME", account) if isinstance(v, str) else v for k, v in row.items()})
+            raise ConnectionError(account)
+        for batch in (False, True):
+            with self.subTest(batch=batch):
+                self.setUp()
+                if batch:
+                    me = self.signup("me")
+                    args = self.cleanup_args(self.run_tool(None, *self.cleanup_args())[1][0]["confirm"])
+                else:
+                    me = self.add(Person("me", verified=False))
+                    args = self.execute_args(self.make_plan(me))
+                with mock.patch.object(tool, "erase_signup", lost):
+                    self.assertEqual(self.run_tool(me, *args)[0], tool.FAILED)
+                before = self.dump()
+                if batch:
+                    args = self.cleanup_args(self.run_tool(None, *self.cleanup_args())[1][0]["confirm"])
+                code, lines = self.run_tool(me, *args)
+                self.assertEqual(self.dump(), before, "아무것도 지우지 않아야 한다")
+                self.assertIn({"stopped": reason}, lines)
+                self.assertEqual(code, tool.LEFTOVER if batch else tool.REFUSED)
+                if batch:
+                    self.assertEqual(lines[-1]["unconfirmed"], 1)
+                self.assertEqual((self.entries()[-1]["step"], self.entries()[-1]["result"]), ("verify_found_rows", reason))
+                for row in rows:
+                    self.drop("identity", {k: v.replace("ME", me.id) if isinstance(v, str) else v for k, v in row.items()})
+                self.assertEqual(self.run_tool(me, *args)[0], tool.OK)
+                self.assertEqual(self.entries()[-1]["step"], "completed")
+
+    LEFT_LOCK = {"pk": "EMAIL#left", "sk": "OWNER", "accountId": "ME"}
+
+    def test_continuing_stops_at_a_marked_email_lock(self):
+        self.stops_when_continued("LEGACY_SIGNUP_NEEDS_REVIEW", {**self.LEFT_LOCK, "legacyUnverified": True})
+
+    def test_continuing_stops_at_a_record_of_another_product(self):
+        self.stops_when_continued("PRODUCT_RECORDS_FOUND", self.LEFT_LOCK,
+                                  {"pk": "ACCT#ME", "sk": "ENT#FINANCE_HARNESS", "state": "GRANTED"})
+
+    def test_continuing_stops_at_an_unknown_record(self):
+        self.stops_when_continued("UNKNOWN_ROWS_FOUND", self.LEFT_LOCK, {"pk": "ACCT#ME", "sk": "SOMETHING_NEW"})
 
     def test_withdrawn_account_without_a_status_row_is_never_completed(self):
         """finish를 거치지 않았는데 상태 행이 없으면 정상이 아니다. 어떤 명령도 완료로 적지 않고 멈춘다."""
