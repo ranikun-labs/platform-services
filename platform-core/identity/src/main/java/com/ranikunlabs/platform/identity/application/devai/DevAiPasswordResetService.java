@@ -32,6 +32,9 @@ import java.util.regex.Pattern;
  * <p>요청과 확인 모두 계정이 없음, Google 전용, 미인증, 정지·탈퇴를 응답과 최소 응답 시간에서 구분하지 않는다. 503은 요청한 계정과
  * 무관한 사전 확인이 실패했거나, 맞는 코드를 낸 뒤 저장에 실패했을 때만 나온다.
  *
+ * <p>최소 응답 시간은 모든 요청에 공통인 준비(저장소·키·메일 확인, 비밀번호 해시)가 끝난 뒤부터 잰다. 준비가 느린 첫 요청에서도
+ * 계정별 처리에 쓸 시간이 줄지 않는다. 준비 전에 끝나는 400과 503은 요청 시작부터 잰다.
+ *
  * <p>재설정은 정지 해제, 이메일 인증, 이용 자격 부여, 자동 로그인을 하지 않는다.
  */
 public class DevAiPasswordResetService {
@@ -90,6 +93,7 @@ public class DevAiPasswordResetService {
                 return RequestResult.INVALID_INPUT;
             }
             requireDependencies();
+            start = floor.begin();
             try {
                 sendIfAllowed(normalized.get());
             } catch (RuntimeException failure) {
@@ -151,6 +155,7 @@ public class DevAiPasswordResetService {
             requireDependencies();
             // 해시 계산은 계정과 코드에 관계없이 항상 한다. 결과에 따라 시간이 달라지지 않게 한다.
             String passwordHash = passwords.hash(newPassword);
+            start = floor.begin();
             Optional<Matched> matched = matchOrReject(normalized.get(), code);
             return matched.isEmpty() ? new Rejected() : change(matched.get(), passwordHash);
         } finally {
