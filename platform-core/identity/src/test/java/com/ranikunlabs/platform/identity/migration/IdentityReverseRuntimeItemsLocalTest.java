@@ -103,6 +103,9 @@ class IdentityReverseRuntimeItemsLocalTest {
         items.add(new MigratedItem(Table.IDENTITY, "GRANT_PENDING#" + ann, "GRANT", Map.of()));
         items.add(new MigratedItem(Table.IDENTITY, "EMAIL#synthetic-index", "CODESENDS",
                 Map.of("windowStart", RuntimeItemsFixture.NOW, "attemptCount", 1L)));
+        // Finance 자격은 이전 도구만 쓴다. DynamoDB 저장소의 Finance 가입은 아직 없다.
+        items.add(new MigratedItem(Table.IDENTITY, "ACCT#" + ann, "ENT#FINANCE_HARNESS", Map.of("state", "GRANTED",
+                "grantedAt", 1_700_000_000L, "grantedAtMicros", 1_700_000_000_123_456L, "source", "finance-reference")));
 
         ReverseResult result = reverse(items);
 
@@ -113,7 +116,9 @@ class IdentityReverseRuntimeItemsLocalTest {
                 blocked, "SUSPENDED/" + runtime.devAiAccess(blocked), revoked, "ACTIVE/REVOKED"));
         assertThat(result.snapshot().credentials()).extracting(CredentialRow::accountId)
                 .containsExactlyInAnyOrder(ann, pending, blocked, revoked);
-        assertThat(result.snapshot().externals()).extracting(ExternalRow::accountId).containsExactly(google);
+        assertThat(result.snapshot().externals()).extracting(ExternalRow::accountId, ExternalRow::provider)
+                .containsExactlyInAnyOrder(org.assertj.core.groups.Tuple.tuple(google, "google"),
+                        org.assertj.core.groups.Tuple.tuple(ann, "finance-reference"));
 
         // 종류별 건수의 합은 입력 수와 같다. 모든 되돌림·버림 종류가 나왔다.
         assertThat(result.kinds().values().stream().mapToInt(Integer::intValue).sum()).isEqualTo(items.size());
@@ -121,12 +126,12 @@ class IdentityReverseRuntimeItemsLocalTest {
                 .filter(kind -> kind.disposition() != Disposition.STOP).toList());
         assertThat(result.losses()).containsExactlyInAnyOrderEntriesOf(Map.of(
                 Loss.EMAIL_VERIFIED_AT, 4, Loss.EMAIL_PENDING_EXPIRES_AT, 4, Loss.REVOKED_AFTER, 1,
-                Loss.MCP_REVOKED_AFTER, 2, Loss.CREDENTIAL_TIMESTAMPS, 4, Loss.EXTERNAL_COLUMNS, 1));
+                Loss.MCP_REVOKED_AFTER, 2, Loss.CREDENTIAL_TIMESTAMPS, 4, Loss.EXTERNAL_COLUMNS, 2));
 
         insert(result.snapshot());
         assertThat(readBack()).containsExactlyInAnyOrderElementsOf(result.snapshot().accounts());
         assertThat(count("password_credentials")).isEqualTo(4);
-        assertThat(count("external_identities")).isEqualTo(1);
+        assertThat(count("external_identities")).isEqualTo(2);
     }
 
     @Test

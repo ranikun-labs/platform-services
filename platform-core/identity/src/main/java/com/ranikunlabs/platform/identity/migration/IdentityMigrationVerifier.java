@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.identity.migration;
 
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
+import com.ranikunlabs.platform.identity.migration.FinanceEntitlement.RevocationList;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Code;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ConversionResult;
@@ -43,7 +44,13 @@ public final class IdentityMigrationVerifier {
     }
 
     public VerificationReport verify(Snapshot source, ConversionResult result) {
+        return verify(source, result, new RevocationList.NotConfirmed());
+    }
+
+    /** @param financeRevocations 변환에 쓴 것과 같은 회수 목록 */
+    public VerificationReport verify(Snapshot source, ConversionResult result, RevocationList financeRevocations) {
         Objects.requireNonNull(source, "source");
+        Objects.requireNonNull(financeRevocations, "financeRevocations");
         Objects.requireNonNull(result, "result");
         List<Issue> out = new ArrayList<>(result.issues());
 
@@ -97,8 +104,15 @@ public final class IdentityMigrationVerifier {
         }
 
         int usableExternal = 0;
+        int usableFinance = 0;
         for (ExternalRow external : source.externals()) {
             if (!result.acceptedAccountIds().contains(external.accountId())) {
+                continue;
+            }
+            if (FinanceEntitlement.isFinance(external)) {
+                if (checkFinance(external, financeRevocations, byKey, out)) {
+                    usableFinance++;
+                }
                 continue;
             }
             // 수락 계정의 외부 계정은 검증기가 provider·subject를 다시 판정한다(변환기 판정을 그대로 믿지 않는다).
@@ -114,7 +128,7 @@ public final class IdentityMigrationVerifier {
             checkExternal(external, byKey, out);
         }
 
-        checkCounts(result, acceptedCount, usableExternal, out);
+        checkCounts(result, acceptedCount, usableExternal, usableFinance, out);
         return new VerificationReport(out);
     }
 
@@ -219,10 +233,35 @@ public final class IdentityMigrationVerifier {
         }
     }
 
-    private static void checkCounts(ConversionResult result, int acceptedCount, int usableExternal, List<Issue> out) {
+    /** 자격 항목이 원천 행과 회수 목록에서 정한 값과 모든 속성에서 같은지 본다. 옮길 수 있는 행이면 true다. */
+    private static boolean checkFinance(ExternalRow row, RevocationList revocations, Map<String, List<MigratedItem>> byKey,
+                                        List<Issue> out) {
+        String id = row.accountId().toString();
+        if (!FinanceEntitlement.subjectMatches(row)) {
+            out.add(Issue.of(Code.ATTRIBUTE_MISMATCH, "provider_subject", id));
+            return false;
+        }
+        if (!(revocations instanceof RevocationList.Confirmed list)) {
+            out.add(Issue.of(Code.REVOCATION_NOT_PRESERVED, FinanceEntitlement.SK, id));
+            return false;
+        }
+        MigratedItem expected = FinanceEntitlement.item(row, list);
+        MigratedItem actual = find(byKey, Table.IDENTITY, expected.pk(), expected.sk());
+        if (actual == null) {
+            out.add(Issue.of(Code.MISSING_ITEM, FinanceEntitlement.SK, id));
+            return true;
+        }
+        Set<String> names = new TreeSet<>(expected.attributes().keySet());
+        names.addAll(actual.attributes().keySet());
+        names.forEach(name -> checkEquals(out, id, actual, name, expected.attribute(name)));
+        return true;
+    }
+
+    private static void checkCounts(ConversionResult result, int acceptedCount, int usableExternal, int usableFinance,
+                                    List<Issue> out) {
         long identityItems = result.items().stream().filter(i -> i.table() == Table.IDENTITY).count();
         long statusItems = result.items().stream().filter(i -> i.table() == Table.ACCOUNT_STATUS).count();
-        if (identityItems != 4L * acceptedCount + 2L * usableExternal) {
+        if (identityItems != 4L * acceptedCount + 2L * usableExternal + usableFinance) {
             out.add(Issue.of(Code.COUNT_MISMATCH, "identity", new String[0]));
         }
         if (statusItems != acceptedCount) {

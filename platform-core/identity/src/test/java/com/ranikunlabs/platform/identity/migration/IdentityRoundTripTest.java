@@ -4,6 +4,8 @@ import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
+import com.ranikunlabs.platform.identity.migration.FinanceEntitlement.Revocation;
+import com.ranikunlabs.platform.identity.migration.FinanceEntitlement.RevocationList;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Code;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ConversionResult;
@@ -27,6 +29,7 @@ import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * RPL-565 역방향 변환(DynamoDB 항목 → PostgreSQL 모양) 왕복 시험. 합성 데이터만 쓴다. 실제 DB·AWS를 쓰지 않는다.
@@ -147,7 +150,7 @@ class IdentityRoundTripTest {
                 IdentityItemKind.UNKNOWN, new MigratedItem(Table.IDENTITY, "NEWKIND#1", "X", Map.of()),
                 IdentityItemKind.REVOKE_PENDING_OPEN,
                 new MigratedItem(Table.IDENTITY, "REVOKE_PENDING#" + ANN, "REVOKE", Map.of()),
-                IdentityItemKind.FINANCE_ENTITLEMENT, finance(ANN, Map.of("state", "GRANTED")));
+                IdentityItemKind.FINANCE_ENTITLEMENT_NOT_GRANTED, finance(ANN, Map.of("state", "LATER")));
         // 새 STOP 종류를 추가하면 여기에도 예를 넣어야 한다.
         assertThat(stops.keySet()).containsExactlyInAnyOrderElementsOf(Arrays.stream(IdentityItemKind.values())
                 .filter(kind -> kind.disposition() == IdentityItemKind.Disposition.STOP).toList());
@@ -161,6 +164,135 @@ class IdentityRoundTripTest {
 
         assertStopped(rev, null);
         assertThat(rev.issues()).extracting(i -> i.attribute()).containsExactly("ENT#FINANCE_HARNESS");
+    }
+
+    // ---- Finance 이용 자격(계약 부록 M.2, 매핑 명세 §1.2b) ----
+
+    private static final long GRANTED_MICROS = 1_700_000_400_654_321L;
+
+    private static Snapshot withFinance(String subject) {
+        Snapshot base = sample();
+        List<ExternalRow> externals = new ArrayList<>(base.externals());
+        externals.add(new ExternalRow(ANN, "finance-reference", subject, GRANTED_MICROS));
+        return new Snapshot(base.accounts(), base.credentials(), externals);
+    }
+
+    private static RevocationList confirmed(Revocation... revocations) {
+        return new RevocationList.Confirmed(List.of(revocations));
+    }
+
+    private static ConversionResult forward(Snapshot snapshot, RevocationList list) {
+        return new IdentityItemConverter(KEYER).convert(snapshot, list);
+    }
+
+    private static boolean verified(Snapshot source, ConversionResult result, RevocationList list) {
+        return new IdentityMigrationVerifier(KEYER).verify(source, result, list).passed();
+    }
+
+    private static List<MigratedItem> entitlements(ConversionResult result) {
+        return result.items().stream().filter(i -> "ENT#FINANCE_HARNESS".equals(i.sk())).toList();
+    }
+
+    @Test
+    void Finance_자격은_계약의_값으로_옮기고_왕복하면_원천과_같다() {
+        Snapshot source = withFinance(ANN.toString());
+        ConversionResult fwd = forward(source, confirmed());
+
+        assertThat(fwd.issues()).isEmpty();
+        assertThat(entitlements(fwd)).containsExactly(finance(ANN, Map.of("state", "GRANTED",
+                "grantedAt", 1_700_000_400L, "grantedAtMicros", GRANTED_MICROS, "source", "finance-reference")));
+        assertThat(fwd.items()).as("외부 연결 항목은 만들지 않는다").noneMatch(i -> i.pk().startsWith("EXT#finance"));
+        assertThat(verified(source, fwd, confirmed())).isTrue();
+
+        ReverseResult rev = reverse(fwd.items());
+        assertThat(rev.passed()).as("%s", rev.issues()).isTrue();
+        assertThat(rev.financeRevocations()).isEmpty();
+        assertThat(rev.snapshot().externals()).containsExactlyInAnyOrderElementsOf(source.externals());
+        assertThat(forward(rev.snapshot(), confirmed()).items()).containsExactlyInAnyOrderElementsOf(fwd.items());
+    }
+
+    @Test
+    void Finance_행의_subject가_계정_UUID와_다르면_자격을_만들지_않고_보고한다() {
+        for (String subject : Arrays.asList(BOB.toString(), ANN.toString().toUpperCase() + " ", "", null)) {
+            Snapshot source = withFinance(subject);
+            ConversionResult fwd = forward(source, confirmed());
+
+            assertThat(entitlements(fwd)).as("%s", subject).isEmpty();
+            assertThat(fwd.issues()).as("%s", subject).singleElement().satisfies(issue -> {
+                assertThat(issue.code()).isEqualTo(Code.ATTRIBUTE_MISMATCH);
+                assertThat(issue.attribute()).isEqualTo("provider_subject");
+                assertThat(issue.accountIds()).containsExactly(ANN.toString());
+            });
+            assertThat(verified(source, fwd, confirmed())).isFalse();
+        }
+    }
+
+    @Test
+    void 회수_목록을_확인하지_못했으면_Finance_자격을_옮기지_않는다() {
+        Snapshot source = withFinance(ANN.toString());
+        ConversionResult fwd = forward(source);
+
+        assertThat(entitlements(fwd)).isEmpty();
+        assertThat(fwd.issues()).extracting(i -> i.code()).containsExactly(Code.REVOCATION_NOT_PRESERVED);
+        assertThat(verified(source, forward(source, confirmed()), new RevocationList.NotConfirmed())).isFalse();
+    }
+
+    @Test
+    void Finance_행이_없는_계정에는_자격을_만들지_않고_있으면_검증이_실패한다() {
+        ConversionResult fwd = forward(sample(), confirmed());
+        assertThat(entitlements(fwd)).isEmpty();
+
+        ConversionResult extra = new ConversionResult(plus(fwd.items(), finance(BOB, Map.of("state", "GRANTED",
+                "grantedAt", 1L, "grantedAtMicros", 1_000_000L, "source", "finance-reference"))),
+                fwd.issues(), fwd.acceptedAccountIds());
+        assertThat(verified(sample(), extra, confirmed())).isFalse();
+    }
+
+    /** 이전 → 회수 → 역변환 → 재이전. 어느 단계에서도 회수된 자격이 GRANTED나 Aurora 행으로 돌아오지 않는다. */
+    @Test
+    void 회수된_Finance_자격은_역변환과_재이전에서_되살아나지_않는다() {
+        Snapshot aurora = withFinance(ANN.toString());
+        List<MigratedItem> revoked = mutate(forward(aurora, confirmed()).items(),
+                i -> "ENT#FINANCE_HARNESS".equals(i.sk()),
+                i -> i.with("state", "REVOKED").with("revokedAt", 1_700_000_500L));
+
+        ReverseResult rev = reverse(revoked);
+        assertStopped(rev, IdentityItemKind.FINANCE_ENTITLEMENT_NOT_GRANTED);
+        assertThat(rev.financeRevocations()).containsExactly(new Revocation(ANN, 1_700_000_500L));
+
+        // Aurora에는 원본 행이 남아 있다. 보고된 목록을 먼저 적용하면 재이전해도 회수 상태다.
+        RevocationList list = new RevocationList.Confirmed(rev.financeRevocations());
+        ConversionResult again = forward(aurora, list);
+        assertThat(again.issues()).isEmpty();
+        assertThat(entitlements(again)).singleElement().satisfies(item -> {
+            assertThat(item.attribute("state")).isEqualTo("REVOKED");
+            assertThat(item.attribute("revokedAt")).isEqualTo(1_700_000_500L);
+        });
+        assertThat(verified(aurora, again, list)).isTrue();
+        assertThat(verified(aurora, forward(aurora, confirmed()), list)).as("GRANTED로 옮긴 결과는 거부한다").isFalse();
+        assertStopped(reverse(again.items()), IdentityItemKind.FINANCE_ENTITLEMENT_NOT_GRANTED);
+    }
+
+    @Test
+    void 회수_흔적이_있거나_모르는_모양의_Finance_자격은_되돌리지_않는다() {
+        Map<String, Object> granted = Map.of("state", "GRANTED", "grantedAt", 1_700_000_400L,
+                "grantedAtMicros", GRANTED_MICROS, "source", "finance-reference");
+        MigratedItem item = finance(ANN, granted);
+        for (MigratedItem bad : List.of(item.with("revokedAt", 1L), item.with("state", "granted"), item.without("state"),
+                item.without("source"), item.with("source", "other"), item.with("extra", 1L), item.without("grantedAt"),
+                item.with("grantedAtMicros", 5L), finance(GHOST, granted))) {
+            ReverseResult rev = reverse(plus(forward(sample()).items(), bad));
+            assertThat(rev.passed()).as("%s", bad.attributes()).isFalse();
+            assertThat(rev.snapshot().externals()).as("%s", bad.attributes())
+                    .noneMatch(e -> "finance-reference".equals(e.provider()));
+        }
+    }
+
+    @Test
+    void 불완전한_회수_목록은_확인된_목록으로_만들_수_없다() {
+        assertThatThrownBy(() -> confirmed(new Revocation(ANN, null))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> confirmed(new Revocation(ANN, 1L), new Revocation(ANN, 2L)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static void assertStopped(ReverseResult rev, IdentityItemKind kind) {

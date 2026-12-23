@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.identity.migration;
 
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
+import com.ranikunlabs.platform.identity.migration.FinanceEntitlement.RevocationList;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Code;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ConversionResult;
@@ -41,7 +42,7 @@ public final class IdentityItemConverter {
      * 손실되던 마이크로초는 {@code <속성>Micros}(epoch 마이크로초, Number)에 따로 쓴다(RPL-565, 설계 §7.2 원본 보존).
      */
     static final String MICROS_SUFFIX = "Micros";
-    /** 구글 외 provider는 Dynamo 쪽 키 접두가 확정되지 않았으므로 거부한다(매핑 명세 UNK-H, 1.2절). */
+    /** 외부 로그인 연결로 옮기는 provider. finance-reference는 연결이 아니라 이용 자격이라 {@link FinanceEntitlement}가 다룬다. 그 밖의 provider는 Dynamo 쪽 키 접두가 확정되지 않았으므로 거부한다(매핑 명세 UNK-H, 1.2절). */
     static final String SUPPORTED_PROVIDER = "google";
     /** WITHDRAWN은 Dynamo 대응이 확정되지 않았으므로 추정 매핑하지 않는다(매핑 명세 UNK-E). */
     static final Set<String> MAPPED_STATUSES = Set.of("ACTIVE", "INACTIVE", "SUSPENDED");
@@ -53,8 +54,15 @@ public final class IdentityItemConverter {
         this.emailKeyer = IdentityMigrationGuards.requireRuntimeKeyer(emailKeyer);
     }
 
+    /** 회수 목록을 확인하지 않은 변환. Finance 자격 행이 있으면 옮기지 않고 보고한다. */
     public ConversionResult convert(Snapshot source) {
+        return convert(source, new RevocationList.NotConfirmed());
+    }
+
+    /** @param financeRevocations Finance 자격보다 먼저 적용하는 회수 목록 */
+    public ConversionResult convert(Snapshot source, RevocationList financeRevocations) {
         Objects.requireNonNull(source, "source");
+        Objects.requireNonNull(financeRevocations, "financeRevocations");
         List<MigratedItem> items = new ArrayList<>();
         List<Issue> issues = new ArrayList<>();
         Set<UUID> accepted = new LinkedHashSet<>();
@@ -95,6 +103,16 @@ public final class IdentityItemConverter {
             }
             if (rejected.contains(owner)) {
                 issues.add(Issue.of(Code.REJECTED_PARENT, "external_identities", id(owner)));
+                continue;
+            }
+            if (FinanceEntitlement.isFinance(external)) {
+                if (!FinanceEntitlement.subjectMatches(external)) {
+                    issues.add(Issue.of(Code.ATTRIBUTE_MISMATCH, "provider_subject", id(owner)));
+                } else if (financeRevocations instanceof RevocationList.Confirmed list) {
+                    items.add(FinanceEntitlement.item(external, list));
+                } else {
+                    issues.add(Issue.of(Code.REVOCATION_NOT_PRESERVED, FinanceEntitlement.SK, id(owner)));
+                }
                 continue;
             }
             List<Issue> own = validateExternal(external);

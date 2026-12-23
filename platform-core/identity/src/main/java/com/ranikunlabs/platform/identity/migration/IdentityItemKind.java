@@ -24,6 +24,7 @@ public enum IdentityItemKind {
     EMAIL_LOCK("EMAIL#", "OWNER", Disposition.RESTORED, "platform_accounts.primary_email의 소유자 확인"),
     EXTERNAL_OWNER("EXT#", "OWNER", Disposition.RESTORED, "external_identities"),
     EXTERNAL_BACKREF("ACCT#", "EXT#", Disposition.RESTORED, "external_identities의 짝 확인"),
+    FINANCE_ENTITLEMENT("ACCT#", "ENT#FINANCE_HARNESS", Disposition.RESTORED, "external_identities의 Finance 이용 자격 행"),
 
     // ---- 의도적으로 버린다 ----
     AUDIT("ACCT#", "AUDIT#", Disposition.DISCARDED, "Aurora에 감사 테이블이 없다. 원본 항목을 따로 보관해야 한다"),
@@ -45,8 +46,8 @@ public enum IdentityItemKind {
 
     // ---- 전체를 중단한다 ----
     REVOKE_PENDING_OPEN("REVOKE_PENDING#", "REVOKE", Disposition.STOP, "끝나지 않은 회수. 회수를 마친 뒤 다시 실행해야 한다"),
-    // 역변환이 external_identities로 되돌리는 규칙이 아직 없다. 버리면 자격과 회수 사실을 잃으므로 멈춘다(RPL-564).
-    FINANCE_ENTITLEMENT("ACCT#", "ENT#FINANCE_HARNESS", Disposition.STOP, "Finance 이용 자격. 되돌리는 규칙을 정한 뒤에 실행해야 한다"),
+    FINANCE_ENTITLEMENT_NOT_GRANTED("ACCT#", "ENT#FINANCE_HARNESS", Disposition.STOP,
+            "회수됐거나 회수된 적이 있거나 상태를 알 수 없는 Finance 자격. Aurora의 자격 행이 판정에 쓰이지 않음을 확인하는 절차가 정해져야 한다"),
     UNKNOWN(null, null, Disposition.STOP, "모르는 종류. 뜻을 정하기 전에는 버리거나 되돌리지 않는다");
 
     /** 역변환의 처리 방식. */
@@ -95,6 +96,9 @@ public enum IdentityItemKind {
         }
         for (IdentityItemKind kind : values()) {
             if (kind.matches(item.pk(), item.sk())) {
+                if (kind == FINANCE_ENTITLEMENT) {
+                    return FinanceEntitlement.cleanlyGranted(item) ? kind : FINANCE_ENTITLEMENT_NOT_GRANTED;
+                }
                 // 두 회수 표식은 키가 같다. 끝난 시각이 있는지로 나눈다.
                 return kind == REVOKE_PENDING_RESOLVED && !item.has("resolvedAt") ? REVOKE_PENDING_OPEN : kind;
             }

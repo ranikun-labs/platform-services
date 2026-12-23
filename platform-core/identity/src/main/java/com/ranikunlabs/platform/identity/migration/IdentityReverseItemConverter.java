@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.migration;
 
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
+import com.ranikunlabs.platform.identity.migration.FinanceEntitlement.Revocation;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Code;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.CredentialRow;
@@ -75,7 +76,8 @@ public final class IdentityReverseItemConverter {
             IdentityItemKind.EMAIL_LOCK, Set.of("accountId", "verifiedAt", "pendingExpiresAt", "legacyUnverified",
                     "schemaVersion"),
             IdentityItemKind.EXTERNAL_OWNER, Set.of("accountId", "createdAt", "createdAtMicros"),
-            IdentityItemKind.EXTERNAL_BACKREF, Set.of("linkedAt", "linkedAtMicros"));
+            IdentityItemKind.EXTERNAL_BACKREF, Set.of("linkedAt", "linkedAtMicros"),
+            IdentityItemKind.FINANCE_ENTITLEMENT, Set.of("state", "grantedAt", "grantedAtMicros", "source"));
 
     /**
      * 되돌릴 데이터베이스와 회수 마커의 상태. 셋 다 반드시 정해서 넘긴다. 기본값은 없다.
@@ -176,14 +178,17 @@ public final class IdentityReverseItemConverter {
      * @param markers 호출자가 선언한 마커 처리 방식. 전체 결과를 정하는 데 쓴다
      * @param kinds  입력 항목의 종류별 건수. 합은 입력 항목 수와 같다. 버린 종류와 멈춘 종류도 들어 있다
      * @param losses 되돌리지 못한 값의 종류별 건수
+     * @param financeRevocations 회수된 Finance 자격의 목록. 하나라도 있으면 실패다. 이 목록을 보존하는 일은 호출자의 책임이다
      * @param targetOnlyAccounts 되돌릴 데이터베이스에만 있고 입력에 없는 계정 수. 0이 아니면 실패다
      */
     public record ReverseResult(RevocationMarkers markers, Snapshot snapshot, List<Issue> issues,
-                                Map<IdentityItemKind, Integer> kinds, Map<Loss, Integer> losses, int targetOnlyAccounts) {
+                                Map<IdentityItemKind, Integer> kinds, Map<Loss, Integer> losses,
+                                List<Revocation> financeRevocations, int targetOnlyAccounts) {
         public ReverseResult {
             Objects.requireNonNull(markers, "markers");
             Objects.requireNonNull(snapshot, "snapshot");
             issues = List.copyOf(issues);
+            financeRevocations = List.copyOf(financeRevocations);
             kinds = Collections.unmodifiableMap(new TreeMap<>(kinds));
             losses = Collections.unmodifiableMap(new TreeMap<>(losses));
         }
@@ -217,6 +222,7 @@ public final class IdentityReverseItemConverter {
             }
         }
         boolean stop = !issues.isEmpty();
+        List<Revocation> financeRevocations = financeRevocations(items, issues);
         Map<UUID, CredentialRow> existingCredentials = new HashMap<>();
         int targetOnly = 0;
         if (target.existingRows() instanceof ExistingRows.AllRows rows) {
@@ -228,7 +234,7 @@ public final class IdentityReverseItemConverter {
         }
         if (stop) {
             return new ReverseResult(target.markers(), new Snapshot(List.of(), List.of(), List.of()), issues, kinds, losses,
-                    targetOnly);
+                    financeRevocations, targetOnly);
         }
         Set<String> excluded = new TreeSet<>();
 
@@ -263,6 +269,7 @@ public final class IdentityReverseItemConverter {
         List<MigratedItem> discarded = new ArrayList<>();
         List<MigratedItem> externalOwners = new ArrayList<>();
         List<MigratedItem> backrefs = new ArrayList<>();
+        List<MigratedItem> entitlements = new ArrayList<>();
         for (MigratedItem item : items) {
             IdentityItemKind kind = IdentityItemKind.of(item);
             String owner = ownerIdOf(item);
@@ -276,6 +283,7 @@ public final class IdentityReverseItemConverter {
                 case PASSWORD_CREDENTIAL -> putByAccount(credentials, item, issues);
                 case EXTERNAL_BACKREF -> backrefs.add(item);
                 case EXTERNAL_OWNER -> externalOwners.add(item);
+                case FINANCE_ENTITLEMENT -> entitlements.add(item);
                 case LOGIN_LOCK -> logins.putIfAbsent(item.pk(), item);
                 case EMAIL_LOCK -> {
                     if (owner == null) {
@@ -477,11 +485,56 @@ public final class IdentityReverseItemConverter {
                 issues.add(Issue.of(Code.ORPHAN_REFERENCE, "external_identities.account_id", raw));
             }
         }
+        // 5. Finance 이용 자격: 회수된 적이 없는 GRANTED만 여기까지 온다. subject는 계정 UUID다(매핑 명세 §1.2b).
+        for (MigratedItem entitlement : entitlements) {
+            String id = ownerIdOf(entitlement);
+            if (id == null) {
+                issues.add(Issue.of(Code.INVALID_VALUE, FinanceEntitlement.SK));
+                continue;
+            }
+            if (excluded.contains(id)) {
+                continue;
+            }
+            if (!knownIds.contains(id)) {
+                issues.add(Issue.of(Code.ORPHAN_REFERENCE, FinanceEntitlement.SK, id));
+                continue;
+            }
+            List<Issue> own = new ArrayList<>();
+            // 이전한 행의 출처만 안다. 새 부여의 출처는 계약이 정한 뒤에 추가한다.
+            enumAttr(entitlement, "source", Set.of(FinanceEntitlement.MIGRATED_SOURCE), id, own);
+            Long grantedAtMicros = microsAttr(entitlement, "grantedAt", id, own);
+            if (!own.isEmpty()) {
+                issues.addAll(own);
+                continue;
+            }
+            externals.add(new ExternalRow(UUID.fromString(id), FinanceEntitlement.PROVIDER, id, grantedAtMicros));
+            countLoss(losses, Loss.EXTERNAL_COLUMNS, true);
+        }
         externals.sort(Comparator.comparing((ExternalRow e) -> e.accountId().toString())
                 .thenComparing(ExternalRow::provider)
                 .thenComparing(ExternalRow::providerSubject));
 
-        return new ReverseResult(target.markers(), new Snapshot(accounts, creds, externals), issues, kinds, losses, targetOnly);
+        return new ReverseResult(target.markers(), new Snapshot(accounts, creds, externals), issues, kinds, losses,
+                financeRevocations, targetOnly);
+    }
+
+    /** 회수된 자격을 목록으로 모은다. 상태를 알 수 없는 항목은 목록에 넣지 않지만 종류가 멈춤이라 전체가 실패한다. */
+    private static List<Revocation> financeRevocations(List<MigratedItem> items, List<Issue> issues) {
+        List<Revocation> out = new ArrayList<>();
+        for (MigratedItem item : items) {
+            if (IdentityItemKind.of(item) != IdentityItemKind.FINANCE_ENTITLEMENT_NOT_GRANTED
+                    || !(FinanceEntitlement.REVOKED.equals(item.attribute("state")) || item.has("revokedAt"))) {
+                continue;
+            }
+            String id = ownerIdOf(item);
+            if (id == null) {
+                issues.add(Issue.of(Code.INVALID_VALUE, FinanceEntitlement.SK));
+            } else {
+                out.add(new Revocation(UUID.fromString(id), item.attribute("revokedAt") instanceof Long at ? at : null));
+            }
+        }
+        out.sort(Comparator.comparing(r -> r.accountId().toString()));
+        return out;
     }
 
     /** 멈추는 종류의 보고. 여기에 따로 적지 않은 종류도 이름으로 보고하고 멈춘다. */
@@ -489,7 +542,7 @@ public final class IdentityReverseItemConverter {
         return switch (kind) {
             case UNKNOWN -> Issue.of(Code.COUNT_MISMATCH, "unexpected_item");
             case REVOKE_PENDING_OPEN -> Issue.of(Code.REVOKE_NOT_FINISHED, "REVOKE_PENDING#");
-            case FINANCE_ENTITLEMENT -> Issue.of(Code.COUNT_MISMATCH, "ENT#FINANCE_HARNESS");
+            case FINANCE_ENTITLEMENT_NOT_GRANTED -> Issue.of(Code.REVOCATION_NOT_PRESERVED, FinanceEntitlement.SK);
             default -> Issue.of(Code.COUNT_MISMATCH, kind.name());
         };
     }
