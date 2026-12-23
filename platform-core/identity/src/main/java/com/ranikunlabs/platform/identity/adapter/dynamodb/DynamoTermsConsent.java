@@ -1,24 +1,54 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.devai.TermsConsent;
+import com.ranikunlabs.platform.identity.application.port.devai.TermsConsentPort;
+import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 
 /**
  * 동의 기록 행(부록 O.6). 키: {@code pk = ACCT#<accountId>}, {@code sk = CONSENT_TERMS#<약관 버전>}.
  * 버전마다 한 행이고 덮어쓰지 않는다. 자동 만료(ttl)가 없으므로 계정 삭제 도구가 이 접두를 지워야 한다.
  */
-final class DynamoTermsConsent {
+public final class DynamoTermsConsent implements TermsConsentPort {
 
     /** 계정 삭제 도구와 맞춘 접두. 바꾸면 도구도 함께 바꿔야 한다. */
     static final String SK_PREFIX = "CONSENT_TERMS#";
     static final String AGE_CONFIRMED_AT = "ageConfirmedAt";
 
-    private DynamoTermsConsent() {
+    private final DynamoDbClient dynamo;
+    private final String identityTable;
+
+    public DynamoTermsConsent(DynamoDbClient dynamo, String identityTable) {
+        this.dynamo = Objects.requireNonNull(dynamo);
+        this.identityTable = Objects.requireNonNull(identityTable);
+    }
+
+    @Override
+    public List<Stored> find(UUID accountId, List<String> versions) {
+        List<Stored> found = new ArrayList<>();
+        try {
+            for (String version : versions) {
+                Map<String, AttributeValue> item = dynamo.getItem(GetItemRequest.builder().tableName(identityTable)
+                        .key(key(accountId, version)).consistentRead(true).build()).item();
+                if (item != null && !item.isEmpty()) {
+                    found.add(new Stored(version, item.containsKey(AGE_CONFIRMED_AT)));
+                }
+            }
+        } catch (SdkException failure) {
+            throw new AccountStatusStoreException("terms consent read failed", failure);
+        }
+        return found;
     }
 
     static Map<String, AttributeValue> key(UUID accountId, String version) {

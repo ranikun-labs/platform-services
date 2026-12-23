@@ -65,17 +65,22 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
     }
 
     private final DevAiAccessTokenVerifier verifier;
+    /** 연결 해제 전용 Access 검증기(부록 O.5). 해제 경로에서만 있고, 그 밖에는 null이라 해제 전용 Access를 받지 않는다. */
+    private final DevAiAccessTokenVerifier disconnectOnly;
     private final AccountStatusMirrorPort accountStatus;
     private final RevokePendingPort revokePending;
 
     DevAiConsentBearerFilter(DevAiAccessTokenVerifier verifier, AccountStatusMirrorPort accountStatus, RevokePendingPort revokePending) {
         this.verifier = Objects.requireNonNull(verifier);
+        this.disconnectOnly = null;
         this.accountStatus = Objects.requireNonNull(accountStatus);
         this.revokePending = Objects.requireNonNull(revokePending);
     }
 
-    private DevAiConsentBearerFilter(DevAiAccessTokenVerifier verifier, AccountStatusMirrorPort accountStatus) {
+    private DevAiConsentBearerFilter(DevAiAccessTokenVerifier verifier, DevAiAccessTokenVerifier disconnectOnly,
+                                     AccountStatusMirrorPort accountStatus) {
         this.verifier = Objects.requireNonNull(verifier);
+        this.disconnectOnly = disconnectOnly;
         this.accountStatus = Objects.requireNonNull(accountStatus);
         this.revokePending = null;
     }
@@ -85,8 +90,9 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
      * 막지 않는다. 권한이 회수된 계정이 자기 연결을 끊고 기존 권한을 폐기하는 길을 닫으면 안 되기 때문이다.
      * (SUSPENDED 같은 비ACTIVE 계정은 여전히 거부한다.) 새 연결을 여는 동의 경로는 이 필터를 쓰지 않는다.
      */
-    static DevAiConsentBearerFilter activeAccountOnly(DevAiAccessTokenVerifier verifier, AccountStatusMirrorPort accountStatus) {
-        return new DevAiConsentBearerFilter(verifier, accountStatus);
+    static DevAiConsentBearerFilter activeAccountOnly(DevAiAccessTokenVerifier verifier, DevAiAccessTokenVerifier disconnectOnly,
+                                                      AccountStatusMirrorPort accountStatus) {
+        return new DevAiConsentBearerFilter(verifier, disconnectOnly, accountStatus);
     }
 
     @Override
@@ -106,6 +112,9 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
         Optional<DevAiAccessTokenVerifier.Verified> verified;
         try {
             verified = verifier.verify(header.substring(PREFIX.length()));
+            if (verified.isEmpty() && disconnectOnly != null) {
+                verified = disconnectOnly.verify(header.substring(PREFIX.length()));
+            }
         } catch (DevAiAccessTokenVerifier.KeyUnavailableException keyFailure) {
             // 서명 키를 못 읽는 것은 토큰 결함이 아니다. 통과시키지 않고 503으로 구분한다.
             reject(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "unavailable");
