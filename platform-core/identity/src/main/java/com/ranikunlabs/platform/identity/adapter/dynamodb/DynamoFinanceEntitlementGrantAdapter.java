@@ -22,7 +22,7 @@ import java.util.UUID;
  * {@link FinanceEntitlementGrantPort}의 DynamoDB 구현(RPL-564).
  *
  * <p>한 Transact의 항목 순서(고정): [0] 계정이 ACTIVE인지 확인 [1] 자격 항목이 없을 때만 GRANTED로 생성 [2] 감사(실행 주체와 사유 포함).
- * 자격 항목이 하나라도 있으면 상태와 상관없이 쓰지 않는다. 항목이 없어도 회수된 적이 없음을 확인했을 때만 쓴다(부록 M.4).
+ * 자격 항목이 하나라도 있으면 상태와 상관없이 쓰지 않는다. 항목이 없어도 회수된 적이 없음을 확인했을 때만 쓴다(부록 R.4).
  */
 public class DynamoFinanceEntitlementGrantAdapter implements FinanceEntitlementGrantPort {
 

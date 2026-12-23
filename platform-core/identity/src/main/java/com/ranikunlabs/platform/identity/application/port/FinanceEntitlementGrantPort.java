@@ -3,7 +3,7 @@ package com.ranikunlabs.platform.identity.application.port;
 import java.util.UUID;
 
 /**
- * Finance 이용 자격 부여(인증 계약 부록 M.2). 가입이나 이메일 인증과 분리된 내부 동작이다. HTTP로 노출하지 않는다.
+ * Finance 이용 자격 부여(인증 계약 부록 R.2). 가입이나 이메일 인증과 분리된 내부 동작이다. HTTP로 노출하지 않는다.
  * 저장소 장애는 AccountStatusStoreException이다.
  */
 public interface FinanceEntitlementGrantPort {

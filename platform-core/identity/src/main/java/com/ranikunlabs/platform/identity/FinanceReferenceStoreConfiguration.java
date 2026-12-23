@@ -62,7 +62,7 @@ class FinanceReferenceStoreConfiguration {
 
     /**
      * DynamoDB store: login only (RPL-564). Reuses the general-path ports. Admission needs both an ACTIVE account
-     * (contract §3.3) and a GRANTED Finance entitlement (appendix M.2). The configured allowlist is still validated,
+     * (contract §3.3) and a GRANTED Finance entitlement (appendix R.2). The configured allowlist is still validated,
      * but it does not admit an account by itself in this store. Startup needs an explicit DEV environment marker.
      */
     @Configuration(proxyBeanMethods = false)
