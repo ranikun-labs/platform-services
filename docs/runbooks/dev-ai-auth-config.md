@@ -31,6 +31,7 @@ or ARN, and the value is fetched on first use (SnapStart must not freeze it).
 | `PLATFORM_IDENTITY_DEVAIAUTH_SAMESITE` | no (default `Lax`) | Refresh cookie SameSite. `None` only when set explicitly |
 | `PLATFORM_IDENTITY_DEVAIAUTH_SENDER` | yes | `dev` (in-memory mailbox, DEV only) or `ses` |
 | `PLATFORM_IDENTITY_DEVAIAUTH_SESFROMADDRESS` | when sender is `ses` | Sender address (a verified SES identity) |
+| `PLATFORM_IDENTITY_DEVAIAUTH_VERIFICATIONMAIL` | no (default `text`) | Signup verification mail format when sender is `ses`: `text`, `html` (Korean HTML plus the same text), or `html-image` (the same with one inline image). Any other value means `text`; the applied format is logged once at startup. Turning on an HTML format needs its own approval after a DEV measurement |
 | `PLATFORM_IDENTITY_DEVAIAUTH_PENDINGWINDOWSECONDS` | yes | How long an unverified signup holds its email and login ID |
 | `PLATFORM_IDENTITY_DEVAIAUTH_CODETTLSECONDS` | yes | Verification code lifetime |
 | `PLATFORM_IDENTITY_DEVAIAUTH_MAXATTEMPTS` | yes | Cumulative attempt cap per account (reserved atomically, not reset by reissue) |
