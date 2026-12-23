@@ -14,7 +14,7 @@
 | M2 실행 틀 (실제 Export·Import) | 막힘 | RPL-559 Epic 미병합. 실제 DB 읽기·DynamoDB 쓰기는 Owner Gate다(`IdentityMigrationModel.java:13`). |
 | PostgreSQL까지 포함한 왕복 시험 | NOT_RUN | 이 환경에서 Docker를 쓸 수 없어 Testcontainers 시험을 돌리지 못했다. `dev`에는 계정 상태 원장의 JPA 쪽 계약 시험도 없다. |
 | 계약 문서 (이 문서) | 가능, 완료 | 원천 코드를 읽기만 하면 된다. |
-| 계정 상태 기록 왕복 시험 (dev, 메모리 대체) | 가능, 완료 | `DynamoAccountStatusRoundTripTest`(7건 통과). |
+| 계정 상태 기록 왕복 시험 (dev, 메모리 대체) | 가능, 시험 추가 | `DynamoAccountStatusRoundTripTest`. 결과는 CI 결과를 참조한다. |
 | 실제 데이터·실제 AWS 접근 | 금지 | 이 준비 작업 범위 밖이다. |
 
 두 번째 소비자 후보는 `dev`의 계정 상태 원장이다. `JpaAccountStatusLedgerAdapter`(`adapter/persistence/JpaAccountStatusLedgerAdapter.java`)와 `DynamoAccountStatusLedgerAdapter`(`adapter/dynamodb/DynamoAccountStatusLedgerAdapter.java`)는 `AccountStatusLedgerPort`를 구현한다. Dynamo 원장은 `GRANTED` 기록만 허용하고 전이와 회수를 거부한다(`DynamoAccountStatusLedgerAdapter.java:81-89`). 그래서 M2의 공통 틀이 전이 쓰기까지 일반화하면 안 된다. 원장 쪽은 "같은 값을 두 번 써도 버전이 두 번 오르지 않는다"는 멱등성만 공통 계약으로 본다(제안).
@@ -29,6 +29,7 @@
 - 검증: 초 속성은 floor와 같아야 하고, 보조 속성은 원천 마이크로초와 같아야 한다(`IdentityMigrationVerifier.java:258-273`).
 - 역변환: 보조 속성이 있으면 그 값을 쓰고, 초 속성의 floor와 어긋나면 `TIME_MISMATCH`다(`IdentityReverseItemConverter.java:321-328`).
 - 보조 속성이 없으면 초 × 10⁶로 읽는다. 이 값은 원천 정밀도가 아니다(`IdentityReverseItemConverter.java:33-34, 330-331`).
+- 이 마이크로초 규칙은 `DynamoAccountStatusRoundTripTest`가 보호하지 않는다. dev 쓰기 경로는 초 단위만 쓰고 마이크로초 속성을 만들지 않는다. 마이크로초 왕복은 M2 시험(T3)에서 다룬다.
 - 런타임 갱신 뒤에는 보조 속성이 `REMOVE`된다(`origin/epic/.../DynamoAccountStatusMirrorAdapter.java:121`, `DynamoAccountStatusStoreAdapter.java:44-45, 114`). 따라서 런타임이 한 번이라도 갱신한 계정은 역변환 시 마이크로초가 초 단위로 떨어진다.
 - 제안: 역변환 비교 기준은 "마이크로초 보조 속성이 있는 항목만 마이크로초 단위로 비교하고, 없는 항목은 초 단위로만 비교한다"로 한다. 비교 결과에 어느 쪽인지 남긴다.
 
@@ -42,7 +43,7 @@
 
 ### 2.3 enum
 
-- 상태: 이관 대상은 `ACTIVE`, `INACTIVE`, `SUSPENDED`뿐이다(`IdentityItemConverter.java:46-47`). `WITHDRAWN`은 Dynamo 대응이 확정되지 않아 추정 매핑하지 않는다(`IdentityItemConverter.java:46`, 매핑 명세 UNK-E).
+- 상태: 이관 대상은 `ACTIVE`, `INACTIVE`, `SUSPENDED`뿐이다(`IdentityItemConverter.java:46-47`). `WITHDRAWN`은 Dynamo 대응이 확정되지 않아 추정 매핑하지 않는다(`IdentityItemConverter.java:46`).
 - `devAiAccess`: `GRANTED`, `REVOKED`만 허용한다(`IdentityItemConverter.java:48, 142-143`).
 - provider: `google`만 허용한다(`IdentityItemConverter.java:44-45, 164-165`).
 - 불일치(발견): 역방향은 `accountStatus`의 값 집합을 검사하지 않는다(`IdentityReverseItemConverter.java:176`). 런타임 판독기는 `AccountStatus.valueOf`로 읽으므로(`DynamoAccountStatusMirrorAdapter.java:66`) 알 수 없는 값은 읽기 단계에서 실패한다. 실패는 fail-closed이지만 M2의 역변환 단계에서 미리 잡혀야 한다.
@@ -77,7 +78,7 @@
 | MISSING_ITEM | 짝 항목 없음 | 계정 격리 |
 | EMAIL_KEY_MISMATCH | 이메일 잠금 키가 런타임 규칙과 다름 | 실행 중단(제안) |
 | LOCK_MARKER_MISSING | `legacyUnverified` 표식 없음 | 보고 후 Owner 판단 |
-| LOCK_HAS_VERIFIED_OR_PENDING | 인증 시각이 있음(§1.3a 위반) | 실행 중단(제안) |
+| LOCK_HAS_VERIFIED_OR_PENDING | 인증 시각이 있음(잠금은 인증 전 표식만 가진다) | 실행 중단(제안) |
 | TIME_MISMATCH | 시각 형식 또는 floor 불일치 | 계정 격리 |
 | ATTRIBUTE_MISMATCH | 속성 값이 원천과 다름 | 계정 격리 |
 | EXT_BACKREF_MISMATCH | 외부 계정 정방향·역참조 불일치 | 계정 격리 |
@@ -107,11 +108,15 @@
 - 실행 ID, 원천 계정 UUID 마지막 처리 값(정렬 기준은 2.4), 수락·거부·이슈 개수(코드별), 변환기·검증기 버전.
 - 저장하지 않는 것: 이메일, 해시, 외부 subject, 로그인 ID, 항목 값.
 
-### 3.3 재개 규칙 (제안)
+### 3.3 재실행 규칙 (확정)
 
-- 재개는 마지막 처리 UUID 다음부터 한다.
-- 재실행 시 같은 항목을 두 번 만들지 않는다. 정방향 키는 계정 UUID와 이메일 HMAC, 로그인 ID, `EXT#<provider>#<subject>`에서 결정적으로 나온다(`IdentityItemConverter.java:175, 183, 187, 189, 202, 208-219`). 같은 입력은 같은 키가 된다.
-- 주의: 키가 같아도 PutItem으로 다시 쓰면 그 사이 런타임이 바꾼 값(상태, 버전)을 원천 값으로 덮어쓴다. 따라서 쓰기는 "항목이 없을 때만"(`attribute_not_exists`) 또는 버전 조건부로 한다(제안). 런타임 버전은 내려가면 안 된다는 규칙이 이미 있다(`AccountStatusTransitionService.java:151-152`, 버전은 max(원천, 미러) + 1).
+- 재개는 마지막 처리 UUID 다음부터 한다. 키는 같은 입력에서 같게 나온다(`IdentityItemConverter.java:175, 183, 187, 189, 202, 208-219`). 재개 순서는 2.4와 같다.
+- 쓰기는 항목이 없을 때만 한다(`attribute_not_exists`).
+- 항목이 이미 있으면 덮어쓰지 않는다.
+  - 값이 이관 값과 같으면 "이미 적재됨"으로 센다.
+  - 값이 다르면 "불일치"로 분리해 보고하고, 그 계정 묶음은 건너뛴다.
+- 회수 표식(`revokedAfter`, `mcpRevokedAfter`, `devAiAccess`의 `REVOKED`, 회수 대기 표식 `REVOKE_PENDING#`)과 버전은 이관 도구가 되돌릴 수 없다. 이관은 이 값을 쓰거나 낮추지 않는다. 회수된 항목은 원천 값이 `GRANTED`여도 `GRANTED`로 바뀌지 않는다.
+- 버전 근거: 런타임 쓰기 버전은 저장된 미러 버전보다 작아지지 않는다(`AccountStatusTransitionService.java:151-152`). 미러가 앞서거나 `advance`면 max + 1이고, 아니면 원천 버전인데 이때는 원천이 미러 이상이다.
 
 ### 3.4 불일치 격리
 
@@ -121,23 +126,25 @@
 ### 3.5 되돌리기
 
 - 근거: 기존 DB 변경 절차는 되돌리기 대신 앞으로 고치기다(`docs/runbooks/identity-migration-v4-v6.md:84-89`). 이 원칙은 스키마 마이그레이션 것이지만 데이터 이관에도 같은 방향을 쓴다(제안).
-- 제안: 이관으로 만든 항목 목록을 실행 ID와 함께 남기고, 되돌리기는 그 목록의 조건부 삭제로만 한다. 런타임이 이후에 갱신한 항목은 삭제하지 않고 보고한다.
+- 제안: 이관으로 만든 항목 목록을 실행 ID와 함께 남기고, 되돌리기는 그 목록의 조건부 삭제로만 한다. 삭제 조건은 값이 이관 값과 같을 때다.
+- 런타임이 이후에 갱신한 항목(값 다름, 버전 증가, 회수 표식 존재)은 삭제하지 않고 보고한다.
+- 회수는 되돌리기로 부활하지 않는다. 역방향 변환과 되돌리기 모두 회수 표식을 지우지 않고, `devAiAccess`를 `REVOKED`에서 `GRANTED`로 바꾸지 않으며, 허용 상태로 되살리지 않는다. 회수된 계정은 역변환 결과에서도 회수 상태를 그대로 가진다(제안).
 
 ## 4. M2 시험 목록과 통과 기준
 
 | 번호 | 시험 | 통과 기준 | 상태 |
 | --- | --- | --- | --- |
-| T1 | 계정 상태 왕복 (dev 어댑터, 메모리 대체) | 도메인 값 → 항목 → 도메인 값이 같다 | 완료 (`DynamoAccountStatusRoundTripTest`, 7건) |
+| T1 | 계정 상태 왕복 (dev 어댑터, 메모리 대체) | 도메인 값 → 항목 → 도메인 값이 같다. 마이크로초 규칙은 이 시험 대상이 아니다 | 시험 추가, 결과는 CI 결과 참조 (`DynamoAccountStatusRoundTripTest`) |
 | T2 | 정방향 → 역방향 계정 단위 왕복 | 원천 스냅샷과 같다(순서 무관, 2.5) | M1·M2 |
 | T3 | 시각 정밀도 | 보조 속성 있을 때 마이크로초 일치, 없을 때 초 일치 | M2 |
 | T4 | null·공백 | 공백은 정방향·역방향 모두 `MISSING_VALUE` (역방향은 2.2 제안 반영 뒤) | M2 |
 | T5 | enum 경계 | `WITHDRAWN`, 미지 값, 미지 provider는 `UNKNOWN_ENUM`으로 격리 | M2 |
 | T6 | 중복 키 | 대소문자·NFC 차이 포함 이메일 중복은 `DUPLICATE_KEY` | M2 |
-| T7 | 재실행 멱등성 | 같은 입력 두 번 실행 뒤 항목 수와 내용이 같다. 런타임 변경 값은 덮어쓰지 않는다 | M2 |
+| T7 | 재실행 멱등성 | 같은 입력 두 번 실행 뒤 항목 수와 내용이 같다. 이미 있는 항목은 덮어쓰지 않고, 같은 값이면 "이미 적재됨", 다르면 불일치로 보고한다. 회수된 항목은 재실행 뒤에도 `GRANTED`가 되지 않는다 | M2 |
 | T8 | 체크포인트 재개 | 중간에 끊고 재개해도 중복 항목이 없다 | M2 |
 | T9 | 개인정보 노출 | 보고·로그·체크포인트에 이메일, 해시, subject, 로그인 ID 값이 없다 | M2 |
 | T10 | 개수 검사 | 계정 4개 항목과 외부 계정 2개 항목 규칙을 지킨다 (`IdentityMigrationVerifier.java:222-231`) | M2 |
-| T11 | 되돌리기 | 이관 항목만 지워지고 런타임 변경 항목은 남는다 | M2 |
+| T11 | 되돌리기 | 이관 항목만 지워지고 런타임 변경 항목은 남는다. 되돌리기 뒤에도 회수 표식이 부활하지 않는다 | M2 |
 | T12 | PostgreSQL 포함 왕복 | Testcontainers로 PostgreSQL → DynamoDB → PostgreSQL 값이 같다 | NOT_RUN (Docker 없음) |
 
 통과 기준: T1~T11은 모두 통과해야 한다. T12는 Docker가 있는 환경에서 돌리기 전까지 NOT_RUN으로 남는다.
