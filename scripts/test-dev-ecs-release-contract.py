@@ -82,7 +82,8 @@ def main():
                 check(SHA40.match(ref) is not None, f"{name}: external action {uses} must be pinned to a full SHA")
 
     pr_ci = yaml.safe_load((ROOT / ".github/workflows/dev-ecs-release-pr-ci.yml").read_text(encoding="utf-8"))
-    check(pr_ci[True]["pull_request"].get("branches") == ["dev"], "PR CI must target branches: [dev]")
+    check(pr_ci[True]["pull_request"].get("branches") == ["dev", "epic/RPL-559-identity-dynamodb"],
+          "PR CI must target branches: [dev, epic/RPL-559-identity-dynamodb]")
 
     if failures:
         for message in failures:
