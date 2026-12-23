@@ -73,7 +73,8 @@ public class DevAiSignupService {
         return new Conflict();
     }
 
-    private static boolean passwordAcceptable(String password) {
+    /** 비밀번호 재설정도 같은 규칙을 쓴다. */
+    static boolean passwordAcceptable(String password) {
         return password != null && password.length() >= MIN_PASSWORD_CHARS
                 && password.getBytes(StandardCharsets.UTF_8).length <= MAX_PASSWORD_BYTES;
     }
