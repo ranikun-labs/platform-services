@@ -64,9 +64,12 @@ public interface AccountStatusStorePort {
      * [1] 감사 기록을 Put한다, [2] Dev AI 가입 기록이 있는지 확인한다. 없으면 {@link WriteResult#NOT_DEV_AI_ACCOUNT}이고 쓰지 않는다.
      *
      * <p>next가 ACTIVE면 마커를 바꾸지 않는다(정지 전 로그인과 연결이 되살아나지 않는다). SUSPENDED면 두 마커를 marker로 올린다.
-     * WITHDRAWN이면 두 마커에 더해 devAiAccess=REVOKED와 withdrawnAt(감사 시각)을 같은 갱신으로 쓴다.
+     * WITHDRAWN이면 두 마커에 더해 devAiAccess=REVOKED와 withdrawnAt을 같은 갱신으로 쓴다. 이미 withdrawnAt이 있으면 쓰지 않는다.
+     *
+     * @param withdrawnAt next가 WITHDRAWN일 때 쓰는 탈퇴 시각(epoch 초). 그 밖에는 쓰지 않는다
      */
-    WriteResult changeStatusByOperator(UUID accountId, AccountStatusMirror expected, AccountStatus next, long marker, Audit audit);
+    WriteResult changeStatusByOperator(
+            UUID accountId, AccountStatusMirror expected, AccountStatus next, long marker, long withdrawnAt, Audit audit);
 
     /** Dev AI 회수: devAiAccess=REVOKED, version, mcpRevokedAfter만 쓴다. accountStatus·revokedAfter는 건드리지 않는다. */
     WriteResult revokeDevAi(UUID accountId, AccountStatusMirror expected, long newVersion, long newMcpRevokedAfter);

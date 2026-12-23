@@ -7,6 +7,7 @@ import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatus
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorStatusCommand;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorStatusResult;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.RegrantResult;
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.RestoredWithdrawal;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.Audit;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.WriteResult;
@@ -134,6 +135,56 @@ class DynamoOperatorStatusLocalTest {
         assertThat(audits(account)).extracting(a -> a.get("action").s()).containsExactly("DEV_AI_WITHDRAW");
     }
 
+    /** 부록 N.5의 4, N-T25: 복원된 계정에는 대장의 처음 탈퇴 시각을 다시 쓴다. 두 회수 시각은 지금 기준이고 더 높은 값은 낮추지 않는다. */
+    @Test
+    void aRestoredWithdrawalKeepsTheFirstTimeAndNeverLowersAMarker() {
+        long first = NOW - 95 * 86_400L;
+        var restored = new RestoredWithdrawal("DSR-20261001-0001", Instant.ofEpochSecond(first));
+        UUID account = devAiAccount("ACTIVE", "GRANTED", 3);
+        set(account, "mcpRevokedAfter", NOW + 5_000);
+
+        assertThat(withdrawRestored(account, 3L, restored)).isEqualTo(OperatorStatusResult.CHANGED);
+
+        assertThat(store.read(account)).contains(
+                new AccountStatusMirror(AccountStatus.WITHDRAWN, 4, NOW + SKEW, NOW + 5_000, "REVOKED"));
+        assertThat(row(account).get("withdrawnAt").n()).isEqualTo(Long.toString(first));
+        assertThat(audits(account)).singleElement().satisfies(a -> {
+            assertThat(a.get("action").s()).isEqualTo("DEV_AI_WITHDRAW_RESTORED");
+            assertThat(a.get("at").n()).isEqualTo(Long.toString(NOW));
+            assertThat(a.get("reason").s()).isEqualTo("복원 재적용 DSR-20261001-0001: " + REASON);
+        });
+    }
+
+    @Test
+    void aRestoredWithdrawalNeverReplacesAnExistingTimeAndNeedsAPastOne() {
+        var restored = new RestoredWithdrawal("DSR-20261001-0001", Instant.ofEpochSecond(NOW - 1_000));
+        UUID withdrawn = devAiAccount("ACTIVE", "GRANTED", 1);
+        assertThat(change(withdrawn, OperatorStatusCommand.WITHDRAW, 1L)).isEqualTo(OperatorStatusResult.CHANGED);
+        UUID odd = devAiAccount("ACTIVE", "GRANTED", 1);
+        set(odd, "withdrawnAt", NOW - 5);
+        UUID active = devAiAccount("ACTIVE", "GRANTED", 1);
+        var before = List.of(row(withdrawn), row(odd), row(active));
+
+        assertThat(withdrawRestored(withdrawn, 2L, restored)).isEqualTo(OperatorStatusResult.ALREADY_DONE);
+        assertThatThrownBy(() -> withdrawRestored(odd, 1L, restored)).isInstanceOf(RuntimeException.class);
+        assertThat(withdrawRestored(active, 9L, restored)).isEqualTo(OperatorStatusResult.VERSION_CHANGED);
+        for (long notPast : new long[] {NOW, NOW + 1}) {
+            assertThatThrownBy(() -> withdrawRestored(active, 1L,
+                    new RestoredWithdrawal("DSR-20261001-0001", Instant.ofEpochSecond(notPast)))).isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> service.changeStatusByOperator(active, OperatorStatusCommand.SUSPEND, OPERATOR, REASON, null, restored))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new RestoredWithdrawal(null, Instant.EPOCH)).isInstanceOf(IllegalArgumentException.class);
+
+        assertThat(List.of(row(withdrawn), row(odd), row(active))).isEqualTo(before);
+        assertThat(audits(odd)).isEmpty();
+        assertThat(audits(active)).isEmpty();
+    }
+
+    private static OperatorStatusResult withdrawRestored(UUID account, long version, RestoredWithdrawal restored) {
+        return service.changeStatusByOperator(account, OperatorStatusCommand.WITHDRAW, OPERATOR, REASON, version, restored);
+    }
+
     /** 부록 N.1: WITHDRAWN은 종단이다. 어떤 운영자 명령이나 부여도 행을 바꾸지 못한다. */
     @Test
     void withdrawnAccountCanNeverComeBack() {
@@ -202,7 +253,7 @@ class DynamoOperatorStatusLocalTest {
             changed.put(change.getKey(), change.getValue());
             client.putItem(p -> p.tableName(STATUS).item(changed));
 
-            assertThat(store.changeStatusByOperator(account, read, AccountStatus.WITHDRAWN, NOW, audit()))
+            assertThat(store.changeStatusByOperator(account, read, AccountStatus.WITHDRAWN, NOW, NOW, audit()))
                     .as(change.getKey()).isEqualTo(WriteResult.CONDITION_FAILED);
             assertThat(row(account)).isEqualTo(changed);
             assertThat(audits(account)).isEmpty();
