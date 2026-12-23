@@ -36,20 +36,20 @@ public final class FinanceVerifiedSignupService {
     private final PasswordHashPort passwordHash;
     private final CredentialPort credentials;
     private final DevAiEmailVerificationService verification;
-    private final ResponseTimeFloor signupFloor;
+    private final ResponseTimeFloor floor;
 
     /**
      * @param verification {@link #loginId}로 로그인 ID를 정규화하고 Dev AI 자격을 주지 않도록 조립한 인증 서비스
-     * @param signupFloor  가입 전체에 한 번 적용할 최소 응답 시간
+     * @param floor        가입과 인증 확인 각각의 전체에 한 번 적용할 최소 응답 시간
      */
     public FinanceVerifiedSignupService(AccountRegistrationPort registration, PasswordHashPort passwordHash,
                                         CredentialPort credentials, DevAiEmailVerificationService verification,
-                                        ResponseTimeFloor signupFloor) {
+                                        ResponseTimeFloor floor) {
         this.registration = Objects.requireNonNull(registration);
         this.passwordHash = Objects.requireNonNull(passwordHash);
         this.credentials = Objects.requireNonNull(credentials);
         this.verification = Objects.requireNonNull(verification);
-        this.signupFloor = Objects.requireNonNull(signupFloor);
+        this.floor = Objects.requireNonNull(floor);
     }
 
     /** 정규화한 이메일. 가입 규칙에 맞지 않으면 빈 값이다. */
@@ -66,11 +66,11 @@ public final class FinanceVerifiedSignupService {
      * 코드 재발송은 기존 간격·하루 상한을 따른다. 계정 생성부터 발송까지 하나의 최소 응답 시간을 쓴다.
      */
     public SignupResult signup(String rawEmail, String rawPassword) {
-        long start = signupFloor.begin();
+        long start = floor.begin();
         try {
             return signupBody(rawEmail, rawPassword);
         } finally {
-            signupFloor.finish(start);
+            floor.finish(start);
         }
     }
 
@@ -91,6 +91,15 @@ public final class FinanceVerifiedSignupService {
 
     /** 코드와 함께 가입할 때 정한 비밀번호도 맞아야 활성화한다. 비밀번호를 정한 사람과 메일을 받은 사람이 같은지 확인하기 위해서다. */
     public ConfirmOutcome confirm(String rawEmail, String rawPassword, String code) {
+        long start = floor.begin();
+        try {
+            return confirmBody(rawEmail, rawPassword, code);
+        } finally {
+            floor.finish(start);
+        }
+    }
+
+    private ConfirmOutcome confirmBody(String rawEmail, String rawPassword, String code) {
         Optional<String> email = loginId(rawEmail);
         if (email.isEmpty() || rawPassword == null) {
             return ConfirmOutcome.INVALID_INPUT;
@@ -100,9 +109,9 @@ public final class FinanceVerifiedSignupService {
             identity = credentials.verify(email.get(), rawPassword);
         } catch (InvalidCredentialsException invalid) {
             // 없는 계정으로 같은 확인 절차를 거친다. 응답과 최소 응답 시간이 같고 실제 계정의 코드 시도 횟수는 쓰지 않는다.
-            return verification.confirm(UUID.randomUUID() + "@absent.invalid", code);
+            return verification.confirmWithinCallerFloor(UUID.randomUUID() + "@absent.invalid", code);
         }
-        ConfirmOutcome outcome = verification.confirm(email.get(), code);
+        ConfirmOutcome outcome = verification.confirmWithinCallerFloor(email.get(), code);
         if (outcome == ConfirmOutcome.CONFIRMED) {
             try {
                 credentials.loginCompleted(identity);

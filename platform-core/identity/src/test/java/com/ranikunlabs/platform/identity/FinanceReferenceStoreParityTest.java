@@ -14,6 +14,7 @@ import com.ranikunlabs.platform.identity.application.FinanceVerifiedSignupServic
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
 import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
+import com.ranikunlabs.platform.identity.application.port.CredentialPort;
 import com.ranikunlabs.platform.identity.application.port.FinanceEntitlementGrantPort;
 import com.ranikunlabs.platform.identity.application.port.FinanceRevocationHistoryPort;
 import jakarta.persistence.EntityManagerFactory;
@@ -634,6 +635,59 @@ class FinanceReferenceStoreParityTest {
             }
             assertThat(mailbox.sentCount("timed@example.test")).isEqualTo(1);
         });
+    }
+
+    /** 비밀번호 확인에 걸린 시간은 결과에 따라 다르다. 확인 전체가 하나의 최소 응답 시간을 쓰므로 응답 시간에 더해지지 않는다. */
+    @Test
+    void 인증_확인에_걸린_시간은_비밀번호_확인_시간과_상관없이_같다() {
+        createTables();
+        DevVerificationMailbox mailbox = new DevVerificationMailbox();
+        run(runner(dynamoProperties()).withPropertyValues(SIGNUP)
+                .withBean(DevVerificationMailbox.class, () -> mailbox)
+                .withBean(org.springframework.beans.factory.config.BeanPostProcessor.class, () -> new PasswordCheckDelay())
+                .withBean(LazySecretKeyProvider.SecretFetcher.class,
+                        () -> new InMemorySecretFetcher().put("test-email-key-secret", new byte[32])), (mvc, context) -> {
+            var signup = context.getBean(FinanceVerifiedSignupService.class);
+            String email = "confirm@example.test";
+            signup.signup(email, PASSWORD);
+            String code = mailbox.peek(email).orElseThrow();
+            String wrong = code.equals("000000") ? "000001" : "000000";
+            Object[][] cases = {
+                    {email, "Wrong-Pass456", code, ConfirmOutcome.REJECTED},
+                    {"nobody@example.test", PASSWORD, code, ConfirmOutcome.REJECTED},
+                    {email, PASSWORD, wrong, ConfirmOutcome.REJECTED},
+                    {email, null, code, ConfirmOutcome.INVALID_INPUT},
+                    {email, PASSWORD, code, ConfirmOutcome.CONFIRMED}};
+            for (Object[] in : cases) {
+                TIMING.slept.clear();
+                long start = TIMING.nanoTime();
+                assertThat(signup.confirm((String) in[0], (String) in[1], (String) in[2])).isEqualTo(in[3]);
+                assertThat((TIMING.nanoTime() - start) / 1_000_000).isEqualTo(1500);
+                assertThat(TIMING.slept).hasSize(1);
+            }
+        });
+    }
+
+    /** 비밀번호가 맞으면 40ms, 아니면 400ms가 걸린 것으로 만든다. */
+    private static final class PasswordCheckDelay implements org.springframework.beans.factory.config.BeanPostProcessor {
+        @Override
+        public Object postProcessAfterInitialization(Object bean, String name) {
+            if (!(bean instanceof CredentialPort real)) {
+                return bean;
+            }
+            return java.lang.reflect.Proxy.newProxyInstance(CredentialPort.class.getClassLoader(),
+                    new Class<?>[] {CredentialPort.class}, (proxy, method, args) -> {
+                        boolean check = method.getName().equals("verify");
+                        try {
+                            Object result = method.invoke(real, args);
+                            TIMING.advanceMillis(check ? 40 : 0);
+                            return result;
+                        } catch (java.lang.reflect.InvocationTargetException failure) {
+                            TIMING.advanceMillis(check ? 400 : 0);
+                            throw failure.getCause();
+                        }
+                    });
+        }
     }
 
     /** 계정을 새로 만들면 40ms, 이미 있으면 400ms가 걸린 것으로 만든다. */
