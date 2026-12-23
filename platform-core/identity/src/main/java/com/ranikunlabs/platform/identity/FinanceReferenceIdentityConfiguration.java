@@ -2,13 +2,8 @@ package com.ranikunlabs.platform.identity;
 
 import com.ranikunlabs.platform.identity.adapter.http.FinanceReferenceAuthConfiguration;
 import com.ranikunlabs.platform.identity.adapter.http.FinanceReferenceAuthController;
-import com.ranikunlabs.platform.identity.adapter.persistence.FinanceReferenceAccountJpaAdapter;
-import com.ranikunlabs.platform.identity.application.port.FinanceReferenceEnrollmentPort;
-import com.ranikunlabs.platform.identity.adapter.security.IdentityCredentialAdapter;
 import com.ranikunlabs.platform.identity.adapter.token.FinanceReferenceJwtAccessTokenIssuer;
 import com.ranikunlabs.platform.identity.adapter.token.FinanceReferenceJwtProperties;
-import com.ranikunlabs.platform.identity.application.FinanceReferenceAccessService;
-import com.ranikunlabs.platform.identity.application.port.CredentialPort;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -26,8 +21,7 @@ import java.util.UUID;
 @Import({
         FinanceReferenceAuthController.class,
         FinanceReferenceAuthConfiguration.class,
-        IdentityCredentialAdapter.class,
-        FinanceReferenceAccountJpaAdapter.class,
+        FinanceReferenceStoreConfiguration.class,
         FinanceReferenceSignupHttpConfiguration.class
 })
 public class FinanceReferenceIdentityConfiguration {
@@ -52,21 +46,8 @@ public class FinanceReferenceIdentityConfiguration {
         return new FinanceReferenceJwtAccessTokenIssuer(properties, Clock.systemUTC());
     }
 
-    @Bean
-    FinanceReferenceAccessService financeReferenceAccessService(
-            CredentialPort credentials,
-            Set<UUID> financeReferenceSelectedAccountIds,
-            FinanceReferenceEnrollmentPort financeReferenceEnrollment,
-            FinanceReferenceJwtAccessTokenIssuer tokenIssuer,
-            Environment environment
-    ) {
-        return new FinanceReferenceAccessService(
-                credentials, financeReferenceSelectedAccountIds, financeReferenceEnrollment, tokenIssuer,
-                FinanceReferenceConfigurationGuard.zeroSelectedAccountsAllowed(signupEnabled(environment), environment));
-    }
-
     /** Same property that gates FinanceReferenceSignupHttpConfiguration, so the two cannot disagree. */
-    private static boolean signupEnabled(Environment environment) {
+    static boolean signupEnabled(Environment environment) {
         return environment.getProperty("platform.identity.finance-reference.signup.enabled", Boolean.class, false);
     }
 }
