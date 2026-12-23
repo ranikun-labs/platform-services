@@ -578,6 +578,33 @@ class DevAiPasswordResetFlowTest {
         });
     }
 
+    /** 공통 준비가 느려도 계정별 처리에 쓸 최소 응답 시간은 그대로다. */
+    @Test
+    void theMinimumTimeStartsAfterTheSharedPreparation() {
+        with(app -> {
+            User user = user();
+            String code = app.codeFor(user);
+            boolean[] slow = {false};
+            beforeCall = request -> {
+                if (slow[0]) {
+                    slow[0] = false;
+                    timing.now.addAndGet(700 * 1_000_000L);
+                }
+            };
+            long expected = (700 + FLOOR_MILLIS) * 1_000_000;
+            for (String email : List.of(user.email, newUser().email)) {
+                slow[0] = true;
+                long start = timing.nanoTime();
+                app.request(email);
+                assertThat(timing.nanoTime() - start).isEqualTo(expected);
+                slow[0] = true;
+                start = timing.nanoTime();
+                app.confirm(email, wrong(code), NEW);
+                assertThat(timing.nanoTime() - start).isEqualTo(expected);
+            }
+        });
+    }
+
     /** 이메일 잠금을 인수당한 옛 계정이 아니라 현재 주인만 대상이다. */
     @Test
     void onlyTheCurrentOwnerOfTheEmailIsReset() {
@@ -1032,8 +1059,10 @@ class DevAiPasswordResetFlowTest {
     @Test
     void unsafeSettingsRefuseToStart() {
         String reset = "platform.identity.dev-ai-auth.password-reset.";
-        for (String setting : List.of("daily-mail-limit=", "daily-mail-limit=0", "mail-timeout-millis=0", "mail-timeout-millis=" + FLOOR_MILLIS)) {
+        for (String setting : List.of("daily-mail-limit=", "daily-mail-limit=0", "mail-timeout-millis=0", "mail-timeout-millis=" + FLOOR_MILLIS,
+                "mail-timeout-millis=" + (FLOOR_MILLIS - 500))) {
             runner(reset + setting).run(context -> assertThat(context).as(setting).hasFailed());
         }
+        runner(reset + "mail-timeout-millis=" + (FLOOR_MILLIS - 501)).run(context -> assertThat(context).hasNotFailed());
     }
 }
