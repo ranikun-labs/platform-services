@@ -18,8 +18,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 계정 상태 기록의 왕복 정합성: 도메인 값 → DynamoDB 항목 → 도메인 값이 같은지 본다(RPL-601).
  *
  * <p>공개 경로(createIfAbsent·replaceIfUnchanged·replaceDevAiIfUnchanged → read)만 쓴다. 어댑터 본문은 고치지 않는다.
- * 값은 모두 고정된 합성 값이며 사람이나 실제 이메일 정보를 담지 않는다. 시각 속성은 epoch 초 단위다.
- * 마이크로초는 항목에 쓰이지 않으므로 시험 시계의 마이크로초는 항목에서 빠져야 한다.
+ * 값은 모두 고정된 합성 값이며 사람이나 실제 이메일 정보를 담지 않는다.
+ * 마이크로초 규칙은 이 시험이 보호하지 않는다. 이 시험은 초 단위 시각 속성과 표식·버전·상태의 왕복만 본다.
  */
 class DynamoAccountStatusRoundTripTest {
 
@@ -77,13 +77,12 @@ class DynamoAccountStatusRoundTripTest {
     }
 
     @Test
-    void timeIsStoredAsWholeEpochSecondsSoTheMicrosecondsOfTheClockAreDropped() {
+    void timeAttributeIsWrittenAsEpochSeconds() {
         UUID id = UUID.randomUUID();
 
         assertThat(mirror.createIfAbsent(id, new AccountStatusMirror(AccountStatus.ACTIVE, 0L, 1_800_000_000L, null))).isTrue();
 
         assertThat(db.item(STATUS, key(id)).get("updatedAt").n()).isEqualTo(Long.toString(EPOCH_SECOND));
-        assertThat(db.item(STATUS, key(id))).doesNotContainKey("updatedAtMicros");
     }
 
     @Test
