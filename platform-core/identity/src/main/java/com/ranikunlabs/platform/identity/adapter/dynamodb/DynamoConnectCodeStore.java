@@ -33,8 +33,8 @@ import java.util.UUID;
 public final class DynamoConnectCodeStore implements ConnectCodeStore {
 
     static final String CHECK_PREFIX = "CONNECTCHECK#";
-    static final String SENDS = "CONNECTSENDS";
-    static final String ATTEMPTS = "CONNECTATTEMPTS";
+    static final String SENDS_SK = "CONNECTSENDS";
+    static final String ATTEMPTS_SK = "CONNECTATTEMPTS";
     static final String AUDIT_VERIFIED = "DEV_AI_CONNECT_CODE_VERIFIED";
     private static final long DAY_SECONDS = 86_400;
     private static final int DAILY_SENDS = 10;
@@ -52,8 +52,8 @@ public final class DynamoConnectCodeStore implements ConnectCodeStore {
         this.identityTable = Objects.requireNonNull(identityTable);
         this.emailKeyer = Objects.requireNonNull(emailKeyer);
         this.transactions = new DynamoTransactions(dynamo, conflictRetryDelayMillis);
-        this.sends = new DynamoEmailWindowCounter(dynamo, identityTable, emailKeyer, SENDS);
-        this.attempts = new DynamoEmailWindowCounter(dynamo, identityTable, emailKeyer, ATTEMPTS);
+        this.sends = new DynamoEmailWindowCounter(dynamo, identityTable, emailKeyer, SENDS_SK);
+        this.attempts = new DynamoEmailWindowCounter(dynamo, identityTable, emailKeyer, ATTEMPTS_SK);
     }
 
     @Override

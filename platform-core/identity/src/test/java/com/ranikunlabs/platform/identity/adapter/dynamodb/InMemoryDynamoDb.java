@@ -196,7 +196,9 @@ final class InMemoryDynamoDb implements DynamoDbClient {
         evaluator.applySet(request.updateExpression(), target);
         tables.computeIfAbsent(table, t -> new HashMap<>()).put(key, target);
         record(table, key);
-        return request.returnValues() == ReturnValue.ALL_OLD
+        // ALL_NEW면 갱신 뒤 항목이다.
+        return request.returnValues() == ReturnValue.ALL_NEW ? UpdateItemResponse.builder().attributes(Map.copyOf(target)).build()
+                : request.returnValues() == ReturnValue.ALL_OLD
                 ? UpdateItemResponse.builder().attributes(old).build()
                 : UpdateItemResponse.builder().build();
     }
@@ -264,7 +266,9 @@ final class InMemoryDynamoDb implements DynamoDbClient {
             rejectEmptyExpressionMaps(update.hasExpressionAttributeNames(), update.expressionAttributeNames(),
                     update.hasExpressionAttributeValues(), update.expressionAttributeValues());
             Map<String, AttributeValue> current = find(update.tableName(), update.key());
-            return new Evaluator(update.expressionAttributeNames(), update.expressionAttributeValues())
+            // 갱신에는 조건이 없어도 된다(실제 엔진과 같다).
+            return update.conditionExpression() == null
+                    || new Evaluator(update.expressionAttributeNames(), update.expressionAttributeValues())
                     .condition(update.conditionExpression(), current);
         }
         if (write.conditionCheck() != null) {

@@ -610,6 +610,19 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(self.run_tool(me, *self.execute_args(self.make_plan(me)))[0], tool.OK)
         self.assert_erased(me, before)
 
+    def test_every_email_counter_is_counted_and_left_to_its_ttl(self):
+        """가입 인증, 비밀번호 재설정, 연결 확인의 이메일별 횟수는 지우지 않고 건수로만 알린다(부록 N.2)."""
+        self.assertLessEqual({"CONNECTSENDS", "CONNECTATTEMPTS"}, set(tool.EMAIL_COUNTERS))
+        me, other = self.add(Person("me")), self.add(Person("other"))
+        for person in (me, other):
+            for name in tool.EMAIL_COUNTERS:
+                self.put("identity", {"pk": person.email_pk, "sk": name, "windowStart": NOW, "attemptCount": 1, "ttl": NOW + 999})
+        before = self.dump()
+        plan = self.make_plan(me)
+        self.assertEqual(plan["retained"]["email_counter"], len(tool.EMAIL_COUNTERS))
+        self.assertEqual(self.run_tool(me, *self.execute_args(plan))[0], tool.OK)
+        self.assert_erased(me, before)
+
     def test_unverified_account_with_any_access_or_connection_needs_review(self):
         me = self.add(Person("me", verified=False))
         for extra in ({"devAiAccess": "REVOKED"}, {"revokedAfter": 1}, {"mcpRevokedAfter": 1}):
