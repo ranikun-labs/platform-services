@@ -39,6 +39,7 @@ import static com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode.D
 import static com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode.DOCUMENT_NOT_FOUND;
 import static com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode.IDEMPOTENCY_KEY_REUSED;
 import static com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode.STORAGE_QUOTA_EXCEEDED;
+import static com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode.TEMPORARILY_UNAVAILABLE;
 import static com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode.VERSION_CONFLICT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
@@ -58,6 +59,14 @@ public abstract class DocumentHubStoreContractTest {
 
     /** 계정 삭제 절차처럼 사용량 상태를 닫힘으로 바꾼다. 저장한 적이 없는 계정도 닫을 수 있어야 한다. */
     protected abstract void close(AccountId accountId);
+
+    /**
+     * 같은 계정의 쓰기가 몰릴 때 일부를 {@code TEMPORARILY_UNAVAILABLE}로 거부할 수 있는 저장소만 {@code true}로 바꾼다.
+     * 거부를 허용해도 한도, 중복, 사용량 확인은 똑같이 하고, 거부된 요청을 다시 보낸 최종 결과까지 확인한다.
+     */
+    protected boolean mayRejectUnderContention() {
+        return false;
+    }
 
     // ---- 기본 저장과 읽기
 
@@ -325,6 +334,37 @@ public abstract class DocumentHubStoreContractTest {
         assertConsistent();
     }
 
+    /** 다시 저장한 내용이 사라지면 안 된다. 그 사이 바뀐 문서를 "이미 저장됨"으로 돌려주지 않는다. */
+    @Test
+    void sameContentIsCreatedAgainWhenTheFirstWasChanged() {
+        Category category = category("메모");
+        Category other = category("다른 곳");
+        Optional<Instant> until = Optional.of(NOW.plusSeconds(600));
+        List<DocumentChange> changes = List.of(contentChange("고친 글"), titleChange("고친 제목"), move(other.id()));
+        for (int index = 0; index < changes.size(); index++) {
+            String body = "보낸 글" + index;
+            Document first = store().createDocument(
+                    create(category.id(), "a", body, "first" + index, LIMITS, NOW, until)).value();
+            Document changed = store().updateDocument(update(first.id(), 1, changes.get(index), LIMITS));
+
+            var again = store().createDocument(
+                    create(category.id(), "a", body, "second" + index, LIMITS, NOW, until));
+            assertThat(again.replayed()).isFalse();
+            assertThat(again.value().id()).isNotEqualTo(first.id());
+            assertThat(store().findDocument(account, again.value().id()).orElseThrow().content()).isEqualTo(body);
+            assertThat(store().findDocument(account, first.id()).orElseThrow().document()).isEqualTo(changed);
+
+            // 이후의 중복은 새 문서로 판단한다.
+            assertThat(store().createDocument(create(category.id(), "a", body, "third" + index, LIMITS, NOW, until)))
+                    .isEqualTo(new Created<>(again.value(), true));
+            // 같은 키의 재전송은 그 키로 만든 문서의 지금 모습을 돌려준다.
+            assertThat(store().createDocument(create(category.id(), "a", body, "first" + index, LIMITS, NOW, until)))
+                    .isEqualTo(new Created<>(changed, true));
+        }
+        assertThat(store().findDocuments(account)).hasSize(2 * changes.size());
+        assertConsistent();
+    }
+
     @Test
     void duplicateIdIsReportedWithoutOverwriting() {
         Category category = category("메모");
@@ -445,12 +485,8 @@ public abstract class DocumentHubStoreContractTest {
             AccountFixture fixture = new AccountFixture();
             var limits = storage(35);
             // 하나가 10바이트라서 20개 중 3개만 들어간다.
-            var results = race(20, index -> () -> fixture.create("t", "123456789", "k" + index, limits));
-
-            assertThat(results).filteredOn(Outcome::succeeded).hasSize(3);
-            assertThat(results).filteredOn(outcome -> !outcome.succeeded())
-                    .extracting(Outcome::code).containsOnly(STORAGE_QUOTA_EXCEEDED);
-            assertConsistent(fixture.account);
+            assertOnlyThreeFit(fixture, race(20, index -> () -> fixture.create("t", "123456789", "k" + index, limits)),
+                    STORAGE_QUOTA_EXCEEDED);
         }
     }
 
@@ -459,22 +495,40 @@ public abstract class DocumentHubStoreContractTest {
         for (int round = 0; round < 20; round++) {
             AccountFixture fixture = new AccountFixture();
             var limits = new DocumentHubLimits(1_000, 30, 3, 100);
-            var results = race(20, index -> () -> fixture.create("t", "", "k" + index, limits));
-            assertThat(results).filteredOn(Outcome::succeeded).hasSize(3);
-            assertConsistent(fixture.account);
+            assertOnlyThreeFit(fixture, race(20, index -> () -> fixture.create("t", "", "k" + index, limits)),
+                    DOCUMENT_LIMIT_REACHED);
         }
+    }
+
+    private void assertOnlyThreeFit(AccountFixture fixture, List<Outcome> raced, DocumentHubErrorCode refusal) {
+        // 경쟁 직후: 성공이라고 답한 문서는 서로 다르고 모두 저장돼 있으며, 저장된 문서는 한도를 넘지 않는다.
+        assertThat(store().findDocuments(fixture.account)).hasSizeLessThanOrEqualTo(3)
+                .containsAll(createdDocuments(raced));
+        assertThat(createdDocuments(raced)).doesNotHaveDuplicates();
+        assertRefusedOnlyWith(raced, refusal);
+        assertConsistent(fixture.account);
+
+        List<Outcome> settled = resendRejected(raced);
+        assertThat(createdDocuments(settled)).hasSize(3).doesNotHaveDuplicates()
+                .containsExactlyInAnyOrderElementsOf(store().findDocuments(fixture.account));
+        assertRefusedOnlyWith(settled, refusal);
+        assertConsistent(fixture.account);
     }
 
     @Test
     void concurrentRequestsWithTheSameKeyCreateOneDocument() throws Exception {
         for (int round = 0; round < 20; round++) {
             AccountFixture fixture = new AccountFixture();
-            var results = race(20, index -> () -> fixture.create("t", "b", "same", LIMITS));
-            assertThat(results).allMatch(Outcome::succeeded);
+            var raced = race(20, index -> () -> fixture.create("t", "b", "same", LIMITS));
+            assertThat(store().findDocuments(fixture.account)).hasSizeLessThanOrEqualTo(1)
+                    .containsAll(createdDocuments(raced));
+            assertRefusedOnlyWith(raced);
+            assertConsistent(fixture.account);
+
+            List<Outcome> settled = resendRejected(raced);
+            assertThat(settled).allMatch(Outcome::succeeded);
             assertThat(store().findDocuments(fixture.account)).hasSize(1);
-            Document only = store().findDocuments(fixture.account).getFirst();
-            assertThat(results).allSatisfy(outcome ->
-                    assertThat(((Created<?>) outcome.value()).value()).isEqualTo(only));
+            assertThat(createdDocuments(settled)).containsOnly(store().findDocuments(fixture.account).getFirst());
             assertConsistent(fixture.account);
         }
     }
@@ -484,11 +538,23 @@ public abstract class DocumentHubStoreContractTest {
         for (int round = 0; round < 20; round++) {
             AccountFixture fixture = new AccountFixture();
             Document document = fixture.create("t", "b", "k", LIMITS).value();
-            var results = race(10, index -> () -> store().updateDocument(new UpdateDocumentCommand(fixture.account,
+            var raced = race(10, index -> () -> store().updateDocument(new UpdateDocumentCommand(fixture.account,
                     document.id(), 1, contentChange("글" + index), LIMITS, NOW)));
-            assertThat(results).filteredOn(Outcome::succeeded).hasSize(1);
-            assertThat(results).filteredOn(outcome -> !outcome.succeeded())
-                    .extracting(Outcome::code).containsOnly(VERSION_CONFLICT);
+            assertThat(raced).filteredOn(Outcome::succeeded).hasSizeLessThanOrEqualTo(1);
+            assertRefusedOnlyWith(raced, VERSION_CONFLICT);
+            assertConsistent(fixture.account);
+
+            List<Outcome> settled = resendRejected(raced);
+            assertRefusedOnlyWith(settled, VERSION_CONFLICT);
+            var winners = settled.stream().filter(Outcome::succeeded).map(Outcome::value).toList();
+            // 거부됐지만 이미 반영된 요청을 다시 보내면 버전 충돌이다. 그래서 거부가 있었을 때만 승자가 없을 수 있다.
+            assertThat(winners).hasSizeLessThanOrEqualTo(1);
+            if (raced.stream().noneMatch(Outcome::rejected)) {
+                assertThat(winners).hasSize(1);
+            }
+            Document current = store().findDocument(fixture.account, document.id()).orElseThrow().document();
+            assertThat(current.version()).as("정확히 한 번 반영").isEqualTo(2);
+            assertThat(winners).allMatch(current::equals);
             assertConsistent(fixture.account);
         }
     }
@@ -500,7 +566,7 @@ public abstract class DocumentHubStoreContractTest {
             CategoryId target = fixture.category("지울 곳");
             Document movable = fixture.create("t", "b", "movable", LIMITS).value();
 
-            race(3, index -> switch (index) {
+            var raced = race(3, index -> switch (index) {
                 case 0 -> () -> {
                     store().deleteCategory(fixture.account, target, 1);
                     return null;
@@ -509,8 +575,15 @@ public abstract class DocumentHubStoreContractTest {
                         create(fixture.account, target, "t", "b", "new", LIMITS, NOW, Optional.empty()));
                 default -> () -> store().updateDocument(new UpdateDocumentCommand(fixture.account, movable.id(), 1,
                         move(target), LIMITS, NOW));
-            }).stream().filter(outcome -> !outcome.succeeded()).forEach(outcome ->
-                    assertThat(outcome.code()).isIn(CATEGORY_NOT_EMPTY, CATEGORY_NOT_FOUND));
+            });
+            assertRefusedOnlyWith(raced, CATEGORY_NOT_EMPTY, CATEGORY_NOT_FOUND);
+            assertConsistent(fixture.account);
+
+            List<Outcome> settled = resendRejected(raced);
+            if (raced.stream().anyMatch(Outcome::rejected)) {
+                // 이미 반영된 이동을 다시 보내면 버전 충돌이다.
+                assertRefusedOnlyWith(settled, CATEGORY_NOT_EMPTY, CATEGORY_NOT_FOUND, VERSION_CONFLICT);
+            }
             assertConsistent(fixture.account);
         }
     }
@@ -664,25 +737,62 @@ public abstract class DocumentHubStoreContractTest {
         Callable<Object> at(int index);
     }
 
-    private record Outcome(Object value, DocumentHubErrorCode code) {
+    private record Outcome(Object value, DocumentHubErrorCode code, Callable<Object> request) {
+
         boolean succeeded() {
             return code == null;
         }
+
+        /** 반영됐는지 알 수 없는 거부. */
+        boolean rejected() {
+            return code == TEMPORARILY_UNAVAILABLE;
+        }
     }
 
-    /** 모두 준비된 뒤 한꺼번에 시작한다. 문서 허브 오류가 아닌 실패는 시험 실패다. */
+    private static List<Document> createdDocuments(List<Outcome> outcomes) {
+        return outcomes.stream().filter(Outcome::succeeded)
+                .map(outcome -> (Document) ((Created<?>) outcome.value()).value()).toList();
+    }
+
+    /** 일시 거부는 {@link #resendRejected}가 따로 확인한다. */
+    private static void assertRefusedOnlyWith(List<Outcome> outcomes, DocumentHubErrorCode... codes) {
+        assertThat(outcomes.stream().filter(outcome -> !outcome.succeeded() && !outcome.rejected())
+                .map(Outcome::code)).isSubsetOf(codes);
+    }
+
+    /** 일시 거부된 요청을 경쟁이 끝난 뒤 하나씩 그대로 다시 보낸다. 이때는 반드시 확정된 결과가 나와야 한다. */
+    private List<Outcome> resendRejected(List<Outcome> raced) {
+        if (!mayRejectUnderContention()) {
+            assertThat(raced).noneMatch(Outcome::rejected);
+        }
+        List<Outcome> settled = new ArrayList<>();
+        for (Outcome outcome : raced) {
+            settled.add(outcome.rejected() ? attempt(outcome.request()) : outcome);
+        }
+        assertThat(settled).noneMatch(Outcome::rejected);
+        return settled;
+    }
+
+    /** 문서 허브 오류가 아닌 실패는 시험 실패다. */
+    private static Outcome attempt(Callable<Object> request) {
+        try {
+            return new Outcome(request.call(), null, request);
+        } catch (DocumentHubException failure) {
+            return new Outcome(null, failure.code(), request);
+        } catch (Exception unexpected) {
+            throw new AssertionError(unexpected);
+        }
+    }
+
+    /** 모두 준비된 뒤 한꺼번에 시작한다. */
     private static List<Outcome> race(int count, Action action) throws Exception {
         CyclicBarrier start = new CyclicBarrier(count);
         List<Callable<Outcome>> tasks = new ArrayList<>();
         for (int index = 0; index < count; index++) {
-            Callable<Object> task = action.at(index);
+            Callable<Object> request = action.at(index);
             tasks.add(() -> {
                 start.await();
-                try {
-                    return new Outcome(task.call(), null);
-                } catch (DocumentHubException failure) {
-                    return new Outcome(null, failure.code());
-                }
+                return attempt(request);
             });
         }
         Collections.shuffle(tasks);
