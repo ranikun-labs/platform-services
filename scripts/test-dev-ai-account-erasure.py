@@ -26,6 +26,8 @@ ENDPOINT = os.environ.get("DYNAMODB_LOCAL_ENDPOINT", "")
 ROOT = Path(__file__).resolve().parent.parent
 TICKET, APPROVAL = "DSR-20261223-0001", "RPL-626:11111"
 NOW = int(time.time())
+DAY = 86400
+OLD = NOW - 8 * DAY  # 정리 기준(7일)이 지난 가입 시각
 T = tool.LOCAL_TABLES
 BASE = ["--region", tool.REGION, "--identity-table", T["identity"], "--account-status-table", T["status"],
         "--handoff-table", T["handoff"], "--oauth-table", T["oauth"], "--local-endpoint", ENDPOINT]
@@ -58,22 +60,26 @@ class Person:
         self.verified, self.grant, self.uid, self.cid = verified, f"grant-{name}", f"uid-{name}", f"cid-{name}-0001"
         self.cont, self.nonce = "cont-" + sha(self.cid), sha("nonce" + name)
         acct = "ACCT#" + self.id
-        lock = {"pk": self.email_pk, "sk": "OWNER", "accountId": self.id, "pendingExpiresAt": NOW + 900, "schemaVersion": 1}
+        lock = {"pk": self.email_pk, "sk": "OWNER", "accountId": self.id, "pendingExpiresAt": OLD + DAY, "schemaVersion": 1}
         self.identity = [
             {**lock, **({"verifiedAt": NOW} if verified else {})},
             {"pk": self.email_pk, "sk": "CODESENDS", "windowStart": NOW, "attemptCount": 1, "ttl": NOW + 999},
             {"pk": self.email_pk, "sk": "CODEATTEMPTS", "windowStart": NOW, "attemptCount": 1, "ttl": NOW + 999},
             {"pk": "LOGIN#" + self.login, "sk": "OWNER", "accountId": self.id},
-            {"pk": acct, "sk": "PROFILE", "primaryEmail": self.email, "createdAt": NOW, "schemaVersion": 1},
+            {"pk": acct, "sk": "PROFILE", "primaryEmail": self.email, "createdAt": OLD, "schemaVersion": 1},
             {"pk": acct, "sk": "CRED#PASSWORD", "loginId": self.login, "passwordHash": "$2a$fake-" + name},
             {"pk": acct, "sk": "LOGINFAIL", "failCount": 1, "lockedUntil": 0, "ttl": NOW + 999},
-            {"pk": acct, "sk": "EMAILCODE", "codeHash": sha("code" + name), "expiresAt": NOW, "attempts": 0},
+            {"pk": acct, "sk": "EMAILCODE", "codeHash": sha("code" + name), "expiresAt": OLD + 600, "attempts": 0},
             {"pk": acct, "sk": f"AUDIT#{NOW}#{uuid.uuid4()}", "action": "REGISTER", "at": NOW},
             {"pk": acct, "sk": f"AUDIT#{NOW}#{uuid.uuid4()}", "action": "DEV_AI_REVOKE", "actor": "operator", "at": NOW},
+            {"pk": acct, "sk": "CONSENT_TERMS#2026-11", "agreedAt": NOW, "ageConfirmedAt": NOW},
+            {"pk": acct, "sk": "CONSENT_TERMS#2026-12", "agreedAt": NOW, "ageConfirmedAt": NOW},
         ]
         self.oauth, self.handoff = [], []
-        self.status = {"accountId": self.id, "accountStatus": state or ("SUSPENDED" if verified else "INACTIVE"), "version": 3,
-                       "updatedAt": NOW, **({"devAiAccess": access, "mcpRevokedAfter": NOW} if verified else {})}
+        self.status = {"accountId": self.id, "accountStatus": state or ("WITHDRAWN" if verified else "INACTIVE"), "version": 3,
+                       "updatedAt": NOW}
+        if verified:
+            self.status.update(devAiAccess=access, mcpRevokedAfter=NOW + 10, revokedAfter=NOW + 10, withdrawnAt=NOW)
         if verified:
             self.connect(name, acct, tokens)
 
@@ -82,7 +88,8 @@ class Person:
         chain = "RefreshToken#" + sha("rt" + name)
         self.identity += [
             {"pk": acct, "sk": "RFAM#fam-" + name, "createdAt": NOW, "schemaVersion": 1},
-            {"pk": "RT#" + sha("login" + name), "sk": "TOKEN", "accountId": self.id, "familyId": "fam-" + name},
+            {"pk": "RT#" + sha("login" + name), "sk": "TOKEN", "accountId": self.id, "familyId": "fam-" + name,
+             "expiresAt": NOW + 999},
             {"pk": acct, "sk": "EXT#google#sub-" + name, "linkedAt": NOW},
             {"pk": "EXT#google#sub-" + name, "sk": "OWNER", "accountId": self.id, "createdAt": NOW},
             {"pk": "REVOKE_PENDING#" + self.id, "sk": "REVOKE", "createdAt": NOW, "resolvedAt": NOW},
@@ -110,12 +117,12 @@ class Person:
               "payload": {**me, "pad": "x" * 2000}} for i in range(tokens)]
 
     def erasable(self):
-        """부록 N.2 표의 "가입 정보". 도구의 분류표를 쓰지 않고 시험이 따로 정한 기대값이다."""
-        kinds = ("OWNER", "PROFILE", "CRED#PASSWORD", "LOGINFAIL", "EMAILCODE", "EXT#google#")
-        return [row for row in self.identity if row["sk"].startswith(kinds)]
+        """부록 N.2에서 W4와 W5-1에 지우는 행. 도구의 분류표를 쓰지 않고 시험이 따로 정한 기대값이다."""
+        return [row for row in self.identity if row["sk"] in ("OWNER", "REVOKE", "GRANT") or row["pk"].startswith("ACCT#")]
 
     def total(self):
-        return len(self.erasable())
+        """미인증 계정은 상태 행도 함께 지운다."""
+        return len(self.erasable()) + (not self.verified)
 
     def secrets(self):
         return [self.login, self.email, self.email_pk[6:], self.grant, self.nonce, "$2a$fake", sha("rt" + self.login)]
@@ -182,9 +189,14 @@ class ErasureTest(unittest.TestCase):
 
     def make_plan(self, person):
         self.plan_file.unlink(missing_ok=True)
+        if person.verified:
+            self.assertEqual(self.start(person)[0], tool.OK)
         code, lines = self.run_tool(person, "plan", *BASE, "--ticket", TICKET, "--plan", str(self.plan_file))
         self.assertEqual(code, tool.OK, lines)
         return lines[0]
+
+    def start(self, person, ticket=TICKET):
+        return self.run_tool(person, "start", *BASE, "--ticket", ticket, "--ledger", str(self.ledger), "--approval", APPROVAL)
 
     def plan_args(self):
         return ["plan", *BASE, "--ticket", TICKET, "--plan", str(self.plan_file)]
@@ -202,12 +214,12 @@ class ErasureTest(unittest.TestCase):
 
     def during_erase(self, person, plan, before_delete):
         """읽기를 마치고 지우기 직전에 before_delete가 끼어든 실행."""
-        real = tool.erase
+        real = tool.erase_signup
 
         def raced(*arguments):
             before_delete()
             return real(*arguments)
-        with mock.patch.object(tool, "erase", raced):
+        with mock.patch.object(tool, "erase_signup", raced):
             return self.run_tool(person, *self.execute_args(plan))
 
     def refuses(self, person, code, reason, args):
@@ -220,10 +232,14 @@ class ErasureTest(unittest.TestCase):
         after = self.dump()
         expected = {k: v for k, v in before.items() if k not in self.keys_of(person)}
         self.assertEqual(after, expected, "이 계정 행만 없어지고 나머지는 그대로여야 한다")
-        self.assertIsNotNone(tool.read_status(self.target, person.id), "계정 상태 행은 남는다")
+        self.assertEqual(tool.read_status(self.target, person.id) is not None, person.verified)
 
     def keys_of(self, person):
-        return {json.dumps(["identity", typed(row["pk"]), typed(row["sk"]), None, None]) for row in person.erasable()}
+        keys = {json.dumps(["identity", typed(row["pk"]), typed(row["sk"]), None, None]) for row in person.erasable()}
+        return keys if person.verified else keys | {json.dumps(["status", None, None, None, typed(person.id)])}
+
+    def left(self, report):
+        return sum(report["rows"].values()) + sum(report["history_rows"].values())
 
     def assert_no_personal_data(self, *people):
         files = "".join(p.read_text() for p in self.dir.iterdir())
@@ -236,13 +252,14 @@ class ErasureTest(unittest.TestCase):
 
     # ----- 전체 삭제 -----
 
-    def test_erases_suspended_account_and_nothing_else(self):
+    def test_erases_withdrawn_account_and_nothing_else(self):
         me = self.add(Person("me", tokens=45))
         before = self.dump()
         plan = self.make_plan(me)
         self.assertEqual((plan["total"], self.dump()), (me.total(), before), "plan은 읽기만 한다")
         code, lines = self.run_tool(me, *self.execute_args(plan))
-        self.assertEqual((code, lines[0]["total"], lines[1]["remaining"]), (tool.OK, me.total(), 0), lines)
+        self.assertEqual((code, lines[0]["step"], lines[1]["remaining"], self.left(lines[1])), (tool.OK, "execute", 0, 0), lines)
+        self.assertEqual(lines[0]["erased"]["terms_consent"], 2, "약관 동의 기록은 버전별로 모두 지운다")
         self.assert_erased(me, before)
         self.assertEqual(self.verify(me, plan)[0], tool.OK)
         self.assert_no_personal_data(me, self.other)
@@ -251,7 +268,7 @@ class ErasureTest(unittest.TestCase):
         me = self.add(Person("me", verified=False))
         before = self.dump()
         code, lines = self.run_tool(me, *self.execute_args(self.make_plan(me)))
-        self.assertEqual((code, lines[1]["account_status"], lines[1]["revoked"]), (tool.OK, "INACTIVE", False), lines)
+        self.assertEqual((code, lines[0]["account_status_row"], lines[1]["account_status"]), (tool.OK, 1, None), lines)
         self.assert_erased(me, before)
         self.assert_no_personal_data(me)
 
@@ -267,28 +284,26 @@ class ErasureTest(unittest.TestCase):
             return {k: v for k, v in rows.items() if json.loads(k)[0] in ("oauth", "handoff")}
         self.assertEqual(connections(self.dump()), connections(before))
         report = lines[1]
-        self.assertEqual((report["remaining"], report["total"]), (0, 0))
+        self.assertEqual((report["remaining"], self.left(report)), (0, 0))
         self.assertEqual(report["retained"], {
             "handoff": 1, "login_token": 1, "oauth_AccessToken": 2, "oauth_AuthTx": 1,
             "oauth_AuthorizationCode": 1, "oauth_Consent": 1, "oauth_Grant": 1, "oauth_GrantHistory": 1,
             "oauth_Interaction": 1, "oauth_RefreshToken": 1, "oauth_RevokeRetry": 1, "oauth_RevokedChain": 1,
             "oauth_Session": 1})
-        self.assertEqual(report["retained_total"], sum(report["retained"].values()))
-        self.assertEqual(report["deferred"], {"access_marker": 2, "account_status": 1, "audit": 2, "login_family": 1,
-                                              "oauth_DisconnectOp": 1, "oauth_LoginInteraction": 1})
-        self.assertEqual(report["status_row_stage_blockers"], {
-            "contract_not_in_force": 1, "open_markers": 0, "revoke_retry": 1, "live_tokens": 5})
+        self.assertEqual(report["finish_rows"], {"oauth_DisconnectOp": 1, "oauth_LoginInteraction": 1})
+        self.assertEqual(report["finish_blockers"], {"days_until_allowed": 91, "earlier_stage_rows": 0, "open_markers": 0,
+                                                     "revoke_retry": 1, "live_tokens": 6, "unknown_rows": 0})
 
     def test_login_start_without_account_is_not_counted_as_this_account(self):
         me = self.add(Person("me"))
         self.put("oauth", {"pk": "LoginInteraction#other", "cid": me.cid, "uid": me.uid})
-        self.assertEqual(self.make_plan(me)["deferred"]["oauth_LoginInteraction"], 1)
+        self.assertEqual(self.make_plan(me)["finish_rows"]["oauth_LoginInteraction"], 1)
 
     def test_inventory_is_default_and_read_only(self):
         me = self.add(Person("me"))
         before = self.dump()
         code, lines = self.run_tool(me, *BASE)
-        self.assertEqual((code, lines[0]["step"], lines[0]["total"]), (tool.OK, "inventory", me.total()))
+        self.assertEqual((code, lines[0]["step"], self.left(lines[0])), (tool.OK, "inventory", me.total()))
         self.assertEqual(self.dump(), before)
 
     # ----- 끝까지 읽기 -----
@@ -309,7 +324,7 @@ class ErasureTest(unittest.TestCase):
         with connect, scan:
             code, lines = self.run_tool(me, *BASE)
         self.assertGreater(len(pages), 20)
-        self.assertEqual((code, lines[0]["total"], lines[0]["retained"]["oauth_AccessToken"]), (tool.OK, me.total(), 30))
+        self.assertEqual((code, self.left(lines[0]), lines[0]["retained"]["oauth_AccessToken"]), (tool.OK, me.total(), 30))
 
     def test_unfinished_read_is_never_reported_as_zero(self):
         me = self.add(Person("me", tokens=30))
@@ -395,7 +410,8 @@ class ErasureTest(unittest.TestCase):
         verified, unverified = Person("me"), Person("me", verified=False)
         # version이 그대로인 경우도 막아야 한다. 그래서 속성을 하나씩만 바꾼다.
         for person, change in ((verified, {"accountStatus": "ACTIVE"}), (verified, {"devAiAccess": "GRANTED"}),
-                               (verified, {"version": 4}), (unverified, {"accountStatus": "ACTIVE"}),
+                               (verified, {"version": 4}), (verified, {"withdrawnAt": NOW + 5}),
+                               (unverified, {"accountStatus": "ACTIVE"}),
                                (unverified, {"version": 4}), (unverified, {"devAiAccess": "GRANTED"}),
                                (unverified, {"mcpRevokedAfter": 1}), (unverified, {"revokedAfter": 1})):
             with self.subTest(verified=person.verified, change=change):
@@ -406,11 +422,11 @@ class ErasureTest(unittest.TestCase):
                     "status", {**person.status, **change}))
                 self.assertEqual((code, lines), (tool.CHANGED, [{"stopped": "ACCOUNT_STATUS_CHANGED"}]))
                 self.assertEqual(self.dump().keys(), before.keys())
-                self.assertEqual([(e["step"], e["result"]) for e in self.entries()],
+                self.assertEqual([(e["step"], e["result"]) for e in self.entries()][-2:],
                                  [("erase_started", "OK"), ("erase_interrupted", "ACCOUNT_STATUS_CHANGED")])
 
     def test_rerun_after_failure_or_lost_response_finishes(self):
-        real = tool.erase
+        real = tool.erase_signup
         for person in (Person("me"), Person("me", verified=False)):
             for lost_response in (False, True):
                 with self.subTest(verified=person.verified, lost_response=lost_response):
@@ -422,7 +438,7 @@ class ErasureTest(unittest.TestCase):
                         if lost_response:
                             real(*arguments)
                         raise ConnectionError(person.email)
-                    with mock.patch.object(tool, "erase", fail):
+                    with mock.patch.object(tool, "erase_signup", fail):
                         code, lines = self.run_tool(person, *self.execute_args(plan))
                     self.assertEqual((code, lines), (tool.FAILED, [{"stopped": "UNEXPECTED_ERROR", "type": "ConnectionError"}]))
                     self.assertEqual(self.entries()[-1]["result"], "RESULT_UNKNOWN")
@@ -440,27 +456,28 @@ class ErasureTest(unittest.TestCase):
 
     def test_account_over_one_transaction_is_refused_not_split(self):
         me = Person("me", verified=False)
-        me.identity += [{"pk": "ACCT#" + me.id, "sk": f"EXT#google#{i}"} for i in range(99 - me.total())]
+        me.identity += [{"pk": "ACCT#" + me.id, "sk": f"EXT#google#{i}"} for i in range(99 - len(me.erasable()))]
         self.add(me)
         extra = {"pk": "ACCT#" + me.id, "sk": "EXT#google#one-more"}
         self.put("identity", extra)
         self.refuses(me, tool.REFUSED, "TOO_MANY_ROWS", self.plan_args())
         self.drop("identity", extra)
         code, lines = self.run_tool(me, *self.execute_args(self.make_plan(me)))  # 상태 확인 1개를 더해 정확히 100개
-        self.assertEqual((code, lines[0].get("total")), (tool.OK, 99))
+        self.assertEqual((code, sum(lines[0]["erased"].values())), (tool.OK, 99))
 
     # ----- 대장 -----
 
     def test_ledger_has_what_erasing_again_after_restore_needs(self):
         me = self.add(Person("me"))
         self.assertEqual(self.run_tool(me, *self.execute_args(self.make_plan(me)))[0], tool.OK)
-        self.assertEqual([e["step"] for e in self.entries()], ["erase_started", "erase_finished", "verified_zero"])
-        basis = tool.utc(json.loads(self.plan_file.read_text())["createdAt"])
+        self.assertEqual([e["step"] for e in self.entries()], [
+            "request_started", "erase_started", "erase_finished", "history_erase_started", "history_erase_finished",
+            "signup_and_history_zero"])
         for entry in self.entries():
             self.assertEqual({k: v for k, v in entry.items() if k not in ("at", "step", "counts")}, {
-                "accountId": me.id, "target": "suspended_account", "basis_at": basis, "ticket": TICKET, "result": "OK",
+                "accountId": me.id, "target": "withdrawn_account", "withdrawn_at": NOW, "ticket": TICKET, "result": "OK",
                 "approval": APPROVAL, "executor": "local", "tool_version": tool.TOOL_VERSION})
-        self.assertEqual(self.entries()[1]["counts"]["profile"], 1)
+        self.assertEqual(self.entries()[2]["counts"]["profile"], 1)
         self.assertEqual([p.stat().st_mode & 0o777 for p in (self.plan_file, self.ledger)], [0o600, 0o600])
         self.assert_no_personal_data(me)
 
@@ -490,13 +507,29 @@ class ErasureTest(unittest.TestCase):
         self.refuses(me, tool.USAGE, "INVALID_ARGUMENTS", [*good[:at + 1], me.email, *good[at + 2:]])
 
     def test_unfinished_request_with_another_ticket_blocks(self):
-        me = self.add(Person("me"))
-        good = self.execute_args(self.make_plan(me))
-        entry = {"accountId": me.id, "ticket": "DSR-20261222-0001", "step": "erase_interrupted"}
-        self.ledger.write_text(json.dumps(entry) + "\n")
-        self.refuses(me, tool.REFUSED, "OTHER_REQUEST_IN_PROGRESS", good)
-        self.ledger.write_text(json.dumps({**entry, "step": "verified_zero"}) + "\n")
-        self.assertEqual(self.run_tool(me, *good)[0], tool.OK)
+        for person in (Person("me"), Person("new", verified=False)):
+            self.add(person)
+            self.ledger.write_text("")
+            good = self.execute_args(self.make_plan(person))
+            entry = {"accountId": person.id, "ticket": "DSR-20261222-0001", "step": "erase_interrupted"}
+            self.ledger.write_text(json.dumps(entry) + "\n")
+            self.refuses(person, tool.REFUSED, "OTHER_REQUEST_IN_PROGRESS", good)
+            if person.verified:
+                self.assertEqual(self.start(person)[1], [{"stopped": "OTHER_REQUEST_IN_PROGRESS"}])
+            self.ledger.write_text(json.dumps({**entry, "step": "completed"}) + "\n")
+            if person.verified:
+                self.refuses(person, tool.REFUSED, "REQUEST_NOT_STARTED", good)
+                self.assertEqual(self.start(person)[0], tool.OK)
+            self.assertEqual(self.run_tool(person, *good)[0], tool.OK)
+
+    def test_start_is_recorded_once_and_only_for_accounts_to_withdraw(self):
+        me, new = self.add(Person("me", state="ACTIVE", access="GRANTED")), self.add(Person("new", verified=False))
+        before = self.dump()
+        self.assertEqual([self.start(me)[1][0]["already_started"] for _ in range(2)], [False, True])
+        self.assertEqual([e["step"] for e in self.entries()], ["request_started"])
+        self.assertEqual(self.start(new)[1], [{"stopped": "UNVERIFIED_ACCOUNT_USES_PLAN"}])
+        self.assertEqual(self.start(Person("ghost"))[1], [{"stopped": "STATUS_ROW_MISSING"}])
+        self.assertEqual(self.dump(), before)
 
     # ----- 거부 -----
 
@@ -524,10 +557,15 @@ class ErasureTest(unittest.TestCase):
         self.plan_file.write_text(json.dumps(edited))
         self.refuses(me, tool.REFUSED, "PLAN_HASH_MISMATCH", good)
 
-    def test_only_suspended_and_revoked_accounts_are_accepted(self):
-        for state in ("ACTIVE", "WITHDRAWN"):
-            self.refuses(self.add(Person("me", state=state)), tool.REFUSED, "ACCOUNT_NOT_SUSPENDED", self.plan_args())
-        self.refuses(self.add(Person("me", access="GRANTED")), tool.REFUSED, "ACCOUNT_NOT_REVOKED", self.plan_args())
+    def test_only_completely_withdrawn_accounts_are_accepted(self):
+        for state in ("ACTIVE", "SUSPENDED"):
+            self.refuses(self.add(Person("me", state=state)), tool.REFUSED, "ACCOUNT_NOT_WITHDRAWN", self.plan_args())
+        me = self.add(Person("me"))
+        for change in ({"devAiAccess": "GRANTED"}, {"revokedAfter": NOW - 1}, {"mcpRevokedAfter": NOW - 1}):
+            self.put("status", {**me.status, **change})
+            self.refuses(me, tool.REFUSED, "WITHDRAWAL_NOT_COMPLETE", self.plan_args())
+        self.put("status", {k: v for k, v in me.status.items() if k != "withdrawnAt"})
+        self.refuses(me, tool.REFUSED, "WITHDRAWAL_NOT_COMPLETE", self.plan_args())
         self.refuses(Person("ghost"), tool.REFUSED, "STATUS_ROW_MISSING", self.plan_args())
 
     def test_open_access_markers_stop(self):
@@ -537,9 +575,8 @@ class ErasureTest(unittest.TestCase):
                 self.put("identity", {**marker, "createdAt": NOW})
                 self.refuses(me, tool.REFUSED, "ACCESS_CHANGE_NOT_FINISHED", self.plan_args())
                 self.put("identity", {**marker, "createdAt": NOW, "resolvedAt": NOW})
-            # 종결된 표식: 정지된 계정은 상태 행 단계까지 남기고, 미인증 계정은 가입 정보와 함께 지운다.
-            plan = self.make_plan(me)
-            self.assertEqual((plan["deferred"].get("access_marker"), plan["rows"].get("access_marker")),
+            plan = self.make_plan(me)  # 종결된 표식은 두 경우 모두 지운다. 탈퇴한 계정은 W5-1, 미인증 계정은 한 트랜잭션이다.
+            self.assertEqual((plan["history_rows"].get("access_marker"), plan["rows"].get("access_marker")),
                              (2, None) if verified else (None, 2))
             self.plan_file.unlink()
 
@@ -554,6 +591,24 @@ class ErasureTest(unittest.TestCase):
             self.refuses(me, tool.REFUSED, "UNKNOWN_ROWS_FOUND", self.plan_args())
             self.drop(table, row)
         self.make_plan(me)
+
+    def test_short_lived_rows_of_other_appendices_are_kept_and_need_a_ttl(self):
+        me, new = self.add(Person("me")), self.add(Person("new", verified=False))
+        acct = "ACCT#" + me.id
+        rows = [{"pk": acct, "sk": "RESETCODE"}, {"pk": acct, "sk": "CONNECTCHECK#uid"}, {"pk": acct, "sk": "LOGINUSE#1"},
+                {"pk": "GOOGLESIGNUP#x", "sk": "STATE", "accountId": me.id}]
+        for row in rows:
+            self.put("identity", row)
+            self.refuses(me, tool.REFUSED, "UNKNOWN_ROWS_FOUND", self.plan_args())
+            self.put("identity", {**row, "ttl": NOW + 9})
+            mine = {**row, **({"accountId": new.id} if "accountId" in row else {"pk": "ACCT#" + new.id}), "ttl": NOW + 9}
+            self.put("identity", mine)
+            self.refuses(new, tool.REFUSED, "UNVERIFIED_HAS_CONNECTION_RECORDS", self.plan_args())
+            self.drop("identity", mine)
+            self.put("identity", {**row, "ttl": NOW + 9})
+        before = self.dump()
+        self.assertEqual(self.run_tool(me, *self.execute_args(self.make_plan(me)))[0], tool.OK)
+        self.assert_erased(me, before)
 
     def test_unverified_account_with_any_access_or_connection_needs_review(self):
         me = self.add(Person("me", verified=False))
@@ -656,15 +711,284 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(self.dump(), after_kept)
         self.assertTrue(baseline.items() <= after_kept.items())
 
+    # ----- 가입 정보 다음 단계 (W5-1) -----
+
+    def test_login_families_go_first_and_audit_written_meanwhile_is_erased_too(self):
+        me = Person("me")
+        acct = "ACCT#" + me.id
+        me.identity += [{"pk": acct, "sk": f"AUDIT#{i}#many", "action": "X", "at": NOW} for i in range(150)]
+        self.add(me)
+        before, plan, real, order = self.dump(), self.make_plan(me), self.db.transact_write_items, []
+
+        def recorded(TransactItems):
+            order.append({item["Delete"]["Key"]["sk"]["S"].split("#")[0] for item in TransactItems if "Delete" in item})
+            self.assertLessEqual(len(TransactItems), 100)
+            if "RFAM" in order[-1]:  # 묶음이 사라지기 직전에 옛 refresh 요청이 감사 행을 남긴 경우
+                self.put("identity", {"pk": acct, "sk": "AUDIT#late#x", "action": "X", "at": NOW})
+            return real(TransactItems=TransactItems)
+        with mock.patch.object(tool, "connect", lambda _a: self.target), \
+                mock.patch.object(self.db, "transact_write_items", recorded):
+            code, lines = self.run_tool(me, *self.execute_args(plan))
+        self.assertEqual(code, tool.OK, lines)
+        self.assertEqual([("PROFILE" in o, "RFAM" in o, "AUDIT" in o) for o in order],
+                         [(True, False, False), (False, True, False), (False, False, True), (False, False, True)])
+        self.assert_erased(me, before)
+
+    def test_history_stage_stops_when_the_account_or_marker_changed(self):
+        for change, reason in ((lambda p: self.put("status", {**p.status, "version": 4}), "ACCOUNT_STATUS_CHANGED"),
+                               (lambda p: self.put("identity", {"pk": "REVOKE_PENDING#" + p.id, "sk": "REVOKE"}),
+                                "ACCESS_CHANGE_NOT_FINISHED"),
+                               (lambda p: self.put("identity", p.identity[6]), "SIGNUP_ROWS_REMAIN")):
+            with self.subTest(reason=reason):
+                self.setUp()
+                me = self.add(Person("me"))
+                args, real = self.execute_args(self.make_plan(me)), tool.erase_history
+
+                def raced(*arguments):
+                    change(me)
+                    return real(*arguments)
+                with mock.patch.object(tool, "erase_history", raced):
+                    _, lines = self.run_tool(me, *args)
+                self.assertEqual(lines[-1].get("stopped"), reason)
+                self.assertEqual((self.entries()[-1]["step"], self.entries()[-1]["result"]), ("history_erase_interrupted", reason))
+                kinds = {item["sk"]["S"].split("#")[0] for item in tool.scan(self.target, "identity")
+                         if item["pk"]["S"] == "ACCT#" + me.id}
+                self.assertLessEqual({"RFAM", "AUDIT"}, kinds)
+
+    def test_row_that_changed_hands_after_the_read_is_kept(self):
+        me = self.add(Person("me"))
+        status = tool.read_status(self.target, me.id)
+        found = tool.take_inventory(self.target, me.id, status)
+        self.put("identity", {"pk": "REVOKE_PENDING#" + me.id, "sk": "REVOKE", "createdAt": NOW})  # 표식이 다시 열렸다.
+        self.put("oauth", {"pk": "LoginInteraction#" + me.uid, "accountId": self.other.id})
+        before = self.dump()
+        for kind in ("access_marker", "oauth_LoginInteraction"):
+            rows = [row for row in found.history + found.final if row[0] == kind]
+            with self.assertRaises(tool.Stop) as stop:
+                tool.erase_later(self.target, me.id, status, rows)
+            self.assertEqual(stop.exception.code, "ROW_CHANGED_DURING_ERASE")
+        self.assertEqual(self.dump(), before)
+
+    # ----- 마지막 단계 (W6, W7) -----
+
+    def finishable(self, days=91):
+        """가입 정보와 이력을 지우고 days일이 지난 계정. 토큰은 만료됐고 폐기 재시도는 끝났다."""
+        me = self.add(Person("me"))
+        self.assertEqual(self.run_tool(me, *self.execute_args(self.make_plan(me)))[0], tool.OK)
+        me.status.update(withdrawnAt=NOW - days * DAY)
+        self.put("status", me.status)
+        me.oauth[10:11] = []
+        self.drop("oauth", {"pk": "RevokeRetry#old-" + me.grant})
+        for row in me.oauth:
+            if row["pk"].split("#")[0] in tool.TOKEN_KINDS:
+                row["expiresAt"] = NOW - 1
+                self.put("oauth", row)
+        me.login_token = {**me.identity[13], "expiresAt": NOW - 1}
+        self.assertEqual(me.login_token["sk"], "TOKEN")
+        self.put("identity", me.login_token)
+        return me
+
+    def finish_args(self, person, rows=3, execute=True):
+        return ["finish", *BASE, "--ticket", TICKET, "--ledger", str(self.ledger), "--approval", APPROVAL,
+                "--confirm", f"FINISH {TICKET} {rows}", *(["--execute"] if execute else [])]
+
+    def test_finish_erases_final_rows_and_then_the_status_row_only(self):
+        me = self.finishable()
+        before = self.dump()
+        code, lines = self.run_tool(me, *self.finish_args(me, execute=False))
+        self.assertEqual((code, lines[0]["confirm"], self.dump()), (tool.OK, f"FINISH {TICKET} 3", before))
+        code, lines = self.run_tool(me, *self.finish_args(me))
+        self.assertEqual((code, lines[0]["deleted"], lines[1]["remaining"], lines[1]["account_status"]), (tool.OK, 3, 0, None), lines)
+        gone = {json.dumps(["status", None, None, None, typed(me.id)])} | {
+            json.dumps(["oauth", typed(row["pk"]), None, None, typed(me.id)]) for row in me.oauth
+            if row["pk"].startswith(("DisconnectOp#", "LoginInteraction#"))}
+        gone = {k for k in before if json.loads(k)[:2] in [json.loads(g)[:2] for g in gone]
+                and (json.loads(k)[0] == "oauth" or json.loads(k)[4] == typed(me.id))}
+        self.assertEqual(len(gone), 3)
+        self.assertEqual(self.dump(), {k: v for k, v in before.items() if k not in gone})
+        self.assertEqual((self.entries()[-1]["step"], self.entries()[-1]["accountId"]), ("completed", me.id))
+        self.assert_no_personal_data(me)
+
+    def test_finish_waits_for_the_floor_and_not_for_the_ceiling(self):
+        me = self.finishable()
+        for seconds_short, allowed in ((60, False), (0, True)):
+            self.put("status", {**me.status, "withdrawnAt": NOW - 91 * DAY + seconds_short})
+            code, lines = self.run_tool(me, *self.finish_args(me, execute=False))
+            self.assertEqual((code == tool.OK, lines[0]["past_upper_bound"]), (allowed, False), lines)
+        self.put("status", {**me.status, "withdrawnAt": NOW - 131 * DAY})
+        self.assertTrue(self.run_tool(me, *self.finish_args(me, execute=False))[1][0]["past_upper_bound"])
+
+    def test_finish_is_blocked_by_anything_unfinished(self):
+        me = self.finishable()
+        acct = "ACCT#" + me.id
+        for table, row in (
+                ("oauth", {"pk": "RevokeRetry#" + me.grant, "retryGrantId": me.grant}),
+                ("oauth", {"pk": "Grant#new", "accountId": me.id, "expiresAt": NOW + 99}),
+                ("oauth", {"pk": "RefreshToken#new", "accountId": me.id}),
+                ("oauth", {"pk": "NewKind#1", "accountId": me.id}),
+                ("identity", {"pk": "RT#new", "sk": "TOKEN", "accountId": me.id, "expiresAt": NOW + 99}),
+                ("identity", {"pk": "REVOKE_PENDING#" + me.id, "sk": "REVOKE"}),
+                ("identity", {"pk": acct, "sk": "AUDIT#new", "at": NOW}),
+                ("identity", {"pk": acct, "sk": "CONSENT_TERMS#2027-01"})):
+            self.put(table, row)
+            self.refuses(me, tool.REFUSED, "FINISH_BLOCKED", self.finish_args(me))
+            self.drop(table, row)
+        self.put("status", {**me.status, "withdrawnAt": NOW - 90 * DAY})
+        self.refuses(me, tool.REFUSED, "FINISH_BLOCKED", self.finish_args(me))
+        self.put("status", {**me.status, "accountStatus": "SUSPENDED"})
+        self.refuses(me, tool.REFUSED, "ACCOUNT_NOT_WITHDRAWN", self.finish_args(me))
+        self.put("status", me.status)
+        self.refuses(me, tool.REFUSED, "CONFIRMATION_MISMATCH", self.finish_args(me, rows=2))
+        kept = self.ledger.read_text()
+        self.ledger.write_text("")
+        self.refuses(me, tool.REFUSED, "REQUEST_NOT_STARTED", self.finish_args(me))
+        self.ledger.write_text(kept)
+        self.assertEqual(self.run_tool(me, *self.finish_args(me))[0], tool.OK)
+
+    def test_finish_status_row_condition_and_lost_response(self):
+        for change, reason in (({"version": 4}, "ACCOUNT_STATUS_CHANGED"), ({"withdrawnAt": NOW - 5}, "ACCOUNT_STATUS_CHANGED"),
+                               (None, None)):
+            with self.subTest(change=change):
+                self.setUp()
+                me, real = self.finishable(), tool.transact
+
+                def raced(target, guard, deletes):
+                    if deletes:
+                        return real(target, guard, deletes)
+                    if change:
+                        self.put("status", {**me.status, **change})
+                        return real(target, guard, deletes)
+                    real(target, guard, deletes)
+                    raise ConnectionError(me.email)
+                with mock.patch.object(tool, "transact", raced):
+                    code, lines = self.run_tool(me, *self.finish_args(me))
+                self.assertNotEqual(code, tool.OK)
+                self.assertEqual(self.entries()[-1]["result"], reason or "RESULT_UNKNOWN")
+                if change:
+                    self.assertIsNotNone(tool.read_status(self.target, me.id))
+                else:
+                    self.assertEqual(self.run_tool(me, *self.finish_args(me))[0], tool.OK)
+                    self.assertEqual(self.entries()[-1]["step"], "completed")
+
+    # ----- 미인증 가입 (N.3, N.3.1) -----
+
+    def test_unverified_signup_waits_unless_the_mailbox_owner_asked(self):
+        me = self.add(Person("me", verified=False))
+        profile, lock, code_row = me.identity[4], me.identity[0], me.identity[7]
+        for row in ({**profile, "createdAt": NOW - 7 * DAY + 60}, {**lock, "pendingExpiresAt": NOW + 60},
+                    {**code_row, "expiresAt": NOW + 60}, {k: v for k, v in lock.items() if k != "pendingExpiresAt"}):
+            self.put("identity", row)
+            self.refuses(me, tool.REFUSED, "SIGNUP_STILL_OPEN", self.plan_args())
+            for original in (profile, lock, code_row):
+                self.put("identity", original)
+        self.put("identity", {k: v for k, v in profile.items() if k != "createdAt"})
+        self.refuses(me, tool.REFUSED, "SIGNUP_TIME_UNKNOWN", self.plan_args())
+        self.put("identity", {**profile, "createdAt": NOW - 60})
+        code, lines = self.run_tool(me, *self.plan_args(), "--mailbox-owner-confirmed")
+        self.assertEqual(code, tool.OK, lines)
+        self.assertEqual(self.run_tool(me, *self.execute_args(lines[0]))[0], tool.OK)
+        self.assertIsNone(tool.read_status(self.target, me.id))
+
+    def cleanup_args(self, confirm=None, *extra):
+        return ["cleanup-unverified", *BASE, *extra] + (
+            ["--ticket", TICKET, "--ledger", str(self.ledger), "--approval", APPROVAL, "--confirm", confirm, "--execute"]
+            if confirm else [])
+
+    def signup(self, name, age_seconds=8 * DAY, **profile):
+        person = Person(name, verified=False)
+        person.identity[4].update(createdAt=NOW - age_seconds, **profile)
+        return self.add(person)
+
+    def test_cleanup_erases_only_old_signups_that_meet_every_condition(self):
+        old, edge = self.signup("old"), self.signup("edge", 7 * DAY)
+        self.signup("young", 7 * DAY - 60)
+        no_time = self.signup("notime")
+        self.put("identity", {k: v for k, v in no_time.identity[4].items() if k != "createdAt"})
+        resent = self.signup("resent")
+        self.put("identity", {**resent.identity[7], "expiresAt": NOW + 600})
+        revoked = self.signup("revoked")
+        self.put("status", {**revoked.status, "devAiAccess": "REVOKED"})
+        pending = self.signup("pending")
+        self.put("identity", {"pk": "GRANT_PENDING#" + pending.id, "sk": "GRANT"})
+        connected = self.signup("connected")
+        self.put("oauth", {"pk": f"Consent#{connected.id}#claude", "accountId": connected.id})
+        self.add(Person("active", state="ACTIVE", access="GRANTED"))
+        before = self.dump()
+        code, lines = self.run_tool(None, *self.cleanup_args())
+        self.assertEqual((code, lines[0]["ready"], lines[0]["over_limit"], lines[0]["min_days"]), (tool.OK, 2, 0, 7))
+        self.assertEqual(lines[0]["skipped"], {
+            "ACCESS_CHANGE_NOT_FINISHED": 1, "NOT_OLD_ENOUGH": 1, "SIGNUP_STILL_OPEN": 1, "SIGNUP_TIME_UNKNOWN": 1,
+            "UNVERIFIED_ACCOUNT_NEEDS_REVIEW": 1, "UNVERIFIED_HAS_CONNECTION_RECORDS": 1})
+        self.assertEqual(self.dump(), before, "미리보기는 아무것도 바꾸지 않는다")
+        self.assertEqual(self.entries(), [])
+        code, after = self.run_tool(None, *self.cleanup_args(lines[0]["confirm"]))
+        self.assertEqual((code, after[-1]["deleted"], after[-1]["changed"], after[-1]["unconfirmed"]), (tool.OK, 2, 0, 0), after)
+        gone = self.keys_of(old) | self.keys_of(edge)
+        self.assertEqual(self.dump(), {k: v for k, v in before.items() if k not in gone})
+        self.assertEqual({(e["accountId"], e["step"]) for e in self.entries() if e["step"] == "completed"},
+                         {(old.id, "completed"), (edge.id, "completed")})
+        self.assert_no_personal_data(old, edge, connected)
+
+    def test_cleanup_refuses_a_changed_batch_and_a_shorter_wait(self):
+        self.signup("one")
+        confirm = self.run_tool(None, *self.cleanup_args())[1][0]["confirm"]
+        self.assertEqual(self.run_tool(None, *self.cleanup_args(confirm, "--min-days", "6"))[1], [{"stopped": "INVALID_ARGUMENTS"}])
+        self.assertEqual(self.run_tool(None, *self.cleanup_args(None, "--min-days", "9"))[1][0]["ready"], 0)
+        self.refuses(None, tool.REFUSED, "CONFIRMATION_MISMATCH", self.cleanup_args(confirm, "--min-days", "8"))
+        with mock.patch.object(tool.os, "fsync", side_effect=OSError):
+            self.refuses(None, tool.REFUSED, "LEDGER_NOT_WRITABLE", self.cleanup_args(confirm))
+        self.signup("two")
+        self.refuses(None, tool.REFUSED, "CONFIRMATION_MISMATCH", self.cleanup_args(confirm))
+
+    def test_cleanup_never_erases_an_account_verified_meanwhile(self):
+        people = [self.signup(name) for name in ("one", "two")]
+        confirm = self.run_tool(None, *self.cleanup_args())[1][0]["confirm"]
+        real = tool.erase_signup
+
+        def raced(target, account, *rest):
+            if account == people[0].id:
+                self.put("status", {**people[0].status, "accountStatus": "ACTIVE", "version": 4, "devAiAccess": "GRANTED"})
+            return real(target, account, *rest)
+        with mock.patch.object(tool, "erase_signup", raced):
+            code, lines = self.run_tool(None, *self.cleanup_args(confirm))
+        self.assertEqual((code, lines[-1]["deleted"], lines[-1]["changed"]), (tool.OK, 1, 1), lines)
+        self.assertEqual(tool.read_status(self.target, people[0].id)["state"], "ACTIVE")
+        self.assertEqual(len([i for i in tool.scan(self.target, "identity") if i["pk"]["S"] == "ACCT#" + people[0].id]),
+                         len([r for r in people[0].identity if r["pk"].startswith("ACCT#")]))
+        # 인증을 마친 사람의 다음 삭제 요청을 이 기록이 막지 않는다.
+        self.assertEqual(self.start(people[0], "DSR-20261224-0001")[0], tool.OK)
+
+    def test_cleanup_stops_at_the_limit_and_finishes_a_lost_response(self):
+        people = [self.signup(f"p{i}", (9 + i) * DAY) for i in range(3)]
+        with mock.patch.object(tool, "MAX_ACCOUNTS_PER_RUN", 2):
+            preview = self.run_tool(None, *self.cleanup_args())[1][0]
+            self.assertEqual((preview["ready"], preview["over_limit"]), (2, 1))
+            real = tool.erase_signup
+
+            def lost(target, account, *rest):
+                real(target, account, *rest)
+                # 삭제와 겹친 로그인 시도가 주인 없는 행을 남기고, 응답도 잃어버린 경우
+                self.put("identity", {"pk": "ACCT#" + account, "sk": "LOGINFAIL", "failCount": 1})
+                raise ConnectionError(account)
+            with mock.patch.object(tool, "erase_signup", lost):
+                self.assertEqual(self.run_tool(None, *self.cleanup_args(preview["confirm"]))[0], tool.FAILED)
+            self.assertEqual(self.entries()[-1]["result"], "RESULT_UNKNOWN")
+            preview = self.run_tool(None, *self.cleanup_args())[1][0]
+            code, lines = self.run_tool(None, *self.cleanup_args(preview["confirm"]))
+            self.assertEqual((code, lines[-1]["deleted"], lines[-1]["unconfirmed"]), (tool.OK, 2, 0), lines)
+        accounts = {p.id for p in people}
+        self.assertFalse([i for i in tool.scan(self.target, "identity") if i["pk"]["S"][5:] in accounts])
+        self.assertEqual({e["accountId"] for e in self.entries() if e["step"] == "completed"}, accounts)
+
     # ----- 서비스 코드와의 대조 -----
 
     def test_every_identity_key_in_service_code_is_known(self):
         """서비스가 새 종류의 행을 쓰기 시작하면 이 시험이 실패한다. 그때 삭제 도구에도 넣을지 정한다."""
         source = "\n".join(p.read_text(encoding="utf-8") for p in (
             ROOT / "platform-core/identity/src/main/java/com/ranikunlabs/platform/identity/adapter/dynamodb").glob("*.java"))
-        self.assertEqual(set(re.findall(r'"([A-Za-z_-]+#(?:google#)?)', source)), {
+        self.assertLessEqual(set(re.findall(r'"([A-Za-z_-]+#(?:google#)?)', source)), {
             "ACCT#", "EMAIL#", "LOGIN#", "EXT#google#", "RT#", "RFAM#", "AUDIT#", "REVOKE_PENDING#", "GRANT_PENDING#",
-            "CRED#",
+            "CRED#", tool.TERMS_CONSENT_PREFIX, *tool.SHORT_LIVED_ACCOUNT_ROWS, *tool.SHORT_LIVED_PARTITIONS,
             # 계정 번호가 없고 ttl로 만료되는 행. 이 도구는 지우지 않는다.
             "RL#", "CONSENT#", "OAUTHSTATE#", "LOGINFAIL-ANON#"})
         self.assertEqual(set(re.findall(r'_SK = "([A-Z]+)"', source)),
