@@ -7,6 +7,8 @@ on:
       - .github/workflows/dev-ecs-release.yml
       - .github/workflows/dev-ecs-release-pr-ci.yml
       - scripts/test-dev-ecs-release-contract.py
+      - scripts/dev_ai_account_erasure.py
+      - scripts/test-dev-ai-account-erasure.py
       - gateway-app/**
       - platform-core/**
       - gradle/**
@@ -107,3 +109,32 @@ jobs:
           "$RUNNER_TEMP/contract-venv/bin/pip" install --quiet pyyaml==6.0.3
       - name: Check release caller workflow contract
         run: $RUNNER_TEMP/contract-venv/bin/python scripts/test-dev-ecs-release-contract.py
+
+  # Added job only (RPL-626). It talks to DynamoDB Local in this job and has no AWS credentials.
+  account-erasure-tool:
+    name: Test Dev AI account erasure tool
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      dynamodb:
+        image: amazon/dynamodb-local:2.5.2
+        ports:
+          - 127.0.0.1:8000:8000
+    steps:
+      - name: Check out exact PR source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify checkout
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - name: Install boto3 into a private venv
+        run: |
+          python3 -m venv "$RUNNER_TEMP/erasure-venv"
+          "$RUNNER_TEMP/erasure-venv/bin/pip" install --quiet boto3==1.40.0
+      - name: Test erasure tool
+        env:
+          DYNAMODB_LOCAL_ENDPOINT: http://127.0.0.1:8000
+        run: $RUNNER_TEMP/erasure-venv/bin/python scripts/test-dev-ai-account-erasure.py
