@@ -61,8 +61,15 @@ SSM 고정 경로 `/dev/platform/devai-grant/`의 값과 다르면 거부한다.
      ```
    - 복원 시점 뒤에 한 정지와 회수를 작업 기록에서 찾아 다시 적용한다([`dev-ai-access-operator.md`](dev-ai-access-operator.md) §3-1, §3-2).
    - 탈퇴 처리 전 시점으로 복원된 계정은 `start` 뒤에 `withdraw`를 복원용 입력과 함께 다시 한다(같은 문서 §3-2). 시각은 대장에서 이 계정의 줄 가운데 `withdrawn_at`이 비어 있지 않은 **첫 줄**의 값이다. 91일과 100일은 그 시각부터 센다. 그 값이 한 번도 없으면 임의로 정하지 않고 Owner에게 알린다.
-5. **대장의 완료 계정과 진행 중 계정을 모두 다시 지운다.** 계정마다 `start`, §4-1, `plan`, `execute` 순서로 하고, 91일이 지났으면 `finish`까지 한다. `plan`이 `NOTHING_TO_ERASE`로 끝나면 `execute`는 건너뛴다. 인증 전 계정은 §5-2로 한다. 회수 시각이 올라간 인증 전 계정은 `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`로 멈춘다. 지우지 않고 사람이 확인한다.
-6. **계정마다 `remaining`이 0인지 확인한 뒤에 트래픽을 연다.**
+5. **대장의 완료 계정과 진행 중 계정을 모두 다시 지운다.** 계정마다 `start`, §4-1, `plan`, `execute` 순서로 하고, 91일이 지났으면 `finish`까지 한다. `plan`이 `NOTHING_TO_ERASE`로 끝나면 `execute`는 건너뛴다. 대장에 `completed`가 있는 계정이 `STATUS_ROW_MISSING`으로 멈추면 복원 시점에 이미 지워진 계정이므로 6번으로 간다. 인증 전 계정은 §5-2로 한다. 회수 시각이 올라간 인증 전 계정은 `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`로 멈춘다. 지우지 않고 사람이 확인한다.
+6. **대장의 계정마다 0건을 확인한 뒤에 트래픽을 연다.** 5번에서 지운 계정은 마지막 출력의 `remaining`이 0이어야 한다. 이미 지워져 있어 5번을 건너뛴 계정은 `inventory`(읽기만)로 확인한다.
+
+   | 대장의 상태 | `inventory`에서 확인할 값 |
+   |---|---|
+   | `completed` | `account_status`가 `null`, `rows`·`history_rows`·`finish_rows`가 모두 비어 있고 `unknown_rows`가 0 |
+   | 진행 중(91일을 기다리는 탈퇴 계정) | `account_status`가 `WITHDRAWN`, `rows`와 `history_rows`가 비어 있고 `unknown_rows`가 0. `finish_rows`는 남아 있는 것이 맞다 |
+
+   하나라도 다르면 열지 않고 5번부터 다시 한다. `unknown_rows`가 0이 아니면 지우지 않고 개발 세션에 알린다.
 7. **연결 해제는 끈 채로 둔다.** 백링크 점검이 PASS한 뒤에만 켠다.
 
 ## 4. 탈퇴한 계정
@@ -201,7 +208,7 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 | `stopped` | 조치 |
 |---|---|
 | `ACCOUNT_NOT_WITHDRAWN`, `WITHDRAWAL_NOT_COMPLETE` | 탈퇴 처리가 끝나지 않았다. `withdraw`를 확인하기 전에는 진행하지 않는다 |
-| `STATUS_ROW_MISSING` | 상태 행이 없다. 탈퇴한 계정이면 `finish` 전에 없어질 수 없으므로 완료로 보지 않고 Owner에게 알린다 |
+| `STATUS_ROW_MISSING` | 상태 행이 없다. 탈퇴한 계정이면 `finish` 전에 없어질 수 없으므로 완료로 보지 않고 Owner에게 알린다. 복원 뒤 대장에 `completed`가 있는 계정이면 §3의 6번으로 확인한다 |
 | `REQUEST_NOT_STARTED` | 대장에 접수가 없다. `start`부터 한다 |
 | `ACCESS_CHANGE_NOT_FINISHED` | 회수·부여가 끝나지 않았다. 탈퇴한 계정이면 `withdraw`를 다시 실행해 종결한다 |
 | `SIGNUP_STILL_OPEN`, `SIGNUP_TIME_UNKNOWN` | 아직 기다려야 하거나 가입 시각을 읽을 수 없다. 뒤쪽은 사람이 확인한다 |
