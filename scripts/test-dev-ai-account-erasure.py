@@ -532,6 +532,36 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(self.start(Person("ghost"))[1], [{"stopped": "STATUS_ROW_MISSING"}])
         self.assertEqual(self.dump(), before)
 
+    def test_start_after_withdraw_records_the_withdrawal_time_once(self):
+        me = self.add(Person("me", state="ACTIVE", access="GRANTED"))
+        self.put("status", {k: v for k, v in me.status.items() if k != "withdrawnAt"})
+        self.start(me)
+        self.assertEqual([e["withdrawn_at"] for e in self.entries()], [None])
+        self.put("status", {**me.status, "accountStatus": "WITHDRAWN", "devAiAccess": "REVOKED", "withdrawnAt": NOW - 5})
+        shown = [self.start(me)[1][0] for _ in range(3)]
+        self.assertEqual([(e["step"], e["withdrawn_at"]) for e in self.entries()],
+                         [("request_started", None), ("withdrawal_recorded", NOW - 5)])
+        self.assertEqual([s["withdrawal_time_recorded"] for s in shown], [True] * 3)
+        self.assertNotIn(str(NOW - 5), self.output)
+
+    def test_erasing_stops_when_the_withdrawal_time_differs_from_the_ledger(self):
+        me = self.finishable(days=95)
+        first = me.status["withdrawnAt"]
+        self.put("identity", {"pk": "ACCT#" + me.id, "sk": "AUDIT#new", "at": NOW})  # execute가 지울 행
+        # 복원 작업 기록처럼 계정 번호가 없는 줄은 비교에 쓰지 않는다(runbook §3).
+        kept = json.dumps({"accountId": None, "step": "restore_markers_raised", "ticket": "RPL-1", "at": "x",
+                           "revokedAfter": NOW, "mcpRevokedAfter": NOW}) + "\n" + self.ledger.read_text()
+        self.ledger.write_text(kept)
+        for other in (first + 1, first - DAY):
+            self.put("status", {**me.status, "withdrawnAt": other})
+            self.refuses(me, tool.REFUSED, "WITHDRAWN_AT_MISMATCH", self.finish_args(me))
+            self.refuses(me, tool.REFUSED, "WITHDRAWN_AT_MISMATCH", self.execute_args(self.make_plan(me)))
+            self.assertEqual(self.ledger.read_text(), kept)
+        self.assertNotIn(str(first), self.output)
+        self.put("status", me.status)
+        self.assertEqual(self.run_tool(me, *self.execute_args(self.make_plan(me)))[0], tool.OK)
+        self.assertEqual(self.run_tool(me, *self.finish_args(me))[0], tool.OK)
+
     # ----- 거부 -----
 
     def test_every_confirmation_is_required(self):
@@ -816,6 +846,7 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(self.run_tool(me, *self.execute_args(self.make_plan(me)))[0], tool.OK)
         me.status.update(withdrawnAt=NOW - days * DAY)
         self.put("status", me.status)
+        self.ledger_says_withdrawn(NOW - days * DAY)
         me.oauth[10:11] = []
         self.drop("oauth", {"pk": "RevokeRetry#old-" + me.grant})
         for row in me.oauth:
@@ -826,6 +857,10 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(me.login_token["sk"], "TOKEN")
         self.put("identity", me.login_token)
         return me
+
+    def ledger_says_withdrawn(self, at):
+        """대장의 탈퇴 시각을 at으로 맞춘다. 상태 행만 과거로 옮긴 시험이 실제 순서와 같은 대장을 갖게 한다."""
+        self.ledger.write_text("".join(json.dumps({**e, "withdrawn_at": at}) + "\n" for e in self.entries()))
 
     def finish_args(self, person, rows=3, execute=True):
         return ["finish", *BASE, "--ticket", TICKET, "--ledger", str(self.ledger), "--approval", APPROVAL,
@@ -860,6 +895,7 @@ class ErasureTest(unittest.TestCase):
             code, lines = self.run_tool(me, *self.finish_args(me, execute=False))
             self.assertEqual((code, lines[0]["past_upper_bound"]), (tool.OK, over), lines)
         # 상한을 넘겨도 끝나지 않은 폐기 재시도가 있으면 지우지 않고, 미리보기는 넘긴 사실을 그대로 알린다.
+        self.ledger_says_withdrawn(NOW - 100 * DAY - 1)
         self.put("oauth", {"pk": "RevokeRetry#" + me.grant, "retryGrantId": me.grant})
         shown = self.run_tool(me, *self.finish_args(me, execute=False))[1][0]
         self.assertEqual((shown["past_upper_bound"], shown["finish_blockers"]["revoke_retry"]), (True, 1), shown)
@@ -950,7 +986,9 @@ class ErasureTest(unittest.TestCase):
             self.refuses(me, tool.REFUSED, "FINISH_BLOCKED", self.finish_args(me))
             self.drop(table, row)
         self.put("status", {**me.status, "withdrawnAt": NOW - 90 * DAY})
+        self.ledger_says_withdrawn(NOW - 90 * DAY)
         self.refuses(me, tool.REFUSED, "FINISH_BLOCKED", self.finish_args(me))
+        self.ledger_says_withdrawn(me.status["withdrawnAt"])
         self.put("status", {**me.status, "accountStatus": "SUSPENDED"})
         self.refuses(me, tool.REFUSED, "ACCOUNT_NOT_WITHDRAWN", self.finish_args(me))
         self.put("status", me.status)

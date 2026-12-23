@@ -578,6 +578,24 @@ class Ledger:
         except OSError:
             raise Stop("LEDGER_NOT_WRITABLE", REFUSED) from None
 
+    def first_withdrawn_at(self):
+        """이 계정의 줄 가운데 비어 있지 않은 첫 탈퇴 시각. 없으면 None. 기간은 이 값으로 센다(N.5의 4)."""
+        try:
+            self.stream.seek(0)
+            for line in self.stream:
+                entry = json.loads(line)
+                if entry["accountId"] == self.base["accountId"] and entry.get("withdrawn_at") is not None:
+                    return entry["withdrawn_at"]
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Stop("LEDGER_UNREADABLE", REFUSED) from None
+        return None
+
+    def require_same_withdrawal(self):
+        """상태 행의 탈퇴 시각이 대장의 처음 값과 다르면 멈춘다. 값은 출력하지 않는다."""
+        first = self.first_withdrawn_at()
+        if first is not None and first != self.base["withdrawn_at"]:
+            raise Stop("WITHDRAWN_AT_MISMATCH", REFUSED)
+
     def last_steps(self):
         """계정마다 마지막 (접수 번호, 단계, 대상 종류)."""
         last = {}
@@ -662,7 +680,10 @@ def run_inventory(args, target, account):
 
 
 def run_start(args, target, account):
-    """W1. 탈퇴 처리(W2)를 하기 전에 대장에 접수를 남긴다. 같은 계정의 진행 중 접수가 있으면 거부한다."""
+    """W1. 탈퇴 처리(W2)를 하기 전에 대장에 접수를 남긴다. 같은 계정의 진행 중 접수가 있으면 거부한다.
+
+    탈퇴 처리 뒤에 다시 실행하면 탈퇴 시각을 한 번만 남긴다.
+    """
     with open_ledger(args, target) as book:
         status = read_status(target, account)
         if status is None:
@@ -673,7 +694,10 @@ def run_start(args, target, account):
         already = ledger.open_step()
         if not already:
             ledger.write("request_started", {})
-        say(step="start", already_started=bool(already), account_status=status["state"], version=status["version"])
+        elif status["withdrawn_at"] is not None and ledger.first_withdrawn_at() is None:
+            ledger.write("withdrawal_recorded", {})
+        say(step="start", already_started=bool(already), withdrawal_time_recorded=ledger.first_withdrawn_at() is not None,
+            account_status=status["state"], version=status["version"])
     return OK
 
 
@@ -717,6 +741,7 @@ def run_execute(args, target, account):
             raise Stop("PLAN_EXPIRED", REFUSED)
         found = take_inventory(target, account, status)
         require_eligible(status, found, plan["mailboxOwnerConfirmed"])
+        ledger.require_same_withdrawal()
         if (status["version"], status["state"]) != (plan["statusVersion"], plan["accountStatus"]):
             raise Stop("ACCOUNT_STATUS_CHANGED", CHANGED)
         if not found.unverified and not step:
@@ -790,6 +815,7 @@ def run_finish(args, target, account):
         if status is None and step.startswith("finish_"):
             return report_verify(target, account, ledger, settle=True)  # 지난 실행이 상태 행까지 지웠다.
         require_closed(status)
+        ledger.require_same_withdrawal()
         found = take_inventory(target, account, status)
         require_finishable(found, status)
         if args.confirm != f"FINISH {args.ticket} {len(found.final) + 1}":
