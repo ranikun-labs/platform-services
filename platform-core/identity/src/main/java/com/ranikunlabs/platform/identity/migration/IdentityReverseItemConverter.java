@@ -217,6 +217,9 @@ public final class IdentityReverseItemConverter {
         if (kinds.containsKey(IdentityItemKind.REVOKE_PENDING_OPEN)) {
             issues.add(Issue.of(Code.REVOKE_NOT_FINISHED, "REVOKE_PENDING#"));
         }
+        if (kinds.containsKey(IdentityItemKind.FINANCE_ENTITLEMENT)) {
+            issues.add(Issue.of(Code.COUNT_MISMATCH, "ENT#FINANCE_HARNESS"));
+        }
         boolean stop = !issues.isEmpty();
         Map<UUID, CredentialRow> existingCredentials = new HashMap<>();
         int targetOnly = 0;

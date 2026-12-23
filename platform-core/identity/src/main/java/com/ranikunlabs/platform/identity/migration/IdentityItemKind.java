@@ -45,6 +45,8 @@ public enum IdentityItemKind {
 
     // ---- 전체를 중단한다 ----
     REVOKE_PENDING_OPEN("REVOKE_PENDING#", "REVOKE", Disposition.STOP, "끝나지 않은 회수. 회수를 마친 뒤 다시 실행해야 한다"),
+    // 역변환이 external_identities로 되돌리는 규칙이 아직 없다. 버리면 자격과 회수 사실을 잃으므로 멈춘다(RPL-564).
+    FINANCE_ENTITLEMENT("ACCT#", "ENT#FINANCE_HARNESS", Disposition.STOP, "Finance 이용 자격. 되돌리는 규칙을 정한 뒤에 실행해야 한다"),
     UNKNOWN(null, null, Disposition.STOP, "모르는 종류. 뜻을 정하기 전에는 버리거나 되돌리지 않는다");
 
     /** 역변환의 처리 방식. */
