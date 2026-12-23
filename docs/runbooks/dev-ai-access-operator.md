@@ -144,10 +144,35 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
 - 회수가 바꾸는 것: 계정 항목의 `devAiAccess`를 REVOKED로 바꾸고 `mcpRevokedAfter` 마커를 현재 시각 + O-2 이상으로 올린다. 마커 값은 줄어들지 않는다. `accountStatus`와 `revokedAfter`는 바꾸지 않는다.
 - 토큰: 이미 발급된 access 토큰은 최대 30분 유효하지만, 동의와 MCP 호출은 매번 자격을 다시 확인해 거부한다. refresh 토큰 family는 회수 명령이 닫지 않는다. 다음 갱신 때 거부된다.
 
+### 3-2. 계정 정지, 정지 해제, 탈퇴 처리 CLI (`suspend`, `unsuspend`, `withdraw`, RPL-626)
+
+회수(§3-1)는 Dev AI 자격만 거둔다. 이 명령은 계정 상태를 바꿔 로그인까지 막는다. 실행 전제, 셸 이력, 사유 규칙, 실행 주체 확인은 §3-1과 같다. **DEV 실행도 건별 승인을 받는다.**
+
+| 명령 | 바꾸는 것 | 되돌리기 |
+|---|---|---|
+| `suspend` | `ACTIVE` → `SUSPENDED`, `revokedAfter`와 `mcpRevokedAfter`를 올린다 | `unsuspend` |
+| `unsuspend` | `SUSPENDED` → `ACTIVE`. 두 시각은 그대로 둔다. 이용자는 다시 로그인하고 AI를 다시 연결해야 한다 | `suspend` |
+| `withdraw` | `ACTIVE`·`SUSPENDED` → `WITHDRAWN`, 자격 회수, 두 시각 상향, `withdrawnAt` 기록을 한 번에 쓴다 | **없음** |
+
+```bash
+<dev-ai-grant-cli 실행 파일> suspend   --account-id <UUID> --reason <사유> [--execute]
+<dev-ai-grant-cli 실행 파일> unsuspend --account-id <UUID> --reason <사유> [--execute]
+<dev-ai-grant-cli 실행 파일> withdraw  --account-id <UUID> --reason <사유> [--execute --version <확인 모드에서 본 version>]
+```
+
+- `--execute`가 없으면 확인 모드다. 상태, 자격, `version`과 실행했을 때의 결과만 보이고 쓰지 않는다.
+- `withdraw`는 삭제 요청 처리의 한 단계다. 먼저 [`dev-ai-account-erasure.md`](dev-ai-account-erasure.md) §4의 `start`로 대장에 접수를 남긴 뒤 실행한다. 확인 모드 뒤 `version`이 바뀌면 7로 끝나고 쓰지 않는다.
+- 종료 코드: 0 변경함(확인 모드: 변경할 수 있음), 1 저장소 장애(결과를 모를 수 있다. 같은 명령을 다시 실행한다), 2 입력 오류, 3 거부, 4 대상 없음, 5 이미 그 상태, 6 할 수 없는 변경, 7 경합 또는 `version` 불일치.
+  - 6은 인증 전(`INACTIVE`) 계정, `WITHDRAWN` 계정의 정지·해제, Dev AI 가입 기록이 없는 다른 제품 계정이다. 쓰지 않는다.
+- `withdraw`를 다시 실행하면 5로 끝나고, 남아 있던 미완료 회수 표식을 닫는다.
+- 감사: 상태와 같은 트랜잭션으로 `DEV_AI_SUSPEND`·`DEV_AI_UNSUSPEND`·`DEV_AI_WITHDRAW` 항목을 남긴다. 실행 주체 ARN과 사유가 들어간다. `dev_ai_audit` 줄의 operation은 `SUSPEND`·`UNSUSPEND`·`WITHDRAW`다.
+- 권한은 §3-1과 같다. 새 권한은 없다.
+- 이미 발급된 웹 access 토큰은 회수하지 않으며 최대 30분 뒤 만료된다. 그 사이에도 동의, 연결 해제, MCP 사용은 거부된다.
+
 ## 4. 감사 기록
 
 - 자동 부여는 이 로거에 남지 않는다. identity 테이블의 계정 감사 항목(`action=EMAIL_VERIFIED` 또는 `DEV_AI_GOOGLE_SIGNUP`)에 `reason=OPEN_BETA_AUTO_GRANT`로 남는다. `reason`이 없는 `EMAIL_VERIFIED`는 자격을 주지 않은 인증이다. 운영자 부여는 `action=DEV_AI_GRANT`다.
-- 형식: `dev_ai_audit operationId=<uuid> operation=<GRANT|REVOKE|RECONCILE_REVOKE> accountRef=<32자 hex> outcome=<결과> operator=<검증된 AWS 주체 ARN 또는 ->`.
+- 형식: `dev_ai_audit operationId=<uuid> operation=<GRANT|REVOKE|RECONCILE_REVOKE|SUSPEND|UNSUSPEND|WITHDRAW> accountRef=<32자 hex> outcome=<결과> operator=<검증된 AWS 주체 ARN 또는 ->`.
 - 원본 accountId는 로그에 남지 않는다. `accountRef`는 계정 UUID(소문자 정규형)의 SHA-256 앞 32자다. 키 없는 해시라서 후보 UUID를 가진 쪽은 같은 값을 계산해 대조할 수 있다(알려진 한계).
 - `operationId`는 호출마다 새로 만든 UUID다. 한 번의 부여·회수 호출을 로그 줄 단위로 추적할 때 쓴다.
 - 로그에는 nonce, bindSecret, 토큰을 남기지 않는다.
