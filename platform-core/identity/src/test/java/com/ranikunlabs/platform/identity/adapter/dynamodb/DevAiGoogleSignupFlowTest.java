@@ -623,7 +623,7 @@ class DevAiGoogleSignupFlowTest {
             var pendings = new DynamoGoogleSignupPendingAdapter(env.db, IDENTITY, STATUS, 0);
             long now = env.clock.instant().getEpochSecond();
             String signupHash = rows("GSIGNUP#", "").get(0).get("pk").s().substring("GSIGNUP#".length());
-            var consent = new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent("1.0", "1.0", "google", true, now);
+            var consent = new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent(com.ranikunlabs.platform.identity.core.Product.DEV_HARNESS, "1.0", "1.0", "google", true, null, now);
             assertThat(pendings.confirmReagreement(signupHash, UUID.randomUUID(), now, consent, "web", now))
                     .isEqualTo(com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Reagreement.EXPIRED);
             assertNoAccount();

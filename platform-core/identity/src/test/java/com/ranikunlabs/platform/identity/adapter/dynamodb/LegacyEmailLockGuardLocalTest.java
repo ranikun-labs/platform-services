@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
+import com.ranikunlabs.platform.identity.core.Product;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
 import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
@@ -298,7 +299,7 @@ class LegacyEmailLockGuardLocalTest {
     private AccountRegistrationPort.RegistrationResult register(UUID candidate) {
         return new DynamoAccountRegistrationAdapter(client, IDENTITY, STATUS, CLOCK, Duration.ofHours(24), 0, KEYER)
                 .register(new NewPasswordAccount(candidate, email, "login-" + candidate, "$2a$10$hash",
-                        new TermsConsent("1.0", "1.0", TermsConsent.EMAIL, true, NOW)));
+                        new TermsConsent(Product.DEV_HARNESS, "1.0", "1.0", TermsConsent.EMAIL, true, null, NOW)));
     }
 
     /** 첫 판정이 가입 가능이면 확인까지 마친다. 확인 단계만 볼 때는 {@link #confirmGoogle}을 쓴다. */
