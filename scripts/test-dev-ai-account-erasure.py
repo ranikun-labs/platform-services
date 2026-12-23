@@ -605,6 +605,28 @@ class ErasureTest(unittest.TestCase):
                 self.drop("identity", row)
         self.make_plan(me)
 
+    def test_consent_of_another_product_stops_everything(self):
+        for verified in (True, False):
+            me = self.add(Person("me" if verified else "new", verified=verified))
+            for sk in ("CONSENT_TERMS#FINANCE_HARNESS#1.0", "CONSENT_TERMS#LATER_PRODUCT#1.0", "CONSENT_TERMS##1.0"):
+                row = {"pk": "ACCT#" + me.id, "sk": sk, "agreedAt": NOW, "privacyNoticeVersion": "1.0", "channel": "email"}
+                with self.subTest(verified=verified, sk=sk):
+                    self.put("identity", row)
+                    before = self.dump()
+                    self.refuses(me, tool.REFUSED, "UNKNOWN_ROWS_FOUND", self.plan_args())
+                    self.assertEqual(self.dump(), before)
+                    self.drop("identity", row)
+            self.make_plan(me)
+            self.plan_file.unlink()
+
+    def test_consent_of_another_product_after_the_plan_stops_the_deletion(self):
+        me = self.add(Person("me"))
+        plan = self.make_plan(me)
+        self.put("identity", {"pk": "ACCT#" + me.id, "sk": "CONSENT_TERMS#FINANCE_HARNESS#1.0", "agreedAt": NOW})
+        before = self.dump()
+        self.refuses(me, tool.REFUSED, "UNKNOWN_ROWS_FOUND", self.execute_args(plan))
+        self.assertEqual(self.dump(), before)
+
     def test_short_lived_rows_of_other_appendices_are_kept_and_need_a_ttl(self):
         me, new = self.add(Person("me")), self.add(Person("new", verified=False))
         acct = "ACCT#" + me.id

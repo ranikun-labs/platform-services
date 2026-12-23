@@ -59,6 +59,7 @@ WITHDRAWN, UNVERIFIED = "WITHDRAWN", "INACTIVE"
 
 # 연령 확인과 약관 동의 기록(버전마다 한 행). 가입 동의 구현(RPL-557)과 같은 이름이다.
 # 동의 확인 토큰은 다른 파티션(pk가 CONSENT#...)이고 이것은 ACCT#<accountId> 아래의 sk라 겹치지 않는다.
+# 버전에는 #이 없다. 접두 뒤에 #이 더 있으면 다른 제품의 동의(CONSENT_TERMS#<제품>#<버전>, 부록 R.5)이고, 이 도구는 지우지 않고 멈춘다.
 TERMS_CONSENT_PREFIX = "CONSENT_TERMS#"
 # 부록 M·O·P의 단기 기록. ttl로만 정리되므로 지우지 않으며, ttl이 없으면 모르는 종류로 본다.
 # PWRESETCODE는 RPL-631, 나머지 셋은 RPL-557 구현과 같은 이름이다.
@@ -225,6 +226,8 @@ def identity_kind(item, account):
     pk, sk, owner = text(item, "pk"), text(item, "sk"), text(item, "accountId")
     short_lived = None
     if pk == "ACCT#" + account:
+        if sk.startswith(TERMS_CONSENT_PREFIX) and "#" in sk[len(TERMS_CONSENT_PREFIX):]:
+            return None
         known = ACCOUNT_ROWS.get(sk) or next((k for p, k in ACCOUNT_ROW_PREFIXES.items() if sk.startswith(p)), None)
         if known:
             return known
