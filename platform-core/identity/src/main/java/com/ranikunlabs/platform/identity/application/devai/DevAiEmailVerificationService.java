@@ -202,6 +202,11 @@ public class DevAiEmailVerificationService {
         }
     }
 
+    /** 최소 응답 시간을 적용하지 않은 {@link #confirm}. {@link #requestWithinCallerFloor}와 같은 경우에만 쓴다. */
+    public ConfirmOutcome confirmWithinCallerFloor(String loginId, String code) {
+        return confirmBody(loginId, code);
+    }
+
     private ConfirmOutcome confirmBody(String loginId, String code) {
         Optional<String> normalized = loginIds.apply(loginId);
         if (normalized.isEmpty() || code == null || !CODE.matcher(code).matches()) {
