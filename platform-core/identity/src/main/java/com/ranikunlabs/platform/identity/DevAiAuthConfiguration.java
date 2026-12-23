@@ -1,5 +1,11 @@
 package com.ranikunlabs.platform.identity;
 
+import com.ranikunlabs.platform.identity.adapter.devai.DevConnectCodeMailbox;
+import com.ranikunlabs.platform.identity.adapter.devai.HmacConnectCodeHasher;
+import com.ranikunlabs.platform.identity.adapter.devai.SesConnectCodeMailer;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoConnectCodeStore;
+import com.ranikunlabs.platform.identity.application.devai.DevAiConnectCodeService;
+import com.ranikunlabs.platform.identity.application.port.devai.ConnectCodeMailer;
 import com.ranikunlabs.platform.identity.adapter.devai.BcryptPasswordHashAdapter;
 import com.ranikunlabs.platform.identity.adapter.devai.DevAiEnvironmentGuard;
 import com.ranikunlabs.platform.identity.adapter.devai.DevAiJwtAccessTokenIssuer;
@@ -202,6 +208,36 @@ public class DevAiAuthConfiguration {
                 new DynamoDevAiAccountDirectory(dynamo, identity, hmac), services.session(),
                 new DevAiDisconnectAccessIssuer(services.signingKeys(), properties.issuer(), disconnectAudience, properties.audience(), clock),
                 clock);
+    }
+
+    private static final String CONNECT_CODE_ON =
+            "${platform.identity.dev-ai.consent-confirm.enabled:false} and ${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED:false}";
+    /** 메일 발송이 요청을 붙잡는 상한(재시도 포함). */
+    private static final Duration CONNECT_MAIL_TIMEOUT = Duration.ofSeconds(5);
+
+    /** sender=dev일 때만 생긴다. DEV 전용 가드를 통과하지 못하면 기동에 실패한다. */
+    @Bean
+    @ConditionalOnProperty(prefix = "platform.identity.dev-ai-auth", name = "sender", havingValue = "dev")
+    @ConditionalOnExpression(CONNECT_CODE_ON)
+    DevConnectCodeMailbox devConnectCodeMailbox(DevAiAuthProperties properties, Environment environment) {
+        DevAiEnvironmentGuard.requireDevOnly(properties.environment(), List.of(environment.getActiveProfiles()), environment);
+        return new DevConnectCodeMailbox();
+    }
+
+    /** Google 로그인 이용자의 연결 확인(부록 M.7). 동의 경로와 Google 로그인이 모두 켜졌을 때만 있다. */
+    @Bean
+    @ConditionalOnExpression(CONNECT_CODE_ON)
+    DevAiConnectCodeService devAiConnectCodeService(
+            DevAiAuthProperties properties, DynamoDbClient dynamo, ObjectProvider<DevConnectCodeMailbox> mailbox,
+            ObjectProvider<Clock> clockProvider, ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
+            ObjectProvider<SesV2Client> sesProvider
+    ) {
+        var hmac = googleEmailKeyer(properties, fetcherProvider);
+        ConnectCodeMailer mailer = "dev".equals(properties.sender()) ? mailbox.getObject()
+                : new SesConnectCodeMailer(() -> sesProvider.getIfAvailable(SesV2Client::create), properties.sesFromAddress(), CONNECT_MAIL_TIMEOUT);
+        return new DevAiConnectCodeService(
+                new DynamoConnectCodeStore(dynamo, properties.identityTable(), hmac, CONFLICT_RETRY_DELAY_MILLIS),
+                new HmacConnectCodeHasher(hmac), mailer, clockProvider.getIfAvailable(Clock::systemUTC));
     }
 
     private static HmacEmailIndexKeyer googleEmailKeyer(DevAiAuthProperties properties,

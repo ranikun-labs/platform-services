@@ -94,6 +94,18 @@ Consent confirmation (G4 issue and G2 confirm) on store=dynamodb, off by default
 | `PLATFORM_IDENTITY_DEVAI_FEORIGIN` | yes when on | The one FE origin the consent routes accept (exact match, no wildcard) |
 | `PLATFORM_IDENTITY_DEVAI_CONSENTCLIENTS_0_CLIENTID`, `_NAME`, `_SCOPESCAP` (and `_1_...`) | **required** when on (empty means every request gets 400) | G5 client table. Empty by default, so every request gets 400. `SCOPESCAP` must be a canonical scope string. Values are Owner-decided (UNKNOWN); none are in code |
 
+Login required for consent (RPL-557, contract appendix M). The server records how and when each login happened and puts it in the Access JWT (`login_method`, `login_at`, `login_interaction`, `login_ref`, `login_completed_at`). A refresh keeps the values. Consent is accepted only for the connection request the login was started for:
+
+- Password login: within 600 seconds of the password check, and one login serves one connection request. The FE must send `interactionUid` in `session/login`.
+- Google login: after the connect confirmation below, within 600 seconds of it.
+- Otherwise `403 RECENT_LOGIN_REQUIRED`. When only the connect confirmation is missing the body also has `"reason":"connect_confirmation_required"`. An Access issued before this version has no login record and must log in again.
+
+Connect confirmation (appendix M.7). `POST .../consent/email-code/request` and `.../consent/email-code/confirm` exist only when the consent routes and `PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED` are both on. They need no setting of their own: the sender, the from address, the email key, and the `CONSENT` rate limit (own buckets) are reused. The code is valid for 300 seconds. Limits: 5 attempts and 3 mails per connection request with 60 seconds between mails, 20 attempts and 10 mails per email per 24 hours. They are fixed by the contract. Rows: `ACCT#<accountId>` / `CONNECTCHECK#<sha256>`, `EMAIL#<index>` / `CONNECTSENDS` and `CONNECTATTEMPTS`, `ACCT#<accountId>` / `LOGINUSE#<time>`. All have a `ttl`.
+
+A Google login may start a disconnect only within 600 seconds of finishing the login (`403 RECENT_LOGIN_REQUIRED`). Other logins are not affected.
+
+Deploy order: this server before the FE that sends `interactionUid` (an older server answers 400 to it). Between the two deployments nobody can consent to a new connection; login, refresh, and existing connections keep working. Roll back the FE first.
+
 The consent token is bound to the access token `jti` (DEC-155). The consent routes need the account-status settings below.
 
 The consent routes cannot start together with `platform.identity.auth.enabled=true` (the product Bearer composition): startup fails with a clear message. Whether the two may ever run together is an Owner decision (UNKNOWN).
@@ -114,7 +126,7 @@ The account status settings from `identity-lambda-runner.md` (`PLATFORM_IDENTITY
 
 | Permission | Resource | Why |
 |---|---|---|
-| `dynamodb:GetItem`, `PutItem`, `UpdateItem`, `ConditionCheckItem` | identity table | Signup, terms consent, Google signup pending, verification (checks that no revoke is pending before the Open Beta grant), sessions, consent tokens |
+| `dynamodb:GetItem`, `PutItem`, `UpdateItem`, `ConditionCheckItem` | identity table | Signup, terms consent, Google signup pending, verification (checks that no revoke is pending before the Open Beta grant), sessions, consent tokens, login use and connect confirmation |
 | `dynamodb:GetItem`, `UpdateItem` (and `PutItem` for transactions) | account status table | Status and entitlement writes through `TransactWriteItems`, including the automatic Open Beta grant when an email is verified or a new Google account is created |
 | `dynamodb:PutItem` | handoff table | The handoff row (now carries `scope`) |
 | `secretsmanager:GetSecretValue` | the two secret ARNs only | Lazy fetch of the signing and email keys (the fetcher is still a skeleton) |

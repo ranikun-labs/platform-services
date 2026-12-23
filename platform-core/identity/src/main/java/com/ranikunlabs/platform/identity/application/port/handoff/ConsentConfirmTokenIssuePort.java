@@ -25,4 +25,13 @@ public interface ConsentConfirmTokenIssuePort {
      * @throws ConsentConfirmTokenStoreUnavailableException when the store cannot record the token
      */
     String issue(UUID accountId, String clientId, String interactionUid, String bearerSha256, String scope);
+
+    /**
+     * Google 로그인의 연결 확인이 이 로그인·연결 요청·앱에 유효한지(부록 M.7.3). 이 기록을 읽지 못하는 저장소는 언제나 false다(fail-closed).
+     *
+     * @throws ConsentConfirmTokenStoreUnavailableException when the store cannot be read
+     */
+    default boolean connectConfirmed(UUID accountId, String clientId, String interactionUid, String loginRef) {
+        return false;
+    }
 }

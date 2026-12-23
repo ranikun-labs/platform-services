@@ -16,6 +16,8 @@ class DevAiCorsConfigurationTest {
     private val handoff = "/api/v1/auth/dev-ai/disconnect/handoff"
     private val consentConfirm = "/api/v1/auth/dev-ai/consent/confirm"
     private val consentToken = "/api/v1/auth/dev-ai/consent/token"
+    private val codeRequest = "/api/v1/auth/dev-ai/consent/email-code/request"
+    private val codeConfirm = "/api/v1/auth/dev-ai/consent/email-code/confirm"
 
     private fun filter(configured: String = origin): WebFilter =
         DevAiCorsConfiguration().devAiCorsFilter(GatewayConfig(devAiCorsAllowedOrigin = configured))
@@ -32,7 +34,7 @@ class DevAiCorsConfigurationTest {
 
     @Test
     fun `allows configured origin on both paths with exact headers and no credentials`() {
-        listOf(login, consentConfirm, consentToken, handoff).forEach { path ->
+        listOf(login, consentConfirm, consentToken, codeRequest, codeConfirm, handoff).forEach { path ->
             val headers = preflight(path, origin).response.headers
             assertThat(headers.getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN)).isEqualTo(origin)
             assertThat(headers.getFirst(HttpHeaders.ACCESS_CONTROL_ALLOW_METHODS)).isEqualTo("POST,OPTIONS")
@@ -44,7 +46,7 @@ class DevAiCorsConfigurationTest {
 
     @Test
     fun `rejects other origin`() {
-        listOf(login, consentConfirm, consentToken, handoff).forEach { path ->
+        listOf(login, consentConfirm, consentToken, codeRequest, codeConfirm, handoff).forEach { path ->
             val exchange = preflight(path, "https://elsewhere.example")
             assertThat(exchange.response.headers.containsKey(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN)).isFalse()
         }
@@ -52,7 +54,7 @@ class DevAiCorsConfigurationTest {
 
     @Test
     fun `rejects null origin`() {
-        listOf(login, consentConfirm, consentToken, handoff).forEach { path ->
+        listOf(login, consentConfirm, consentToken, codeRequest, codeConfirm, handoff).forEach { path ->
             val exchange = preflight(path, "null")
             assertThat(exchange.response.headers.containsKey(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN)).isFalse()
         }

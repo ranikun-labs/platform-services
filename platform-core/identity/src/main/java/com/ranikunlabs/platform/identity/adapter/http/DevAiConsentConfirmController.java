@@ -99,6 +99,8 @@ final class DevAiConsentConfirmController {
             case ACCOUNT_NOT_ACTIVE, DEV_AI_NOT_GRANTED -> error(HttpStatus.FORBIDDEN, "DEV_AI_NOT_GRANTED");
             // 401이 아니다. 401이면 화면이 토큰 갱신으로 처리해 같은 거부를 되풀이할 수 있다(부록 M.3).
             case RECENT_LOGIN_REQUIRED -> error(HttpStatus.FORBIDDEN, "RECENT_LOGIN_REQUIRED");
+            case CONNECT_CONFIRMATION_REQUIRED -> response(HttpStatus.FORBIDDEN,
+                    new ErrorResponse("RECENT_LOGIN_REQUIRED", "connect_confirmation_required"));
             case CONSENT_TOKEN_INVALID -> error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
             case CONSENT_TOKEN_EXPIRED -> error(HttpStatus.GONE, "EXPIRED");
             // After the token is consumed, a failure is a server error. A 503 would invite a retry that gets 403 (RPL-447 F5).
@@ -130,7 +132,7 @@ final class DevAiConsentConfirmController {
     }
 
     private static ResponseEntity<Object> error(HttpStatus status, String code) {
-        return response(status, new ErrorResponse(code));
+        return response(status, new ErrorResponse(code, null));
     }
 
     /**
@@ -187,6 +189,8 @@ final class DevAiConsentConfirmController {
         }
     }
 
-    record ErrorResponse(String error) {
+    /** @param reason 화면이 연결 확인 단계를 보여야 할 때만 있다(부록 M.3) */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    record ErrorResponse(String error, String reason) {
     }
 }
