@@ -21,6 +21,8 @@ import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.time.Clock;
@@ -30,6 +32,7 @@ import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -117,6 +120,41 @@ class DynamoEmailLockPreservationLocalTest {
 
         assertThat(lock()).isEqualTo(lock);
         assertNoAccount(candidate);
+    }
+
+    /** 가입이 미인증 잠금을 읽은 뒤, 쓰기 직전에 원래 소유자의 인증이 끝난 순서. 쓰기 조건이 막아야 한다. */
+    @Test
+    void googleSignupDoesNotOverwriteALockVerifiedAfterItWasRead() {
+        putLock(Map.of("pendingExpiresAt", n(NOW - 1)));
+        UUID candidate = UUID.randomUUID();
+        AtomicReference<Map<String, AttributeValue>> verified = new AtomicReference<>();
+        DynamoDbClient verifyBeforeWrite = beforeTransact(() -> {
+            if (verified.get() == null) {
+                verified.set(putLock(Map.of("pendingExpiresAt", n(NOW - 1), "verifiedAt", n(NOW))));
+            }
+        });
+
+        assertThat(new DynamoGoogleAccountAdapter(verifyBeforeWrite, IDENTITY, STATUS, CLOCK, KEYER, 0, true)
+                .resolve("sub-" + candidate, email, candidate, NOW, true))
+                .isInstanceOf(GoogleAccountPort.EmailInUse.class);
+
+        assertThat(verified.get()).isNotNull();
+        assertThat(lock()).isEqualTo(verified.get());
+        assertNoAccount(candidate);
+    }
+
+    private static DynamoDbClient beforeTransact(Runnable action) {
+        return (DynamoDbClient) Proxy.newProxyInstance(DynamoDbClient.class.getClassLoader(),
+                new Class<?>[]{DynamoDbClient.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("transactWriteItems")) {
+                        action.run();
+                    }
+                    try {
+                        return method.invoke(client, args);
+                    } catch (InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
     }
 
     private Map<String, AttributeValue> putLock(Map<String, AttributeValue> state) {

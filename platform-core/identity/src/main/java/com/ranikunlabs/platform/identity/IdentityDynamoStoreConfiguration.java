@@ -7,11 +7,13 @@ import com.ranikunlabs.platform.identity.adapter.devai.SecretsManagerSecretFetch
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountRegistrationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusPortAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialCheckpointReader;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoPasswordCredentialUpdateAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoTokenSessionAdapter;
 import com.ranikunlabs.platform.identity.adapter.productclient.FixedProductClientReader;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.AccountStatusPort;
+import com.ranikunlabs.platform.identity.application.port.CredentialCheckpointPort;
 import com.ranikunlabs.platform.identity.application.port.CredentialPort;
 import com.ranikunlabs.platform.identity.application.port.PasswordCredentialUpdatePort;
 import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
@@ -199,6 +201,13 @@ public class IdentityDynamoStoreConfiguration {
                     properties.accountStatusTable(),
                     Clock.systemUTC(),
                     CONFLICT_RETRY_DELAY_MILLIS);
+        }
+
+        /** 비밀번호 로그인의 세션 저장이 확인할 자격증명 버전(RPL-559). {@link TokenSessionPort}와 항상 함께 켜진다. */
+        @Bean
+        CredentialCheckpointPort credentialCheckpointPort(
+                IdentityDynamoStoreReadiness readiness, DynamoDbClient dynamo, Environment environment) {
+            return new DynamoCredentialCheckpointReader(dynamo, requiredProperty(environment, IDENTITY_TABLE));
         }
 
         @Bean
