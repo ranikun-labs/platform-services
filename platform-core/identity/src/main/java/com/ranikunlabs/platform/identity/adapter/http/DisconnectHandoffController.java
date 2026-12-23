@@ -49,7 +49,7 @@ final class DisconnectHandoffController {
             return error(HttpStatus.UNAUTHORIZED, "unauthorized");
         }
         HandoffGrant grant = handoffService.createDisconnectHandoff(accountId, request.clientId(),
-                request.disconnectKey(), request.bindingHash(), request.interactionUid());
+                request.disconnectKey(), request.bindingHash(), request.interactionUid(), DevAiConsentBearerFilter.loginOf(authentication));
         return response(HttpStatus.OK, new DisconnectResponse(grant.nonce(), grant.expiresAt()));
     }
 
@@ -58,6 +58,8 @@ final class DisconnectHandoffController {
         return switch (refused.reason()) {
             case DISCONNECT_DISABLED -> error(HttpStatus.NOT_FOUND, "not_found");
             case ACCOUNT_NOT_ACTIVE -> error(HttpStatus.FORBIDDEN, "forbidden");
+            // 401이 아니다. 401이면 화면이 토큰 갱신으로 처리해 같은 거부를 되풀이할 수 있다(부록 M.7.6).
+            case RECENT_LOGIN_REQUIRED -> error(HttpStatus.FORBIDDEN, "RECENT_LOGIN_REQUIRED");
             case NONCE_COLLISION -> error(HttpStatus.SERVICE_UNAVAILABLE, "unavailable");
             default -> error(HttpStatus.BAD_REQUEST, "invalid_request");
         };

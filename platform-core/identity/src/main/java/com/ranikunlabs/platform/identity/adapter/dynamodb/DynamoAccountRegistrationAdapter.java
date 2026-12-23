@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
+import com.ranikunlabs.platform.identity.application.port.CommonAccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
@@ -12,6 +13,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.UUID;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -20,15 +22,15 @@ import java.util.Objects;
  * {@link AccountRegistrationPort}의 DynamoDB 구현(YOU-CORE 항목 2).
  *
  * <p>항목 순서는 고정이다. [0] EMAIL# 잠금, [1] LOGIN# 잠금, [2] PROFILE, [3] CRED#PASSWORD,
- * [4] account-status(INACTIVE, version 1), [5] 감사. 취소 인덱스 0은 이메일 중복, 1은 로그인 ID 중복이다.
- * 2~5는 무작위 키 충돌이므로 409가 아니라 장애(503)로 끝낸다.
+ * [4] account-status(INACTIVE, version 1), [5] 감사, [6] 약관 동의 기록(공통 계정에는 없다). 취소 인덱스 0은 이메일 중복, 1은 로그인 ID 중복이다.
+ * 2~6은 무작위 키 충돌이므로 409가 아니라 장애(503)로 끝낸다.
  *
  * <p>인증 전 잠금은 {@code pendingExpiresAt}이 지난 뒤에만 인수할 수 있다. 인증된 잠금
  * ({@code verifiedAt} 존재)은 시간이 지나도 인수하지 않는다. 이메일 소유의 판정 원천은 EMAIL# 항목의
  * accountId 하나다. PROFILE의 primaryEmail은 판정에 쓰지 않는다.
  * 표식({@link #LEGACY_UNVERIFIED})이 있는 이메일 잠금은 가입으로 넘겨받을 수 없다. 결과는 이메일 중복과 같다.
  */
-public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort {
+public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort, CommonAccountRegistrationPort {
 
     static final int SCHEMA_VERSION = 1;
     /** 이전한 계정의 이메일 잠금 표식. 값과 무관하게 속성이 있으면 표식이 있는 것으로 본다(RPL-562). */
@@ -79,14 +81,25 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
 
     @Override
     public RegistrationResult register(NewPasswordAccount account) {
-        Objects.requireNonNull(account);
+        // [6] 연령 확인과 약관 동의(부록 O.6)
+        return write(new NewCommonAccount(account.accountId(), account.email(), account.loginId(), account.passwordHash()),
+                List.of(DynamoTermsConsent.put(identityTable, account.accountId(), account.consent())));
+    }
+
+    @Override
+    public RegistrationResult registerCommon(NewCommonAccount account) {
+        return write(Objects.requireNonNull(account), List.of());
+    }
+
+    /** 두 가입의 계정 쓰기와 중복 판정은 여기 한 곳이다. {@code consent}는 계정과 함께 성공하거나 함께 실패한다. */
+    private RegistrationResult write(NewCommonAccount account, List<TransactWriteItem> consent) {
         UUID accountId = account.accountId();
         String emailKey = normalizeEmail(account.email());  // 쓰기 전에 거부한다(fail-closed)
         String accountKey = "ACCT#" + accountId;
         long now = clock.instant().getEpochSecond();
         String auditSk = DynamoAuditKeys.sk(now);
 
-        List<TransactWriteItem> items = List.of(
+        List<TransactWriteItem> items = new ArrayList<>(List.of(
                 // [0] 이메일 잠금: 없거나, 인증 전이고 pending이 만료됐고 표식이 없는 경우에만 인수한다.
                 DynamoTransactions.put(identityTable, Map.of(
                                 "pk", s("EMAIL#" + emailKeyer.indexKey(emailKey)), "sk", s("OWNER"),
@@ -127,7 +140,8 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
                                 "pk", s(accountKey), "sk", s(auditSk),
                                 "action", s("REGISTER"),
                                 "at", n(now)),
-                        "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
+                        "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of())));
+        items.addAll(consent);
 
         // 같은 요청을 재시도할 때 같은 토큰을 쓴다. DynamoDB가 중복 생성을 막는다.
         String token = SecureTokenGenerator.uuidV4().toString();

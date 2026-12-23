@@ -36,7 +36,7 @@ public final class HmacEmailIndexKeyer implements EmailIndexKeyer, VerificationC
         return hmacHex("email-code\u0000" + accountId + "\u0000" + code);
     }
 
-    private String hmacHex(String input) {
+    String hmacHex(String input) {
         byte[] key = keys.hmacKey();
         try {
             Mac mac = Mac.getInstance(ALGORITHM);

@@ -1,9 +1,11 @@
 package com.ranikunlabs.platform.identity.application.port.devai;
 
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
+
 import java.util.UUID;
 
 /**
- * Dev AI 전용 Access 발급 포트(DEC-164). 수명 30분, 클레임은 iss·aud·sub·jti·iat·exp뿐이다.
+ * Dev AI 전용 Access 발급 포트(DEC-164). 수명 30분, 클레임은 iss·aud·sub·jti·iat·exp와 서버가 기록한 로그인 값(부록 M.3·M.7.2)뿐이다.
  * 이메일·전화번호·제품 클레임·자격 상태는 싣지 않는다. 이 토큰은 Refresh 폐기로 즉시 무효화되지 않는다(만료까지 유효).
  */
 public interface DevAiAccessTokenPort {
@@ -17,5 +19,6 @@ public interface DevAiAccessTokenPort {
      */
     void ensureReady();
 
-    IssuedDevAiAccessToken issue(UUID accountId);
+    /** @param login refresh family에 기록된 로그인 증거. 갱신 때도 처음 값을 그대로 넘긴다. */
+    IssuedDevAiAccessToken issue(UUID accountId, LoginEvidence login);
 }

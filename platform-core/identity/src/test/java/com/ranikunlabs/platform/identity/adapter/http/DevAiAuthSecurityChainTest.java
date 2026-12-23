@@ -93,6 +93,8 @@ class DevAiAuthSecurityChainTest {
                             .contentType(MediaType.APPLICATION_JSON).content("{}").header("Origin", ORIGIN))
                     .andExpect(status().isTooManyRequests())
                     .andExpect(header().string("Retry-After", "7"))
+                    .andExpect(header().string("Access-Control-Allow-Origin", ORIGIN))
+                    .andExpect(header().string("Access-Control-Expose-Headers", "Retry-After"))
                     .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
                             .string("{\"error\":\"RATE_LIMITED\"}"));
         });
@@ -204,6 +206,7 @@ class DevAiAuthSecurityChainTest {
                             .header("Origin", "https://evil.example.test").header("Access-Control-Request-Method", "POST"))
                     .andReturn().getResponse();
             assertThat(evil.getHeader("Access-Control-Allow-Origin")).isNull();
+            assertThat(evil.getHeader("Access-Control-Expose-Headers")).isNull();
             assertThat(evil.getHeader("Access-Control-Allow-Credentials")).isNull();
             var badHeader = mvc(context).perform(options("/api/v1/auth/dev-ai/session/login")
                             .header("Origin", ORIGIN).header("Access-Control-Request-Method", "POST")

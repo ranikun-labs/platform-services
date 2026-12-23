@@ -66,6 +66,22 @@ class DevAiGoogleControllerWebTest {
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("temporarily_unavailable")));
     }
 
+    /** 확인이 필요하면 고정 경로로 보내고 주소에는 결과값만 넣는다. 대기는 제한된 쿠키로만 준다. */
+    @Test
+    void aCallbackThatNeedsConfirmationRedirectsWithOnlyTheResult() throws Exception {
+        for (boolean newAccount : new boolean[] {true, false}) {
+            when(service.complete(any(), any(), any(), any())).thenReturn(new GoogleOidcLoginService.ConfirmRequired(newAccount, "raw-pending"));
+            var response = mvcWithController().perform(get(DevAiGoogleController.CALLBACK).param("code", "c").param("state", "s"))
+                    .andExpect(status().isFound()).andReturn().getResponse();
+            org.assertj.core.api.Assertions.assertThat(response.getHeader("Location"))
+                    .isEqualTo("https://fe.example.test/login/google/confirm?result=" + (newAccount ? "signup_confirm" : "terms_confirm"));
+            org.assertj.core.api.Assertions.assertThat(response.getHeaders("Set-Cookie"))
+                    .noneMatch(c -> c.startsWith(DevAiRefreshCookie.NAME))
+                    .anySatisfy(c -> org.assertj.core.api.Assertions.assertThat(c).startsWith("__Secure-devai_google_signup=raw-pending;")
+                            .contains("Path=/api/v1/auth/dev-ai/google;", "Max-Age=600", "Secure", "HttpOnly", "SameSite=Strict").doesNotContain("Domain"));
+        }
+    }
+
     @Test
     void unknownEntryNameIsRejectedWith400() throws Exception {
         mvcWithController().perform(get(DevAiGoogleController.START).param("unknown", "x"))

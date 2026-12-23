@@ -9,10 +9,13 @@ import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginSuccess;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Callback;
+import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.ConfirmRequired;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.ConsentEntry;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Failed;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Succeeded;
+import com.ranikunlabs.platform.identity.application.devai.GoogleSignupService;
 import com.ranikunlabs.platform.identity.application.port.devai.GoogleTokenExchangePort.GoogleIdToken;
+import com.ranikunlabs.platform.identity.core.TermsCatalog;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -33,6 +36,7 @@ import java.util.concurrent.Future;
 import static com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.EMAIL_SECRET;
 import static com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.IDENTITY;
 import static com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.STATUS;
+import static com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.n;
 import static com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.s;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -63,18 +67,40 @@ class DevAiGoogleLoginFlowTest {
 
     private Callback login(DevAiAuthServices services, String sub, ConsentEntry entry, boolean signupEnabled) {
         String[] nonce = new String[1];
-        var keyer = new HmacEmailIndexKeyer(LazySecretKeyProvider.forEmailIndex(EMAIL_SECRET, "k1", env.fetcher));
+        var signup = new GoogleSignupService(new DynamoGoogleSignupPendingAdapter(iam.client(), IDENTITY, STATUS, 0),
+                accounts(signupEnabled), new DynamoTermsConsent(iam.client(), IDENTITY), TermsCatalog.parse("1.0|2020-01-01|reagree", "1.0"),
+                new DynamoAccountStatusMirrorAdapter(iam.client(), STATUS, env.clock), new DynamoRevokePendingAdapter(iam.client(), IDENTITY),
+                new DynamoDevAiAccountDirectory(iam.client(), IDENTITY, keyer()), services.session(), (account, at, notAfter) -> null, env.clock);
         var service = new GoogleOidcLoginService(new DynamoOAuthStateAdapter(iam.client(), IDENTITY),
                 (code, verifier, redirect) -> {
                     long now = env.clock.instant().getEpochSecond();
                     return new GoogleIdToken("https://accounts.google.com", sub, CLIENT, CLIENT, nonce[0], EMAIL, true,
                             now + 600, now, null, now);
                 },
-                new DynamoGoogleAccountAdapter(iam.client(), IDENTITY, STATUS, env.clock, keyer, 0, signupEnabled),
-                services.session(), env.clock, CLIENT, "https://api.example.test/callback", 10);
+                accounts(signupEnabled), services.session(), signup, env.clock, CLIENT, "https://api.example.test/callback", 10);
         var started = service.start(entry);
         nonce[0] = param(started.authorizationUrl(), "nonce");
-        return service.complete("code", param(started.authorizationUrl(), "state"), null, started.bindingCookie());
+        Callback callback = service.complete("code", param(started.authorizationUrl(), "state"), null, started.bindingCookie());
+        if (!(callback instanceof ConfirmRequired confirm)) {
+            return callback;
+        }
+        // 신규 이용자: 확인 화면에서 두 가지를 확인하고 이어 간다.
+        return switch (signup.confirm(confirm.pendingCookie(), true, true, "1.0")) {
+            case GoogleSignupService.Confirmed ok -> new Succeeded(ok.refreshToken(), ok.refreshMaxAgeSeconds(), ok.entry());
+            case GoogleSignupService.EmailInUse inUse -> new Failed("email_in_use", inUse.entry());
+            case GoogleSignupService.NotGranted ignored -> new Failed("not_granted", entry);
+            // 같은 Google 계정의 다른 탭이 먼저 끝냈다. 다시 시작하면 기존 계정으로 로그인한다.
+            case GoogleSignupService.Expired ignored -> login(services, sub, entry, signupEnabled);
+            default -> new Failed("general_error", entry);
+        };
+    }
+
+    private HmacEmailIndexKeyer keyer() {
+        return new HmacEmailIndexKeyer(LazySecretKeyProvider.forEmailIndex(EMAIL_SECRET, "k1", env.fetcher));
+    }
+
+    private DynamoGoogleAccountAdapter accounts(boolean signupEnabled) {
+        return new DynamoGoogleAccountAdapter(iam.client(), IDENTITY, STATUS, env.clock, keyer(), 0, signupEnabled);
     }
 
     private static String error(Callback callback) {
@@ -102,7 +128,7 @@ class DevAiGoogleLoginFlowTest {
 
     /** 이메일로 가입만 하고 인증하지 않은 상태. 코드를 돌려준다. */
     private String pendingSignup(DevAiAuthServices services) {
-        services.signup().signup(LOGIN, EMAIL, PASSWORD);
+        services.signup().signup(LOGIN, EMAIL, PASSWORD, DevMailboxes.AGREED);
         services.verification().request(LOGIN);
         return DevMailboxes.of(services).peek(EMAIL).orElseThrow();
     }
@@ -121,7 +147,7 @@ class DevAiGoogleLoginFlowTest {
             assertThat(connect.entry()).as("완료 이동에 네 값이 그대로 돌아간다").isEqualTo(CONNECT);
             assertThat(services.session().refresh(connect.refreshToken())).isInstanceOf(DevAiSessionService.RefreshSuccess.class);
             env.signupAndVerify(services, "mail.user", "mail.user@example.com");
-            assertThat(services.session().login("mail.user", PASSWORD)).isInstanceOf(LoginSuccess.class);
+            assertThat(services.session().login("mail.user", PASSWORD, "uid-A")).isInstanceOf(LoginSuccess.class);
 
             assertThat(iam.used()).containsExactlyInAnyOrder(
                     IamBoundedDynamoDb.GET, IamBoundedDynamoDb.PUT, IamBoundedDynamoDb.UPDATE, IamBoundedDynamoDb.CHECK);
@@ -231,6 +257,59 @@ class DevAiGoogleLoginFlowTest {
         });
     }
 
+    /** 운영자가 정지·회수했거나 상태를 알 수 없는 가입의 이메일 잠금은 인수하지 않는다(부록 L 인수 제한, M-T24). */
+    @ParameterizedTest
+    @ValueSource(strings = {"SUSPENDED", "ACTIVE", "ACCESS_REVOKED", "REVOKE_PENDING", "NO_STATUS_ROW"})
+    void aPendingLockWhoseOwnerWasBlockedIsNotTakenOver(String condition) {
+        env.with(services -> {
+            pendingSignup(services);
+            UUID earlier = env.accountOf(LOGIN);
+            var key = Map.of("accountId", s(earlier.toString()));
+            switch (condition) {
+                case "ACCESS_REVOKED" -> env.db.setAttribute(STATUS, key, "devAiAccess", s("REVOKED"));
+                case "REVOKE_PENDING" -> env.db.putRaw(IDENTITY,
+                        Map.of("pk", s("REVOKE_PENDING#" + earlier), "sk", s("REVOKE"), "createdAt", n(1)));
+                case "NO_STATUS_ROW" -> env.db.remove(STATUS, key);
+                default -> env.db.setAttribute(STATUS, key, "accountStatus", s(condition));
+            }
+            var lock = emailLock();
+            int statusRows = env.db.itemCount(STATUS);
+
+            assertThat(error(login(services, SUB, null, true))).isEqualTo("general_error");
+
+            assertThat(linkedAccount(SUB)).isNull();
+            assertThat(emailLock()).isEqualTo(lock);
+            assertThat(env.db.itemCount(STATUS)).isEqualTo(statusRows);
+            assertThat(audits(earlier, "DEV_AI_GOOGLE_PENDING_TAKEOVER")).isEmpty();
+        });
+    }
+
+    /** 두 번의 읽기 사이에 같은 Google 계정의 가입이 끝나도 본인 이메일을 "이미 사용 중"으로 판정하지 않는다. */
+    @Test
+    void aSignupFinishedBetweenTheTwoReadsIsNotReportedAsEmailInUse() {
+        long now = env.clock.instant().getEpochSecond();
+        var finished = new java.util.concurrent.atomic.AtomicBoolean();
+        DynamoDbClient interleaved = (DynamoDbClient) java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
+                    if (args != null && args[0] instanceof software.amazon.awssdk.services.dynamodb.model.GetItemRequest read
+                            && read.key().get("pk").s().startsWith("EMAIL#") && finished.compareAndSet(false, true)) {
+                        GoogleSignups.confirm(env.db, IDENTITY, STATUS, accounts(true), SUB, EMAIL, UUID.randomUUID(), now);
+                    }
+                    return method.invoke(env.db, args);
+                });
+        var adapter = new DynamoGoogleAccountAdapter(interleaved, IDENTITY, STATUS, env.clock, keyer(), 0, true);
+        assertThat(GoogleSignups.confirm(interleaved, IDENTITY, STATUS, adapter, SUB, EMAIL, UUID.randomUUID(), now))
+                .isEqualTo(new com.ranikunlabs.platform.identity.application.port.devai.GoogleAccountPort.PendingGone());
+        assertThat(env.db.itemCount(STATUS)).isEqualTo(1);
+
+        env.db.remove(IDENTITY, Map.of("pk", s("EXT#google#" + SUB), "sk", s("OWNER")));
+        env.db.items(IDENTITY).stream().filter(i -> i.get("pk").s().startsWith("EMAIL#")).toList()
+                .forEach(i -> env.db.remove(IDENTITY, Map.of("pk", i.get("pk"), "sk", i.get("sk"))));
+        finished.set(false);
+        assertThat(adapter.resolve(SUB, EMAIL, true)).isInstanceOf(
+                com.ranikunlabs.platform.identity.application.port.devai.GoogleAccountPort.Linked.class);
+    }
+
     @Test
     void concurrentSignupsForOneEmailLeaveOneOwner() {
         env.with(services -> {
@@ -283,5 +362,16 @@ class DevAiGoogleLoginFlowTest {
                 }
             });
         }
+    }
+
+    /** 연결 요청 값은 비밀번호 로그인의 판정과 결과에 영향을 주지 않는다. */
+    @Test
+    void passwordLoginKeepsItsResultWithOrWithoutAConnectionRequest() {
+        env.with(services -> {
+            env.signupAndVerify(services, LOGIN, EMAIL);
+            assertThat(services.session().login(LOGIN, PASSWORD)).isInstanceOf(LoginSuccess.class);
+            assertThat(services.session().login(LOGIN, PASSWORD, "uid-A")).isInstanceOf(LoginSuccess.class);
+            assertThat(services.session().login(LOGIN, "wrong", "uid-A")).isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
+        });
     }
 }

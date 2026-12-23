@@ -4,6 +4,7 @@ import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPor
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.DuplicateLoginId;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.NewPasswordAccount;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.Registered;
+import com.ranikunlabs.platform.identity.application.port.CommonAccountRegistrationPort.NewCommonAccount;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -39,7 +40,8 @@ class DynamoAccountRegistrationAdapterTest {
             dynamo, "identity", "acct-status", clock, Duration.ofHours(24), 0);
 
     private static NewPasswordAccount account(UUID id, String email, String loginId) {
-        return new NewPasswordAccount(id, email, loginId, "$2a$10$hash");
+        return new NewPasswordAccount(id, email, loginId, "$2a$10$hash",
+                new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent("1.0", "1.0", "email", true, 1L));
     }
 
     private static TransactionCanceledException canceledAt(int index, int size) {
@@ -63,7 +65,7 @@ class DynamoAccountRegistrationAdapterTest {
         ArgumentCaptor<TransactWriteItemsRequest> captor = ArgumentCaptor.forClass(TransactWriteItemsRequest.class);
         verify(dynamo).transactWriteItems(captor.capture());
         var items = captor.getValue().transactItems();
-        assertThat(items).hasSize(6);
+        assertThat(items).hasSize(7);
 
         var email = items.get(0).put();
         assertThat(email.tableName()).isEqualTo("identity");
@@ -84,25 +86,59 @@ class DynamoAccountRegistrationAdapterTest {
         assertThat(status.item()).doesNotContainKey("devAiAccess").doesNotContainKey("ttl");
 
         assertThat(items.get(5).put().item().get("sk").s()).startsWith("AUDIT#");
+        var consent = items.get(6).put().item();
+        assertThat(consent.get("sk").s()).isEqualTo("CONSENT_TERMS#1.0");
+        assertThat(consent).containsOnlyKeys("pk", "sk", "agreedAt", "ageConfirmedAt", "privacyNoticeVersion", "channel");
+    }
+
+    /** 공통 계정의 쓰기는 동의 기록만 빠지고 나머지와 중복 판정이 같다(부록 R.5). */
+    @Test
+    void commonAccountWritesTheSameItemsWithoutAnyConsent() {
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenReturn(TransactWriteItemsResponse.builder().build());
+        var common = new NewCommonAccount(accountId, "alice@example.com", "alice", "$2a$10$hash");
+
+        assertThat(adapter.registerCommon(common)).isEqualTo(new Registered(accountId));
+        adapter.register(account(accountId, "alice@example.com", "alice"));
+
+        ArgumentCaptor<TransactWriteItemsRequest> captor = ArgumentCaptor.forClass(TransactWriteItemsRequest.class);
+        verify(dynamo, times(2)).transactWriteItems(captor.capture());
+        var commonItems = captor.getAllValues().get(0).transactItems();
+        var devAiItems = captor.getAllValues().get(1).transactItems();
+        assertThat(commonItems).hasSize(6);
+        assertThat(commonItems.subList(0, 5)).isEqualTo(devAiItems.subList(0, 5));
+        assertThat(commonItems.get(5).put().item().get("action").s()).isEqualTo("REGISTER");
+        assertThat(commonItems.toString()).doesNotContain("CONSENT_TERMS#", "devAiAccess");
+    }
+
+    @Test
+    void commonAccountReportsDuplicatesLikeTheDevAiSignup() {
+        var common = new NewCommonAccount(accountId, "a@b.c", "x", "$2a$10$hash");
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class)))
+                .thenThrow(canceledAt(0, 6)).thenThrow(canceledAt(1, 6)).thenThrow(canceledAt(3, 6));
+
+        assertThat(adapter.registerCommon(common)).isInstanceOf(DuplicateEmail.class);
+        assertThat(adapter.registerCommon(common)).isInstanceOf(DuplicateLoginId.class);
+        assertThatThrownBy(() -> adapter.registerCommon(common)).isInstanceOf(AccountStatusStoreException.class);
     }
 
     @Test
     void emailConflictIsDuplicateEmailNotServerError() {
-        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class))).thenThrow(canceledAt(0, 6));
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class))).thenThrow(canceledAt(0, 7));
 
         assertThat(adapter.register(account(accountId, "a@b.c", "x"))).isInstanceOf(DuplicateEmail.class);
     }
 
     @Test
     void loginIdConflictIsDuplicateLoginId() {
-        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class))).thenThrow(canceledAt(1, 6));
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class))).thenThrow(canceledAt(1, 7));
 
         assertThat(adapter.register(account(accountId, "a@b.c", "x"))).isInstanceOf(DuplicateLoginId.class);
     }
 
     @Test
     void randomKeyCollisionFailsClosedAsStorageFailure() {
-        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class))).thenThrow(canceledAt(3, 6));
+        when(dynamo.transactWriteItems(any(TransactWriteItemsRequest.class))).thenThrow(canceledAt(3, 7));
 
         assertThatThrownBy(() -> adapter.register(account(accountId, "a@b.c", "x")))
                 .isInstanceOf(AccountStatusStoreException.class);

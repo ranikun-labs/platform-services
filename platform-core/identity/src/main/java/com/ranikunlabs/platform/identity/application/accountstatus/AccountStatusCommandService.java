@@ -19,10 +19,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Instant;
+import java.util.EnumSet;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -55,6 +58,41 @@ public class AccountStatusCommandService {
         ALREADY_REVOKED,
         NOT_GRANTED,
         NOT_FOUND
+    }
+
+    /** 운영자 상태 변경 명령. 열어 둔 전이는 여기 적힌 것뿐이다. WITHDRAWN에서 나가는 전이는 없다(계약 §3.3, 부록 N.1). */
+    public enum OperatorStatusCommand {
+        SUSPEND(AccountStatus.SUSPENDED, EnumSet.of(AccountStatus.ACTIVE)),
+        UNSUSPEND(AccountStatus.ACTIVE, EnumSet.of(AccountStatus.SUSPENDED)),
+        /** 탈퇴 처리(부록 N.2 W2). 되돌릴 수 없다. 미인증(INACTIVE) 계정은 대상이 아니다(부록 N.3). */
+        WITHDRAW(AccountStatus.WITHDRAWN, EnumSet.of(AccountStatus.ACTIVE, AccountStatus.SUSPENDED));
+
+        private final AccountStatus next;
+        private final Set<AccountStatus> from;
+
+        OperatorStatusCommand(AccountStatus next, Set<AccountStatus> from) {
+            this.next = next;
+            this.from = from;
+        }
+
+        /** 이 상태에서 실행했을 때의 결과. 확인 모드와 실행이 같은 규칙을 쓴다. */
+        public OperatorStatusResult judge(AccountStatus current) {
+            if (current == next) {
+                return OperatorStatusResult.ALREADY_DONE;
+            }
+            return from.contains(current) ? OperatorStatusResult.CHANGED : OperatorStatusResult.NOT_ALLOWED;
+        }
+    }
+
+    public enum OperatorStatusResult {
+        CHANGED,
+        /** 이미 목표 상태다. 상태를 쓰지 않았고 감사도 남기지 않았다. */
+        ALREADY_DONE,
+        /** 지금 상태에서는 할 수 없는 변경이거나 Dev AI 가입 기록이 없는 계정이다. 쓰지 않았다. */
+        NOT_ALLOWED,
+        NOT_FOUND,
+        /** 확인했던 version과 지금 version이 다르다. 쓰지 않았다. */
+        VERSION_CHANGED
     }
 
     /** 운영자 재부여 결과. PENDING_REVOKE_OPEN은 미완료 회수 표식 때문에 거부됐다는 뜻이다. */
@@ -210,6 +248,62 @@ public class AccountStatusCommandService {
             // 조건 실패는 부여·회수·버전 변화 중 하나다. 다시 읽어 판정한다.
         }
         log.error("dev AI operator revoke kept conflicting; attempts={} accountRef={}", MAX_CONDITION_ATTEMPTS, accountRef(accountId));
+        throw new AccountStatusMirrorConflictException(MAX_CONDITION_ATTEMPTS);
+    }
+
+    /**
+     * 운영자 상태 변경 진입점(정지, 정지 해제, 탈퇴 처리). 입력 검증과 재시도 규칙은 {@link #revokeDevAiByOperator}와 같다.
+     *
+     * <p>저장소 장애는 예외로 보낸다. 쓰기 결과를 모를 수 있어도 같은 명령을 다시 실행하면 ALREADY_DONE으로 끝난다.
+     * 탈퇴 처리는 자격도 회수하므로, 열려 있던 회수 표식을 함께 닫는다. 다시 실행하면 남은 표식을 닫는다.
+     *
+     * @param expectedVersion 확인 모드에서 본 version. null이면 확인하지 않는다. 되돌릴 수 없는 WITHDRAW에는 반드시 필요하다
+     * @throws IllegalArgumentException 운영자 ARN, 사유, version이 맞지 않을 때(저장소를 읽기 전에 던진다)
+     * @throws AccountStatusMirrorConflictException 조건 재시도가 상한을 넘을 때(503 대상)
+     */
+    public OperatorStatusResult changeStatusByOperator(
+            UUID accountId, OperatorStatusCommand command, String operator, String reason, Long expectedVersion) {
+        Objects.requireNonNull(accountId);
+        if (!DevAiAccessService.isValidOperator(operator)) {
+            throw new IllegalArgumentException("operator must be a verified principal ARN");
+        }
+        if (command == OperatorStatusCommand.WITHDRAW && expectedVersion == null) {
+            throw new IllegalArgumentException("withdraw needs the version seen in confirm mode");
+        }
+        String checkedReason = checkReason(reason);
+        for (int attempt = 1; attempt <= MAX_CONDITION_ATTEMPTS; attempt++) {
+            Optional<AccountStatusMirror> read = store.read(accountId);
+            if (read.isEmpty()) {
+                return OperatorStatusResult.NOT_FOUND;
+            }
+            AccountStatusMirror stored = read.get();
+            OperatorStatusResult judged = command.judge(stored.status());
+            if (judged == OperatorStatusResult.ALREADY_DONE && command == OperatorStatusCommand.WITHDRAW) {
+                resolveRevokePending(accountId, stored.version());
+            }
+            if (judged != OperatorStatusResult.CHANGED) {
+                return judged;
+            }
+            if (expectedVersion != null && expectedVersion != stored.version()) {
+                return OperatorStatusResult.VERSION_CHANGED;
+            }
+            // 탈퇴 시각(감사 시각)과 폐기 시각은 같은 순간에서 계산한다. 따로 읽으면 초가 바뀔 때 탈퇴 시각이 더 늦을 수 있다.
+            Instant now = clock.instant();
+            WriteResult result = store.changeStatusByOperator(accountId, stored, command.next,
+                    now.getEpochSecond() + clockSkewSeconds,
+                    new Audit("DEV_AI_" + command.name(), now, operator, checkedReason));
+            if (result == WriteResult.COMMITTED) {
+                if (command == OperatorStatusCommand.WITHDRAW) {
+                    closeAfterOperatorRevoke(accountId, stored.version() + 1);
+                }
+                return OperatorStatusResult.CHANGED;
+            }
+            if (result == WriteResult.NOT_DEV_AI_ACCOUNT) {
+                return OperatorStatusResult.NOT_ALLOWED;
+            }
+        }
+        log.error("account-status operator change kept conflicting; command={} attempts={} accountRef={}",
+                command, MAX_CONDITION_ATTEMPTS, accountRef(accountId));
         throw new AccountStatusMirrorConflictException(MAX_CONDITION_ATTEMPTS);
     }
 

@@ -84,7 +84,8 @@ final class DevAiConsentConfirmController {
         clients.require(request.clientId(), request.scope());
         HandoffGrant grant = handoffService.createHandoff(accountId, request.clientId(), request.interactionUid(),
                 request.bindingHash(), request.consentToken(), bearerSha256,
-                request.scope());
+                request.scope(), DevAiConsentBearerFilter.loginOf(authentication),
+                DevAiConsentBearerFilter.issuedAtOf(authentication));
         return response(HttpStatus.OK, new ConfirmResponse(grant.nonce(), grant.expiresAt()));
     }
 
@@ -97,10 +98,17 @@ final class DevAiConsentConfirmController {
     ResponseEntity<Object> refused(HandoffFailureException refused) {
         return switch (refused.reason()) {
             case ACCOUNT_NOT_ACTIVE, DEV_AI_NOT_GRANTED -> error(HttpStatus.FORBIDDEN, "DEV_AI_NOT_GRANTED");
+            // Bearer 필터의 폐기 시각 거부와 같은 응답이다(부록 P.6).
+            case ACCESS_REVOKED -> error(HttpStatus.UNAUTHORIZED, "UNAUTHENTICATED");
+            // 401이 아니다. 401이면 화면이 토큰 갱신으로 처리해 같은 거부를 되풀이할 수 있다(부록 M.3).
+            case RECENT_LOGIN_REQUIRED -> error(HttpStatus.FORBIDDEN, "RECENT_LOGIN_REQUIRED");
+            case CONNECT_CONFIRMATION_REQUIRED -> response(HttpStatus.FORBIDDEN,
+                    new ErrorResponse("RECENT_LOGIN_REQUIRED", "connect_confirmation_required"));
             case CONSENT_TOKEN_INVALID -> error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
             case CONSENT_TOKEN_EXPIRED -> error(HttpStatus.GONE, "EXPIRED");
             // After the token is consumed, a failure is a server error. A 503 would invite a retry that gets 403 (RPL-447 F5).
-            case NONCE_COLLISION, HANDOFF_STORE_FAILED -> error(HttpStatus.INTERNAL_SERVER_ERROR, "GENERAL_FAILURE");
+            // 시계 검사는 소비 전과 후가 같은 코드다(G2 오류 표).
+            case NONCE_COLLISION, HANDOFF_STORE_FAILED, CLOCK_UNRELIABLE -> error(HttpStatus.INTERNAL_SERVER_ERROR, "GENERAL_FAILURE");
             case INVALID_CLIENT, INVALID_BINDING, INVALID_INTERACTION, INVALID_SCOPE, INVALID_DISCONNECT_KEY, DISCONNECT_DISABLED ->
                     error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
         };
@@ -128,7 +136,7 @@ final class DevAiConsentConfirmController {
     }
 
     private static ResponseEntity<Object> error(HttpStatus status, String code) {
-        return response(status, new ErrorResponse(code));
+        return response(status, new ErrorResponse(code, null));
     }
 
     /**
@@ -185,6 +193,8 @@ final class DevAiConsentConfirmController {
         }
     }
 
-    record ErrorResponse(String error) {
+    /** @param reason 화면이 연결 확인 단계를 보여야 할 때만 있다(부록 M.3) */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    record ErrorResponse(String error, String reason) {
     }
 }

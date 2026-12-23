@@ -49,6 +49,9 @@ public class DynamoCredentialAdapter implements CredentialPort {
 
     private static final Logger LOG = LoggerFactory.getLogger(DynamoCredentialAdapter.class);
 
+    /** 자격증명 행의 정렬 키와 버전 속성. 버전이 없는 기존 행은 0으로 본다(부록 P.5). */
+    static final String CREDENTIAL_SK = "CRED#PASSWORD";
+    static final String VERSION = "credentialRevision";
     static final int MAX_LOGIN_ID_LENGTH = 255;
     static final int MAX_PASSWORD_BYTES = 72;
     /** 실패 카운터 행의 정렬 키. 계정 행(pk = ACCT#id) 옆에 둔다. */
@@ -127,7 +130,7 @@ public class DynamoCredentialAdapter implements CredentialPort {
         Map<String, AttributeValue> login = getItem("LOGIN#" + loginId, "OWNER");
         boolean known = !login.isEmpty();
         UUID candidate = known ? parseAccountId(login) : null;
-        Map<String, AttributeValue> credential = getItem("ACCT#" + (known ? candidate : DUMMY_ACCOUNT), "CRED#PASSWORD");
+        Map<String, AttributeValue> credential = getItem("ACCT#" + (known ? candidate : DUMMY_ACCOUNT), CREDENTIAL_SK);
         // 키는 계정 존재 여부와 무관하게 항상 읽는다. 키 장애가 없는 ID에만 나면 응답으로 계정 존재가 드러난다(MINOR-4).
         String anonymousPk = ANON_FAILURE_PREFIX + anonymousId(loginId);
         String counterPk = known ? "ACCT#" + candidate : anonymousPk;
@@ -143,7 +146,7 @@ public class DynamoCredentialAdapter implements CredentialPort {
         }
         boolean passwordOk = encoder.matches(password, hash);
         if (matched && passwordOk) {
-            return new AuthenticatedIdentity(candidate, loginId);
+            return new AuthenticatedIdentity(candidate, loginId, numberOrZero(credential, VERSION));
         }
         // 여기서는 기록하지 않는다. 실패 로그는 Use Case가 이유 구분 없이 한 곳에서 남긴다(RPL-627).
         throw new InvalidCredentialsException();
@@ -279,6 +282,11 @@ public class DynamoCredentialAdapter implements CredentialPort {
         }
     }
 
+    /** 자격증명 버전이 읽은 값과 같은지 보는 조건. 이름은 #cv, 값은 :cv를 쓴다. */
+    static String versionCondition(long version) {
+        return version == 0 ? "(attribute_not_exists(#cv) OR #cv = :cv)" : "#cv = :cv";
+    }
+
     private static long numberOrZero(Map<String, AttributeValue> row, String name) {
         AttributeValue value = row.get(name);
         if (value == null || value.n() == null) {
@@ -287,7 +295,7 @@ public class DynamoCredentialAdapter implements CredentialPort {
         try {
             return Long.parseLong(value.n());
         } catch (NumberFormatException malformed) {
-            throw new AccountStatusStoreException(Reason.MALFORMED_ITEM, "login failure counter is malformed", malformed);
+            throw new AccountStatusStoreException(Reason.MALFORMED_ITEM, "credential number is malformed", malformed);
         }
     }
 

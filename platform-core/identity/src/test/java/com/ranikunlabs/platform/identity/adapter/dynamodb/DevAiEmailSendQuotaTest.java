@@ -64,7 +64,7 @@ class DevAiEmailSendQuotaTest {
     @Test
     void theTenthMailIsSentTheEleventhIsNotAndTheLastCodeStillWorks() {
         env.with(services -> {
-            services.signup().signup(LOGIN, EMAIL, PASSWORD);
+            services.signup().signup(LOGIN, EMAIL, PASSWORD, DevMailboxes.AGREED);
             var mail = DevMailboxes.of(services);
             for (int i = 1; i <= 10; i++) {
                 request(services, LOGIN);
@@ -88,7 +88,7 @@ class DevAiEmailSendQuotaTest {
     @Test
     void theLimitEndsExactlyTwentyFourHoursAfterTheFirstSend() {
         env.with(services -> {
-            services.signup().signup(LOGIN, EMAIL, PASSWORD);
+            services.signup().signup(LOGIN, EMAIL, PASSWORD, DevMailboxes.AGREED);
             var mail = DevMailboxes.of(services);
             request(services, LOGIN);
             var first = env.clock.now;
@@ -107,18 +107,18 @@ class DevAiEmailSendQuotaTest {
     void accountsWithTheSameEmailShareTheCountAndOtherEmailsDoNot() {
         env.with(services -> {
             var mail = DevMailboxes.of(services);
-            services.signup().signup("first.dev", EMAIL, PASSWORD);
+            services.signup().signup("first.dev", EMAIL, PASSWORD, DevMailboxes.AGREED);
             request(services, "first.dev");
             // 가입 대기 시간이 지나 같은 이메일로 다른 계정이 가입한다.
             env.clock.now = env.clock.now.plusSeconds(61);
-            services.signup().signup("second.dev", EMAIL, PASSWORD);
+            services.signup().signup("second.dev", EMAIL, PASSWORD, DevMailboxes.AGREED);
             assertThat(env.accountOf("second.dev")).isNotEqualTo(env.accountOf("first.dev"));
             request(services, "second.dev");
             assertThat(mail.sentCount(EMAIL)).isEqualTo(2);
             request(services, "second.dev");
             assertThat(mail.sentCount(EMAIL)).isEqualTo(2);
 
-            services.signup().signup("other.dev", "other@example.com", PASSWORD);
+            services.signup().signup("other.dev", "other@example.com", PASSWORD, DevMailboxes.AGREED);
             request(services, "other.dev");
             assertThat(mail.sentCount("other@example.com")).isEqualTo(1);
         }, "platform.identity.dev-ai-auth.email-send-daily-limit=2", "platform.identity.dev-ai-auth.pending-window-seconds=60");
@@ -127,7 +127,7 @@ class DevAiEmailSendQuotaTest {
     @Test
     void requestsThatDoNotSendUseNoSlot() {
         env.with(services -> {
-            services.signup().signup(LOGIN, EMAIL, PASSWORD);
+            services.signup().signup(LOGIN, EMAIL, PASSWORD, DevMailboxes.AGREED);
             request(services, LOGIN);
             services.verification().request(LOGIN);
             services.verification().request("nobody.dev");
@@ -139,7 +139,7 @@ class DevAiEmailSendQuotaTest {
     @Test
     void aCappedRequestLooksLikeASentOneIncludingTheFloor() {
         env.with(services -> {
-            services.signup().signup(LOGIN, EMAIL, PASSWORD);
+            services.signup().signup(LOGIN, EMAIL, PASSWORD, DevMailboxes.AGREED);
             env.clock.now = env.clock.now.plusSeconds(2);
             long start = env.timing.nanoTime();
             var sent = services.verification().request(LOGIN);
@@ -205,7 +205,7 @@ class DevAiEmailSendQuotaTest {
     @Test
     void whenTheQuotaStoreFailsNothingIsSentAndTheExistingCodeIsKept() {
         env.with(services -> {
-            services.signup().signup(LOGIN, EMAIL, PASSWORD);
+            services.signup().signup(LOGIN, EMAIL, PASSWORD, DevMailboxes.AGREED);
             request(services, LOGIN);
             var before = codeRow(LOGIN);
             env.clock.now = env.clock.now.plusSeconds(2);
@@ -222,7 +222,7 @@ class DevAiEmailSendQuotaTest {
     @Test
     void failedDeliveriesCountTowardTheLimitAndTheLogHasNoRawAccountIdOrEmail() {
         env.with(services -> {
-            services.signup().signup(LOGIN, EMAIL, PASSWORD);
+            services.signup().signup(LOGIN, EMAIL, PASSWORD, DevMailboxes.AGREED);
             var attempts = new AtomicInteger();
             var failing = service(sender(() -> {
                 attempts.incrementAndGet();

@@ -11,7 +11,7 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoFinanceEntitleme
 import com.ranikunlabs.platform.identity.application.FinanceVerifiedSignupService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
 import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
-import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
+import com.ranikunlabs.platform.identity.application.port.CommonAccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.CredentialPort;
 import com.ranikunlabs.platform.identity.application.port.FinanceEntitlementGrantPort;
 import com.ranikunlabs.platform.identity.application.port.FinanceRevocationHistoryPort;
@@ -43,7 +43,7 @@ class FinanceVerifiedSignupConfiguration {
 
     @Bean
     FinanceVerifiedSignupService financeVerifiedSignupService(
-            IdentityDynamoStoreReadiness readiness, AccountRegistrationPort registration, CredentialPort credentials,
+            IdentityDynamoStoreReadiness readiness, CommonAccountRegistrationPort registration, CredentialPort credentials,
             PasswordEncoder passwordEncoder, EmailIndexKeyProvider emailKeys, VerificationCodeSender sender,
             DynamoDbClient dynamo, IdentityAccountStatusProperties accountStatus,
             ObjectProvider<ResponseTimeFloor.Timing> timing, Environment environment) {

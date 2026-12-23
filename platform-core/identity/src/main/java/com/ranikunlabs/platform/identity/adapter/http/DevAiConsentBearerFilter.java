@@ -6,11 +6,13 @@ import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountS
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.devai.RevokePendingPort;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.security.authentication.AbstractAuthenticationToken;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.filter.OncePerRequestFilter;
 
@@ -36,11 +38,15 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
     static final class DevAiConsentAuthentication extends AbstractAuthenticationToken {
         private final String accountId;
         private final String jti;
+        private final LoginEvidence login;
+        private final long issuedAt;
 
-        DevAiConsentAuthentication(String accountId, String jti) {
+        DevAiConsentAuthentication(String accountId, String jti, LoginEvidence login, long issuedAt) {
             super(List.of());
             this.accountId = accountId;
             this.jti = jti;
+            this.login = login;
+            this.issuedAt = issuedAt;
             setAuthenticated(true);
         }
 
@@ -64,18 +70,33 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
         }
     }
 
+    /** 이 필터가 검증한 Access의 로그인 증거. 다른 인증(제품 Bearer)에는 서버가 기록한 증거가 없으므로 NONE이고 동의에서 거부된다. */
+    static LoginEvidence loginOf(Authentication authentication) {
+        return authentication instanceof DevAiConsentAuthentication devAi ? devAi.login : LoginEvidence.NONE;
+    }
+
+    /** 이 필터가 검증한 Access의 발급 시각(iat, epoch 초). 다른 인증에는 없으므로 null이고 동의 확정에서 거부된다. */
+    static Long issuedAtOf(Authentication authentication) {
+        return authentication instanceof DevAiConsentAuthentication devAi ? devAi.issuedAt : null;
+    }
+
     private final DevAiAccessTokenVerifier verifier;
+    /** 연결 해제 전용 Access 검증기(부록 O.5). 해제 경로에서만 있고, 그 밖에는 null이라 해제 전용 Access를 받지 않는다. */
+    private final DevAiAccessTokenVerifier disconnectOnly;
     private final AccountStatusMirrorPort accountStatus;
     private final RevokePendingPort revokePending;
 
     DevAiConsentBearerFilter(DevAiAccessTokenVerifier verifier, AccountStatusMirrorPort accountStatus, RevokePendingPort revokePending) {
         this.verifier = Objects.requireNonNull(verifier);
+        this.disconnectOnly = null;
         this.accountStatus = Objects.requireNonNull(accountStatus);
         this.revokePending = Objects.requireNonNull(revokePending);
     }
 
-    private DevAiConsentBearerFilter(DevAiAccessTokenVerifier verifier, AccountStatusMirrorPort accountStatus) {
+    private DevAiConsentBearerFilter(DevAiAccessTokenVerifier verifier, DevAiAccessTokenVerifier disconnectOnly,
+                                     AccountStatusMirrorPort accountStatus) {
         this.verifier = Objects.requireNonNull(verifier);
+        this.disconnectOnly = disconnectOnly;
         this.accountStatus = Objects.requireNonNull(accountStatus);
         this.revokePending = null;
     }
@@ -85,8 +106,9 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
      * 막지 않는다. 권한이 회수된 계정이 자기 연결을 끊고 기존 권한을 폐기하는 길을 닫으면 안 되기 때문이다.
      * (SUSPENDED 같은 비ACTIVE 계정은 여전히 거부한다.) 새 연결을 여는 동의 경로는 이 필터를 쓰지 않는다.
      */
-    static DevAiConsentBearerFilter activeAccountOnly(DevAiAccessTokenVerifier verifier, AccountStatusMirrorPort accountStatus) {
-        return new DevAiConsentBearerFilter(verifier, accountStatus);
+    static DevAiConsentBearerFilter activeAccountOnly(DevAiAccessTokenVerifier verifier, DevAiAccessTokenVerifier disconnectOnly,
+                                                      AccountStatusMirrorPort accountStatus) {
+        return new DevAiConsentBearerFilter(verifier, disconnectOnly, accountStatus);
     }
 
     @Override
@@ -106,6 +128,9 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
         Optional<DevAiAccessTokenVerifier.Verified> verified;
         try {
             verified = verifier.verify(header.substring(PREFIX.length()));
+            if (verified.isEmpty() && disconnectOnly != null) {
+                verified = disconnectOnly.verify(header.substring(PREFIX.length()));
+            }
         } catch (DevAiAccessTokenVerifier.KeyUnavailableException keyFailure) {
             // 서명 키를 못 읽는 것은 토큰 결함이 아니다. 통과시키지 않고 503으로 구분한다.
             reject(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "unavailable");
@@ -126,11 +151,20 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
                 reject(response, HttpServletResponse.SC_FORBIDDEN, "DEV_AI_NOT_GRANTED");
                 return;
             }
+            // 계약 부록 P.6: 발급 시각이 폐기 시각 이하이면 거부한다. 연결 해제는 자격이 회수된 이용자도 쓰므로 revokedAfter만 본다.
+            boolean accepted = revokePending == null
+                    ? stored.get().acceptsAccessIssuedAt(token.issuedAt())
+                    : stored.get().acceptsConsentAccessIssuedAt(token.issuedAt());
+            if (!accepted) {
+                reject(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHENTICATED");
+                return;
+            }
         } catch (AccountStatusStoreException unavailable) {
             reject(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "unavailable");
             return;
         }
-        SecurityContextHolder.getContext().setAuthentication(new DevAiConsentAuthentication(token.accountId().toString(), token.jti()));
+        SecurityContextHolder.getContext().setAuthentication(new DevAiConsentAuthentication(
+                token.accountId().toString(), token.jti(), token.login(), token.issuedAt()));
         try {
             chain.doFilter(request, response);
         } finally {

@@ -59,6 +59,15 @@ public interface AccountStatusStorePort {
             Audit audit
     );
 
+    /**
+     * 운영자 상태 변경 한 번의 Transact(정지, 정지 해제, 탈퇴 처리): [0] 읽은 상태·version·마커가 그대로일 때만 상태 행을 한 번에 바꾼다,
+     * [1] 감사 기록을 Put한다, [2] Dev AI 가입 기록이 있는지 확인한다. 없으면 {@link WriteResult#NOT_DEV_AI_ACCOUNT}이고 쓰지 않는다.
+     *
+     * <p>next가 ACTIVE면 마커를 바꾸지 않는다(정지 전 로그인과 연결이 되살아나지 않는다). SUSPENDED면 두 마커를 marker로 올린다.
+     * WITHDRAWN이면 두 마커에 더해 devAiAccess=REVOKED와 withdrawnAt(감사 시각)을 같은 갱신으로 쓴다.
+     */
+    WriteResult changeStatusByOperator(UUID accountId, AccountStatusMirror expected, AccountStatus next, long marker, Audit audit);
+
     /** Dev AI 회수: devAiAccess=REVOKED, version, mcpRevokedAfter만 쓴다. accountStatus·revokedAfter는 건드리지 않는다. */
     WriteResult revokeDevAi(UUID accountId, AccountStatusMirror expected, long newVersion, long newMcpRevokedAfter);
 
