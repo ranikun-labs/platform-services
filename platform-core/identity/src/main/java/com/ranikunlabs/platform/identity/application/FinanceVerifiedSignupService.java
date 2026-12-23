@@ -84,7 +84,7 @@ public final class FinanceVerifiedSignupService {
             identity = credentials.verify(email.get(), rawPassword);
         } catch (InvalidCredentialsException invalid) {
             // 없는 계정으로 같은 확인 절차를 거친다. 응답과 최소 응답 시간이 같고 실제 계정의 코드 시도 횟수는 쓰지 않는다.
-            return verification.confirm(email.get(), code);
+            return verification.confirm(UUID.randomUUID() + "@absent.invalid", code);
         }
         ConfirmOutcome outcome = verification.confirm(email.get(), code);
         if (outcome == ConfirmOutcome.CONFIRMED) {

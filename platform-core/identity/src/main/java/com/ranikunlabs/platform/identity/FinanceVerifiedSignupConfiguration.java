@@ -60,7 +60,7 @@ class FinanceVerifiedSignupConfiguration {
         var verification = new DevAiEmailVerificationService(
                 new DynamoDevAiAccountDirectory(dynamo, identity, hmac),
                 new DynamoAccountStatusStoreAdapter(dynamo, status, identity, clock),
-                new DynamoEmailVerificationAdapter(dynamo, identity, status, clock, hmac, true),
+                new DynamoEmailVerificationAdapter(dynamo, identity, status, clock, hmac, false),
                 new DynamoEmailSendQuota(dynamo, identity, hmac, clock,
                         environment.getProperty(DEV_AI + "email-send-daily-limit", Integer.class, EmailSendQuota.DEFAULT_LIMIT)),
                 hmac, sender, clock, settings,
