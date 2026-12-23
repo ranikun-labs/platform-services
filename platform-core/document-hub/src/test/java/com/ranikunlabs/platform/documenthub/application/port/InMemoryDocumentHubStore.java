@@ -123,10 +123,12 @@ public final class InMemoryDocumentHubStore implements DocumentHubStore {
             account.usage.requireOpen();
             if (command.contentFingerprintExpiresAt().isPresent()) {
                 var same = account.recentContents.get(guard.fingerprint());
-                if (isLive(same, document.createdAt()) && account.documents.containsKey(same.resultId())) {
+                Document existing = isLive(same, document.createdAt()) ? account.documents.get(same.resultId()) : null;
+                // 만든 뒤 바뀐 문서에는 지금 보낸 내용이 없을 수 있다.
+                if (existing != null && existing.version() == 1) {
                     account.documentKeys.put(guard.keyHash(),
-                            new Guarded<>(guard.fingerprint(), same.resultId(), guard.expiresAt()));
-                    return new Created<>(account.document(same.resultId()), true);
+                            new Guarded<>(guard.fingerprint(), existing.id(), guard.expiresAt()));
+                    return new Created<>(existing, true);
                 }
             }
             StorageUsage usage = account.usage.addDocument(document.sizeBytes(), command.limits());

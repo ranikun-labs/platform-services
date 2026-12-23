@@ -22,6 +22,8 @@ import java.util.Optional;
  *   <li>실패는 {@code DocumentHubException}의 코드로 알린다. 여러 조건이 함께 실패하면 각 메서드에 적힌 순서에서
  *       앞선 코드를 쓴다.</li>
  *   <li>결과를 확정하지 못했으면 성공으로 돌려주지 않고 {@code TEMPORARILY_UNAVAILABLE}을 낸다.</li>
+ *   <li>같은 계정의 쓰기가 몰려 처리하지 못했을 때도 {@code TEMPORARILY_UNAVAILABLE}을 낼 수 있다. 이때 쓰기가 반영됐는지는
+ *       알 수 없다. 생성은 같은 키로, 수정과 삭제는 같은 버전으로 다시 보내면 두 번 반영되지 않는다.</li>
  * </ul>
  */
 public interface DocumentHubStore {
@@ -57,6 +59,10 @@ public interface DocumentHubStore {
      * 순서: 같은 키의 앞선 결과(내용이 다르면 IDEMPOTENCY_KEY_REUSED, 만든 자원이 지워졌으면 DOCUMENT_NOT_FOUND)
      * → DOCUMENT_HUB_CLOSED → 최근 같은 내용의 문서(있으면 그 문서를 돌려주고 새 키도 그 문서에 묶는다)
      * → DOCUMENT_LIMIT_REACHED → STORAGE_QUOTA_EXCEEDED → CATEGORY_NOT_FOUND → {@link DuplicateIdException}.
+     *
+     * <p>최근 같은 내용의 문서는 만든 그대로(버전 1)일 때만 중복이다. 그 뒤 수정하거나 옮기거나 지웠으면 보낸 내용이 남아 있지
+     * 않을 수 있으므로 새 문서를 만들고, 이후의 중복은 새 문서로 판단한다. 새 키를 기존 문서에 묶는 순간에도 버전 1이어야 한다.
+     * 같은 키를 다시 보낸 것은 앞선 요청의 재전송이므로, 그 문서가 수정됐어도 지금의 문서를 돌려준다.
      */
     Created<Document> createDocument(CreateDocumentCommand command);
 
