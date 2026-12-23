@@ -76,7 +76,7 @@ public final class SpringGrantExecutor implements GrantExecutor {
     }
 
     /** Runs right after the environment is prepared and before any bean, connection, or write exists. */
-    private static final class TargetVerificationListener
+    static final class TargetVerificationListener
             implements ApplicationListener<ApplicationEnvironmentPreparedEvent> {
 
         private final TrustedDevTarget target;

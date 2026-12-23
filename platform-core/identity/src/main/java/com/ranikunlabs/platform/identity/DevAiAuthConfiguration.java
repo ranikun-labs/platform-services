@@ -11,6 +11,8 @@ import com.ranikunlabs.platform.identity.adapter.devai.SesVerificationCodeSender
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountRegistrationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusStoreAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiIpRateLimiter;
+import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiAccountDirectory;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailVerificationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRefreshTokenAdapter;
@@ -55,8 +57,10 @@ import java.util.List;
 @Configuration(proxyBeanMethods = false)
 @Conditional(IdentityStore.DynamoCondition.class)
 @ConditionalOnProperty(prefix = "platform.identity.dev-ai-auth", name = "enabled", havingValue = "true")
-@EnableConfigurationProperties({DevAiAuthProperties.class, IdentityAccountStatusProperties.class})
+@EnableConfigurationProperties({DevAiAuthProperties.class, IdentityAccountStatusProperties.class, DevAiIpRateLimitProperties.class})
 public class DevAiAuthConfiguration {
+
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DevAiAuthConfiguration.class);
 
     private static final long CONFLICT_RETRY_DELAY_MILLIS = 40;
 
@@ -90,6 +94,8 @@ public class DevAiAuthConfiguration {
     ) {
         properties.requireCompleteWhenEnabled();
         accountStatus.requireCompleteWhenEnabled();
+        // 빈 값이나 이름 오타면 기본 true로 남는다. 적용된 값을 기동 로그 한 줄로 남긴다(비밀값 없음).
+        LOG.info("dev-ai signup switch applied: signupEnabled={}", properties.signupEnabled());
         Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);
         String identity = properties.identityTable();
         String statusTable = accountStatus.accountStatusTable();
@@ -140,6 +146,22 @@ public class DevAiAuthConfiguration {
     }
 
     /**
+     * Dev AI IP 단위 제한 저장소(RPL-450). 기존 identity 테이블을 쓰고, 주소 HMAC 키는 이메일 키 Secret을 재사용한다(도메인 접두로 분리).
+     * 제한이 꺼져 있으면 항상 허용한다. 이 경우 Secret을 읽지 않는다.
+     */
+    @Bean
+    DevAiIpRateLimiter devAiIpRateLimiter(DevAiAuthProperties properties, DevAiIpRateLimitProperties rateLimit,
+                                          DynamoDbClient dynamo, ObjectProvider<Clock> clockProvider,
+                                          ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider) {
+        if (!rateLimit.enabled()) {
+            return DevAiIpRateLimiter.ALLOW_ALL;
+        }
+        LazySecretKeyProvider.SecretFetcher secrets = fetcherProvider.getIfAvailable(SecretsManagerSecretFetcher::new);
+        var keys = LazySecretKeyProvider.forEmailIndex(properties.emailKeySecretId(), properties.emailKeyId(), secrets);
+        return new DynamoDevAiIpRateLimiter(dynamo, properties.identityTable(), clockProvider.getIfAvailable(Clock::systemUTC), keys);
+    }
+
+    /**
      * Google 로그인 조립(RPL-557). 기능 플래그가 꺼져 있으면 Bean이 없고, 그러면 Google 경로도 없다(404).
      * 값은 환경 변수 이름 그대로 읽는다. client secret은 Secret ID로만 받고 값은 처음 사용할 때 가져온다.
      */
@@ -170,7 +192,7 @@ public class DevAiAuthConfiguration {
                 new DynamoOAuthStateAdapter(dynamo, identity),
                 GoogleTokenClient.create(googleClientId, clientSecret),
                 new DynamoGoogleAccountAdapter(dynamo, identity, accountStatus.accountStatusTable(), clock,
-                        new HmacEmailIndexKeyer(emailKeys), CONFLICT_RETRY_DELAY_MILLIS),
+                        new HmacEmailIndexKeyer(emailKeys), CONFLICT_RETRY_DELAY_MILLIS, properties.signupEnabled()),
                 services.session(), clock, googleClientId, googleRedirectUri, properties.tokenClockSkewSeconds());
     }
 }

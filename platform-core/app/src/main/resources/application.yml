@@ -44,7 +44,10 @@ platform:
       api-key: ${OPENAI_API_KEY:}
       model: ${SHARED_AI_OPENAI_MODEL:}
       max-output-tokens: ${SHARED_AI_OPENAI_MAX_OUTPUT_TOKENS:128}
-      timeout: ${SHARED_AI_OPENAI_TIMEOUT:30s}
+      timeout: ${SHARED_AI_OPENAI_TIMEOUT:18s}
+    execution:
+      # 실행 전체 제한 시간(측정 전 제안값). Provider 모드에서 openai.timeout보다 커야 기동된다. 아직 강제하지 않는다.
+      total-timeout: ${SHARED_AI_EXECUTION_TOTAL_TIMEOUT:21s}
   shared-audit:
     enabled: ${SHARED_AUDIT_ENABLED:false}
   identity:

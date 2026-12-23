@@ -61,6 +61,7 @@ public class GoogleOidcLoginService {
     static final String REASON_EXCHANGE_FAILED = "exchange_failed";
     static final String REASON_STORE_UNAVAILABLE = "store_unavailable";
     static final String REASON_AUTH_TIME_STALE = "auth_time_stale";
+    static final String REASON_SIGNUP_CLOSED = "signup_closed";
 
     /** FE 동의 진입값. 없으면 null(웹 로그인 진입). 있으면 형식 검증을 끝낸 값이다. */
     public record ConsentEntry(String clientId, String interactionUid, String bindingHash, String scope) {
@@ -199,6 +200,8 @@ public class GoogleOidcLoginService {
         return switch (resolution) {
             case GoogleAccountPort.EmailInUse ignored -> new Failed(EMAIL_IN_USE, entry);
             case GoogleAccountPort.NotAuthoritative ignored -> general(REASON_EMAIL_NOT_AUTHORITATIVE, entry);
+            // 가입 스위치가 꺼졌다. 리디렉트 흐름이라 HTTP 503 대신 일반 실패 코드로 돌리고, 사유는 로그에만 남긴다.
+            case GoogleAccountPort.SignupClosed ignored -> general(REASON_SIGNUP_CLOSED, entry);
             case GoogleAccountPort.Linked linked -> open(linked.accountId(), entry);
             case GoogleAccountPort.Created created -> open(created.accountId(), entry);
         };

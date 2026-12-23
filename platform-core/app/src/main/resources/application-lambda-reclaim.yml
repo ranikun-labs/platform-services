@@ -1,0 +1,6 @@
+# Reclaim-only execution unit. Activate it alone with spring.profiles.active=lambda-reclaim.
+# Never combine it with lambda or lambda-shared-ai (ExecutionUnitProfileGuard fails startup).
+# ReclaimExecutionUnitConfiguration imports no product module: no Identity, no Shared AI model provider.
+spring:
+  config:
+    import: classpath:execution-unit-common.yml

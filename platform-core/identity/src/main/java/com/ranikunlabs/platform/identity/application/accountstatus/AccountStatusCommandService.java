@@ -7,6 +7,7 @@ import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountS
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.Audit;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.GrantMode;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.ResolveOutcome;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.WriteResult;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.IllegalAccountStatusTransitionException;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
@@ -44,6 +45,17 @@ public class AccountStatusCommandService {
 
     private static final Logger log = LoggerFactory.getLogger(AccountStatusCommandService.class);
     private static final String REVOKED = "REVOKED";
+    private static final String GRANTED = "GRANTED";
+    static final String OPERATOR_REVOKE_ACTION = "DEV_AI_REVOKE";
+    static final int MAX_REASON_LENGTH = 200;
+
+    /** 운영자 회수 결과. 조건 충돌 재시도는 서비스 안에서 끝나고, 저장소 장애만 예외로 나간다. */
+    public enum OperatorRevokeResult {
+        REVOKED,
+        ALREADY_REVOKED,
+        NOT_GRANTED,
+        NOT_FOUND
+    }
 
     /** 운영자 재부여 결과. PENDING_REVOKE_OPEN은 미완료 회수 표식 때문에 거부됐다는 뜻이다. */
     public enum RegrantResult {
@@ -143,6 +155,95 @@ public class AccountStatusCommandService {
     }
 
     /**
+     * 운영자 회수 진입점(DynamoDB 저장소). CLI는 이 메서드만 부른다.
+     *
+     * <p>입력 검증은 부여 서비스와 같다. 운영자는 검증된 principal ARN이어야 하고, 사유는 1~200자이며 제어 문자·글자 방향 문자·@를 쓰지 않는다.
+     * 검증은 저장소를 읽기 전에 한다. 계정을 읽은 뒤 GRANTED일 때만 회수 Transact를 쓴다. 쓰기가 조건으로 실패하면 다시 읽고
+     * 상한까지 재시도한다. 회수와 감사는 한 Transact라 함께 남거나 함께 실패한다.
+     *
+     * <ul>
+     *   <li>{@link OperatorRevokeResult#REVOKED}: 이번 호출이 회수했다(감사 1건).</li>
+     *   <li>{@link OperatorRevokeResult#ALREADY_REVOKED}: 이미 회수된 상태다. 쓰지 않고 감사도 남기지 않는다(멱등).</li>
+     *   <li>{@link OperatorRevokeResult#NOT_GRANTED}: 부여된 적이 없다(값 없음 또는 알 수 없는 값). 쓰지 않는다.</li>
+     *   <li>{@link OperatorRevokeResult#NOT_FOUND}: 계정 항목이 없다. 만들지 않는다.</li>
+     * </ul>
+     *
+     * <p>저장소 장애는 예외로 보낸다. 쓰기 결과를 모를 수 있어도 같은 명령을 다시 실행하면 ALREADY_REVOKED로 끝난다.
+     *
+     * @throws IllegalArgumentException 운영자 ARN 형식 또는 사유가 맞지 않을 때(저장소를 읽기 전에 던진다)
+     * @throws AccountStatusMirrorConflictException 조건 재시도가 상한을 넘을 때(503 대상)
+     */
+    public OperatorRevokeResult revokeDevAiByOperator(UUID accountId, String operator, String reason) {
+        Objects.requireNonNull(accountId);
+        if (!DevAiAccessService.isValidOperator(operator)) {
+            throw new IllegalArgumentException("operator must be a verified principal ARN");
+        }
+        String checkedReason = checkReason(reason);
+        for (int attempt = 1; attempt <= MAX_CONDITION_ATTEMPTS; attempt++) {
+            Optional<AccountStatusMirror> read = store.read(accountId);
+            if (read.isEmpty()) {
+                return OperatorRevokeResult.NOT_FOUND;
+            }
+            AccountStatusMirror stored = read.get();
+            if (REVOKED.equals(stored.devAiAccess())) {
+                // 이전 회수가 남긴 미완료 표식을 관찰한 version에서 닫는다. 닫히지 않았으면(계정이 그 사이 바뀜) 다시 읽는다.
+                if (resolveRevokePending(accountId, stored.version()) != ResolveOutcome.KEPT_OPEN) {
+                    return OperatorRevokeResult.ALREADY_REVOKED;
+                }
+                continue;
+            }
+            if (!GRANTED.equals(stored.devAiAccess())) {
+                return OperatorRevokeResult.NOT_GRANTED;
+            }
+            long newMcpRevokedAfter = Math.max(orZero(stored.mcpRevokedAfter()), target());
+            WriteResult result = store.revokeDevAiByOperator(accountId, stored, stored.version() + 1, newMcpRevokedAfter,
+                    new Audit(OPERATOR_REVOKE_ACTION, clock.instant(), operator, checkedReason));
+            if (result == WriteResult.COMMITTED) {
+                // 회수는 이미 남았다. 종결이 막혀도 새 표식을 만들지 않는다. 기존 표식은 그대로 두고 재실행이 닫는다.
+                closeAfterOperatorRevoke(accountId, stored.version() + 1);
+                return OperatorRevokeResult.REVOKED;
+            }
+            // 조건 실패는 부여·회수·버전 변화 중 하나다. 다시 읽어 판정한다.
+        }
+        log.error("dev AI operator revoke kept conflicting; attempts={} accountRef={}", MAX_CONDITION_ATTEMPTS, accountRef(accountId));
+        throw new AccountStatusMirrorConflictException(MAX_CONDITION_ATTEMPTS);
+    }
+
+    private ResolveOutcome resolveRevokePending(UUID accountId, long observedVersion) {
+        // 저장소 장애는 그대로 던진다. 같은 명령을 다시 실행하면 이 경로에서 다시 닫는다.
+        return store.resolveRevokePending(accountId, observedVersion);
+    }
+
+    /**
+     * 사유 검사. 한 줄에 한 사실만 남도록 줄바꿈·글자 방향 제어 문자를 막고, 개인 식별 가능한 이메일 기호 {@code @}를 막는다.
+     */
+    public static String checkReason(String reason) {
+        if (reason == null) {
+            throw new IllegalArgumentException("reason is required");
+        }
+        // strip() 전에 원문을 본다. 문단 구분자(U+2029)처럼 공백으로 분류되는 문자가 끝에서 지워져 빠지지 않게 한다.
+        if (reason.indexOf('@') >= 0) {
+            throw new IllegalArgumentException("reason must not contain '@'");
+        }
+        if (reason.chars().anyMatch(AccountStatusCommandService::isForbiddenReasonCharacter)) {
+            throw new IllegalArgumentException("reason must not contain control or bidirectional formatting characters");
+        }
+        String trimmed = reason.strip();
+        if (trimmed.isEmpty() || trimmed.length() > MAX_REASON_LENGTH) {
+            throw new IllegalArgumentException("reason must be 1-" + MAX_REASON_LENGTH + " characters");
+        }
+        return trimmed;
+    }
+
+    /** ISO 제어 문자, 줄·문단 구분자(U+2028·U+2029), 글자 방향 제어(U+202A~U+202E, U+2066~U+2069)를 막는다. */
+    private static boolean isForbiddenReasonCharacter(int codePoint) {
+        return Character.isISOControl(codePoint)
+                || codePoint == 0x2028 || codePoint == 0x2029
+                || (codePoint >= 0x202A && codePoint <= 0x202E)
+                || (codePoint >= 0x2066 && codePoint <= 0x2069);
+    }
+
+    /**
      * 가입·인증 직후 자동 부여. 저장소 장애나 조건 실패는 모두 미부여(false)다. 재시도하지 않는다.
      * 호출자는 결과와 무관하게 인증 응답을 성공으로 돌려준다(계약 §3.10 보충).
      */
@@ -196,13 +297,29 @@ public class AccountStatusCommandService {
     private void closePendingOrKeepOpen(UUID accountId, long observedVersion) {
         try {
             if (store.resolveRevokePending(accountId, observedVersion)
-                    == AccountStatusStorePort.ResolveOutcome.KEPT_OPEN) {
+                    == ResolveOutcome.KEPT_OPEN) {
                 log.warn("dev AI revoke pending kept open: account changed after the observed version; accountRef={}",
                         accountRef(accountId));
             }
         } catch (AccountStatusStoreException resolveFailure) {
             log.error("dev AI revoke pending resolve failed; pending is kept open; accountRef={}", accountRef(accountId));
             markPendingOrAlarm(accountId);
+        }
+    }
+
+    /**
+     * 운영자 회수 뒤의 표식 종결. 저장소 장애면 경보만 남기고 표식을 새로 만들지 않는다. 새 표식은 재부여를 막는다.
+     * 기존 표식은 열린 채 남고, 같은 명령을 다시 실행하면 ALREADY_REVOKED 경로가 관찰한 version으로 닫는다.
+     */
+    private void closeAfterOperatorRevoke(UUID accountId, long committedVersion) {
+        try {
+            if (store.resolveRevokePending(accountId, committedVersion) == ResolveOutcome.KEPT_OPEN) {
+                log.warn("dev AI operator revoke: pending kept open after the commit; rerun closes it; accountRef={}",
+                        accountRef(accountId));
+            }
+        } catch (AccountStatusStoreException resolveFailure) {
+            log.error("dev AI operator revoke committed but pending close failed; no new mark written; rerun closes it; accountRef={}",
+                    accountRef(accountId));
         }
     }
 

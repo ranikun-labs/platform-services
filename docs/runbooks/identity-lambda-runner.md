@@ -5,7 +5,7 @@ Terraform, Secret, or IAM resource is changed by this document.
 
 ## Target
 
-Java 21, Spring Boot (lambda profile), SnapStart, 1024 MB, Non-VPC, API Gateway proxy events.
+Java 21, Spring Boot (lambda profile), SnapStart, 1024 MB, Non-VPC, API Gateway HTTP API payload 1.0 only (2.0/Function URL: remoteAddr=127.0.0.1, rejected). Invoke via a published alias (SnapStart).
 
 - Handler: `com.ranikunlabs.platform.core.lambda.StreamLambdaHandler::handleRequest`
 - Artifact: `./gradlew -p platform-core :app:lambdaZip` creates
@@ -72,8 +72,12 @@ to the relational runtime and are not used by the lambda profile today.
 |---|---|---|
 | `dynamodb:GetItem`, `PutItem`, `UpdateItem` | account status table | The account status adapter calls these |
 | `dynamodb:PutItem` | handoff table | The handoff adapter only writes |
+| `dynamodb:UpdateItem` | identity table (`<IDENTITY_TABLE_NAME>` placeholder) | Rate-limit counters (`RL#` items, one conditional `ADD`) and Dev AI auth items. Other operations the identity adapters use are not inventoried here (UNKNOWN) |
+| `secretsmanager:GetSecretValue` | email key secret (`arn:aws:secretsmanager:<region>:<account-id>:secret:<email-key-secret-name>` placeholder) | Email-address keyed hashing (`platform.identity.dev-ai-auth.email-key-secret-id`) |
+| `secretsmanager:GetSecretValue` | signing key secret (`arn:aws:secretsmanager:<region>:<account-id>:secret:<signing-key-secret-name>` placeholder) | Dev AI token signing (`platform.identity.dev-ai-auth.signing-secret-id`). Must be a different secret from the email key |
+| `secretsmanager:GetSecretValue` | Google client secret ARN (`arn:aws:secretsmanager:<region>:<account-id>:secret:<google-client-secret-name>` placeholder). Add only when Google login is enabled (`PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED=true`) | Google OIDC token exchange. The secret ID comes from `PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTSECRETID`, and the value is read lazily through `SecretFetcher` (`DevAiAuthConfiguration`) |
 | `logs:CreateLogGroup`, `CreateLogStream`, `PutLogEvents` | the function log group | Standard Lambda logging |
-| `secretsmanager:GetSecretValue` | only the specific secret ARNs | Only when a secret is read at runtime. The current code reads secrets from env values |
+| `secretsmanager:GetSecretValue` | only the two Dev AI secret ARNs above (no wildcard) | Dev AI keys are loaded by `SecretsManagerSecretFetcher` (SDK `GetSecretValue`) on first use. The code does not read them from env values, unless another `SecretFetcher` bean is provided |
 | `ses:SendEmail` | none today | The identity module has no SES caller yet. Add only with the feature that needs it |
 
 Do not grant `dynamodb:Scan`, `dynamodb:Query`, or wildcard resources. This document is a requirement list, not an applied policy.

@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
                 "platform.shared-ai.openai.api-key=${OPENAI_API_KEY}",
                 "platform.shared-ai.openai.model=${SHARED_AI_OPENAI_MODEL}",
                 "platform.shared-ai.openai.max-output-tokens=32",
-                "platform.shared-ai.openai.timeout=30s"
+                "platform.shared-ai.openai.timeout=18s"
         })
 class LiveOpenAiSmokeTest {
 

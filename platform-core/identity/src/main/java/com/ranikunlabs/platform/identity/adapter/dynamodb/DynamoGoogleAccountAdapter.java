@@ -40,9 +40,21 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
     private final Clock clock;
     private final EmailIndexKeyer emailKeyer;
     private final DynamoTransactions transactions;
+    private final boolean signupEnabled;
 
     public DynamoGoogleAccountAdapter(DynamoDbClient dynamo, String identityTable, String accountStatusTable,
                                       Clock clock, EmailIndexKeyer emailKeyer, long conflictRetryDelayMillis) {
+        this(dynamo, identityTable, accountStatusTable, clock, emailKeyer, conflictRetryDelayMillis, true);
+    }
+
+    /**
+     * @param signupEnabled false면 새 계정을 만드는 분기(EXT·EMAIL 잠금 생성·인수)를 쓰기 전에 {@link GoogleAccountPort.SignupClosed}로 끝낸다.
+     *                      연결된 외부 계정 로그인({@link GoogleAccountPort.Linked})과 이메일 중복 판정은 스위치와 무관하게 그대로다.
+     */
+    public DynamoGoogleAccountAdapter(DynamoDbClient dynamo, String identityTable, String accountStatusTable,
+                                      Clock clock, EmailIndexKeyer emailKeyer, long conflictRetryDelayMillis,
+                                      boolean signupEnabled) {
+        this.signupEnabled = signupEnabled;
         this.dynamo = Objects.requireNonNull(dynamo);
         this.identityTable = Objects.requireNonNull(identityTable);
         this.accountStatusTable = Objects.requireNonNull(accountStatusTable);
@@ -68,6 +80,10 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
             if (!emailOwner.isEmpty() && emailOwner.containsKey("verifiedAt")) {
                 // 같은 이메일의 인증 완료 계정이 있다. 자동 연결하지 않는다.
                 return new EmailInUse();
+            }
+            if (!signupEnabled) {
+                // 새 계정이 만들어질 자리다. 스위치가 꺼졌으면 아무것도 쓰지 않고 끝낸다(인수 포함).
+                return new SignupClosed();
             }
             // 인증 전(pending) 잠금의 소유자. 없으면 null이다. 인증 완료 잠금은 위에서 EmailInUse로 끝났다.
             String pendingOwner = emailOwner.isEmpty() ? null : emailOwner.get("accountId").s();
