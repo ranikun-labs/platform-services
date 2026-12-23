@@ -8,8 +8,8 @@
 | 환경변수 | 필수 | 뜻 |
 |---|---|---|
 | `PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_ENABLED` | 아니오(기본 `false`) | 꺼져 있으면 두 경로는 404다. 신규 가입 스위치와는 관계없다 |
-| `PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_DAILYMAILLIMIT` | 켤 때 필수 | 재설정 메일의 하루(UTC) 전체 한도. 값이 정해지지 않아 기본값이 없다. 없거나 1보다 작으면 기동하지 않는다 |
-| `PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_MAILTIMEOUTMILLIS` | 아니오(기본 1000) | 메일 호출의 최대 대기 시간. `PLATFORM_IDENTITY_DEVAIAUTH_VERIFICATIONMINRESPONSEMILLIS`(기본 1500)보다 짧지 않으면 기동하지 않는다 |
+| `PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_DAILYMAILLIMIT` | 켤 때 필수 | 재설정 메일의 하루 전체 한도. 하루의 기준은 UTC라 한국 시간 오전 9시에 다시 센다. 값이 정해지지 않아 기본값이 없다. 없거나 1보다 작으면 기동하지 않는다 |
+| `PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_MAILTIMEOUTMILLIS` | 아니오(기본 900) | 메일 호출의 최대 대기 시간. 처리 여유 500을 더한 값이 `PLATFORM_IDENTITY_DEVAIAUTH_VERIFICATIONMINRESPONSEMILLIS`(기본 1500)보다 작지 않으면 기동하지 않는다. 여유는 저장소 호출 최대 14번을 한 번에 35ms로 잡은 추정이며 DEV 측정으로 확인한다 |
 
 테이블, 키, 발신 주소, 허용 Origin, 최소 응답 시간, 서버 시계 오차(`PLATFORM_IDENTITY_ACCOUNT_STATUS_*`)는 기존 설정을 그대로 쓴다.
 코드 유효 시간, 시도와 발송 한도, 주소별 한도는 계약 값이라 코드에 고정했다.
@@ -39,8 +39,12 @@
 1. OAuth 서버의 핸드오프 소비와 Grant 발급이 폐기 시각을 비교하는 버전으로 배포돼 있다.
 2. Identity 서버의 연결 동의·해제 경로가 access 발급 시각을 폐기 시각과 비교하는 버전으로 배포돼 있다.
 3. 삭제 도구가 위 기록을 처리한다.
-4. DEV 에서 계정 종류별 응답 시간을 30회 이상 재고 분포가 갈리지 않음을 확인한다(부록 P.3).
-5. 아래 알림을 연결한다.
+4. API Gateway 가 `/api/v1/auth/dev-ai/password-reset/request` 와 `/api/v1/auth/dev-ai/password-reset/confirm` 의 `POST`·`OPTIONS` 를 Identity Lambda 로 보낸다.
+5. OAuth Lambda 역할의 계정 상태 테이블 `dynamodb:ConditionCheckItem` 이 코드뿐 아니라 실제 AWS 에 적용돼 있다.
+6. P-T17–P-T20 을 통과한다.
+7. P-T1, P-T18, P-T19, P-T32 를 실제 환경에서 확인한다.
+8. DEV 에서 계정 종류별 응답 시간을 30회 이상 재고 분포가 갈리지 않음을 확인한다(P-T4).
+9. 아래 알림을 연결한다.
 
 끌 때는 스위치만 내린다. 이미 바뀐 비밀번호와 폐기 시각은 되돌리지 않는다.
 
