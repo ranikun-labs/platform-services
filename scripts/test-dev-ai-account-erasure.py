@@ -12,6 +12,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -128,18 +129,71 @@ class Person:
         return [self.login, self.email, self.email_pk[6:], self.grant, self.nonce, "$2a$fake", sha("rt" + self.login)]
 
 
+HUB = "local-document-hub"
+
+
+def hub_partitions(account):
+    return ["ACCT#" + account, *(f"RL#{account}#{kind}" for kind in ("READ", "WEB_WRITE", "AI_CREATE"))]
+
+
+def hub_items(account, documents=2):
+    """DocumentHubItems가 쓰는 키와 속성 모양. 첫 행은 사용량이고 마지막 행은 요청 횟수다."""
+    acct, one = "ACCT#" + account, {"schemaVersion": 1}
+    rows = [
+        {"pk": acct, "sk": "USAGE", "type": "USAGE", **one, "usedBytes": 10, "documentCount": documents, "categoryCount": 1,
+         "status": "OPEN", "limitBytes": 99},
+        {"pk": acct, "sk": "CAT#cat-1", "type": "CAT", **one, "name": "카테고리", "nameHash": "h", "documentCount": documents,
+         "version": 1, "createdAt": NOW, "updatedAt": NOW},
+        {"pk": acct, "sk": "CATNAME#h", "type": "CATNAME", **one, "categoryId": "cat-1"},
+        {"pk": acct, "sk": "IDEM#document.create#k", "type": "IDEM", **one, "fingerprint": "f", "resultId": "doc-0"},
+        {"pk": acct, "sk": "IDEM#category.create#k", "type": "IDEM", **one, "fingerprint": "f", "resultId": "cat-1"},
+        {"pk": acct, "sk": "IDEM#mcp-fp#f", "type": "MCP_FP", **one, "resultId": "doc-0"}]
+    for i in range(documents):
+        rows += [{"pk": acct, "sk": f"DOC#doc-{i}", "type": "DOC", **one, "title": "제목", "titleNorm": "제목", "version": 1},
+                 {"pk": acct, "sk": f"BODY#doc-{i}", "type": "BODY", **one, "content": "본문" * 2000, "version": 1}]
+    return rows + [{"pk": pk, "sk": f"{period}#{NOW}", "type": "RL", **one, "count": 1, "ttl": NOW + 99}
+                   for pk in hub_partitions(account)[1:] for period in ("MINUTE", "DAY")]
+
+
+def hub_first_use(client, account):
+    """DynamoDocumentHubStore.usageForCreate와 같은 쓰기. 사용량 항목이 없을 때만 열린 항목을 만든다."""
+    try:
+        client.put_item(TableName=HUB, ConditionExpression="attribute_not_exists(pk)", Item={k: typed(v) for k, v in {
+            "pk": "ACCT#" + account, "sk": "USAGE", "type": "USAGE", "schemaVersion": 1, "usedBytes": 0, "documentCount": 0,
+            "categoryCount": 0, "status": "OPEN"}.items()})
+        return True
+    except client.exceptions.ConditionalCheckFailedException:
+        return False
+
+
+def hub_save(client, account, number):
+    """DocumentHubWrites가 문서를 만들 때와 같은 거래. 사용량이 OPEN일 때만 문서와 본문이 함께 생긴다."""
+    def put(kind):
+        return {"Put": {"TableName": HUB, "ConditionExpression": "attribute_not_exists(pk)", "Item": {k: typed(v) for k, v in {
+            "pk": "ACCT#" + account, "sk": f"{kind}#{number}", "type": kind, "schemaVersion": 1}.items()}}}
+    try:
+        client.transact_write_items(TransactItems=[
+            {"Update": {"TableName": HUB, "Key": {"pk": typed("ACCT#" + account), "sk": typed("USAGE")},
+                        "UpdateExpression": "SET usedBytes = usedBytes + :one, documentCount = documentCount + :one",
+                        "ConditionExpression": "#s = :open", "ExpressionAttributeNames": {"#s": "status"},
+                        "ExpressionAttributeValues": {":one": typed(1), ":open": typed("OPEN")}}}, put("DOC"), put("BODY")])
+        return True
+    except client.exceptions.TransactionCanceledException:
+        return False
+
+
 class ErasureTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.target = tool.connect(argparse.Namespace(
             region=tool.REGION, identity_table=T["identity"], account_status_table=T["status"], handoff_table=T["handoff"],
-            oauth_table=T["oauth"], local_endpoint=ENDPOINT, aws_account_id=None))
+            oauth_table=T["oauth"], document_hub_table=None, local_endpoint=ENDPOINT, aws_account_id=None))
         cls.db = cls.target.client
 
     def setUp(self):
         keys = {"identity": ("pk", "sk"), "status": ("accountId",), "handoff": ("nonceHash",), "oauth": ("pk",)}
         for name in self.db.list_tables()["TableNames"]:
-            if name in T.values():
+            if name in (*T.values(), HUB):
                 self.db.delete_table(TableName=name)
         for table, names in keys.items():
             self.db.create_table(TableName=T[table], BillingMode="PAY_PER_REQUEST",
@@ -477,7 +531,8 @@ class ErasureTest(unittest.TestCase):
             self.assertEqual({k: v for k, v in entry.items() if k not in ("at", "step", "counts")}, {
                 "accountId": me.id, "target": "withdrawn_account", "withdrawn_at": NOW, "ticket": TICKET,
                 "result": "NOT_LISTED" if entry["step"] == "mail_suppression" else "OK",
-                "approval": APPROVAL, "executor": "local", "tool_version": tool.TOOL_VERSION})
+                "approval": APPROVAL, "executor": "local", "tool_version": tool.TOOL_VERSION,
+                "document_hub": "NOT_CHECKED"})
         self.assertEqual(self.entries()[3]["counts"]["profile"], 1)
         self.assertEqual([p.stat().st_mode & 0o777 for p in (self.plan_file, self.ledger)], [0o600, 0o600])
         self.assert_no_personal_data(me)
@@ -720,8 +775,12 @@ class ErasureTest(unittest.TestCase):
             "Account": "111122223333", "Arn": "arn:aws:sts::111122223333:assumed-role/eraser/someone@example.test"}
         clients["ssm"].get_parameter.side_effect = lambda Name, WithDecryption: {
             "Parameter": {"Value": names[Name.rsplit("/", 1)[1]]}}
+
+        def missing(code):
+            return tool.ClientError({"Error": {"Code": code}}, "DescribeTable")
+        clients["dynamodb"].describe_table.side_effect = missing("ResourceNotFoundException")
         good = dict(region=tool.REGION, identity_table="id-t", account_status_table="st-t", handoff_table="ho-t",
-                    oauth_table=tool.OAUTH_TABLE, local_endpoint=None, aws_account_id="111122223333")
+                    oauth_table=tool.OAUTH_TABLE, document_hub_table=None, local_endpoint=None, aws_account_id="111122223333")
 
         def refused(**change):
             with self.assertRaises(tool.Stop) as stop:
@@ -732,6 +791,17 @@ class ErasureTest(unittest.TestCase):
                 mock.patch.dict(os.environ, clean, clear=True):
             target = tool.connect(argparse.Namespace(**good))
             self.assertEqual((target.tables["identity"], target.executor), ("id-t", "eraser"))
+            self.assertNotIn("hub", target.tables)
+            self.assertEqual(refused(document_hub_table="x"), "TABLE_NOT_ALLOWED")
+            self.assertEqual(refused(document_hub_table=tool.DOCUMENT_HUB_TABLE), "DOCUMENT_HUB_TABLE_MISSING")
+            # 있는지 확인하지 못하면 없다고 보지 않는다.
+            clients["dynamodb"].describe_table.side_effect = missing("AccessDeniedException")
+            self.assertEqual(refused(), "DOCUMENT_HUB_STATE_UNKNOWN")
+            clients["dynamodb"].describe_table.side_effect = None
+            self.assertEqual(refused(), "DOCUMENT_HUB_TABLE_REQUIRED")
+            connected = tool.connect(argparse.Namespace(**{**good, "document_hub_table": tool.DOCUMENT_HUB_TABLE}))
+            self.assertEqual(connected.tables["hub"], tool.DOCUMENT_HUB_TABLE)
+            clients["dynamodb"].describe_table.side_effect = missing("ResourceNotFoundException")
             self.assertEqual(refused(identity_table="x"), "TABLE_NOT_ALLOWED")
             self.assertEqual(refused(oauth_table="x"), "TABLE_NOT_ALLOWED")
             self.assertEqual(refused(aws_account_id="999999999999"), "AWS_ACCOUNT_MISMATCH")
@@ -1204,6 +1274,383 @@ class ErasureTest(unittest.TestCase):
                 self.run_tool(None, *self.cleanup_args(self.run_tool(None, *self.cleanup_args())[1][0]["confirm"]))
                 self.assertEqual(self.dump(), before)
                 self.assertNotIn("completed", [e["step"] for e in self.entries()])
+
+    # ----- 문서 허브 (문서 허브 계약 §10.2, 인증 계약 부록 N.10) -----
+
+    def open_hub(self):
+        """문서 허브 표가 있는 환경. 이 시험이 끝날 때까지 모든 명령에 표 이름을 넘긴다."""
+        self.db.create_table(TableName=HUB, BillingMode="PAY_PER_REQUEST",
+                             AttributeDefinitions=[{"AttributeName": n, "AttributeType": "S"} for n in ("pk", "sk")],
+                             KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}])
+        without = list(BASE)
+        BASE.extend(["--document-hub-table", HUB])
+        self.addCleanup(lambda: BASE.__setitem__(slice(None), without))
+        self.addCleanup(lambda: self.db.delete_table(TableName=HUB))
+        return without
+
+    def hub_put(self, *rows):
+        for row in rows:
+            self.db.put_item(TableName=HUB, Item={k: typed(v) for k, v in row.items()})
+
+    def hub_rows(self, account=None):
+        rows, more = {}, {}
+        while True:
+            page = self.db.scan(TableName=HUB, ConsistentRead=True, **more)
+            rows.update({(r["pk"]["S"], r["sk"]["S"]): r for r in page["Items"]})
+            if "LastEvaluatedKey" not in page:
+                break
+            more = {"ExclusiveStartKey": page["LastEvaluatedKey"]}
+        return rows if account is None else {k: v for k, v in rows.items() if k[0] in hub_partitions(account)}
+
+    def closed_only(self, account):
+        rows = self.hub_rows(account)
+        self.assertEqual(list(rows), [("ACCT#" + account, "USAGE")], rows.keys())
+        usage = rows["ACCT#" + account, "USAGE"]
+        self.assertEqual(usage, {k: typed(v) for k, v in {
+            "pk": "ACCT#" + account, "sk": "USAGE", "type": "USAGE", "schemaVersion": 1, "status": "CLOSED",
+            "usedBytes": 0, "documentCount": 0, "categoryCount": 0}.items()})
+
+    def erase(self, person):
+        return self.run_tool(person, *self.execute_args(self.make_plan(person)))
+
+    def hub_steps(self):
+        return [e for e in self.entries() if "document_hub" in e["step"]]
+
+    def test_hub_rows_are_erased_and_closed_mark_goes_last(self):
+        self.open_hub()
+        me = self.finishable()
+        self.put("identity", {"pk": "ACCT#" + me.id, "sk": "AUDIT#new", "at": NOW})
+        # 앞부분이 같은 다른 계정. 실제 번호는 길이가 같지만, 접두사로 찾는 실수를 하면 여기서 드러난다.
+        neighbours = [me.id + "0", me.id[:-1] + ("0" if me.id[-1] != "0" else "1"), self.other.id]
+        for account in neighbours:
+            self.hub_put(*hub_items(account, documents=2))
+        others = {k: v for k, v in self.hub_rows().items() if k[0] not in hub_partitions(me.id)}
+        self.hub_put(*hub_items(me.id, documents=30))
+
+        code, lines = self.erase(me)
+        self.assertEqual((code, lines[-1]["remaining"]), (tool.OK, 0), lines)
+        self.assertEqual(lines[0]["document_hub"], {"DOC": 30, "BODY": 30, "CAT": 1, "CATNAME": 1, "IDEM": 2, "MCP_FP": 1, "RL": 6})
+        self.closed_only(me.id)
+        late = {"pk": f"RL#{me.id}#READ", "sk": "DAY#1", "type": "RL", "schemaVersion": 1, "count": 1, "ttl": NOW}
+        self.hub_put(late)
+        shown = self.run_tool(me, *self.finish_args(me, execute=False))
+        self.assertEqual((shown[0], shown[1][0]["document_hub"]["rows"]), (tool.OK, {"RL": 1}), shown)
+
+        real, order = tool.transact, []
+
+        def watched(target, guard, deletes):
+            if "Delete" in guard:
+                order.append(sorted(self.hub_rows(me.id)))
+            real(target, guard, deletes)
+        with mock.patch.object(tool, "transact", watched):
+            code, lines = self.run_tool(me, *self.finish_args(me))
+        self.assertEqual((code, lines[-1]["remaining"]), (tool.OK, 0), lines)
+        self.assertEqual(order, [[("ACCT#" + me.id, "USAGE")]], "횟수 기록이 0건일 때만 CLOSED와 상태 행을 함께 지운다")
+        self.assertEqual(self.hub_rows(), others)
+        self.assertEqual(self.entries()[-1]["step"], "completed")
+        self.assertEqual({e["document_hub"] for e in self.entries()}, {"CHECKED"})
+        written = json.dumps(self.hub_steps()) + self.output
+        for secret in ("제목", "본문", "카테고리", "doc-", "cat-", "ACCT#"):
+            self.assertNotIn(secret, written)
+        self.assertEqual(self.hub_steps()[-1]["counts"], {"RL": 1, "remaining": {"ACCOUNT": 0, "READ": 0, "WEB_WRITE": 0, "AI_CREATE": 0}})
+        self.assert_no_personal_data(me, self.other)
+
+    def test_hub_never_used_is_closed_and_later_saves_are_refused(self):
+        self.open_hub()
+        me = self.add(Person("me"))
+        self.assertEqual(self.erase(me)[0], tool.OK)
+        self.closed_only(me.id)
+        self.assertFalse(hub_first_use(self.db, me.id))
+        self.assertFalse(hub_save(self.db, me.id, "late"))
+        self.closed_only(me.id)
+        # 다 끝난 뒤 다시 돌려도 같다.
+        self.refuses(me, tool.NOTHING, "NOTHING_TO_ERASE", self.plan_args())
+
+    def test_hub_closed_mark_waits_for_the_floor_whatever_is_typed(self):
+        self.open_hub()
+        me = self.finishable(days=90)
+        self.refuses(me, tool.REFUSED, "FINISH_BLOCKED", self.finish_args(me))
+        # 앞의 확인을 모두 지나쳐도 저장소의 조건이 막는다.
+        with mock.patch.object(tool, "require_finishable", lambda *_a: None):
+            code, lines = self.run_tool(me, *self.finish_args(me))
+        self.assertEqual((code, lines[-1]["stopped"]), (tool.CHANGED, "ACCOUNT_STATUS_CHANGED"))
+        self.closed_only(me.id)
+        self.refuses(me, tool.USAGE, "INVALID_ARGUMENTS", [*self.finish_args(me), "--floor-days", "1"])
+
+    def test_hub_waits_until_access_is_closed(self):
+        self.open_hub()
+        for person, reason in ((Person("a", state="ACTIVE"), "ACCOUNT_NOT_WITHDRAWN"),
+                               (Person("b", access="GRANTED"), "WITHDRAWAL_NOT_COMPLETE")):
+            self.add(person)
+            self.hub_put(*hub_items(person.id))
+            before = self.hub_rows()
+            self.refuses(person, tool.REFUSED, reason, self.plan_args())
+            self.assertEqual(self.hub_rows(), before)
+        # 확인한 뒤에 상태가 바뀌어도 닫는 거래가 상태 행을 조건으로 건다.
+        me = self.add(Person("me"))
+        self.hub_put(*hub_items(me.id))
+        before, plan, real = self.hub_rows(), self.make_plan(me), tool.close_document_hub
+
+        def raced(*arguments):
+            self.put("status", {**me.status, "version": 9})
+            real(*arguments)
+        with mock.patch.object(tool, "close_document_hub", raced):
+            self.assertEqual(self.run_tool(me, *self.execute_args(plan))[1][-1], {"stopped": "ACCOUNT_STATUS_CHANGED"})
+        self.assertEqual(self.hub_rows(), before)
+
+    def test_hub_unknown_rows_stop_the_hub_but_not_the_signup_rows(self):
+        self.open_hub()
+        acct = "ACCT#"
+        for row in ({"pk": acct, "sk": "SHARE#1", "type": "SHARE", "schemaVersion": 1},
+                    {"pk": acct, "sk": "DOC#x", "type": "BODY", "schemaVersion": 1},
+                    {"pk": acct, "sk": "DOC#x", "type": "DOC", "schemaVersion": 2},
+                    {"pk": acct, "sk": "DOC#x", "schemaVersion": 1},
+                    {"pk": "RL#", "sk": "HOUR#1", "type": "RL", "schemaVersion": 1}):
+            with self.subTest(row=row):
+                me = self.add(Person("me"))
+                self.ledger.write_text("")
+                pk = acct + me.id if row["pk"] == acct else f"RL#{me.id}#READ"
+                self.hub_put(*hub_items(me.id), {**row, "pk": pk})
+                before = set(self.hub_rows(me.id))
+                code, lines = self.erase(me)
+                self.assertEqual((code, lines[-1]), (tool.REFUSED, {"stopped": "DOCUMENT_HUB_UNKNOWN_ROWS"}), lines)
+                self.assertEqual(set(self.hub_rows(me.id)), before, "하나도 지우지 않는다")
+                self.assertEqual(self.run_tool(me, "inventory", *BASE)[1][0]["rows"], {}, "가입 정보는 기다리지 않는다")
+                self.assertNotIn("signup_and_history_zero", [e["step"] for e in self.entries()])
+                self.assertEqual(self.hub_steps()[-1]["result"], "DOCUMENT_HUB_UNKNOWN_ROWS")
+                self.db.delete_item(TableName=HUB, Key={"pk": typed(pk), "sk": typed(row["sk"])})
+                self.assertEqual(self.erase(me)[0], tool.OK)
+                self.closed_only(me.id)
+
+    def test_hub_usage_row_that_cannot_be_read_is_not_overwritten(self):
+        self.open_hub()
+        me = self.add(Person("me"))
+        self.hub_put({"pk": "ACCT#" + me.id, "sk": "USAGE", "type": "OTHER", "status": "OPEN"})
+        before = self.hub_rows()
+        code, lines = self.erase(me)
+        self.assertEqual((code, lines[-1]["stopped"]), (tool.CHANGED, "ROW_CHANGED_DURING_ERASE"))
+        self.assertEqual(self.hub_rows(), before)
+
+    def test_hub_erase_resumes_from_every_point(self):
+        """몇 번째 호출에서 끊겨도, 응답만 잃어도, 같은 접수로 다시 돌리면 끝난다."""
+        self.open_hub()
+        real = tool.delete_hub_row
+        for lost_response in (False, True):
+            for fail_at in range(1, 14, 3):
+                with self.subTest(fail_at=fail_at, lost_response=lost_response):
+                    me = self.add(Person("me"))
+                    self.ledger.write_text("")
+                    self.hub_put(*hub_items(me.id))
+                    calls = []
+
+                    def broken(*arguments):
+                        calls.append(1)
+                        if len(calls) == fail_at:
+                            if lost_response:
+                                real(*arguments)
+                            raise ConnectionError("제목")
+                        return real(*arguments)
+                    with mock.patch.object(tool, "delete_hub_row", broken):
+                        code, lines = self.erase(me)
+                    self.assertEqual((code, lines[-1]["stopped"]), (tool.FAILED, "UNEXPECTED_ERROR"))
+                    stopped = self.hub_steps()[-1]
+                    self.assertEqual((stopped["step"], stopped["result"], sum(stopped["counts"].values())),
+                                     ("document_hub_erase_interrupted", "RESULT_UNKNOWN", fail_at - 1))
+                    self.assertEqual(self.verify(me, json.loads('{"plan_hash": "%s"}' % tool.digest_of(
+                        json.loads(self.plan_file.read_text()))))[0], tool.LEFTOVER)
+                    self.assertEqual(self.erase(me)[0], tool.OK)
+                    self.closed_only(me.id)
+
+    def test_hub_unfinished_read_is_never_zero(self):
+        self.open_hub()
+        me = self.add(Person("me"))
+        self.hub_put(*hub_items(me.id, documents=10))
+        plan, make = self.make_plan(me), self.make_client_fail
+        with make("query", after=6, page=3):
+            code, lines = self.run_tool(me, *self.execute_args(plan))
+        self.assertNotEqual(code, tool.OK)
+        self.assertNotIn("signup_and_history_zero", [e["step"] for e in self.entries()])
+        with make("query", after=10**6, page=2) as calls:  # 한 쪽에 두 행씩이어도 끝까지 읽는다.
+            self.assertEqual(self.erase(me)[0], tool.OK)
+        self.assertGreater(len(calls), 10)
+        self.closed_only(me.id)
+
+    @contextlib.contextmanager
+    def make_client_fail(self, operation, after, page):
+        real_connect, calls = tool.connect, []
+
+        def connect(args):
+            target = real_connect(args)
+            real = getattr(target.client, operation)
+
+            def limited(**arguments):
+                calls.append(1)
+                if len(calls) > after:
+                    raise tool.ClientError({"Error": {"Code": "ProvisionedThroughputExceededException"}}, operation)
+                self.assertTrue(arguments["ConsistentRead"])
+                return real(**arguments, Limit=page)
+            setattr(target.client, operation, limited)
+            return target
+        with mock.patch.object(tool, "connect", connect):
+            yield calls
+
+    def test_hub_ledger_failure_stops_before_the_next_step(self):
+        self.open_hub()
+        me = self.add(Person("me"))
+        self.hub_put(*hub_items(me.id))
+        plan, before, real, real_write = self.make_plan(me), self.dump(), self.hub_rows(me.id), tool.Ledger.write
+
+        def broken(ledger, step, *arguments):
+            if step == "document_hub_erase_started":
+                raise tool.Stop("LEDGER_NOT_WRITABLE", tool.REFUSED)
+            real_write(ledger, step, *arguments)
+        with mock.patch.object(tool.Ledger, "write", broken):
+            self.assertEqual(self.run_tool(me, *self.execute_args(plan))[1][-1], {"stopped": "LEDGER_NOT_WRITABLE"})
+        self.assertEqual((self.dump(), set(self.hub_rows(me.id))), (before, set(real)))
+
+    def test_hub_left_out_is_said_so_and_refused_once_the_table_exists(self):
+        me = self.add(Person("me"))
+        code, lines = self.erase(me)
+        self.assertEqual((code, lines[0]["document_hub"], lines[1]["document_hub"]), (tool.OK, "NOT_CHECKED", "NOT_CHECKED"))
+        self.assertEqual({e["document_hub"] for e in self.entries()}, {"NOT_CHECKED"})
+        self.assertEqual(self.hub_steps(), [])
+        self.refuses(me, tool.REFUSED, "DOCUMENT_HUB_TABLE_MISSING", ["inventory", *BASE, "--document-hub-table", HUB])
+        without = self.open_hub()
+        self.refuses(me, tool.REFUSED, "DOCUMENT_HUB_TABLE_REQUIRED", ["inventory", *without])
+        self.refuses(me, tool.REFUSED, "TABLE_NOT_ALLOWED", ["inventory", *without, "--document-hub-table", T["identity"]])
+        # 표를 만들기 전에 execute까지 마친 계정은 문서 허브 단계를 마치기 전에는 끝나지 않는다.
+        self.put("status", {**me.status, "withdrawnAt": NOW - 92 * DAY})
+        self.ledger_says_withdrawn(NOW - 92 * DAY)
+        shown = self.run_tool(me, *self.finish_args(me, execute=False))[1]
+        self.assertEqual((shown[0]["finish_blockers"]["document_hub_rows"], shown[1]["stopped"]), (1, "FINISH_BLOCKED"))
+        self.assertEqual(self.erase(me)[0], tool.OK)
+        self.closed_only(me.id)
+
+    def test_hub_save_racing_with_close_never_leaves_a_document(self):
+        """저장 거래와 CLOSED 전환을 실제 엔진에서 겹친다. 먼저 끝난 저장은 지워지고 나머지는 거부된다."""
+        self.open_hub()
+        for used_before in (True, False):
+            with self.subTest(used_before=used_before):
+                me = self.add(Person("me"))
+                self.ledger.write_text("")
+                if used_before:
+                    self.hub_put(*hub_items(me.id))
+                plan, stop, saved, refused = self.make_plan(me), threading.Event(), [], []
+
+                def keep_saving(worker):
+                    client, number = self.target.client, 0
+                    while not stop.is_set():
+                        number += 1
+                        hub_first_use(client, me.id)
+                        (saved if hub_save(client, me.id, f"{worker}-{number}") else refused).append(number)
+                workers = [threading.Thread(target=keep_saving, args=(i,)) for i in range(3)]
+                for worker in workers:
+                    worker.start()
+                try:
+                    while len(saved) < 5:
+                        time.sleep(0.01)
+                    code, lines = self.run_tool(me, *self.execute_args(plan))
+                finally:
+                    stop.set()
+                    for worker in workers:
+                        worker.join()
+                self.assertEqual((code, lines[-1]["remaining"]), (tool.OK, 0), lines)
+                self.assertTrue(refused)
+                self.closed_only(me.id)
+
+    def test_hub_request_counts_that_keep_arriving_are_not_called_zero(self):
+        self.open_hub()
+        me = self.add(Person("me"))
+        late = {"pk": f"RL#{me.id}#WEB_WRITE", "sk": "MINUTE#60", "type": "RL", "schemaVersion": 1, "count": 1, "ttl": NOW}
+        self.hub_put(late)
+        real, times = tool.delete_hub_row, []
+
+        def arrives_again(*arguments):
+            done = real(*arguments)
+            times.append(1)
+            if len(times) <= self.arrivals:
+                self.hub_put(late)
+            return done
+        with mock.patch.object(tool, "delete_hub_row", arrives_again):
+            self.arrivals = 1
+            self.assertEqual(self.erase(me)[0], tool.OK)
+            self.hub_put(late)
+            self.arrivals = 10**6
+            code, lines = self.erase(me)
+        self.assertEqual((code, lines[-1]["stopped"]), (tool.LEFTOVER, "DOCUMENT_HUB_ROWS_REMAIN"))
+
+    def test_hub_finish_resumes_after_a_lost_response(self):
+        self.open_hub()
+        me, real = self.finishable(), tool.transact
+
+        def lost(target, guard, deletes):
+            real(target, guard, deletes)
+            if "Delete" in guard:
+                raise ConnectionError("lost")
+        with mock.patch.object(tool, "transact", lost):
+            self.assertEqual(self.run_tool(me, *self.finish_args(me))[0], tool.FAILED)
+        self.assertEqual((self.hub_rows(me.id), tool.read_status(self.target, me.id)), ({}, None))
+        self.hub_put({"pk": f"RL#{me.id}#READ", "sk": "DAY#1", "type": "RL", "schemaVersion": 1, "count": 1, "ttl": NOW})
+        self.assertEqual(self.run_tool(me, *self.finish_args(me))[0], tool.OK)
+        self.assertEqual((self.hub_rows(me.id), self.entries()[-1]["step"]), ({}, "completed"))
+
+    def test_hub_restored_from_a_backup_is_erased_again(self):
+        self.open_hub()
+        me = self.finishable(days=95)
+        self.hub_put(*hub_items(self.other.id))
+        others = {k: v for k, v in self.hub_rows().items() if k[0] in hub_partitions(self.other.id)}
+
+        with self.subTest("91일을 기다리는 계정. 허브 표만 예전으로 돌아갔다"):
+            self.hub_put(*hub_items(me.id))
+            self.refuses(me, tool.REFUSED, "FINISH_BLOCKED", self.finish_args(me))
+            self.assertEqual(self.erase(me)[0], tool.OK)
+            self.closed_only(me.id)
+        self.assertEqual(self.run_tool(me, *self.finish_args(me))[0], tool.OK)
+
+        with self.subTest("모두 끝난 계정. 허브 표만 예전으로 돌아갔다"):
+            self.hub_put(*hub_items(me.id))
+            rows = len(self.hub_rows(me.id))
+            self.assertEqual(sum(self.run_tool(me, "inventory", *BASE)[1][0]["document_hub"]["rows"].values()), rows - 1)
+            code, lines = self.run_tool(me, *self.finish_args(me, execute=False))
+            self.assertEqual((code, lines[0]["confirm"]), (tool.OK, f"FINISH {TICKET} {rows}"), lines)
+            self.refuses(me, tool.REFUSED, "CONFIRMATION_MISMATCH", self.finish_args(me))
+            kept = self.ledger.read_text()
+            self.ledger.write_text("")
+            self.refuses(me, tool.REFUSED, "REQUEST_NOT_STARTED", self.finish_args(me, rows=rows))
+            self.ledger.write_text(kept)
+            code, lines = self.run_tool(me, *self.finish_args(me, rows=rows))
+            self.assertEqual((code, lines[-1]["remaining"]), (tool.OK, 0), lines)
+            self.assertEqual((self.hub_rows(), self.entries()[-1]["step"]), (others, "completed"))
+            self.refuses(me, tool.REFUSED, "STATUS_ROW_MISSING", self.finish_args(me, execute=False))
+
+    def test_hub_rows_of_an_unverified_account_need_review(self):
+        self.open_hub()
+        new = self.add(Person("new", verified=False))
+        for row in hub_items(new.id)[0], hub_items(new.id)[-1]:
+            self.hub_put(row)
+            before = self.hub_rows()
+            self.refuses(new, tool.REFUSED, "UNVERIFIED_HAS_CONNECTION_RECORDS", self.plan_args())
+            shown = self.run_tool(None, *self.cleanup_args())[1][0]
+            self.assertEqual((shown["ready"], shown["skipped"]), (0, {"UNVERIFIED_HAS_CONNECTION_RECORDS": 1}))
+            self.assertEqual(self.hub_rows(), before)
+            self.db.delete_item(TableName=HUB, Key={"pk": typed(row["pk"]), "sk": typed(row["sk"])})
+        self.assertEqual(self.erase(new)[0], tool.OK)
+        self.assertEqual(self.hub_rows(), {}, "열린 적이 없는 계정에는 표시를 만들지 않는다")
+
+    def test_every_document_hub_key_in_service_code_is_known(self):
+        """문서 허브가 새 종류의 행이나 파티션을 쓰기 시작하면 실패한다. 그때 삭제 도구도 함께 고친다."""
+        base = ROOT / "platform-core/document-hub/src/main/java/com/ranikunlabs/platform/documenthub"
+        source = (base / "adapter/dynamodb/DocumentHubItems.java").read_text(encoding="utf-8")
+        types = re.search(r"enum Type \{([^}]*)\}", source)[1].replace(" ", "").split(",")
+        self.assertEqual(set(types), set(tool.HUB_ROWS))
+        self.assertEqual(set(re.findall(r'"([A-Z]+#[^"]*)"', source)),
+                         {"ACCT#", "RL#", "CAT#", "CATNAME#", "DOC#", "BODY#", "IDEM#", "IDEM#mcp-fp#"})
+        self.assertEqual(set(re.findall(r'[A-Z_]+\("([a-z]+\.[a-z]+)"\)', source)), {"category.create", "document.create"})
+        self.assertIn(f"CURRENT_SCHEMA_VERSION = {tool.HUB_SCHEMA_VERSION};", source)
+        kinds = re.search(r"enum RequestKind \{([^}]*)\}", (base / "domain/RequestKind.java").read_text())[1]
+        self.assertEqual(tuple(k.strip() for k in kinds.split(",")), tool.HUB_REQUEST_KINDS)
+        periods = re.search(r"enum Period \{(.*?);", (base / "domain/RequestLimits.java").read_text(), re.S)[1]
+        self.assertEqual(set(re.findall(r"([A-Z]+)\(", periods)), {"MINUTE", "DAY"})
 
     # ----- 서비스 코드와의 대조 -----
 
