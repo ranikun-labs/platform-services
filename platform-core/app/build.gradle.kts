@@ -70,6 +70,8 @@ dependencies {
     // Test-only: the lambda test stubs the DynamoDB client type (identity declares it as implementation, so it is not inherited).
     lambdaTestImplementation(platform("software.amazon.awssdk:bom:2.60.3"))
     lambdaTestImplementation("software.amazon.awssdk:dynamodb")
+    // Test-only: the document hub calls Identity through this client.
+    lambdaTestImplementation("software.amazon.awssdk:lambda")
 }
 
 tasks.withType<Test>().configureEach {

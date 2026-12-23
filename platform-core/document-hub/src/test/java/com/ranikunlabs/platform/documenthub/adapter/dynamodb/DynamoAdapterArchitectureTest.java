@@ -22,9 +22,17 @@ class DynamoAdapterArchitectureTest {
 
     private static final String ADAPTER = "com.ranikunlabs.platform.documenthub.adapter.dynamodb..";
 
+    /** Identity를 부르는 어댑터. Lambda 호출만 쓰고 표에는 닿지 않는다. */
+    private static final String IDENTITY_ADAPTER = "com.ranikunlabs.platform.documenthub.adapter.identity..";
+
     @ArchTest
-    static final ArchRule onlyThisAdapterUsesTheAwsSdk = noClasses().that().resideOutsideOfPackage(ADAPTER)
+    static final ArchRule onlyTheAwsAdaptersUseTheAwsSdk = noClasses().that()
+            .resideOutsideOfPackages(ADAPTER, IDENTITY_ADAPTER)
             .should().dependOnClassesThat().resideInAPackage("software.amazon.awssdk..");
+
+    @ArchTest
+    static final ArchRule theIdentityAdapterDoesNotTouchTheTable = noClasses().that().resideInAPackage(IDENTITY_ADAPTER)
+            .should().dependOnClassesThat().resideInAnyPackage("software.amazon.awssdk.services.dynamodb..", ADAPTER);
 
     @ArchTest
     static final ArchRule nothingIsRegisteredAsABean = noClasses().that().resideInAPackage(ADAPTER)
