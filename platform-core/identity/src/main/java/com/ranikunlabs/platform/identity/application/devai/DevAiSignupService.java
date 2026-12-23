@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity.application.devai;
 
+import com.ranikunlabs.platform.identity.core.Product;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.NewPasswordAccount;
 import com.ranikunlabs.platform.identity.application.port.devai.PasswordHashPort;
@@ -96,7 +97,8 @@ public class DevAiSignupService {
         UUID accountId = SecureTokenGenerator.uuidV4();
         var result = registration.register(new NewPasswordAccount(
                 accountId, normalizedEmail.get(), normalizedLogin.get(), passwordHash.hash(password),
-                new TermsConsent(agreement.termsVersion(), terms.privacyNoticeVersion(), TermsConsent.EMAIL, true, now.getEpochSecond())));
+                new TermsConsent(Product.DEV_HARNESS, agreement.termsVersion(), terms.privacyNoticeVersion(),
+                        TermsConsent.EMAIL, true, null, now.getEpochSecond())));
         return switch (result) {
             case AccountRegistrationPort.Registered registered -> new Created(registered.accountId());
             case AccountRegistrationPort.DuplicateEmail ignored -> notCreated(normalizedEmail.get());

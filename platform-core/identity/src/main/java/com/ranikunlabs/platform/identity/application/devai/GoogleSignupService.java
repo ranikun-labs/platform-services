@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity.application.devai;
 
+import com.ranikunlabs.platform.identity.core.Product;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.ConsentEntry;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
@@ -112,7 +113,7 @@ public class GoogleSignupService {
     /** 유효한 동의 기록이 없으면 true다. 시행 중인 약관이 없을 때도 true이며, 그때는 확인도 끝낼 수 없다(fail-closed). */
     boolean needsAgreement(UUID accountId) {
         List<String> valid = terms.stillValid(clock.instant()).stream().map(TermsCatalog.Version::version).toList();
-        return valid.isEmpty() || consents.find(accountId, valid).isEmpty();
+        return valid.isEmpty() || consents.find(Product.DEV_HARNESS, accountId, valid).isEmpty();
     }
 
     /** ACTIVE와 GRANTED이고, 회수 진행 표식이 없고, 이 인증 뒤에 폐기되지 않았다. */
@@ -175,8 +176,8 @@ public class GoogleSignupService {
                 return refused("terms_unavailable", new Unavailable());
             }
         }
-        TermsConsent consent = new TermsConsent(termsVersion, terms.privacyNoticeVersion(), TermsConsent.GOOGLE, ageRequired,
-                now.getEpochSecond());
+        TermsConsent consent = new TermsConsent(Product.DEV_HARNESS, termsVersion, terms.privacyNoticeVersion(),
+                TermsConsent.GOOGLE, ageRequired, null, now.getEpochSecond());
         return pending.kind() == Kind.SIGNUP ? signUp(cookie, pending, consent) : reagree(cookie, pending, consent);
     }
 
@@ -254,7 +255,7 @@ public class GoogleSignupService {
 
     /** 신규는 항상, 재동의는 확인 기록이 하나도 없을 때만 묻는다. */
     private boolean ageRequired(Pending pending, Instant now) {
-        return pending.kind() == Kind.SIGNUP || consents.find(pending.accountId(),
+        return pending.kind() == Kind.SIGNUP || consents.find(Product.DEV_HARNESS, pending.accountId(),
                         terms.effective(now).stream().map(TermsCatalog.Version::version).toList())
                 .stream().noneMatch(TermsConsentPort.Stored::ageConfirmed);
     }

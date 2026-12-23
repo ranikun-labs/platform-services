@@ -78,7 +78,7 @@ class DynamoGoogleAccountSignupSwitchTest {
 
     @Test
     void switchOffAlsoRefusesTheConfirmationOfASignupThatHadStarted() {
-        var consent = new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent("1.0", "1.0", "google", true, 1_000L);
+        var consent = new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent(com.ranikunlabs.platform.identity.core.Product.DEV_HARNESS, "1.0", "1.0", "google", true, null, 1_000L);
         assertThat(adapter(false).confirmSignup("hash", SUB, EMAIL, CANDIDATE, 1_000L, consent))
                 .isInstanceOf(GoogleAccountPort.SignupClosed.class);
         verifyNoWrite();

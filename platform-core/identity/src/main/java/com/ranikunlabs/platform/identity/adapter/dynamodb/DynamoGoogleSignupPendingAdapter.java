@@ -108,7 +108,7 @@ public class DynamoGoogleSignupPendingAdapter implements GoogleSignupPendingPort
                     DynamoRefreshTokenAdapter.usableSince(accountStatusTable, accountId, authenticatedAt),
                     // [2] 회수 진행 표식이 없다
                     DynamoAccountStatusStoreAdapter.pendingCheck(identityTable, accountId)));
-            boolean recorded = !consents.find(accountId, List.of(consent.termsVersion())).isEmpty();
+            boolean recorded = !consents.find(consent.product(), accountId, List.of(consent.termsVersion())).isEmpty();
             if (!recorded) {
                 // [3] 동의 기록, [4] 감사
                 items.add(DynamoTermsConsent.put(identityTable, accountId, consent));

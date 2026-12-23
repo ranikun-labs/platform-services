@@ -532,7 +532,7 @@ class DevAiDynamoLocalIntegrationTest {
                 pendings.save(hash, new com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Pending(
                         com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Kind.REAGREEMENT,
                         null, null, account, null, null, null, null, now, now + 600));
-                var consent = new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent(version, "1.0", "google", false, now);
+                var consent = new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent(com.ranikunlabs.platform.identity.core.Product.DEV_HARNESS, version, "1.0", "google", false, null, now);
                 assertThat(pendings.confirmReagreement(hash, account, now, consent, "web", now))
                         .isEqualTo(com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Reagreement.DONE);
                 assertThat(pendings.confirmReagreement(hash, account, now, consent, "web", now))

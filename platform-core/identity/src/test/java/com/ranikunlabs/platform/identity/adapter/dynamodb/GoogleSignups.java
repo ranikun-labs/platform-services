@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
+import com.ranikunlabs.platform.identity.core.Product;
 import com.ranikunlabs.platform.identity.application.port.devai.GoogleAccountPort;
 import com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Kind;
 import com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Pending;
@@ -19,6 +20,7 @@ final class GoogleSignups {
         String hash = UUID.randomUUID().toString();
         new DynamoGoogleSignupPendingAdapter(dynamo, identity, status, 0)
                 .save(hash, new Pending(Kind.SIGNUP, sub, email, null, null, null, null, null, now, now + 600));
-        return accounts.confirmSignup(hash, sub, email, candidate, now, new TermsConsent("1.0", "1.0", TermsConsent.GOOGLE, true, now));
+        return accounts.confirmSignup(hash, sub, email, candidate, now, new TermsConsent(
+                Product.DEV_HARNESS, "1.0", "1.0", TermsConsent.GOOGLE, true, null, now));
     }
 }
