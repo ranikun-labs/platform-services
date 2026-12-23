@@ -15,12 +15,13 @@
 | `history_rows` | 로그인 묶음, 종결된 회수·부여 표식, 감사 행 | 가입 정보 0건을 확인한 뒤 같은 `execute`에서 삭제. 묶음이 먼저다 | 위에 포함. 로그인 묶음이 있으면 거부 |
 | `finish_rows` | 연결 해제 요청 기록, 로그인 연결 기록, 계정 상태 행 | 91일 뒤 `finish`에서 삭제. 상태 행이 마지막이다 | 연결 기록이 있으면 거부 |
 | `retained` | 외부 AI 연결의 동의·허가·이력·토큰·폐기 표식·세션, 로그인 유지 토큰, 이메일별 횟수, 재설정 코드·연결 확인 등 단기 기록 | 지우지 않는다. `ttl`로 만료된다. 폐기 재시도 표식은 기존 예약 실행이 끝낸다 | 이메일별 횟수만 남는다 |
-| `undecided` | 일반 로그인 세션(`GSESS#`)과 그 토큰 기록(`GSESS_TOKEN#`), Finance 이용 자격(`ENT#FINANCE_HARNESS`, 회수된 것 포함) | 하나라도 있으면 아무것도 지우지 않고 `PRODUCT_RECORDS_FOUND`로 멈춘다 | 같다 |
+| `undecided` | 일반 로그인 세션(`GSESS#`)과 그 토큰 기록(`GSESS_TOKEN#`), Finance 이용 자격(`ENT#FINANCE_HARNESS`, 회수된 것 포함), Finance 동의(`CONSENT_TERMS#FINANCE_HARNESS#<버전>`) | 하나라도 있으면 아무것도 지우지 않고 `PRODUCT_RECORDS_FOUND`로 멈춘다 | 같다 |
 
 - `undecided`는 삭제할 때의 처리를 계약이 정하지 않은 기록이다. 다른 제품의 이용 정보가 있는 계정은 이 절차의 대상이 아니다.
   이용 자격은 회수 사실을 남겨야 하는지와 회수 목록의 보관 위치(O-28)를 먼저 정해야 한다.
 - 이메일별 횟수는 이메일 잠금으로만 이을 수 있어 삭제 뒤 `verify`에는 나오지 않는다.
 - 약관 동의 기록의 키는 `ACCT#<accountId>` 아래 `CONSENT_TERMS#<버전>`이다(도구의 `TERMS_CONSENT_PREFIX`). **이 기록의 저장보다 이 도구를 먼저 준비한다.** 저장하는 쪽의 이름이 바뀌면 도구도 함께 바꾼다.
+- 그 밖의 `CONSENT_TERMS#<제품>#<버전>`은 모르는 제품의 동의 기록이다. 하나라도 있으면 `UNKNOWN_ROWS_FOUND`로 멈춘다.
 - 메일 발송 서비스(SES)의 수신 거부 목록은 운영자가 §4-1로 먼저 정리하고, 도구에는 결과만 넘긴다.
 - 백업과 로그는 이 도구의 범위가 아니다.
 
@@ -217,6 +218,7 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 | `ACCESS_CHANGE_NOT_FINISHED` | 회수·부여가 끝나지 않았다. 탈퇴한 계정이면 `withdraw`를 다시 실행해 종결한다 |
 | `SIGNUP_STILL_OPEN`, `SIGNUP_TIME_UNKNOWN` | 아직 기다려야 하거나 가입 시각을 읽을 수 없다. 뒤쪽은 사람이 확인한다 |
 | `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`, `UNVERIFIED_HAS_CONNECTION_RECORDS` | 인증 전 계정의 조건과 맞지 않는다. 지우지 않고 사람이 확인한다 |
+| `LEGACY_SIGNUP_NEEDS_REVIEW` | 이메일 잠금에 이관 표식(`legacyUnverified`)이 있다. `--mailbox-owner-confirmed`를 붙여도 지우지 않는다. 표식을 손으로 지우지 말고 Owner에게 알린다 |
 | `UNKNOWN_ROWS_FOUND` | 이 계정 번호가 든 모르는 종류의 기록이다. 지우지 않고 개발 세션에 알린다 |
 | `PRODUCT_RECORDS_FOUND` | 다른 제품의 이용 기록이 있다. `inventory`의 `undecided`로 종류를 확인하고 Owner에게 알린다. 손으로 지우고 다시 실행하지 않는다 |
 | `TOO_MANY_ROWS` | 한 트랜잭션에 담을 수 없다. 나누지 않고 사람이 확인한다 |
