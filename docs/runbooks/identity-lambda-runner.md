@@ -56,7 +56,7 @@ Run it directly with `./gradlew -p platform-core :app:lambdaTestTask`.
 | `PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION` | yes | AWS region of the tables |
 | `PLATFORM_IDENTITY_ACCOUNT_STATUS_TABLE` | yes | Account status table name |
 | `PLATFORM_IDENTITY_HANDOFF_TABLE` | yes | Handoff table name |
-| `PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS` | yes (no default, startup fails if unset) | Clock skew allowance |
+| `PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS` | yes (no default, startup fails if unset or below 10) | Clock skew allowance in seconds (O-2). Also the margin added to revocation times |
 | `PLATFORM_IDENTITY_ACCOUNT_STATUS_ENDPOINT_OVERRIDE` | no (leave unset in AWS) | Local or test DynamoDB endpoint |
 | `PLATFORM_ENVIRONMENT` | no | Environment label |
 | `PLATFORM_IDENTITY_JWT_SECRET_KEY` | only if auth is enabled | JWT signing key (inject from Secrets Manager) |

@@ -74,7 +74,7 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
   - `PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION`: SSM `region`과 같은 값
   - `PLATFORM_IDENTITY_ACCOUNT_STATUS_ACCOUNT_STATUS_TABLE`: SSM `account-status-table`과 같은 값
   - `PLATFORM_IDENTITY_ACCOUNT_STATUS_HANDOFF_TABLE`: SSM `handoff-table`과 같은 값
-  - `PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS`: 서비스와 같은 O-2 값(기본값 없음)
+  - `PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS`: 서비스와 같은 O-2 값(기본값 없음, 10초 미만이면 기동하지 않음)
   - `PLATFORM_IDENTITY_DEV_AI_AUTH_IDENTITY_TABLE`: SSM `identity-table`과 같은 값
 - SSM 경로(`/dev/platform/devai-grant/` 아래 6개, 모두 String, 복호화 없이 읽음): `aws-account-id`, `operator-role-arn`, `region`, `account-status-table`, `handoff-table`, `identity-table`. 이 모드는 `aurora-host`, `aurora-database`를 읽지 않는다. 새로 필요한 경로는 `identity-table` 하나다.
   - 기존 JPA 모드 경로 7개는 그대로 둔다. 같은 SSM 경로 계층을 쓴다.

@@ -198,6 +198,7 @@ public class IdentityBridgeHandoffService {
         }
         requireCanonicalScope(scope);
         requireBearerSha256(bearerSha256);
+        // 아래 상태 읽기부터 동의 시각까지 5초 이하여야 하므로 읽기 직전에 기준점을 잡는다(계약 §5.5).
         ConsentClock.Span time = consentClock.begin();
         Optional<AccountStatusMirror> stored = accountStatus.read(accountId);
         if (stored.isEmpty() || stored.get().status() != AccountStatus.ACTIVE) {
