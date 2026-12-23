@@ -165,6 +165,7 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
 - `withdraw`는 삭제 요청 처리의 한 단계다. 먼저 [`dev-ai-account-erasure.md`](dev-ai-account-erasure.md) §4의 `start`로 대장에 접수를 남긴 뒤 실행한다. 확인 모드 뒤 `version`이 바뀌면 7로 끝나고 쓰지 않는다.
 - 종료 코드: 0 변경함(확인 모드: 변경할 수 있음), 1 저장소 장애(결과를 모를 수 있다. 같은 명령을 다시 실행한다), 2 입력 오류, 3 거부, 4 대상 없음, 5 이미 그 상태, 6 할 수 없는 변경, 7 경합 또는 `version` 불일치.
   - 6은 인증 전(`INACTIVE`) 계정, `WITHDRAWN` 계정의 정지·해제, Dev AI 가입 기록이 없는 다른 제품 계정이다. 쓰지 않는다.
+- **백업을 탈퇴 전 시점으로 복원한 계정에만** 끝에 `--restored --ticket <접수 번호> --withdrawn-at <대장의 처음 withdrawn_at>`을 붙인다(확인 모드와 실행 모두). 셋을 함께 붙여야 하고 지난 시각만 받는다. `withdrawnAt`만 처음 값으로 쓰고, 두 폐기 시각은 평소처럼 올리며 낮추지 않는다. 이미 `withdrawnAt`이 있는 계정에는 쓰지 않는다. 확인 모드가 보여 주는 시각을 대장과 비교한 뒤 실행한다. 감사 동작은 `DEV_AI_WITHDRAW_RESTORED`이고 사유 앞에 `복원 재적용 <접수 번호>`가 붙는다.
 - `withdraw`를 다시 실행하면 5로 끝나고, 남아 있던 미완료 회수 표식을 닫는다.
 - 감사: 상태와 같은 트랜잭션으로 `DEV_AI_SUSPEND`·`DEV_AI_UNSUSPEND`·`DEV_AI_WITHDRAW` 항목을 남긴다. 실행 주체 ARN과 사유가 들어간다. `dev_ai_audit` 줄의 operation은 `SUSPEND`·`UNSUSPEND`·`WITHDRAW`다.
 - 권한은 §3-1과 같다. 새 권한은 없다.

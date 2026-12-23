@@ -5,6 +5,7 @@ import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatus
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorRevokeResult;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorStatusCommand;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorStatusResult;
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.RestoredWithdrawal;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -32,9 +33,9 @@ public final class SpringRevokeExecutor implements RevokeExecutor, StatusExecuto
 
     @Override
     public OperatorStatusResult changeStatus(UUID accountId, OperatorStatusCommand command, String operator, String reason,
-                                             Long expectedVersion, TrustedDevTarget target) {
+                                             Long expectedVersion, RestoredWithdrawal restored, TrustedDevTarget target) {
         return withContext(target, context -> context.getBean(AccountStatusCommandService.class)
-                .changeStatusByOperator(accountId, command, operator, reason, expectedVersion));
+                .changeStatusByOperator(accountId, command, operator, reason, expectedVersion, restored));
     }
 
     private static <T> T withContext(TrustedDevTarget target, java.util.function.Function<ConfigurableApplicationContext, T> work) {

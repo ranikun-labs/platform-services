@@ -201,8 +201,8 @@ class ErasureTest(unittest.TestCase):
     def plan_args(self):
         return ["plan", *BASE, "--ticket", TICKET, "--plan", str(self.plan_file)]
 
-    def execute_args(self, plan):
-        return ["execute", *BASE, "--ticket", TICKET, "--plan", str(self.plan_file), "--plan-hash", plan["plan_hash"],
+    def execute_args(self, plan, mail_suppression="not-listed"):
+        return ["execute", *BASE, "--mail-suppression", mail_suppression, "--ticket", TICKET, "--plan", str(self.plan_file), "--plan-hash", plan["plan_hash"],
                 "--ledger", str(self.ledger), "--approval", APPROVAL, "--confirm", plan["confirm"], "--execute"]
 
     def verify(self, person, plan):
@@ -471,13 +471,14 @@ class ErasureTest(unittest.TestCase):
         me = self.add(Person("me"))
         self.assertEqual(self.run_tool(me, *self.execute_args(self.make_plan(me)))[0], tool.OK)
         self.assertEqual([e["step"] for e in self.entries()], [
-            "request_started", "erase_started", "erase_finished", "history_erase_started", "history_erase_finished",
+            "request_started", "mail_suppression", "erase_started", "erase_finished", "history_erase_started", "history_erase_finished",
             "signup_and_history_zero"])
         for entry in self.entries():
             self.assertEqual({k: v for k, v in entry.items() if k not in ("at", "step", "counts")}, {
-                "accountId": me.id, "target": "withdrawn_account", "withdrawn_at": NOW, "ticket": TICKET, "result": "OK",
+                "accountId": me.id, "target": "withdrawn_account", "withdrawn_at": NOW, "ticket": TICKET,
+                "result": "NOT_LISTED" if entry["step"] == "mail_suppression" else "OK",
                 "approval": APPROVAL, "executor": "local", "tool_version": tool.TOOL_VERSION})
-        self.assertEqual(self.entries()[2]["counts"]["profile"], 1)
+        self.assertEqual(self.entries()[3]["counts"]["profile"], 1)
         self.assertEqual([p.stat().st_mode & 0o777 for p in (self.plan_file, self.ledger)], [0o600, 0o600])
         self.assert_no_personal_data(me)
 
@@ -531,6 +532,36 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(self.start(Person("ghost"))[1], [{"stopped": "STATUS_ROW_MISSING"}])
         self.assertEqual(self.dump(), before)
 
+    def test_start_after_withdraw_records_the_withdrawal_time_once(self):
+        me = self.add(Person("me", state="ACTIVE", access="GRANTED"))
+        self.put("status", {k: v for k, v in me.status.items() if k != "withdrawnAt"})
+        self.start(me)
+        self.assertEqual([e["withdrawn_at"] for e in self.entries()], [None])
+        self.put("status", {**me.status, "accountStatus": "WITHDRAWN", "devAiAccess": "REVOKED", "withdrawnAt": NOW - 5})
+        shown = [self.start(me)[1][0] for _ in range(3)]
+        self.assertEqual([(e["step"], e["withdrawn_at"]) for e in self.entries()],
+                         [("request_started", None), ("withdrawal_recorded", NOW - 5)])
+        self.assertEqual([s["withdrawal_time_recorded"] for s in shown], [True] * 3)
+        self.assertNotIn(str(NOW - 5), self.output)
+
+    def test_erasing_stops_when_the_withdrawal_time_differs_from_the_ledger(self):
+        me = self.finishable(days=95)
+        first = me.status["withdrawnAt"]
+        self.put("identity", {"pk": "ACCT#" + me.id, "sk": "AUDIT#new", "at": NOW})  # execute가 지울 행
+        # 복원 작업 기록처럼 계정 번호가 없는 줄은 비교에 쓰지 않는다(runbook §3).
+        kept = json.dumps({"accountId": None, "step": "restore_markers_raised", "ticket": "RPL-1", "at": "x",
+                           "revokedAfter": NOW, "mcpRevokedAfter": NOW}) + "\n" + self.ledger.read_text()
+        self.ledger.write_text(kept)
+        for other in (first + 1, first - DAY):
+            self.put("status", {**me.status, "withdrawnAt": other})
+            self.refuses(me, tool.REFUSED, "WITHDRAWN_AT_MISMATCH", self.finish_args(me))
+            self.refuses(me, tool.REFUSED, "WITHDRAWN_AT_MISMATCH", self.execute_args(self.make_plan(me)))
+            self.assertEqual(self.ledger.read_text(), kept)
+        self.assertNotIn(str(first), self.output)
+        self.put("status", me.status)
+        self.assertEqual(self.run_tool(me, *self.execute_args(self.make_plan(me)))[0], tool.OK)
+        self.assertEqual(self.run_tool(me, *self.finish_args(me))[0], tool.OK)
+
     # ----- 거부 -----
 
     def test_every_confirmation_is_required(self):
@@ -556,6 +587,31 @@ class ErasureTest(unittest.TestCase):
         edited["rows"].popitem()
         self.plan_file.write_text(json.dumps(edited))
         self.refuses(me, tool.REFUSED, "PLAN_HASH_MISMATCH", good)
+
+    def test_mail_suppression_result_is_required_and_recorded_before_erasing(self):
+        for person in (Person("me"), Person("new", verified=False)):
+            with self.subTest(verified=person.verified):
+                self.add(person)
+                self.ledger.write_text("")
+                plan = self.make_plan(person)
+                without = [a for a in self.execute_args(plan) if a not in ("--mail-suppression", "not-listed")]
+                self.refuses(person, tool.USAGE, "INVALID_ARGUMENTS", without)
+                self.refuses(person, tool.USAGE, "INVALID_ARGUMENTS", self.execute_args(plan, person.email))
+                self.refuses(person, tool.REFUSED, "MAIL_SUPPRESSION_NOT_CLEARED", self.execute_args(plan, "failed"))
+                self.assertEqual((self.entries()[-1]["step"], self.entries()[-1]["result"]), ("mail_suppression", "FAILED"))
+                self.assertEqual(self.run_tool(person, *self.execute_args(plan, "deleted"))[0], tool.OK)
+                steps = [(e["step"], e["result"]) for e in self.entries()]
+                self.assertLess(steps.index(("mail_suppression", "DELETED")), steps.index(("erase_started", "OK")))
+                self.assert_no_personal_data(person)
+
+    def test_failed_mail_suppression_is_not_an_unfinished_erase(self):
+        new = self.add(Person("new", verified=False))
+        plan = self.make_plan(new)
+        self.refuses(new, tool.REFUSED, "MAIL_SUPPRESSION_NOT_CLEARED", self.execute_args(plan, "failed"))
+        self.db.delete_item(TableName=T["status"], Key={"accountId": typed(new.id)})
+        before = self.dump()
+        self.assertNotEqual(self.run_tool(new, *self.execute_args(plan))[0], tool.OK)
+        self.assertEqual(self.dump(), before)
 
     def test_only_completely_withdrawn_accounts_are_accepted(self):
         for state in ("ACTIVE", "SUSPENDED"):
@@ -803,6 +859,7 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(self.run_tool(me, *self.execute_args(self.make_plan(me)))[0], tool.OK)
         me.status.update(withdrawnAt=NOW - days * DAY)
         self.put("status", me.status)
+        self.ledger_says_withdrawn(NOW - days * DAY)
         me.oauth[10:11] = []
         self.drop("oauth", {"pk": "RevokeRetry#old-" + me.grant})
         for row in me.oauth:
@@ -813,6 +870,10 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(me.login_token["sk"], "TOKEN")
         self.put("identity", me.login_token)
         return me
+
+    def ledger_says_withdrawn(self, at):
+        """대장의 탈퇴 시각을 at으로 맞춘다. 상태 행만 과거로 옮긴 시험이 실제 순서와 같은 대장을 갖게 한다."""
+        self.ledger.write_text("".join(json.dumps({**e, "withdrawn_at": at}) + "\n" for e in self.entries()))
 
     def finish_args(self, person, rows=3, execute=True):
         return ["finish", *BASE, "--ticket", TICKET, "--ledger", str(self.ledger), "--approval", APPROVAL,
@@ -847,6 +908,7 @@ class ErasureTest(unittest.TestCase):
             code, lines = self.run_tool(me, *self.finish_args(me, execute=False))
             self.assertEqual((code, lines[0]["past_upper_bound"]), (tool.OK, over), lines)
         # 상한을 넘겨도 끝나지 않은 폐기 재시도가 있으면 지우지 않고, 미리보기는 넘긴 사실을 그대로 알린다.
+        self.ledger_says_withdrawn(NOW - 100 * DAY - 1)
         self.put("oauth", {"pk": "RevokeRetry#" + me.grant, "retryGrantId": me.grant})
         shown = self.run_tool(me, *self.finish_args(me, execute=False))[1][0]
         self.assertEqual((shown["past_upper_bound"], shown["finish_blockers"]["revoke_retry"]), (True, 1), shown)
@@ -872,6 +934,11 @@ class ErasureTest(unittest.TestCase):
 
     def test_account_restored_from_a_backup_is_erased_again_from_every_point(self):
         me = self.finishable(days=95)
+        first = me.status["withdrawnAt"]
+        # 이 접수를 처음 처리하던 때의 대장이다. 첫 줄은 탈퇴 처리 전이라 탈퇴 시각이 없다.
+        entries = [{**e, "withdrawn_at": first} for e in self.entries()]
+        entries[0]["withdrawn_at"] = None
+        self.ledger.write_text("".join(json.dumps(e) + "\n" for e in entries))
         self.assertEqual(self.run_tool(me, *self.finish_args(me))[0], tool.OK)
         gone = self.dump()
         withdrawn, everything = dict(me.status), [r for r in me.identity if r["pk"] != me.login_token["pk"]] + [me.login_token]
@@ -899,16 +966,43 @@ class ErasureTest(unittest.TestCase):
             self.restore(me, before, everything)
             self.assertEqual(self.start(me)[0], tool.OK)
             self.refuses(me, tool.REFUSED, "ACCOUNT_NOT_WITHDRAWN", self.plan_args())
-            # 운영자 CLI withdraw가 쓰는 값과 같다(DynamoOperatorStatusLocalTest). withdrawnAt은 다시 처리한 시각이다.
-            self.put("status", {**before, "accountStatus": "WITHDRAWN", "version": 3, "devAiAccess": "REVOKED",
-                                "withdrawnAt": NOW, "revokedAfter": NOW + 10, "mcpRevokedAfter": NOW + 10})
+            # 운영자 CLI의 withdraw --restored가 쓰는 값과 같다
+            # (DynamoOperatorStatusLocalTest.aRestoredWithdrawalKeepsTheFirstTimeAndNeverLowersAMarker).
+            from_ledger = next(e["withdrawn_at"] for e in self.entries() if e["accountId"] == me.id and e["withdrawn_at"])
+            self.assertEqual(from_ledger, first)
+            again = {**before, "accountStatus": "WITHDRAWN", "version": 3, "devAiAccess": "REVOKED",
+                     "withdrawnAt": from_ledger, "revokedAfter": NOW + 10, "mcpRevokedAfter": NOW + 10}
+            self.put("status", again)
             code, lines = self.run_tool(me, *self.execute_args(self.make_plan(me)))
             self.assertEqual((code, lines[1]["remaining"], self.left(lines[1])), (tool.OK, 0, 0), lines)
-            self.assertEqual(lines[1]["finish_blockers"]["days_until_allowed"], 91)
-            # 대장에는 처음 탈퇴 시각이 그대로 남아 있다.
-            self.assertEqual(self.entries()[0]["accountId"], me.id)
-            self.assertIn(withdrawn["withdrawnAt"], [e["withdrawn_at"] for e in self.entries()])
+            self.assertEqual((lines[1]["finish_blockers"]["days_until_allowed"], lines[1]["past_upper_bound"]), (0, False))
+            # 처음 탈퇴한 날부터 센 100일이 지나면 표시된다.
+            with mock.patch.object(tool.time, "time", lambda: first + 100 * DAY + 1):
+                shown = self.run_tool(me, *self.finish_args(me, execute=False))[1][0]
+            self.assertEqual((shown["past_upper_bound"], shown["finish_blockers"]["days_until_allowed"]), (True, 0), shown)
+            finish_again()
         self.assert_no_personal_data(me, self.other)
+
+    def test_inventory_confirms_accounts_that_were_already_erased_when_restored(self):
+        """runbook §3의 6번. 다시 지울 행이 없는 계정도 0건을 확인할 수 있고, 모르는 행이 있으면 드러난다."""
+        me = self.finishable(days=95)
+
+        def shown():
+            code, lines = self.run_tool(me, "inventory", *BASE)
+            self.assertEqual(code, tool.OK, lines)
+            found = lines[0]
+            return found["account_status"], found["rows"], found["history_rows"], found["finish_rows"], \
+                found["finish_blockers"]["unknown_rows"]
+        self.refuses(me, tool.NOTHING, "NOTHING_TO_ERASE", self.plan_args())
+        status, rows, history, final, unknown = shown()
+        self.assertEqual((status, rows, history, unknown), ("WITHDRAWN", {}, {}, 0))
+        self.assertTrue(final)
+
+        self.assertEqual(self.run_tool(me, *self.finish_args(me))[0], tool.OK)
+        self.assertEqual(self.start(me)[1], [{"stopped": "STATUS_ROW_MISSING"}])
+        self.assertEqual(shown(), (None, {}, {}, {}, 0))
+        self.put("identity", {"pk": "ACCT#" + me.id, "sk": "NEWKIND#1"})
+        self.assertEqual(shown()[-1], 1)
 
     def test_finish_is_blocked_by_anything_unfinished(self):
         me = self.finishable()
@@ -926,7 +1020,9 @@ class ErasureTest(unittest.TestCase):
             self.refuses(me, tool.REFUSED, "FINISH_BLOCKED", self.finish_args(me))
             self.drop(table, row)
         self.put("status", {**me.status, "withdrawnAt": NOW - 90 * DAY})
+        self.ledger_says_withdrawn(NOW - 90 * DAY)
         self.refuses(me, tool.REFUSED, "FINISH_BLOCKED", self.finish_args(me))
+        self.ledger_says_withdrawn(me.status["withdrawnAt"])
         self.put("status", {**me.status, "accountStatus": "SUSPENDED"})
         self.refuses(me, tool.REFUSED, "ACCOUNT_NOT_WITHDRAWN", self.finish_args(me))
         self.put("status", me.status)

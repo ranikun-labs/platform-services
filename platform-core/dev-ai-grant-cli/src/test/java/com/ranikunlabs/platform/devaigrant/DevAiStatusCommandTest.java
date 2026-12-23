@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.devaigrant;
 
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorStatusCommand;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorStatusResult;
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.RestoredWithdrawal;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorConflictException;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
@@ -13,6 +14,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -92,8 +94,46 @@ class DevAiStatusCommandTest {
         assertThat(run("withdraw", "--execute", "--version", "7")).isEqualTo(exit);
 
         assertThat(executor.last).isEqualTo("WITHDRAW|" + caller.arn + "|" + REASON + "|7");
+        assertThat(executor.lastRestored).isNull();
         assertThat(audit.records).containsExactly(outcome + "|" + caller.arn);
         assertThat(output()).doesNotContain(REASON);
+    }
+
+    @Test
+    void restoredWithdrawPassesTheLedgerTimeAndTicket() {
+        executor.row = Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 7, null, null, "GRANTED"));
+        String[] restored = {"--restored", "--ticket", "DSR-20260901-0001", "--withdrawn-at", "1788220800"};
+
+        assertThat(run("withdraw", restored)).isEqualTo(DevAiStatusCommand.EXIT_CHANGED);
+        assertThat(executor.changes).isZero();
+        assertThat(output()).contains("복원 재적용", "2026-09-01T00:00:00Z", "version=7");
+
+        assertThat(run("withdraw", "--execute", "--version", "7", restored[0], restored[1], restored[2], restored[3], restored[4]))
+                .isEqualTo(DevAiStatusCommand.EXIT_CHANGED);
+        assertThat(executor.last).isEqualTo("WITHDRAW|" + caller.arn + "|" + REASON + "|7");
+        assertThat(executor.lastRestored)
+                .isEqualTo(new RestoredWithdrawal("DSR-20260901-0001", Instant.ofEpochSecond(1_788_220_800L)));
+    }
+
+    @Test
+    void restoredInputIsRefusedUnlessCompletePastAndForWithdraw() {
+        String future = Long.toString(Instant.now().getEpochSecond() + 3_600);
+        for (String[] bad : new String[][] {
+                {"withdraw", "--withdrawn-at", "1788220800"},
+                {"withdraw", "--restored", "--withdrawn-at", "1788220800"},
+                {"withdraw", "--ticket", "DSR-20260901-0001", "--withdrawn-at", "1788220800"},
+                {"withdraw", "--restored", "--ticket", "DSR-1", "--withdrawn-at", "1788220800"},
+                {"withdraw", "--restored", "--ticket", "DSR-20260901-0001", "--withdrawn-at", "0"},
+                {"withdraw", "--restored", "--ticket", "DSR-20260901-0001", "--withdrawn-at", "1788220800000"},
+                {"withdraw", "--restored", "--ticket", "DSR-20260901-0001", "--withdrawn-at", future},
+                {"withdraw", "--execute", "--restored", "--ticket", "DSR-20260901-0001", "--withdrawn-at", "1788220800"},
+                {"suspend", "--restored", "--ticket", "DSR-20260901-0001", "--withdrawn-at", "1788220800"},
+                {"suspend", "--execute", "--restored", "--ticket", "DSR-20260901-0001", "--withdrawn-at", "1788220800"}}) {
+            assertThat(run(bad[0], java.util.Arrays.copyOfRange(bad, 1, bad.length))).as(String.join(" ", bad))
+                    .isEqualTo(DevAiStatusCommand.EXIT_USAGE);
+        }
+        assertThat(caller.calls).isZero();
+        assertThat(executor.calls).isZero();
     }
 
     @Test
@@ -141,6 +181,7 @@ class DevAiStatusCommandTest {
         int calls;
         int changes;
         String last;
+        RestoredWithdrawal lastRestored;
 
         @Override
         public Optional<AccountStatusMirror> inspect(UUID accountId, TrustedDevTarget target) {
@@ -150,9 +191,10 @@ class DevAiStatusCommandTest {
 
         @Override
         public OperatorStatusResult changeStatus(UUID accountId, OperatorStatusCommand command, String operator, String reason,
-                                                 Long expectedVersion, TrustedDevTarget target) {
+                                                 Long expectedVersion, RestoredWithdrawal restored, TrustedDevTarget target) {
             calls++;
             changes++;
+            lastRestored = restored;
             last = command + "|" + operator + "|" + reason + "|" + expectedVersion;
             if (failure != null) {
                 throw failure;
