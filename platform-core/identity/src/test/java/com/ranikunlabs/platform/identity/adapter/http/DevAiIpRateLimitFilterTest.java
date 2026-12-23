@@ -181,6 +181,34 @@ class DevAiIpRateLimitFilterTest {
         assertThat(chain.getRequest()).isNotNull();
     }
 
+    /** 인터넷에서 온 요청의 주소일 수 없는 대역은 세지 않고 503이다. 대역 바로 밖의 공개 주소는 그대로 센다. */
+    @Test
+    void requireClientIpRejectsNonPublicRangesAndKeepsTheirPublicNeighbours() throws Exception {
+        List<String> refused = List.of("10.0.0.0", "10.255.255.255", "172.16.0.0", "172.31.255.255", "192.168.0.0", "192.168.255.255",
+                "100.64.0.0", "100.127.255.255", "169.254.0.0", "169.254.255.255", "::ffff:10.0.0.5", "::ffff:100.64.0.5",
+                "fc00::", "fd00::5", "fdff:ffff::1", "fe80::", "febf::1");
+        List<String> counted = List.of("9.255.255.255", "11.0.0.0", "172.15.255.255", "172.32.0.0", "192.167.255.255", "192.169.0.0",
+                "100.63.255.255", "100.128.0.0", "169.253.255.255", "169.255.0.0", "::ffff:203.0.113.7",
+                "2001:db8::1", "2606:4700::1111", "2a00:1450::1");
+        RecordingLimiter limiter = new RecordingLimiter();
+        DevAiIpRateLimitFilter filter = new DevAiIpRateLimitFilter(Map.of(LOGIN, LOGIN_BUCKET), Set.of(), limiter, true);
+        for (String address : refused) {
+            MockHttpServletResponse response = new MockHttpServletResponse();
+            MockFilterChain chain = new MockFilterChain();
+            filter.doFilter(post(LOGIN, address), response, chain);
+            assertThat(response.getStatus()).as(address).isEqualTo(503);
+            assertThat(response.getContentAsString()).as(address).isEqualTo(DevAiIpRateLimitFilter.UNAVAILABLE_BODY);
+            assertThat(chain.getRequest()).as(address).isNull();
+        }
+        assertThat(limiter.addresses).isEmpty();
+        for (String address : counted) {
+            MockFilterChain chain = new MockFilterChain();
+            filter.doFilter(post(LOGIN, address), new MockHttpServletResponse(), chain);
+            assertThat(chain.getRequest()).as(address).isNotNull();
+        }
+        assertThat(limiter.addresses).isEqualTo(counted);
+    }
+
     /** 플래그가 꺼진 로컬·ECS 경로는 기존 동작을 그대로 쓴다(루프백도 계수한다). */
     @Test
     void flagOffKeepsExistingBehaviourForLoopbackAddress() throws Exception {
