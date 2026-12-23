@@ -6,11 +6,12 @@ import com.ranikunlabs.platform.identity.adapter.persistence.FinanceReferenceAcc
 import com.ranikunlabs.platform.identity.adapter.security.IdentityCredentialAdapter;
 import com.ranikunlabs.platform.identity.adapter.token.FinanceReferenceJwtAccessTokenIssuer;
 import com.ranikunlabs.platform.identity.application.FinanceReferenceAccessService;
+import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
 import com.ranikunlabs.platform.identity.application.port.AccountStatusPort;
 import com.ranikunlabs.platform.identity.application.port.CredentialPort;
 import com.ranikunlabs.platform.identity.application.port.FinanceReferenceEnrollmentPort;
-import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
@@ -49,11 +50,13 @@ class FinanceReferenceStoreConfiguration {
     /**
      * DynamoDB store: login only (RPL-564). Reuses the general-path ports. Admission needs both an ACTIVE account
      * (contract §3.3) and a GRANTED Finance entitlement (appendix M.2). The configured allowlist is still validated,
-     * but it does not admit an account by itself in this store.
+     * but it does not admit an account by itself in this store. Startup needs an explicit DEV environment marker.
      */
     @Configuration(proxyBeanMethods = false)
     @Conditional(IdentityStore.DynamoCondition.class)
     static class DynamoStoreConfiguration {
+
+        private static final String FAILURE_MIN_RESPONSE = "platform.identity.dev-ai-auth.verification-min-response-millis";
 
         @Bean
         FinanceReferenceAccessService financeReferenceAccessService(
@@ -63,23 +66,32 @@ class FinanceReferenceStoreConfiguration {
                 DynamoDbClient dynamo,
                 Set<UUID> financeReferenceSelectedAccountIds,
                 FinanceReferenceJwtAccessTokenIssuer tokenIssuer,
+                ObjectProvider<ResponseTimeFloor.Timing> timing,
                 Environment environment
         ) {
+            FinanceReferenceConfigurationGuard.requireDevEnvironment(environment);
             FinanceReferenceEnrollmentPort entitlement = new DynamoFinanceEnrollmentAdapter(dynamo,
                     IdentityDynamoStoreConfiguration.requiredProperty(environment, IdentityDynamoStoreConfiguration.IDENTITY_TABLE));
-            CredentialPort storeCredentials = (loginId, password) -> {
-                try {
-                    return credentials.authenticate(loginId, password);
-                } catch (IllegalStateException keyUnavailable) {
-                    // The index key could not be loaded. Report it as an unavailable store, not as bad credentials.
-                    throw new AccountStatusStoreException("credential key is unavailable", keyUnavailable);
-                }
+            FinanceReferenceEnrollmentPort admission = accountId -> {
+                // Always read both, so the number of lookups does not depend on the account.
+                boolean active = accountStatus.findStatus(accountId).filter(AccountStatus.ACTIVE::equals).isPresent();
+                boolean granted = entitlement.isFinanceEnrolled(accountId);
+                return active && granted;
             };
-            return new FinanceReferenceAccessService(
-                    storeCredentials, Set.of(),
-                    accountId -> accountStatus.findStatus(accountId).filter(AccountStatus.ACTIVE::equals).isPresent()
-                            && entitlement.isFinanceEnrolled(accountId),
-                    tokenIssuer, true);
+            return FinanceReferenceAccessService.withAttemptLimit(credentials, admission, tokenIssuer,
+                    new ResponseTimeFloor(failureMinResponseMillis(environment),
+                            timing.getIfAvailable(ResponseTimeFloor.Timing::system)));
+        }
+
+        /** The Dev AI login setting with the same default and limits, so both logins on this store behave alike. */
+        private static long failureMinResponseMillis(Environment environment) {
+            long millis = environment.getProperty(FAILURE_MIN_RESPONSE, Long.class,
+                    DevAiAuthProperties.DEFAULT_VERIFICATION_MIN_RESPONSE_MILLIS);
+            if (millis < 1 || millis > DevAiAuthProperties.MAX_VERIFICATION_MIN_RESPONSE_MILLIS) {
+                throw new IllegalStateException(FAILURE_MIN_RESPONSE + " must be between 1 and "
+                        + DevAiAuthProperties.MAX_VERIFICATION_MIN_RESPONSE_MILLIS);
+            }
+            return millis;
         }
     }
 }
