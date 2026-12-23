@@ -30,4 +30,21 @@ public record AccountStatusMirror(
     public boolean devAiGranted() {
         return "GRANTED".equals(devAiAccess);
     }
+
+    /**
+     * 이 시각에 발급된 Access를 받는지(계약 부록 P.6). 발급 시각이 {@code revokedAfter} 이하이거나(같은 초 포함) 없으면 받지 않는다.
+     * 여유는 폐기 시각을 쓸 때 이미 더하므로 여기서는 더하지 않는다.
+     */
+    public boolean acceptsAccessIssuedAt(Long issuedAt) {
+        return issuedAt != null && isAfter(issuedAt, revokedAfter);
+    }
+
+    /** 새 연결의 동의에 쓰는 Access의 판정. {@link #acceptsAccessIssuedAt}에 더해 {@code mcpRevokedAfter}도 본다. */
+    public boolean acceptsConsentAccessIssuedAt(Long issuedAt) {
+        return acceptsAccessIssuedAt(issuedAt) && isAfter(issuedAt, mcpRevokedAfter);
+    }
+
+    private static boolean isAfter(long issuedAt, Long marker) {
+        return marker == null || issuedAt > marker;
+    }
 }

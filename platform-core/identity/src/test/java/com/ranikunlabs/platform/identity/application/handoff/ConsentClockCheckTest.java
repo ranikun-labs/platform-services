@@ -111,7 +111,8 @@ class ConsentClockCheckTest {
 
     private void confirm() {
         service.createHandoff(account, "client-42", INTERACTION, "a".repeat(64), "t".repeat(43), "1".repeat(64),
-                "read write", LoginEvidence.password(Math.floorDiv(wallMillis, 1000L), INTERACTION, "login-ref"));
+                "read write", LoginEvidence.password(Math.floorDiv(wallMillis, 1000L), INTERACTION, "login-ref"),
+                Math.floorDiv(wallMillis, 1000L));
     }
 
     private void refusedForClock(String event) {
@@ -236,7 +237,7 @@ class ConsentClockCheckTest {
     void 벽시계를_읽지_못하면_소비_전과_후_모두_거부한다() {
         wallBroken = true;
         assertThatThrownBy(() -> service.createHandoff(account, "client-42", INTERACTION, "a".repeat(64), "t".repeat(43),
-                "1".repeat(64), "read write", LoginEvidence.password(NOW, INTERACTION, "login-ref")))
+                "1".repeat(64), "read write", LoginEvidence.password(NOW, INTERACTION, "login-ref"), NOW))
                 .isInstanceOfSatisfying(HandoffFailureException.class,
                         refused -> assertThat(refused.reason()).isEqualTo(Reason.CLOCK_UNRELIABLE));
         assertThat(consumed).isZero();

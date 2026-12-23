@@ -13,6 +13,8 @@ public class HandoffFailureException extends RuntimeException {
         ACCOUNT_NOT_ACTIVE,
         /** Dev AI eligibility is not exactly GRANTED (contract §3.10). Absent, REVOKED, and other values are refused. */
         DEV_AI_NOT_GRANTED,
+        /** Access의 발급 시각이 지금 읽은 폐기 시각 이하이거나 없다(부록 P.6). 동의 토큰은 소비하지 않는다. */
+        ACCESS_REVOKED,
         /** 이 연결 요청에 쓸 수 있는 최근 로그인이 아니다(부록 M.3). 이유는 응답에서 구분하지 않는다. */
         RECENT_LOGIN_REQUIRED,
         /** Google 로그인이고 연결 요청은 맞지만 유효한 연결 확인이 없다(부록 M.3·M.7). */

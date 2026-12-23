@@ -93,7 +93,7 @@ class ConsentTokenBearerBindingTest {
 
     private Reason confirmReason(String token, String accessToken) {
         try {
-            service.createHandoff(account, CLIENT, INTERACTION, BINDING, token, bearerHash(accessToken), "read write", LOGIN);
+            service.createHandoff(account, CLIENT, INTERACTION, BINDING, token, bearerHash(accessToken), "read write", LOGIN, NOW);
         } catch (HandoffFailureException refused) {
             return refused.reason();
         }
@@ -127,7 +127,7 @@ class ConsentTokenBearerBindingTest {
         when(handoffStore.putIfAbsent(any())).thenReturn(true);
         String token = service.issueConsentToken(account, CLIENT, INTERACTION, bearerHash(ACCESS_TOKEN_1), "read write", LOGIN);
 
-        service.createHandoff(account, CLIENT, INTERACTION, BINDING, token, bearerHash(ACCESS_TOKEN_1), "read write", LOGIN);
+        service.createHandoff(account, CLIENT, INTERACTION, BINDING, token, bearerHash(ACCESS_TOKEN_1), "read write", LOGIN, NOW);
 
         verify(handoffStore).putIfAbsent(any());
         assertThat(confirmReason(token, ACCESS_TOKEN_1)).isEqualTo(Reason.CONSENT_TOKEN_INVALID);

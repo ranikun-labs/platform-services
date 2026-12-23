@@ -84,7 +84,8 @@ final class DevAiConsentConfirmController {
         clients.require(request.clientId(), request.scope());
         HandoffGrant grant = handoffService.createHandoff(accountId, request.clientId(), request.interactionUid(),
                 request.bindingHash(), request.consentToken(), bearerSha256,
-                request.scope(), DevAiConsentBearerFilter.loginOf(authentication));
+                request.scope(), DevAiConsentBearerFilter.loginOf(authentication),
+                DevAiConsentBearerFilter.issuedAtOf(authentication));
         return response(HttpStatus.OK, new ConfirmResponse(grant.nonce(), grant.expiresAt()));
     }
 
@@ -97,6 +98,8 @@ final class DevAiConsentConfirmController {
     ResponseEntity<Object> refused(HandoffFailureException refused) {
         return switch (refused.reason()) {
             case ACCOUNT_NOT_ACTIVE, DEV_AI_NOT_GRANTED -> error(HttpStatus.FORBIDDEN, "DEV_AI_NOT_GRANTED");
+            // Bearer 필터의 폐기 시각 거부와 같은 응답이다(부록 P.6).
+            case ACCESS_REVOKED -> error(HttpStatus.UNAUTHORIZED, "UNAUTHENTICATED");
             // 401이 아니다. 401이면 화면이 토큰 갱신으로 처리해 같은 거부를 되풀이할 수 있다(부록 M.3).
             case RECENT_LOGIN_REQUIRED -> error(HttpStatus.FORBIDDEN, "RECENT_LOGIN_REQUIRED");
             case CONNECT_CONFIRMATION_REQUIRED -> response(HttpStatus.FORBIDDEN,
