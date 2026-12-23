@@ -26,6 +26,19 @@ import java.util.UUID;
 @Configuration(proxyBeanMethods = false)
 class FinanceReferenceStoreConfiguration {
 
+    private static final String FAILURE_MIN_RESPONSE = "platform.identity.dev-ai-auth.verification-min-response-millis";
+
+    /** The Dev AI login setting with the same default and limits, so both logins on this store behave alike. */
+    static long failureMinResponseMillis(Environment environment) {
+        long millis = environment.getProperty(FAILURE_MIN_RESPONSE, Long.class,
+                DevAiAuthProperties.DEFAULT_VERIFICATION_MIN_RESPONSE_MILLIS);
+        if (millis < 1 || millis > DevAiAuthProperties.MAX_VERIFICATION_MIN_RESPONSE_MILLIS) {
+            throw new IllegalStateException(FAILURE_MIN_RESPONSE + " must be between 1 and "
+                    + DevAiAuthProperties.MAX_VERIFICATION_MIN_RESPONSE_MILLIS);
+        }
+        return millis;
+    }
+
     /** PostgreSQL store: the existing composition, unchanged. */
     @Configuration(proxyBeanMethods = false)
     @Conditional(IdentityStore.JpaCondition.class)
@@ -56,8 +69,6 @@ class FinanceReferenceStoreConfiguration {
     @Conditional(IdentityStore.DynamoCondition.class)
     static class DynamoStoreConfiguration {
 
-        private static final String FAILURE_MIN_RESPONSE = "platform.identity.dev-ai-auth.verification-min-response-millis";
-
         @Bean
         FinanceReferenceAccessService financeReferenceAccessService(
                 IdentityDynamoStoreReadiness readiness,
@@ -81,17 +92,6 @@ class FinanceReferenceStoreConfiguration {
             return FinanceReferenceAccessService.withAttemptLimit(credentials, admission, tokenIssuer,
                     new ResponseTimeFloor(failureMinResponseMillis(environment),
                             timing.getIfAvailable(ResponseTimeFloor.Timing::system)));
-        }
-
-        /** The Dev AI login setting with the same default and limits, so both logins on this store behave alike. */
-        private static long failureMinResponseMillis(Environment environment) {
-            long millis = environment.getProperty(FAILURE_MIN_RESPONSE, Long.class,
-                    DevAiAuthProperties.DEFAULT_VERIFICATION_MIN_RESPONSE_MILLIS);
-            if (millis < 1 || millis > DevAiAuthProperties.MAX_VERIFICATION_MIN_RESPONSE_MILLIS) {
-                throw new IllegalStateException(FAILURE_MIN_RESPONSE + " must be between 1 and "
-                        + DevAiAuthProperties.MAX_VERIFICATION_MIN_RESPONSE_MILLIS);
-            }
-            return millis;
         }
     }
 }

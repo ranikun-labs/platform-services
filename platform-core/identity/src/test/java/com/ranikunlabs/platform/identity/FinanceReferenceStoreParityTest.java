@@ -8,7 +8,12 @@ import com.amazonaws.services.dynamodbv2.local.server.DynamoDBProxyServer;
 import com.ranikunlabs.platform.identity.adapter.devai.InMemorySecretFetcher;
 import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
 import com.ranikunlabs.platform.identity.adapter.http.FinanceReferenceAuthController;
+import com.ranikunlabs.platform.identity.adapter.devai.DevVerificationMailbox;
+import com.ranikunlabs.platform.identity.application.FinanceVerifiedSignupService;
+import com.ranikunlabs.platform.identity.application.FinanceVerifiedSignupService.SignupResult;
+import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
 import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
+import com.ranikunlabs.platform.identity.application.port.FinanceEntitlementGrantPort;
 import jakarta.persistence.EntityManagerFactory;
 import jakarta.servlet.Filter;
 import org.junit.jupiter.api.AfterAll;
@@ -417,6 +422,186 @@ class FinanceReferenceStoreParityTest {
                 .run(context -> assertThat(context).hasFailed());
     }
 
+    // ---- 가입, 이메일 인증, 자격 부여 ----------------------------------------------------
+
+    private static final String[] SIGNUP = {
+            "platform.identity.finance-reference.verified-signup.enabled=true",
+            "platform.identity.dev-ai-auth.code-ttl-seconds=600",
+            "platform.identity.dev-ai-auth.max-attempts=5",
+            "platform.identity.dev-ai-auth.resend-cooldown-seconds=60"};
+
+    private interface SignupBody {
+        void run(MockMvc mvc, FinanceVerifiedSignupService signup, FinanceEntitlementGrantPort grants,
+                 DevVerificationMailbox mailbox) throws Exception;
+    }
+
+    private static void signup(SignupBody body) {
+        createTables();
+        DevVerificationMailbox mailbox = new DevVerificationMailbox();
+        run(runner(dynamoProperties()).withPropertyValues(SIGNUP)
+                .withBean(DevVerificationMailbox.class, () -> mailbox)
+                .withBean(LazySecretKeyProvider.SecretFetcher.class,
+                        () -> new InMemorySecretFetcher().put("test-email-key-secret", new byte[32])),
+                (mvc, context) -> body.run(mvc, context.getBean(FinanceVerifiedSignupService.class),
+                        context.getBean(FinanceEntitlementGrantPort.class), mailbox));
+    }
+
+    private static List<Map<String, AttributeValue>> identityItems(String sk) {
+        return client.scan(b -> b.tableName(IDENTITY).consistentRead(true)).items().stream()
+                .filter(item -> sk.equals(item.get("sk").s())).toList();
+    }
+
+    private static Map<String, AttributeValue> onlyStatus() {
+        List<Map<String, AttributeValue>> rows = client.scan(b -> b.tableName(STATUS).consistentRead(true)).items();
+        assertThat(rows).hasSize(1);
+        return rows.get(0);
+    }
+
+    private static UUID onlyAccount() {
+        return UUID.fromString(onlyStatus().get("accountId").s());
+    }
+
+    @Test
+    void 가입은_INACTIVE이고_인증하면_ACTIVE이며_자격은_따로_부여해야_로그인된다() {
+        signup((mvc, signup, grants, mailbox) -> {
+            String email = "new@example.test";
+            assertThat(signup.signup("  New@Example.test ", PASSWORD)).isEqualTo(SignupResult.ACCEPTED);
+            assertThat(onlyStatus().get("accountStatus").s()).isEqualTo("INACTIVE");
+            assertThat(login(mvc, body(email, PASSWORD)).status()).isEqualTo(401);
+            assertThat(grants.grant(onlyAccount())).isEqualTo(FinanceEntitlementGrantPort.Result.ACCOUNT_NOT_ACTIVE);
+
+            String code = mailbox.peek(email).orElseThrow();
+            String wrong = code.equals("000000") ? "000001" : "000000";
+            assertThat(signup.confirm(email, PASSWORD, wrong)).isEqualTo(ConfirmOutcome.REJECTED);
+            assertThat(signup.confirm(email, PASSWORD, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
+            assertThat(signup.confirm(email, PASSWORD, code)).as("코드는 한 번만 쓴다").isEqualTo(ConfirmOutcome.REJECTED);
+            assertThat(onlyStatus().get("accountStatus").s()).isEqualTo("ACTIVE");
+            assertThat(onlyStatus()).as("제품 가입은 Dev AI 자격을 주지 않는다").doesNotContainKey("devAiAccess");
+            assertThat(identityItems("ENT#FINANCE_HARNESS")).as("인증만으로 자격을 주지 않는다").isEmpty();
+            assertThat(login(mvc, body(email, PASSWORD)).status()).isEqualTo(401);
+
+            assertThat(grants.grant(onlyAccount())).isEqualTo(FinanceEntitlementGrantPort.Result.GRANTED);
+            Map<String, AttributeValue> item = identityItems("ENT#FINANCE_HARNESS").get(0);
+            assertThat(item.get("state").s()).isEqualTo("GRANTED");
+            assertThat(item.get("source").s()).isEqualTo("operator");
+            assertThat(item).doesNotContainKey("revokedAt");
+            assertThat(login(mvc, body(email, PASSWORD)).status()).isEqualTo(200);
+
+            assertThat(grants.grant(onlyAccount())).isEqualTo(FinanceEntitlementGrantPort.Result.ALREADY_GRANTED);
+            assertThat(identityItems("ENT#FINANCE_HARNESS")).containsExactly(item);
+            assertThat(onlyStatus()).doesNotContainKey("devAiAccess");
+        });
+    }
+
+    @Test
+    void 가입_입력이_규칙에_맞지_않으면_아무것도_쓰지_않는다() {
+        signup((mvc, signup, grants, mailbox) -> {
+            for (String[] in : new String[][] {{"no-at-sign", PASSWORD}, {null, PASSWORD}, {"a@example.test", "short1"},
+                    {"a@example.test", "onlyletterslong"}, {"a@example.test", null}, {"a@example.test", "a1" + "x".repeat(71)}}) {
+                assertThat(signup.signup(in[0], in[1])).isEqualTo(SignupResult.INVALID_INPUT);
+            }
+            assertThat(client.scan(b -> b.tableName(IDENTITY)).items()).isEmpty();
+        });
+    }
+
+    @Test
+    void 동시에_또는_다시_가입해도_계정과_메일은_하나다() {
+        signup((mvc, signup, grants, mailbox) -> {
+            String email = "race@example.test";
+            var results = concurrently(8, () -> signup.signup(email, PASSWORD));
+            assertThat(results).containsOnly(SignupResult.ACCEPTED);
+            assertThat(signup.signup(email, PASSWORD)).as("응답 유실 뒤 재시도").isEqualTo(SignupResult.ACCEPTED);
+
+            onlyAccount();
+            assertThat(identityItems("PROFILE")).hasSize(1);
+            assertThat(identityItems("CRED#PASSWORD")).hasSize(1);
+            assertThat(mailbox.sentCount(email)).isEqualTo(1);
+            assertThat(signup.confirm(email, PASSWORD, mailbox.peek(email).orElseThrow())).isEqualTo(ConfirmOutcome.CONFIRMED);
+
+            var before = dump();
+            assertThat(signup.signup(email, "Another-Pass789")).as("이미 있는 계정도 같은 결과").isEqualTo(SignupResult.ACCEPTED);
+            assertThat(dump()).containsExactlyInAnyOrderElementsOf(before);
+        });
+    }
+
+    @Test
+    void 코드가_맞아도_가입할_때의_비밀번호가_아니면_활성화하지_않는다() {
+        signup((mvc, signup, grants, mailbox) -> {
+            String email = "owner@example.test";
+            signup.signup(email, PASSWORD);
+            signup.signup(email, "Another-Pass789");
+            String code = mailbox.peek(email).orElseThrow();
+
+            assertThat(signup.confirm(email, "Another-Pass789", code)).isEqualTo(ConfirmOutcome.REJECTED);
+            assertThat(onlyStatus().get("accountStatus").s()).isEqualTo("INACTIVE");
+            assertThat(identityItems("EMAILCODE").get(0).get("attempts").n()).as("코드 시도를 쓰지 않는다").isEqualTo("0");
+            assertThat(signup.confirm(email, PASSWORD, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
+        });
+    }
+
+    @Test
+    void 회수된_자격과_모르는_상태는_다시_부여되지_않고_동시_부여는_한_번만_쓴다() {
+        signup((mvc, signup, grants, mailbox) -> {
+            Account account = account("grant@example.test", "ACTIVE", false);
+            seedDynamo(account);
+            var results = concurrently(8, () -> grants.grant(account.id()));
+            assertThat(results).filteredOn(FinanceEntitlementGrantPort.Result.GRANTED::equals).hasSize(1);
+            assertThat(results).containsOnly(FinanceEntitlementGrantPort.Result.GRANTED,
+                    FinanceEntitlementGrantPort.Result.ALREADY_GRANTED);
+
+            for (String state : List.of("REVOKED", "LATER")) {
+                putEntitlement(account.id(), AttributeValue.fromS(state));
+                var before = dump();
+                assertThat(grants.grant(account.id())).isEqualTo(FinanceEntitlementGrantPort.Result.REFUSED);
+                assertThat(dump()).containsExactlyInAnyOrderElementsOf(before);
+            }
+            assertThat(login(mvc, body(account.loginId(), PASSWORD)).status()).isEqualTo(401);
+
+            for (String status : List.of("SUSPENDED", "WITHDRAWN", "INACTIVE")) {
+                Account stopped = account(status.toLowerCase() + "@example.test", status, false);
+                seedDynamo(stopped);
+                assertThat(grants.grant(stopped.id())).isEqualTo(FinanceEntitlementGrantPort.Result.ACCOUNT_NOT_ACTIVE);
+            }
+            assertThat(grants.grant(UUID.randomUUID())).isEqualTo(FinanceEntitlementGrantPort.Result.ACCOUNT_NOT_ACTIVE);
+        });
+    }
+
+    @Test
+    void 가입은_기본으로_꺼져_있고_필요한_조건이_없으면_기동하지_않는다() {
+        dynamo((mvc, context) -> {
+            assertThat(context.getBeansOfType(FinanceVerifiedSignupService.class)).isEmpty();
+            assertThat(context.getBeansOfType(FinanceEntitlementGrantPort.class)).isEmpty();
+        });
+        runner(dynamoProperties()).withPropertyValues(SIGNUP).run(context -> assertThat(context).as("발송 구현 없음").hasFailed());
+        var ready = runner(dynamoProperties()).withPropertyValues(SIGNUP)
+                .withBean(DevVerificationMailbox.class, DevVerificationMailbox::new);
+        ready.run(context -> assertThat(context).hasNotFailed());
+        ready.withPropertyValues("platform.identity.dev-ai-auth.max-attempts=0").run(context -> assertThat(context).hasFailed());
+        ready.withPropertyValues("platform.identity.finance-reference.signup.enabled=true")
+                .run(context -> assertThat(context).as("공개 가입 경로는 아직 열 수 없다").hasFailed());
+        jpaRunner().withPropertyValues(SIGNUP).withBean(DevVerificationMailbox.class, DevVerificationMailbox::new)
+                .run(context -> assertThat(context).as("PostgreSQL 모드").hasFailed());
+    }
+
+    private static <T> List<T> concurrently(int count, java.util.concurrent.Callable<T> action) throws Exception {
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(count)) {
+            var start = new java.util.concurrent.CountDownLatch(1);
+            List<java.util.concurrent.Future<T>> futures = new ArrayList<>();
+            for (int i = 0; i < count; i++) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    return action.call();
+                }));
+            }
+            start.countDown();
+            List<T> out = new ArrayList<>();
+            for (var future : futures) {
+                out.add(future.get());
+            }
+            return out;
+        }
+    }
+
     private static void assertReason(MockMvc mvc, Account account, String reason) throws Exception {
         List<String> lines = logsOf(() -> assertUnavailable(login(mvc, body(account.loginId(), PASSWORD))));
         assertThat(lines).filteredOn(line -> line.startsWith("Finance login unavailable"))
@@ -455,13 +640,17 @@ class FinanceReferenceStoreParityTest {
     // ---- 도우미 ----------------------------------------------------------------------
 
     private static void jpa(Body body) {
-        run(runner(
+        run(jpaRunner(), body);
+    }
+
+    private static WebApplicationContextRunner jpaRunner() {
+        return runner(
                 "platform.identity.datasource.url=" + POSTGRES.getJdbcUrl(),
                 "platform.identity.datasource.username=" + POSTGRES.getUsername(),
                 "platform.identity.datasource.password=" + POSTGRES.getPassword(),
                 "platform.identity.redis-host=127.0.0.1",
                 "platform.identity.redis-port=6379",
-                "platform.identity.redis-key-prefix=test:finance-parity:"), body);
+                "platform.identity.redis-key-prefix=test:finance-parity:");
     }
 
     private static void dynamo(Body body, String... extra) {
