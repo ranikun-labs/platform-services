@@ -3,14 +3,12 @@ package com.ranikunlabs.platform.identity.adapter.devai;
 import com.ranikunlabs.platform.identity.application.port.devai.ConnectCodeMailer;
 import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeSender.SendFailedException;
 import software.amazon.awssdk.services.sesv2.SesV2Client;
-import software.amazon.awssdk.services.sesv2.model.Body;
-import software.amazon.awssdk.services.sesv2.model.Content;
 import software.amazon.awssdk.services.sesv2.model.Destination;
 import software.amazon.awssdk.services.sesv2.model.EmailContent;
-import software.amazon.awssdk.services.sesv2.model.Message;
 import software.amazon.awssdk.services.sesv2.model.SendEmailRequest;
 
 import java.time.Duration;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -23,16 +21,24 @@ public final class SesConnectCodeMailer implements ConnectCodeMailer {
     private final Supplier<SesV2Client> clientFactory;
     private final String fromAddress;
     private final Duration timeout;
+    /** null이면 글자 메일만 보낸다. */
+    private final DevAiMailTemplate template;
     private volatile SesV2Client client;
 
-    /** 클라이언트는 기동(SnapStart init) 때가 아니라 첫 발송 때 만든다. */
+    /** 글자 메일만 보낸다. */
     public SesConnectCodeMailer(Supplier<SesV2Client> clientFactory, String fromAddress, Duration timeout) {
+        this(clientFactory, fromAddress, timeout, VerificationMailFormat.TEXT);
+    }
+
+    /** 클라이언트는 기동(SnapStart init) 때가 아니라 첫 발송 때 만든다. 서식은 여기서 한 번만 읽는다. */
+    public SesConnectCodeMailer(Supplier<SesV2Client> clientFactory, String fromAddress, Duration timeout, VerificationMailFormat format) {
         this.clientFactory = Objects.requireNonNull(clientFactory);
         this.timeout = Objects.requireNonNull(timeout);
         if (fromAddress == null || fromAddress.isBlank()) {
             throw new IllegalArgumentException("from address is required");
         }
         this.fromAddress = fromAddress;
+        this.template = DevAiMailTemplate.loadOrNull(format, "connect-code-ko");
     }
 
     @Override
@@ -44,9 +50,9 @@ public final class SesConnectCodeMailer implements ConnectCodeMailer {
             client().sendEmail(SendEmailRequest.builder()
                     .fromEmailAddress(fromAddress)
                     .destination(Destination.builder().toAddresses(email).build())
-                    .content(EmailContent.builder().simple(Message.builder()
-                            .subject(content("[Dev AI] 연결 확인 코드"))
-                            .body(Body.builder().text(content(text)).build()).build()).build())
+                    .content(EmailContent.builder().simple(DevAiMailTemplate.messageOrText(template, "[Dev AI] 연결 확인 코드", text,
+                            () -> Map.of("APP_NAME", DevAiMailTemplate.name(appName, 60), "CODE", DevAiMailTemplate.code(code),
+                                    "MINUTES", DevAiMailTemplate.minutes(ttlSeconds / 60)))).build())
                     .overrideConfiguration(call -> call.apiCallTimeout(timeout))
                     .build());
         } catch (RuntimeException failure) {
@@ -59,9 +65,5 @@ public final class SesConnectCodeMailer implements ConnectCodeMailer {
             client = clientFactory.get();
         }
         return client;
-    }
-
-    private static Content content(String data) {
-        return Content.builder().data(data).charset("UTF-8").build();
     }
 }

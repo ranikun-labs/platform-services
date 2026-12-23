@@ -239,7 +239,8 @@ public class DevAiAuthConfiguration {
     ) {
         var hmac = googleEmailKeyer(properties, fetcherProvider);
         ConnectCodeMailer mailer = "dev".equals(properties.sender()) ? mailbox.getObject()
-                : new SesConnectCodeMailer(() -> sesProvider.getIfAvailable(SesV2Client::create), properties.sesFromAddress(), CONNECT_MAIL_TIMEOUT);
+                : new SesConnectCodeMailer(() -> sesProvider.getIfAvailable(SesV2Client::create), properties.sesFromAddress(), CONNECT_MAIL_TIMEOUT,
+                        VerificationMailFormat.of(properties.verificationMail()));
         return new DevAiConnectCodeService(
                 new DynamoConnectCodeStore(dynamo, properties.identityTable(), hmac, CONFLICT_RETRY_DELAY_MILLIS),
                 new HmacConnectCodeHasher(hmac), mailer, clockProvider.getIfAvailable(Clock::systemUTC));
