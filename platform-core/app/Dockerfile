@@ -8,10 +8,12 @@ COPY app/build.gradle.kts app/build.gradle.kts
 COPY identity/build.gradle.kts identity/build.gradle.kts
 COPY shared-ai/build.gradle.kts shared-ai/build.gradle.kts
 COPY shared-audit/build.gradle.kts shared-audit/build.gradle.kts
+COPY document-hub/build.gradle.kts document-hub/build.gradle.kts
 COPY app/src app/src
 COPY identity/src identity/src
 COPY shared-ai/src shared-ai/src
 COPY shared-audit/src shared-audit/src
+COPY document-hub/src document-hub/src
 RUN --mount=type=secret,id=proxy_ca,required=false \
     set -eu; \
     config_dir="$(mktemp -d)"; \
