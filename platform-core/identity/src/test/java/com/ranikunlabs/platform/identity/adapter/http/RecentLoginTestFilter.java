@@ -23,7 +23,7 @@ public final class RecentLoginTestFilter {
             var original = context.getAuthentication();
             if (original != null) {
                 context.setAuthentication(new DevAiConsentBearerFilter.DevAiConsentAuthentication(
-                        original.getName(), JTI, LoginEvidence.password(loginAt, interactionUid, "login-ref")));
+                        original.getName(), JTI, LoginEvidence.password(loginAt, interactionUid, "login-ref"), loginAt));
             }
             chain.doFilter(request, response);
         };

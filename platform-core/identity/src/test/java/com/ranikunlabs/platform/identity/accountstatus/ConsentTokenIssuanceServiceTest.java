@@ -114,7 +114,7 @@ class ConsentTokenIssuanceServiceTest {
     void confirmWithAnUnavailableTokenStoreWritesNoHandoff() {
         when(tokens.consume(any())).thenThrow(new ConsentConfirmTokenStoreUnavailableException("down", null));
 
-        assertThatThrownBy(() -> service.createHandoff(account, "client-42", INTERACTION, BINDING, "t".repeat(43), BEARER, "read write", LOGIN))
+        assertThatThrownBy(() -> service.createHandoff(account, "client-42", INTERACTION, BINDING, "t".repeat(43), BEARER, "read write", LOGIN, NOW))
                 .isInstanceOf(ConsentConfirmTokenStoreUnavailableException.class);
         verify(store, never()).putIfAbsent(any());
     }

@@ -39,12 +39,14 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
         private final String accountId;
         private final String jti;
         private final LoginEvidence login;
+        private final long issuedAt;
 
-        DevAiConsentAuthentication(String accountId, String jti, LoginEvidence login) {
+        DevAiConsentAuthentication(String accountId, String jti, LoginEvidence login, long issuedAt) {
             super(List.of());
             this.accountId = accountId;
             this.jti = jti;
             this.login = login;
+            this.issuedAt = issuedAt;
             setAuthenticated(true);
         }
 
@@ -71,6 +73,11 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
     /** 이 필터가 검증한 Access의 로그인 증거. 다른 인증(제품 Bearer)에는 서버가 기록한 증거가 없으므로 NONE이고 동의에서 거부된다. */
     static LoginEvidence loginOf(Authentication authentication) {
         return authentication instanceof DevAiConsentAuthentication devAi ? devAi.login : LoginEvidence.NONE;
+    }
+
+    /** 이 필터가 검증한 Access의 발급 시각(iat, epoch 초). 다른 인증에는 없으므로 null이고 동의 확정에서 거부된다. */
+    static Long issuedAtOf(Authentication authentication) {
+        return authentication instanceof DevAiConsentAuthentication devAi ? devAi.issuedAt : null;
     }
 
     private final DevAiAccessTokenVerifier verifier;
@@ -102,10 +109,6 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
     static DevAiConsentBearerFilter activeAccountOnly(DevAiAccessTokenVerifier verifier, DevAiAccessTokenVerifier disconnectOnly,
                                                       AccountStatusMirrorPort accountStatus) {
         return new DevAiConsentBearerFilter(verifier, disconnectOnly, accountStatus);
-    }
-
-    private static boolean issuedAfter(DevAiAccessTokenVerifier.Verified token, Long marker) {
-        return marker == null || token.issuedAt() > marker;
     }
 
     @Override
@@ -149,8 +152,10 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
                 return;
             }
             // 계약 부록 P.6: 발급 시각이 폐기 시각 이하이면 거부한다. 연결 해제는 자격이 회수된 이용자도 쓰므로 revokedAfter만 본다.
-            if (!issuedAfter(token, stored.get().revokedAfter())
-                    || (revokePending != null && !issuedAfter(token, stored.get().mcpRevokedAfter()))) {
+            boolean accepted = revokePending == null
+                    ? stored.get().acceptsAccessIssuedAt(token.issuedAt())
+                    : stored.get().acceptsConsentAccessIssuedAt(token.issuedAt());
+            if (!accepted) {
                 reject(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHENTICATED");
                 return;
             }
@@ -159,7 +164,7 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
             return;
         }
         SecurityContextHolder.getContext().setAuthentication(new DevAiConsentAuthentication(
-                token.accountId().toString(), token.jti(), token.login()));
+                token.accountId().toString(), token.jti(), token.login(), token.issuedAt()));
         try {
             chain.doFilter(request, response);
         } finally {

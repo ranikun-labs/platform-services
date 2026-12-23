@@ -159,7 +159,7 @@ public class IdentityBridgeHandoffService {
     /**
      * Confirms consent and creates the one-time login bridge handoff (contract §10.2 G1, G2, G4).
      *
-     * <p>Order: format checks, mirror read (ACTIVE and Dev AI GRANTED), recent login (M.3), clock check, consent token consume,
+     * <p>Order: format checks, mirror read (ACTIVE and Dev AI GRANTED), recent login (M.3), access issue time (P.6), clock check, consent token consume,
      * clock check again, then one conditional PutItem. {@code consentedAt} is this Core's own server clock; the client never supplies it.
      * {@code consentedAt} is the consent marker, so no separate consent flag is written. The raw nonce is
      * returned once and never stored or logged.
@@ -169,6 +169,7 @@ public class IdentityBridgeHandoffService {
      * @param bindingHash  lowercase hex SHA-256 computed by the OAuth Lambda. Core checks only the format (M-9).
      * @param consentToken the one-time G4 confirmation token from the consent screen
      * @param bearerSha256 lowercase hex SHA-256 of the presented Bearer access token (RPL-447)
+     * @param accessIssuedAt the verified {@code iat} of that access token (epoch seconds). Absent is refused
      * @throws HandoffFailureException with a fixed reason for refusals
      * @throws com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException
      *         when the mirror cannot be read. This is fail-closed and is not a refusal reason.
@@ -181,7 +182,8 @@ public class IdentityBridgeHandoffService {
             String consentToken,
             String bearerSha256,
             String scope,
-            LoginEvidence login
+            LoginEvidence login,
+            Long accessIssuedAt
     ) {
         Objects.requireNonNull(accountId);
         if (clientId == null || clientId.isBlank()) {
@@ -210,6 +212,11 @@ public class IdentityBridgeHandoffService {
         }
         // 동의 토큰을 소비하기 전에 본다. 여기서 거부하면 토큰도 핸드오프도 그대로다.
         requireLoginFor(login, interactionUid, time.startSeconds());
+        // Bearer 필터와 같은 규칙을 지금 읽은 폐기 시각으로 판정한다(부록 P.6).
+        if (!stored.get().acceptsConsentAccessIssuedAt(accessIssuedAt)) {
+            LOG.info("dev ai request refused: reason=access_revoked");
+            throw new HandoffFailureException(Reason.ACCESS_REVOKED);
+        }
         // 시계 검사 1차(G2 (2-a)). 실패하면 토큰을 소비하지 않는다.
         time.check();
         switch (consentTokens.consume(new ConsentConfirmTokenPort.Claim(consentToken, accountId, clientId, interactionUid, bearerSha256, scope, login))) {
