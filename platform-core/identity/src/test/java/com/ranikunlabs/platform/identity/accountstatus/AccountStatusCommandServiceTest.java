@@ -694,7 +694,7 @@ class AccountStatusCommandServiceTest {
         /** 운영자 상태 변경은 실제 엔진으로 시험한다(DynamoOperatorStatusLocalTest). */
         @Override
         public WriteResult changeStatusByOperator(UUID accountId, AccountStatusMirror expected, AccountStatus next,
-                                                  long marker, Audit audit) {
+                                                  long marker, long withdrawnAt, Audit audit) {
             throw new UnsupportedOperationException();
         }
 
