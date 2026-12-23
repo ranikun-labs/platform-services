@@ -87,7 +87,7 @@ OAUTH_KINDS = TOKEN_KINDS | {
 SIGNUP = frozenset({"profile", "password", "login_failures", "email_code", "google_link", "terms_consent", *LOCKS.values()})
 HISTORY = frozenset({"login_family", "audit", "access_marker"})
 FINAL = frozenset({"oauth_DisconnectOp", "oauth_LoginInteraction"})
-# 알고 있지만 삭제할 때의 처리를 계약이 정하지 않은 기록과 그 이유. 하나라도 있으면 아무것도 지우지 않고 멈춘다.
+# 알고 있지만 삭제할 때의 처리를 계약이 정하지 않은 기록과 그 이유. 하나라도 있으면 더 지우지 않고 멈춘다.
 # 다른 제품의 이용 정보가 있는 계정은 이 절차의 대상이 아니다(부록 N 적용 범위). 정해지면 여기서 빼고 처리를 구현한다.
 UNDECIDED = {
     "general_session": "일반 로그인 세션을 삭제 절차에서 어떻게 다룰지 정해지지 않았다",
@@ -393,17 +393,26 @@ def require_unverified(status, found, min_days, mailbox_confirmed):
         raise Stop("SIGNUP_STILL_OPEN", REFUSED)
 
 
+NEEDS_DECISION = ("LEGACY_SIGNUP_NEEDS_REVIEW", "UNKNOWN_ROWS_FOUND", "PRODUCT_RECORDS_FOUND")
+
+
+def needs_decision(found):
+    """사람이 정하기 전에는 지우면 안 되는 이유. 없으면 None. 접수, 삭제, 이어서 지우기가 모두 이 판정을 쓴다."""
+    reasons = zip(NEEDS_DECISION, (found.lock_marked, found.unknown, found.undecided))
+    return next((code for code, present in reasons if present), None)
+
+
+def require_decided(found):
+    if reason := needs_decision(found):
+        raise Stop(reason, REFUSED)
+
+
 def require_eligible(status, found, mailbox_confirmed=False, min_days=UNVERIFIED_DAYS):
-    if found.lock_marked:
-        raise Stop("LEGACY_SIGNUP_NEEDS_REVIEW", REFUSED)
+    require_decided(found)
     if status and status["state"] == UNVERIFIED:
         require_unverified(status, found, min_days, mailbox_confirmed)
     else:
         require_closed(status)
-    if found.unknown:
-        raise Stop("UNKNOWN_ROWS_FOUND", REFUSED)
-    if found.undecided:
-        raise Stop("PRODUCT_RECORDS_FOUND", REFUSED)
     if found.open_markers:
         raise Stop("ACCESS_CHANGE_NOT_FINISHED", REFUSED)
     if len(found.signup) > MAX_ROWS:
@@ -718,6 +727,7 @@ def run_inventory(args, target, account):
 def run_start(args, target, account):
     """W1. 탈퇴 처리(W2)를 하기 전에 대장에 접수를 남긴다. 같은 계정의 진행 중 접수가 있으면 거부한다.
 
+    탈퇴 처리는 되돌릴 수 없으므로, 사람이 정해야 하는 기록이 있으면 첫 접수에서 거부한다.
     탈퇴 처리 뒤에 다시 실행하면 탈퇴 시각을 한 번만 남긴다.
     """
     with open_ledger(args, target) as book:
@@ -729,6 +739,7 @@ def run_start(args, target, account):
         ledger = book.about(account, "withdrawn_account", status["withdrawn_at"])
         already = ledger.open_step()
         if not already:
+            require_decided(take_inventory(target, account, status))
             ledger.write("request_started", {})
         elif status["withdrawn_at"] is not None and ledger.first_withdrawn_at() is None:
             ledger.write("withdrawal_recorded", {})
@@ -803,7 +814,8 @@ def report_verify(target, account, ledger, settle=False):
         # 탈퇴한 계정의 상태 행은 finish만 지운다. 그 전에 없어졌으면 정상이 아니므로 완료로 적지 않는다.
         raise Stop("STATUS_ROW_MISSING", REFUSED)
     found = take_inventory(target, account, status)
-    if settle and status is None and (found.signup or found.history):
+    stopped = needs_decision(found) if settle and status is None else None
+    if settle and status is None and not stopped and (found.signup or found.history):
         # 삭제와 겹친 요청이 주인 없는 행을 남긴 경우(N.4). 상태 행이 없음을 조건으로 이어서 지운다.
         erase_later(target, account, None, found.signup + found.history)
         found = take_inventory(target, account, status)
@@ -813,8 +825,10 @@ def report_verify(target, account, ledger, settle=False):
     done = "completed" if status is None else "signup_and_history_zero"
     ledger.write(done if remaining == 0 else "finish_verify_found_rows" if finishing else "verify_found_rows",
                  {"remaining": remaining, "retained": sum(found.retained.values()), "finish_rows": len(found.final)},
-                 "OK" if remaining == 0 else "ROWS_REMAIN")
+                 "OK" if remaining == 0 else stopped or "ROWS_REMAIN")
     say(step="verify", remaining=remaining, **summary(found, status))
+    if stopped:
+        raise Stop(stopped, REFUSED)
     return OK if remaining == 0 else LEFTOVER
 
 
@@ -933,7 +947,13 @@ def run_cleanup_unverified(args, target, _account):
         for account, (ticket_id, step, kind) in book.last_steps().items():
             unfinished = (ticket_id, kind) == (args.ticket, "unverified_account") and step not in Ledger.CLOSED
             if unfinished and read_status(target, account) is None:
-                code = report_verify(target, account, book.about(account, "unverified_account"), settle=True)
+                try:
+                    code = report_verify(target, account, book.about(account, "unverified_account"), settle=True)
+                except Stop as stop:
+                    if stop.code not in NEEDS_DECISION:
+                        raise
+                    say(stopped=stop.code)  # 이 계정만 남기고 나머지 계정의 확인은 계속한다.
+                    code = stop.exit_code
                 result["unconfirmed"] += code != OK
     say(step="cleanup-unverified", over_limit=over_limit, **result)
     return LEFTOVER if result["unconfirmed"] or over_limit else OK
