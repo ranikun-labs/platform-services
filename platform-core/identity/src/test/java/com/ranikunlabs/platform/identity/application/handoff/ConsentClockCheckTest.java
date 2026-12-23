@@ -28,9 +28,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.Callable;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -250,23 +250,31 @@ class ConsentClockCheckTest {
         assertThat(events.list).isEmpty();
     }
 
+    /** 먼저 읽은 요청이 비교하기 전에 다른 요청이 더 늦은 시각을 읽는 순서를 강제로 만든다. */
     @Test
     void 동시에_온_요청은_읽는_순서_때문에_거부되지_않는다() throws Exception {
-        ConsentClock real = new ConsentClock(Clock.systemUTC(), System::nanoTime);
-        try (var pool = Executors.newFixedThreadPool(8)) {
-            List<Callable<Long>> calls = new ArrayList<>();
-            for (int i = 0; i < 8; i++) {
-                calls.add(() -> {
-                    long last = 0;
-                    for (int n = 0; n < 5_000; n++) {
-                        last = real.begin().check();
-                    }
-                    return last;
-                });
+        AtomicReference<ConsentClock> shared = new AtomicReference<>();
+        FutureTask<Long> later = new FutureTask<>(() -> shared.get().begin().startSeconds());
+        Thread other = new Thread(later);
+        Clock interleaved = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { return this; }
+            @Override public Instant instant() { return Instant.ofEpochMilli(millis()); }
+            @Override public long millis() {
+                if (Thread.currentThread() == other) {
+                    return NOW * 1000 + 1_000;
+                }
+                other.start();
+                // 다른 요청이 끝까지 읽었거나, 이 요청이 비교를 마치기를 기다리며 막힐 때까지 기다린다.
+                while (other.getState() != Thread.State.BLOCKED && other.getState() != Thread.State.TERMINATED) {
+                    Thread.onSpinWait();
+                }
+                return NOW * 1000;
             }
-            for (Future<Long> done : pool.invokeAll(calls)) {
-                assertThat(done.get()).isPositive();
-            }
-        }
+        };
+        shared.set(new ConsentClock(interleaved, () -> 0L));
+
+        assertThat(shared.get().begin().startSeconds()).isEqualTo(NOW);
+        assertThat(later.get(10, TimeUnit.SECONDS)).isEqualTo(NOW + 1);
     }
 }
