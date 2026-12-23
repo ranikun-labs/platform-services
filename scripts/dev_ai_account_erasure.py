@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Dev AI 계정 삭제 운영자 도구 (RPL-626). 사용법: docs/runbooks/dev-ai-account-erasure.md
 
-inventory(기본, 읽기만) -> plan -> execute -> verify, 그리고 별도 명령 cleanup.
-execute와 cleanup은 --execute와 확인 문자열이 모두 맞을 때만 지운다.
+탈퇴한 계정(인증 계약 부록 N.2): start(W1) -> [운영자 CLI withdraw = W2] -> plan -> execute(W3-W5-1) -> 91일 뒤 finish(W6-W7)
+이메일 인증을 마치지 않은 계정(N.3): plan -> execute, 또는 7일이 지난 계정을 한 번에 cleanup-unverified
+읽기만: inventory(기본). 다시 확인: verify. 계정과 무관한 만료 기록 정리: cleanup
 
-- 지우는 것은 가입 정보(이메일·아이디·Google 잠금, 프로필, 비밀번호 해시, 인증 코드, 로그인 실패 횟수)뿐이다.
-- 인증된 계정은 정지(SUSPENDED)되고 회수된 뒤에만, 미인증 계정은 INACTIVE이고 자격·회수 값이 없을 때만 지운다.
+- 지우는 명령은 --execute와 확인 문자열이 모두 맞을 때만 지운다. 그 밖에는 미리보기다.
 - 외부 AI 연결 기록과 토큰은 지우지 않고 건수만 알린다(retained). ttl로 만료된다.
-- 상태 행·이력처럼 상태 행 단계에서 지울 기록은 건수만 알린다(deferred). 계약 발효 전이라 그 단계는 이 도구에 없다.
 - 계정 번호는 표준 입력으로만 받는다. 화면에는 건수만 남긴다. 계정 번호는 복원 뒤 재삭제용 대장에만 적는다.
 - 계정 번호로 바로 찾을 색인이 없어 테이블을 강한 일관성 Scan으로 끝까지 읽는다.
   한계: 한 테이블을 메모리에 올린다. 수십만 행이 되면 accountId 색인을 추가한다.
@@ -32,7 +31,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-TOOL_VERSION = "2"  # 대장에 남는다. 지우는 대상이나 조건을 바꾸면 올린다.
+TOOL_VERSION = "3"  # 대장에 남는다. 지우는 대상이나 조건을 바꾸면 올린다.
 REGION = "ap-northeast-2"
 # 기존 부여·회수 CLI(TrustedDevTarget)와 같은 고정 경로다. 값은 Terraform이 소유하고 이 도구는 읽기만 한다.
 SSM_PREFIX = "/dev/platform/devai-grant/"
@@ -44,24 +43,42 @@ PLAN_SECONDS = 30 * 60
 MAX_ROWS = 99  # 트랜잭션 한도 100개에서 계정 상태 확인 1개를 뺀다. 실제 계정은 10행 안팎이다.
 CONFLICT_ATTEMPTS = 3
 CLEANUP_GRACE_SECONDS = 3600
+DAY = 86400
+# 부록 N.2의 잠정 기간. 하한보다 오래 사는 토큰이 남아 있으면 live_tokens가 finish를 막는다.
+FLOOR_SECONDS, CEILING_SECONDS = 91 * DAY, 130 * DAY
+UNVERIFIED_DAYS = 7  # 부록 N.3.1의 잠정값. 실행할 때는 --min-days로 늘릴 수만 있다.
+MAX_ACCOUNTS_PER_RUN = 50
 
 UUID_RE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 TICKET_RE = re.compile(r"DSR-[0-9]{8}-[0-9]{4}")
 APPROVAL_RE = re.compile(r"[A-Z]{2,10}-[0-9]{1,6}(:[0-9]{1,10})?")
 
 OK, FAILED, USAGE, REFUSED, NOTHING, CHANGED, LEFTOVER = 0, 1, 2, 3, 4, 7, 8
+WITHDRAWN, UNVERIFIED = "WITHDRAWN", "INACTIVE"
+
+# 연령 확인과 약관 동의 기록(버전마다 한 행). 가입 동의 구현과 맞출 제안 이름이다. 정해진 이름이 다르면 여기만 바꾼다.
+# 동의 확인 토큰은 다른 파티션(pk가 CONSENT#...)이고 이것은 ACCT#<accountId> 아래의 sk라 겹치지 않는다.
+TERMS_CONSENT_PREFIX = "CONSENT_TERMS#"
+# 부록 M·O·P의 단기 기록. 구현 전이라 이름은 제안값이다. ttl로만 정리되므로 지우지 않으며, ttl이 없으면 모르는 종류로 본다.
+SHORT_LIVED_ACCOUNT_ROWS = {"RESETCODE": "reset_code", "CONNECTCHECK#": "connect_check", "LOGINUSE#": "login_use"}
+SHORT_LIVED_PARTITIONS = {"GOOGLESIGNUP#": "terms_pending"}
 
 # 인증 계약 부록 N.2의 기록 종류별 표와 맞춘다. 이 계정 번호가 든 행이 여기 없는 종류면 지우지 않고 멈춘다.
 ACCOUNT_ROWS = {"PROFILE": "profile", "CRED#PASSWORD": "password", "LOGINFAIL": "login_failures", "EMAILCODE": "email_code"}
-ACCOUNT_ROW_PREFIXES = {"AUDIT#": "audit", "RFAM#": "login_family", "EXT#google#": "google_link"}
+ACCOUNT_ROW_PREFIXES = {"AUDIT#": "audit", "RFAM#": "login_family", "EXT#google#": "google_link",
+                        TERMS_CONSENT_PREFIX: "terms_consent"}
 LOCKS = {"LOGIN#": "login_id_lock", "EMAIL#": "email_lock", "EXT#google#": "google_lock"}
 MARKERS = {"REVOKE_PENDING#": "REVOKE", "GRANT_PENDING#": "GRANT"}
 TOKEN_KINDS = frozenset({"Grant", "AccessToken", "RefreshToken", "AuthorizationCode"})
 OAUTH_KINDS = TOKEN_KINDS | {
     "Consent", "AuthTx", "GrantHistory", "RevokedChain", "RevokeRetry", "Session", "Interaction", "LoginOnce",
     "DisconnectInteraction", "DisconnectOp", "LoginInteraction"}
-ERASED = frozenset({"profile", "password", "login_failures", "email_code", "google_link", *LOCKS.values()})
-DEFERRED = frozenset({"login_family", "audit", "access_marker", "oauth_DisconnectOp", "oauth_LoginInteraction"})
+SIGNUP = frozenset({"profile", "password", "login_failures", "email_code", "google_link", "terms_consent", *LOCKS.values()})
+HISTORY = frozenset({"login_family", "audit", "access_marker"})
+FINAL = frozenset({"oauth_DisconnectOp", "oauth_LoginInteraction"})
+# 활성화된 적이 없는 계정에 있을 수 없는 기록. 하나라도 있으면 사람이 확인한다(N.3 U5·U6).
+ACTIVE_ONLY = frozenset({"handoff", "login_token", "login_family", *SHORT_LIVED_ACCOUNT_ROWS.values(),
+                         *SHORT_LIVED_PARTITIONS.values()})
 
 
 class Stop(Exception):
@@ -166,30 +183,53 @@ def key_of(table, item):
 
 
 class Inventory:
+    """단계별로 지울 (종류, 행)과 남기는 기록의 건수.
+
+    signup은 가입 정보(W4), history는 로그인 묶음·종결된 표식·감사(W5-1), final은 상태 행 직전에 지울 연결 기록(W6)이다.
+    미인증 계정은 history까지 한 트랜잭션으로 지우므로 모두 signup에 담는다.
+    """
+
     def __init__(self, unverified):
         self.unverified = unverified
-        self.rows, self.seen = [], []  # rows에는 identity 테이블에서 지울 (종류, 행)만 담는다.
-        self.retained, self.deferred = Counter(), Counter()
+        self.signup, self.history, self.final, self.seen = [], [], [], []
+        self.retained = Counter()
         self.foreign = self.unknown = self.same_email = self.open_markers = self.live_tokens = 0
         self.lock_verified = False
+        self.signed_up_at = None
+        self.waiting_until = 0  # 가입 대기 기한과 인증 코드 만료 중 늦은 쪽(N.3 U3)
 
     def add(self, kind, item):
-        # 미인증 계정의 종결된 표식은 가입 정보와 한 트랜잭션으로 지운다(부록 N.3 U4).
-        if kind in ERASED or (self.unverified and kind == "access_marker"):
-            self.rows.append((kind, item))
-        elif kind in DEFERRED:
-            self.deferred[kind] += 1
+        if kind in SIGNUP or (self.unverified and kind in HISTORY):
+            self.signup.append((kind, item))
+        elif kind in HISTORY:
+            self.history.append((kind, item))
+        elif kind in FINAL:
+            self.final.append((kind, item))
         else:
             self.retained[kind] += 1
 
-    def counts(self):
-        return dict(sorted(Counter(kind for kind, _ in self.rows).items()))
+    def kinds(self):
+        return {kind for kind, _ in self.signup + self.history + self.final} | set(self.retained)
 
 
-def identity_kind(pk, sk, owner, account):
+def counts(rows):
+    return dict(sorted(Counter(kind for kind, _ in rows).items()))
+
+
+def identity_kind(item, account):
     """이 계정의 행이면 종류, 아니면 None."""
+    pk, sk, owner = text(item, "pk"), text(item, "sk"), text(item, "accountId")
+    short_lived = None
     if pk == "ACCT#" + account:
-        return ACCOUNT_ROWS.get(sk) or next((k for p, k in ACCOUNT_ROW_PREFIXES.items() if sk.startswith(p)), None)
+        known = ACCOUNT_ROWS.get(sk) or next((k for p, k in ACCOUNT_ROW_PREFIXES.items() if sk.startswith(p)), None)
+        if known:
+            return known
+        short_lived = next((k for p, k in SHORT_LIVED_ACCOUNT_ROWS.items()
+                            if sk == p or (p.endswith("#") and sk.startswith(p))), None)
+    elif owner == account:
+        short_lived = next((k for p, k in SHORT_LIVED_PARTITIONS.items() if pk.startswith(p)), None)
+    if short_lived:
+        return short_lived if "ttl" in item else None
     if any((pk, sk) == (prefix + account, marker_sk) for prefix, marker_sk in MARKERS.items()):
         return "access_marker"
     if owner == account and pk.startswith("RT#") and sk == "TOKEN":
@@ -199,19 +239,29 @@ def identity_kind(pk, sk, owner, account):
     return None
 
 
-def read_identity(target, account, found):
+def epoch(item, name, missing=None):
+    value = item.get(name, {}).get("N", "")
+    return int(value) if re.fullmatch(r"[0-9]+", value) else missing
+
+
+def read_identity(rows, account, found):
     owned_email_keys, my_email, mine = set(), None, "ACCT#" + account
-    found.seen = list(scan(target, "identity"))
+    found.seen = rows
     for item in found.seen:
         pk, sk = text(item, "pk"), text(item, "sk")
-        kind = identity_kind(pk, sk, text(item, "accountId"), account)
+        kind = identity_kind(item, account)
         if kind:
             found.add(kind, item)
             if kind == "profile":
-                my_email = text(item, "primaryEmail")
+                my_email, found.signed_up_at = text(item, "primaryEmail"), epoch(item, "createdAt")
             elif kind == "email_lock":
                 owned_email_keys.add(pk)
                 found.lock_verified = "verifiedAt" in item
+                found.waiting_until = max(found.waiting_until, epoch(item, "pendingExpiresAt", sys.maxsize))
+            elif kind == "email_code":
+                found.waiting_until = max(found.waiting_until, epoch(item, "expiresAt", sys.maxsize))
+            elif kind == "login_token":
+                found.live_tokens += is_live(item)
             elif kind == "access_marker":
                 found.open_markers += "resolvedAt" not in item
         elif mentions(item, account):
@@ -230,17 +280,17 @@ def read_identity(target, account, found):
 
 def is_live(item):
     """만료 시각이 없으면 아직 살아 있는 것으로 본다."""
-    return "expiresAt" not in item or int(item["expiresAt"]["N"]) > time.time()
+    return epoch(item, "expiresAt", sys.maxsize) > time.time()
 
 
-def read_connections(target, account, found):
-    for item in scan(target, "handoff"):
+def read_connections(handoffs, oauth, account, found):
+    for item in handoffs:
         if text(item, "accountId") == account:
             found.add("handoff", item)
         elif mentions(item, account):
             found.unknown += 1
     grants, chains, unlinked = set(), set(), []
-    for item in scan(target, "oauth"):
+    for item in oauth:
         pk, owner = text(item, "pk"), text(item, "accountId")
         kind, _, key = pk.partition("#")
         if owner is not None and owner != account:
@@ -262,47 +312,64 @@ def read_connections(target, account, found):
             found.add("oauth_" + kind, item)
 
 
-VERIFIED, UNVERIFIED = "SUSPENDED", "INACTIVE"
 ACCESS_ATTRIBUTES = ("devAiAccess", "revokedAfter", "mcpRevokedAfter")
 
 
-def take_inventory(target, account, status):
+def take_inventory(target, account, status, read=scan):
     """끝까지 읽지 못하면 예외로 끝난다. 일부만 읽은 결과를 0건으로 보고하지 않는다."""
     found = Inventory(bool(status) and status["state"] == UNVERIFIED)
-    read_connections(target, account, found)
-    read_identity(target, account, found)
+    read_connections(read(target, "handoff"), read(target, "oauth"), account, found)
+    read_identity(list(read(target, "identity")), account, found)
     return found
+
+
+def parse_status(item):
+    return {"state": text(item, "accountStatus"), "version": item["version"]["N"],
+            "revoked": text(item, "devAiAccess") == "REVOKED", "withdrawn_at": epoch(item, "withdrawnAt"),
+            "markers": (epoch(item, "revokedAfter", -1), epoch(item, "mcpRevokedAfter", -1)),
+            "access_history": any(name in item for name in ACCESS_ATTRIBUTES)}
 
 
 def read_status(target, account):
     item = target.client.get_item(TableName=target.tables["status"], Key={"accountId": {"S": account}},
                                   ConsistentRead=True).get("Item")
-    if not item:
-        return None
-    return {"state": text(item, "accountStatus"), "version": item["version"]["N"],
-            "revoked": text(item, "devAiAccess") == "REVOKED",
-            "access_history": any(name in item for name in ACCESS_ATTRIBUTES)}
+    return parse_status(item) if item else None
 
 
-def require_eligible(status, found):
+def require_closed(status):
+    """부록 N.2 W3. 이 값만으로 로그인, refresh, 연결, MCP 호출이 모두 거부된다."""
     if status is None:
         raise Stop("STATUS_ROW_MISSING", REFUSED)
+    if status["state"] != WITHDRAWN:
+        raise Stop("ACCOUNT_NOT_WITHDRAWN", REFUSED)
+    if not status["revoked"] or status["withdrawn_at"] is None or min(status["markers"]) < status["withdrawn_at"]:
+        raise Stop("WITHDRAWAL_NOT_COMPLETE", REFUSED)
+
+
+def require_unverified(status, found, min_days, mailbox_confirmed):
+    """부록 N.3 U1-U3, U5, U6. 하나라도 어긋나거나 읽지 못하면 지우지 않는다."""
+    if status["access_history"] or found.lock_verified:
+        raise Stop("UNVERIFIED_ACCOUNT_NEEDS_REVIEW", REFUSED)
+    if any(kind.startswith("oauth_") or kind in ACTIVE_ONLY for kind in found.kinds()):
+        raise Stop("UNVERIFIED_HAS_CONNECTION_RECORDS", REFUSED)
+    if mailbox_confirmed:
+        return
+    if found.signed_up_at is None:
+        raise Stop("SIGNUP_TIME_UNKNOWN", REFUSED)
+    if max(found.signed_up_at + min_days * DAY, found.waiting_until) > time.time():
+        raise Stop("SIGNUP_STILL_OPEN", REFUSED)
+
+
+def require_eligible(status, found, mailbox_confirmed=False, min_days=UNVERIFIED_DAYS):
+    if status and status["state"] == UNVERIFIED:
+        require_unverified(status, found, min_days, mailbox_confirmed)
+    else:
+        require_closed(status)
     if found.unknown:
         raise Stop("UNKNOWN_ROWS_FOUND", REFUSED)
-    if status["state"] == UNVERIFIED:
-        if status["access_history"] or found.lock_verified:
-            raise Stop("UNVERIFIED_ACCOUNT_NEEDS_REVIEW", REFUSED)
-        # 활성화된 적이 없는 계정에는 로그인 묶음이나 연결 기록이 있을 수 없다.
-        if any(kind.startswith("oauth_") or kind in ("handoff", "login_token", "login_family")
-               for kind in found.retained + found.deferred):
-            raise Stop("UNVERIFIED_HAS_CONNECTION_RECORDS", REFUSED)
-    elif status["state"] != VERIFIED:
-        raise Stop("ACCOUNT_NOT_SUSPENDED", REFUSED)
-    elif not status["revoked"]:
-        raise Stop("ACCOUNT_NOT_REVOKED", REFUSED)
     if found.open_markers:
         raise Stop("ACCESS_CHANGE_NOT_FINISHED", REFUSED)
-    if len(found.rows) > MAX_ROWS:
+    if len(found.signup) > MAX_ROWS:
         raise Stop("TOO_MANY_ROWS", REFUSED)
 
 
@@ -334,18 +401,20 @@ class Hasher:
         return self.of(key_of("identity", item))
 
 
-def build_plan(target, account, ticket, now):
+def build_plan(target, account, args, now):
     status = read_status(target, account)
     found = take_inventory(target, account, status)
-    require_eligible(status, found)
-    if not found.rows:
+    require_eligible(status, found, args.mailbox_owner_confirmed)
+    total = len(found.signup) + len(found.history) + found.unverified  # 미인증 계정은 상태 행도 함께 지운다.
+    if not total:
         raise Stop("NOTHING_TO_ERASE", NOTHING)
     salt = secrets.token_hex(16)
     hasher = Hasher(account, salt)
-    plan = {"format": 2, "ticket": ticket, "salt": salt, "account": hasher.of("account"),
+    plan = {"format": 3, "ticket": args.ticket, "salt": salt, "account": hasher.of("account"),
             "target": target.fingerprint(), "statusVersion": status["version"], "accountStatus": status["state"],
-            "createdAt": now, "expiresAt": now + PLAN_SECONDS, "counts": found.counts(),
-            "rows": {hasher.key(item): hasher.of(item) for _, item in found.rows}}
+            "createdAt": now, "expiresAt": now + PLAN_SECONDS, "total": total,
+            "mailboxOwnerConfirmed": args.mailbox_owner_confirmed,
+            "rows": {hasher.key(item): hasher.of(item) for _, item in found.signup}}
     return plan, found, status
 
 
@@ -357,7 +426,7 @@ def load_plan(path, plan_hash, ticket, target, account):
         matches = {"PLAN_HASH_MISMATCH": hmac.compare_digest(digest_of(plan), plan_hash or ""),
                    "PLAN_ACCOUNT_MISMATCH": hmac.compare_digest(plan["account"], hasher.of("account")),
                    "PLAN_TARGET_MISMATCH": plan["target"] == target.fingerprint(),
-                   "PLAN_TICKET_MISMATCH": plan["ticket"] == ticket and plan["format"] == 2}
+                   "PLAN_TICKET_MISMATCH": plan["ticket"] == ticket and plan["format"] == 3}
     except (OSError, ValueError, KeyError, TypeError):
         raise Stop("PLAN_UNREADABLE", REFUSED) from None
     for code, matched in matches.items():
@@ -367,8 +436,8 @@ def load_plan(path, plan_hash, ticket, target, account):
 
 
 def require_unchanged(plan, hasher, found):
-    """남은 행이 계획의 부분집합이고 내용이 같아야 한다. 이미 지워진 행은 정상이다(재실행)."""
-    current = {hasher.key(item): hasher.of(item) for _, item in found.rows}
+    """남은 가입 정보가 계획의 부분집합이고 내용이 같아야 한다. 이미 지워진 행은 정상이다(재실행)."""
+    current = {hasher.key(item): hasher.of(item) for _, item in found.signup}
     if any(plan["rows"].get(key) != value for key, value in current.items()):
         raise Stop("ROWS_CHANGED_SINCE_PLAN", CHANGED)
     seen = {hasher.key(item) for item in found.seen}
@@ -388,28 +457,46 @@ def unchanged_delete(target, item):
         "ExpressionAttributeValues": {f":v{i}": item[name] for i, name in enumerate(names)}}}
 
 
-def status_guard(target, account, state, version):
-    names = {"#s": "accountStatus", "#v": "version"}
-    values = {":state": {"S": state}, ":version": {"N": version}}
-    condition = "#s = :state AND #v = :version"
-    if state == UNVERIFIED:
-        for index, name in enumerate(ACCESS_ATTRIBUTES):
-            names[f"#a{index}"] = name
-            condition += f" AND attribute_not_exists(#a{index})"
+def status_guard(target, account, status, delete=False):
+    """읽은 상태 그대로일 때만 통과하는 조건. delete면 같은 조건으로 상태 행을 지운다."""
+    values = {}
+    if status is None:
+        names, condition = {"#id": "accountId"}, "attribute_not_exists(#id)"
     else:
-        names["#d"], values[":revoked"] = "devAiAccess", {"S": "REVOKED"}
-        condition += " AND #d = :revoked"
-    return {"ConditionCheck": {
+        names = {"#s": "accountStatus", "#v": "version"}
+        values = {":state": {"S": status["state"]}, ":version": {"N": status["version"]}}
+        condition = "#s = :state AND #v = :version"
+        if status["state"] == UNVERIFIED:
+            for index, name in enumerate(ACCESS_ATTRIBUTES):
+                names[f"#a{index}"] = name
+                condition += f" AND attribute_not_exists(#a{index})"
+        else:
+            latest = int(time.time()) - FLOOR_SECONDS if delete else status["withdrawn_at"]
+            names.update({"#d": "devAiAccess", "#w": "withdrawnAt"})
+            values.update({":revoked": {"S": "REVOKED"}, ":latest": {"N": str(latest)}})
+            condition += " AND #d = :revoked AND #w <= :latest"
+    return {"Delete" if delete else "ConditionCheck": {
         "TableName": target.tables["status"], "Key": {"accountId": {"S": account}}, "ConditionExpression": condition,
-        "ExpressionAttributeNames": names, "ExpressionAttributeValues": values}}
+        "ExpressionAttributeNames": names, **({"ExpressionAttributeValues": values} if values else {})}}
 
 
-def erase(target, account, state, version, rows):
-    """가입 정보를 한 트랜잭션으로 지운다. 상태나 행이 하나라도 다르면 아무것도 지워지지 않는다."""
-    items = [status_guard(target, account, state, version)] + [unchanged_delete(target, item) for _, item in rows]
+def later_delete(target, kind, item, account):
+    """W5-1과 W6의 Delete. 키나 accountId로 이 계정의 행임이 정해지고, 표식은 종결된 것만 지운다."""
+    table = "oauth" if kind in FINAL else "identity"
+    delete = {"TableName": target.tables[table], "Key": key_of(table, item)}
+    if kind == "access_marker":
+        delete.update(ConditionExpression="attribute_exists(#r)", ExpressionAttributeNames={"#r": "resolvedAt"})
+    elif table == "oauth":
+        delete.update(ConditionExpression="#o = :account", ExpressionAttributeNames={"#o": "accountId"},
+                      ExpressionAttributeValues={":account": {"S": account}})
+    return {"Delete": delete}
+
+
+def transact(target, guard, deletes):
+    """한 트랜잭션으로 지운다. 상태나 행이 하나라도 다르면 아무것도 지워지지 않는다."""
     for attempt in range(CONFLICT_ATTEMPTS):
         try:
-            target.client.transact_write_items(TransactItems=items)
+            target.client.transact_write_items(TransactItems=[guard, *deletes])
             return
         except target.client.exceptions.TransactionCanceledException as cancelled:
             codes = [reason.get("Code") for reason in cancelled.response.get("CancellationReasons", [])]
@@ -421,6 +508,33 @@ def erase(target, account, state, version, rows):
                 raise Stop("DELETE_REFUSED_BY_STORE", FAILED) from None
         time.sleep(0.1 * 2 ** attempt)
     raise Stop("DELETE_KEPT_CONFLICTING", CHANGED)
+
+
+def erase_signup(target, account, status, found):
+    """가입 정보를 한 트랜잭션으로 지운다(W4). 미인증 계정은 감사 행과 상태 행까지 같은 트랜잭션이다(N.3)."""
+    if found.signup or found.unverified:
+        transact(target, status_guard(target, account, status, delete=found.unverified),
+                 [unchanged_delete(target, item) for _, item in found.signup])
+
+
+def erase_later(target, account, status, rows):
+    """건수가 계정마다 달라 여러 트랜잭션으로 나눈다. 트랜잭션마다 상태 행을 다시 확인한다."""
+    for start in range(0, len(rows), MAX_ROWS):
+        transact(target, status_guard(target, account, status),
+                 [later_delete(target, kind, item, account) for kind, item in rows[start:start + MAX_ROWS]])
+
+
+def erase_history(target, account, status):
+    """W5와 W5-1. 가입 정보 0건을 확인하고, 로그인 묶음을 먼저 지운 뒤 종결된 표식과 감사 행을 지운다."""
+    for kinds in ({"login_family"}, HISTORY - {"login_family"}):
+        # 묶음이 남아 있으면 그 사이 감사 행이 새로 생길 수 있어 단계마다 다시 읽는다.
+        found = take_inventory(target, account, status)
+        require_eligible(status, found)
+        if found.signup:
+            raise Stop("SIGNUP_ROWS_REMAIN", LEFTOVER)
+        if "login_family" not in kinds and "login_family" in found.kinds():
+            raise Stop("LOGIN_FAMILY_REMAINS", LEFTOVER)
+        erase_later(target, account, status, [row for row in found.history if row[0] in kinds])
 
 
 # ---------- 대장 ----------
@@ -435,8 +549,13 @@ class Ledger:
     이메일·로그인 아이디와 그 해시는 적지 않는다. 잠금으로 같은 대장을 쓰는 실행을 하나로 제한한다.
     """
 
+    CLOSED = ("completed", "closed_unchanged")
+
     def __init__(self, stream, base):
         self.stream, self.base = stream, base
+
+    def about(self, account, target, withdrawn_at=None):
+        return Ledger(self.stream, {**self.base, "accountId": account, "target": target, "withdrawn_at": withdrawn_at})
 
     def write(self, step, counts, result="OK"):
         line = {**self.base, "at": utc(time.time()), "step": step, "result": result, "counts": counts}
@@ -447,23 +566,31 @@ class Ledger:
         except OSError:
             raise Stop("LEDGER_NOT_WRITABLE", REFUSED) from None
 
-    def require_no_other_request(self):
-        """같은 계정을 다른 접수 번호로 지우다 만 기록이 있으면 멈춘다. 이어서 할 때는 같은 접수 번호를 쓴다."""
-        last = None
+    def last_steps(self):
+        """계정마다 마지막 (접수 번호, 단계)."""
+        last = {}
         try:
             self.stream.seek(0)
             for line in self.stream:
                 entry = json.loads(line)
-                if entry["accountId"] == self.base["accountId"]:
-                    last = (entry["ticket"], entry["step"])
+                if entry["accountId"]:
+                    last[entry["accountId"]] = (entry["ticket"], entry["step"])
         except (OSError, ValueError, KeyError, TypeError):
             raise Stop("LEDGER_UNREADABLE", REFUSED) from None
-        if last and last[0] != self.base["ticket"] and last[1] != "verified_zero":
+        return last
+
+    def open_step(self):
+        """이 접수로 진행 중이면 마지막 단계, 진행 중인 접수가 없으면 None. 다른 접수가 끝나지 않았으면 멈춘다."""
+        ticket_id, step = self.last_steps().get(self.base["accountId"], (None, None))
+        if ticket_id is None or step in self.CLOSED:
+            return None
+        if ticket_id != self.base["ticket"]:
             raise Stop("OTHER_REQUEST_IN_PROGRESS", REFUSED)
+        return step
 
 
 @contextmanager
-def open_ledger(args, target, account=None, plan=None):
+def open_ledger(args, target):
     if not args.ledger or not args.approval:
         raise Stop("LEDGER_AND_APPROVAL_REQUIRED", USAGE)
     try:
@@ -480,15 +607,21 @@ def open_ledger(args, target, account=None, plan=None):
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise Stop("LEDGER_IN_USE", REFUSED) from None
-        base = {"ticket": args.ticket, "approval": args.approval, "tool_version": TOOL_VERSION, "executor": target.executor,
-                "accountId": account, "target": "expired_login_starts", "basis_at": utc(time.time())}
-        if plan:
-            base["target"] = "unverified_account" if plan["accountStatus"] == UNVERIFIED else "suspended_account"
-            base["basis_at"] = utc(plan["createdAt"])  # 다시 실행해도 같은 값이다.
-        ledger = Ledger(stream, base)
-        if plan:
-            ledger.require_no_other_request()
-        yield ledger
+        yield Ledger(stream, {
+            "ticket": args.ticket, "approval": args.approval, "tool_version": TOOL_VERSION, "executor": target.executor,
+            "accountId": None, "target": "expired_login_starts", "withdrawn_at": None})
+
+
+@contextmanager
+def recorded(ledger, step, before):
+    """시작과 결과를 대장에 남긴다. 저장소가 거절한 경우가 아니면 지워졌는지 알 수 없어 완료로 적지 않는다."""
+    ledger.write(step + "_started", before)
+    try:
+        yield
+    except Exception as error:
+        ledger.write(step + "_interrupted", {}, error.code if isinstance(error, Stop) else "RESULT_UNKNOWN")
+        raise
+    ledger.write(step + "_finished", before)
 
 
 # ---------- 명령 ----------
@@ -498,14 +631,15 @@ def say(**fields):
 
 
 def summary(found, status):
-    # 상태 행 단계는 계약 발효 전이라 항상 막혀 있다. 나머지 셋은 발효 뒤에도 0이어야 시작할 수 있다.
-    blockers = {"contract_not_in_force": 1, "open_markers": found.open_markers,
-                "revoke_retry": found.retained["oauth_RevokeRetry"], "live_tokens": found.live_tokens}
-    return {"rows": found.counts(), "total": len(found.rows), "retained": dict(sorted((+found.retained).items())),
-            "retained_total": sum(found.retained.values()),
-            "deferred": {**dict(sorted(found.deferred.items())), "account_status": int(status is not None)},
-            "status_row_stage_blockers": blockers, "account_status": status["state"] if status else None,
-            "revoked": bool(status and status["revoked"]), "unknown_rows": found.unknown,
+    now, withdrawn = time.time(), status["withdrawn_at"] if status else None
+    blockers = {"days_until_allowed": None if withdrawn is None else max(0, -int((now - withdrawn - FLOOR_SECONDS) // DAY)),
+                "earlier_stage_rows": len(found.signup) + len(found.history), "open_markers": found.open_markers,
+                "revoke_retry": found.retained["oauth_RevokeRetry"], "live_tokens": found.live_tokens,
+                "unknown_rows": found.unknown}
+    return {"rows": counts(found.signup), "history_rows": counts(found.history), "finish_rows": counts(found.final),
+            "retained": dict(sorted((+found.retained).items())), "finish_blockers": blockers,
+            "past_upper_bound": withdrawn is not None and now > withdrawn + CEILING_SECONDS,
+            "account_status": status["state"] if status else None,
             "other_account_mentions": found.foreign, "other_accounts_with_same_email": found.same_email}
 
 
@@ -515,65 +649,210 @@ def run_inventory(args, target, account):
     return OK
 
 
+def run_start(args, target, account):
+    """W1. 탈퇴 처리(W2)를 하기 전에 대장에 접수를 남긴다. 같은 계정의 진행 중 접수가 있으면 거부한다."""
+    with open_ledger(args, target) as book:
+        status = read_status(target, account)
+        if status is None:
+            raise Stop("STATUS_ROW_MISSING", REFUSED)
+        if status["state"] == UNVERIFIED:
+            raise Stop("UNVERIFIED_ACCOUNT_USES_PLAN", REFUSED)
+        ledger = book.about(account, "withdrawn_account", status["withdrawn_at"])
+        already = ledger.open_step()
+        if not already:
+            ledger.write("request_started", {})
+        say(step="start", already_started=bool(already), account_status=status["state"], version=status["version"])
+    return OK
+
+
 def run_plan(args, target, account):
-    plan, found, status = build_plan(target, account, args.ticket, int(time.time()))
+    plan, found, status = build_plan(target, account, args, int(time.time()))
     try:
         with os.fdopen(os.open(args.plan, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
             json.dump(plan, out)
     except OSError:
         raise Stop("PLAN_NOT_WRITABLE", REFUSED) from None
-    say(step="plan", plan_hash=digest_of(plan), confirm=erase_phrase(plan), expires_in_seconds=PLAN_SECONDS,
-        **summary(found, status))
+    say(step="plan", plan_hash=digest_of(plan), confirm=erase_phrase(plan), total=plan["total"],
+        expires_in_seconds=PLAN_SECONDS, **summary(found, status))
     return OK
 
 
 def erase_phrase(plan):
-    return f"ERASE {plan['ticket']} {len(plan['rows'])}"
+    return f"ERASE {plan['ticket']} {plan['total']}"
+
+
+def ledger_for(book, account, plan, status):
+    unverified = plan["accountStatus"] == UNVERIFIED
+    return book.about(account, "unverified_account" if unverified else "withdrawn_account",
+                      status["withdrawn_at"] if status else None)
 
 
 def run_execute(args, target, account):
     plan, hasher = load_plan(args.plan, args.plan_hash, args.ticket, target, account)
-    if plan["expiresAt"] <= time.time():
-        raise Stop("PLAN_EXPIRED", REFUSED)
     if args.confirm != erase_phrase(plan):
         raise Stop("CONFIRMATION_MISMATCH", REFUSED)
     if not args.execute:
         raise Stop("EXECUTE_FLAG_MISSING", REFUSED)
-    with open_ledger(args, target, account, plan) as ledger:
+    with open_ledger(args, target) as book:
         status = read_status(target, account)
+        ledger = ledger_for(book, account, plan, status)
+        step = ledger.open_step()
+        if status is None and step:  # 미인증 계정: 지난 실행이 상태 행까지 지웠지만 끝을 확인하지 못했다.
+            return report_verify(target, account, ledger, settle=True)
+        if plan["expiresAt"] <= time.time():
+            raise Stop("PLAN_EXPIRED", REFUSED)
         found = take_inventory(target, account, status)
-        require_eligible(status, found)
+        require_eligible(status, found, plan["mailboxOwnerConfirmed"])
         if (status["version"], status["state"]) != (plan["statusVersion"], plan["accountStatus"]):
             raise Stop("ACCOUNT_STATUS_CHANGED", CHANGED)
+        if not found.unverified and not step:
+            raise Stop("REQUEST_NOT_STARTED", REFUSED)
         require_unchanged(plan, hasher, found)
-        ledger.write("erase_started", found.counts())
-        try:
-            if found.rows:
-                erase(target, account, status["state"], status["version"], found.rows)
-        except Exception as error:
-            # 저장소가 거절한 경우가 아니면 지워졌는지 알 수 없다. 다시 실행해 읽기 전에는 완료로 적지 않는다.
-            ledger.write("erase_interrupted", {}, error.code if isinstance(error, Stop) else "RESULT_UNKNOWN")
-            raise
-        ledger.write("erase_finished", found.counts())
-        say(step="execute", deleted=found.counts(), total=len(found.rows))
+        with recorded(ledger, "erase", {**counts(found.signup), "account_status": int(found.unverified)}):
+            erase_signup(target, account, status, found)
+        if not found.unverified:
+            with recorded(ledger, "history_erase", counts(found.history)):
+                erase_history(target, account, status)
+        say(step="execute", erased=counts(found.signup), history=counts(found.history),
+            account_status_row=int(found.unverified))
         return report_verify(target, account, ledger)
 
 
-def report_verify(target, account, ledger):
+def report_verify(target, account, ledger, settle=False):
     status = read_status(target, account)
     found = take_inventory(target, account, status)
-    remaining = len(found.rows) + found.unknown
-    ledger.write("verified_zero" if remaining == 0 else "verify_found_rows", {
-        "remaining": remaining, "retained": sum(found.retained.values()),
-        "deferred": sum(found.deferred.values()) + (status is not None)}, "OK" if remaining == 0 else "ROWS_REMAIN")
+    if settle and status is None and (found.signup or found.history):
+        # 삭제와 겹친 요청이 주인 없는 행을 남긴 경우(N.4). 상태 행이 없음을 조건으로 이어서 지운다.
+        erase_later(target, account, None, found.signup + found.history)
+        found = take_inventory(target, account, status)
+    # 탈퇴한 계정의 상태 행과 finish 대상은 아직 남아 있는 것이 맞다. 상태 행이 없으면 finish 대상도 없어야 한다.
+    remaining = len(found.signup) + len(found.history) + found.unknown
+    remaining += len(found.final) if status is None else status["state"] != WITHDRAWN
+    done = "completed" if status is None else "signup_and_history_zero"
+    ledger.write(done if remaining == 0 else "verify_found_rows",
+                 {"remaining": remaining, "retained": sum(found.retained.values()), "finish_rows": len(found.final)},
+                 "OK" if remaining == 0 else "ROWS_REMAIN")
     say(step="verify", remaining=remaining, **summary(found, status))
     return OK if remaining == 0 else LEFTOVER
 
 
 def run_verify(args, target, account):
     plan, _ = load_plan(args.plan, args.plan_hash, args.ticket, target, account)
-    with open_ledger(args, target, account, plan) as ledger:
+    with open_ledger(args, target) as book:
+        ledger = ledger_for(book, account, plan, read_status(target, account))
+        if not ledger.open_step() and book.last_steps().get(account, (None,))[0] != args.ticket:
+            raise Stop("REQUEST_NOT_STARTED", REFUSED)
         return report_verify(target, account, ledger)
+
+
+# ---------- 탈퇴한 계정의 마지막 단계 (W6, W7) ----------
+
+def require_finishable(found, status):
+    if any(value != 0 for value in summary(found, status)["finish_blockers"].values()):
+        raise Stop("FINISH_BLOCKED", REFUSED)
+
+
+def run_finish(args, target, account):
+    status = read_status(target, account)
+    if not args.execute:
+        require_closed(status)
+        found = take_inventory(target, account, status)
+        say(step="finish", deleted=0, confirm=f"FINISH {args.ticket} {len(found.final) + 1}", **summary(found, status))
+        require_finishable(found, status)
+        return OK
+    with open_ledger(args, target) as book:
+        status = read_status(target, account)
+        ledger = book.about(account, "withdrawn_account", status["withdrawn_at"] if status else None)
+        step = ledger.open_step()
+        if not step:
+            raise Stop("REQUEST_NOT_STARTED", REFUSED)
+        if status is None and (step.startswith("finish_") or step == "verify_found_rows"):
+            return report_verify(target, account, ledger, settle=True)  # 지난 실행이 상태 행까지 지웠다.
+        require_closed(status)
+        found = take_inventory(target, account, status)
+        require_finishable(found, status)
+        if args.confirm != f"FINISH {args.ticket} {len(found.final) + 1}":
+            raise Stop("CONFIRMATION_MISMATCH", REFUSED)
+        with recorded(ledger, "finish", {**counts(found.final), "account_status": 1}):
+            erase_later(target, account, status, found.final)
+            again = take_inventory(target, account, status)
+            require_finishable(again, status)
+            if again.final:
+                raise Stop("FINISH_ROWS_REMAIN", LEFTOVER)
+            transact(target, status_guard(target, account, status, delete=True), [])
+        say(step="finish", deleted=len(found.final) + 1)
+        return report_verify(target, account, ledger)
+
+
+# ---------- 인증하지 않은 가입의 정리 (N.3.1) ----------
+
+def find_unverified(target, days):
+    """한 번 읽은 내용으로 N.3 조건을 모두 만족하는 계정을 가입이 오래된 순서로 고른다.
+
+    상태 행을 먼저 읽는다. 그 뒤에 활성화된 계정은 version이 달라져 삭제 조건에서 걸린다.
+    """
+    statuses = {text(item, "accountId"): parse_status(item) for item in scan(target, "status")
+                if text(item, "accountStatus") == UNVERIFIED}
+    tables = {name: list(scan(target, name)) for name in ("handoff", "oauth", "identity")}
+    signed_up = {text(item, "pk")[5:]: epoch(item, "createdAt", 0) for item in tables["identity"]
+                 if text(item, "sk") == "PROFILE"}
+    skipped, ready, over_limit = Counter(), [], 0
+    for account in sorted(statuses, key=lambda one: (signed_up.get(one, 0), one)):
+        if signed_up.get(account, 0) + days * DAY > time.time():
+            skipped["NOT_OLD_ENOUGH"] += 1
+        elif len(ready) == MAX_ACCOUNTS_PER_RUN:
+            over_limit += 1
+        else:
+            found = take_inventory(target, account, statuses[account], lambda _target, name: tables[name])
+            try:
+                require_eligible(statuses[account], found, min_days=days)
+                ready.append((account, statuses[account], found))
+            except Stop as stop:
+                skipped[stop.code] += 1
+    return ready, dict(sorted(skipped.items())), over_limit
+
+
+def run_cleanup_unverified(args, target, _account):
+    ready, skipped, over_limit = find_unverified(target, args.min_days)
+    # 승인은 확인한 계정 묶음에만 유효하다. 대상이나 version이 바뀌면 확인 문자열도 바뀐다.
+    batch = digest_of([target.fingerprint(), args.min_days, [[a, s["version"]] for a, s, _ in ready]])[:16]
+    phrase = f"CLEANUP-UNVERIFIED {len(ready)} {batch}"
+    if not args.execute:
+        say(step="cleanup-unverified", min_days=args.min_days, ready=len(ready), skipped=skipped, over_limit=over_limit,
+            deleted=0, confirm=phrase)
+        return OK
+    if not args.ticket:
+        raise Stop("TICKET_REQUIRED", USAGE)
+    if args.confirm != phrase:
+        raise Stop("CONFIRMATION_MISMATCH", REFUSED)
+    result = Counter(deleted=0, changed=0, unconfirmed=0)
+    with open_ledger(args, target) as book:
+        for account, status, found in ready:
+            ledger = book.about(account, "unverified_account")
+            try:
+                ledger.open_step()
+            except Stop as stop:
+                if stop.code != "OTHER_REQUEST_IN_PROGRESS":
+                    raise
+                result["changed"] += 1  # 다른 접수가 처리 중이다.
+                continue
+            try:
+                with recorded(ledger, "erase", {**counts(found.signup), "account_status": 1}):
+                    erase_signup(target, account, status, found)
+                result["deleted"] += 1
+            except Stop as stop:
+                if stop.exit_code != CHANGED:
+                    raise
+                # 그 사이 인증을 마쳤거나 행이 바뀌었다. 트랜잭션이 취소돼 아무것도 지우지 않았다.
+                result["changed"] += 1
+                ledger.write("closed_unchanged", {}, stop.code)
+        # 이번에 지운 계정과, 이 접수의 지난 실행이 끝을 확인하지 못한 계정을 다시 읽어 확인한다.
+        for account, (ticket_id, step) in book.last_steps().items():
+            if ticket_id == args.ticket and step not in Ledger.CLOSED and read_status(target, account) is None:
+                code = report_verify(target, account, book.about(account, "unverified_account"), settle=True)
+                result["unconfirmed"] += code != OK
+    say(step="cleanup-unverified", over_limit=over_limit, **result)
+    return LEFTOVER if result["unconfirmed"] or over_limit else OK
 
 
 def run_cleanup(args, target, _account):
@@ -626,6 +905,12 @@ def approval(value):
     return value
 
 
+def min_days(value):
+    if not re.fullmatch(r"[0-9]{1,3}", value) or int(value) < UNVERIFIED_DAYS:
+        raise argparse.ArgumentTypeError(f"{UNVERIFIED_DAYS}일 이상이어야 한다")
+    return int(value)
+
+
 class QuietParser(argparse.ArgumentParser):
     def error(self, _message):  # 기본 메시지는 잘못 붙여 넣은 값을 그대로 되풀이한다.
         self.print_usage(sys.stderr)
@@ -641,20 +926,26 @@ def parser():
     common.add_argument("--local-endpoint", help="시험 전용. 이 컴퓨터의 DynamoDB Local 주소만 받는다")
     root = QuietParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     commands = root.add_subparsers(dest="command", required=True, parser_class=QuietParser)
-    for name, run in (("inventory", run_inventory), ("plan", run_plan), ("execute", run_execute),
-                      ("verify", run_verify), ("cleanup", run_cleanup)):
+    for name, run in (("inventory", run_inventory), ("start", run_start), ("plan", run_plan), ("execute", run_execute),
+                      ("verify", run_verify), ("finish", run_finish), ("cleanup-unverified", run_cleanup_unverified),
+                      ("cleanup", run_cleanup)):
         command = commands.add_parser(name, parents=[common], allow_abbrev=False)
         command.set_defaults(run=run)
         if name != "inventory":
-            command.add_argument("--ticket", type=ticket, required=name != "cleanup")
+            command.add_argument("--ticket", type=ticket, required=not name.startswith("cleanup"))
         if name in ("plan", "execute", "verify"):
             command.add_argument("--plan", required=True)
+        if name == "plan":
+            command.add_argument("--mailbox-owner-confirmed", action="store_true",
+                                 help="미인증 계정의 본인이 메일함 소유를 확인하고 요청했을 때만 쓴다")
         if name in ("execute", "verify"):
             command.add_argument("--plan-hash")
-        if name in ("execute", "verify", "cleanup"):
+        if name not in ("inventory", "plan"):
             command.add_argument("--ledger")
             command.add_argument("--approval", type=approval)
-        if name in ("execute", "cleanup"):
+        if name == "cleanup-unverified":
+            command.add_argument("--min-days", type=min_days, default=UNVERIFIED_DAYS)
+        if name in ("execute", "finish", "cleanup-unverified", "cleanup"):
             command.add_argument("--confirm")
             command.add_argument("--execute", action="store_true")
     return root
@@ -674,7 +965,7 @@ def main(argv=None):
         argv.insert(0, "inventory")
     try:
         args = parser().parse_args(argv)
-        account = None if args.command == "cleanup" else read_account()
+        account = None if args.command.startswith("cleanup") else read_account()
         return args.run(args, connect(args), account)
     except Stop as stop:
         say(stopped=stop.code)
