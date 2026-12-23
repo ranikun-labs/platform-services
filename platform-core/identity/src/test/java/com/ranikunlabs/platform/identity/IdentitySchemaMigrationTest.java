@@ -1,6 +1,10 @@
 package com.ranikunlabs.platform.identity;
 
 import com.ranikunlabs.platform.identity.adapter.persistence.IdentityDatabaseSchema;
+import com.ranikunlabs.platform.identity.adapter.productclient.FixedProductClientReader;
+import com.ranikunlabs.platform.identity.application.port.productclient.RegisteredProductClient;
+import com.ranikunlabs.platform.identity.core.Product;
+import com.ranikunlabs.platform.identity.core.ProductClientChannel;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
 import org.flywaydb.core.api.configuration.FluentConfiguration;
@@ -161,6 +165,22 @@ class IdentitySchemaMigrationTest {
             }
         }
         assertThat(migrationChecksums()).containsAllEntriesOf(checksumsBefore).containsKey("3");
+    }
+
+    /** DynamoDB 모드가 쓰는 고정 목록이 마이그레이션이 만든 등록부와 달라지면 실패한다(RPL-559). */
+    @Test
+    void fixedProductClientsMatchTheMigratedRegistry() throws Exception {
+        flyway().migrate();
+
+        Set<RegisteredProductClient> migrated = new java.util.HashSet<>();
+        try (Connection connection = connection(); Statement statement = connection.createStatement();
+             ResultSet rows = statement.executeQuery("SELECT client_id, product, channel FROM product_clients WHERE enabled")) {
+            while (rows.next()) {
+                migrated.add(new RegisteredProductClient(rows.getString(1), Product.valueOf(rows.getString(2)),
+                        ProductClientChannel.valueOf(rows.getString(3))));
+            }
+        }
+        assertThat(FixedProductClientReader.CLIENTS).containsExactlyInAnyOrderElementsOf(migrated);
     }
 
     @Test
