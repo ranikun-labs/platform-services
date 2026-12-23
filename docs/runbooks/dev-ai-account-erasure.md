@@ -48,13 +48,22 @@ SSM 고정 경로 `/dev/platform/devai-grant/`의 값과 다르면 거부한다.
 - 계정 번호는 마지막 삭제 뒤 40일까지 둔다. 백업 보존 35일보다 짧게 두지 않는다. 복원해서 다시 지웠으면 그날부터 다시 센다.
 - 한 계정에 진행 중인 접수는 하나다. `completed`가 남아야 끝난 접수다.
 
-**복원 뒤.** 서비스를 열기 전에 대장의 계정마다 다시 지운다.
+**복원 뒤.** 아래를 순서대로 한다(계약 부록 N.5). 한 단계라도 끝나지 않으면 다음으로 넘어가지 않고 서비스를 열지 않는다.
 
-- 두 회수 시각을 먼저 올린다([`account-status-pitr-restore.md`](account-status-pitr-restore.md)).
-- 탈퇴 처리 전 시점으로 복원됐으면 `start` 뒤에 `withdraw`를 복원용 입력과 함께 다시 한다([`dev-ai-access-operator.md`](dev-ai-access-operator.md) §3-2). 시각은 대장에서 이 계정의 줄 가운데 `withdrawn_at`이 비어 있지 않은 **첫 줄**의 값이다. 91일과 100일은 그 시각부터 센다.
-- 대장에 그 값이 한 번도 없으면 임의로 정하지 않고 Owner에게 알린다.
-- 복원된 계정도 §4-1을 다시 확인한 뒤 `plan`과 `execute`를 한다.
-- 복원 절차가 회수 시각을 올린 인증 전 계정은 `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`로 멈춘다. 대장의 복원 값과 비교하는 예외는 아직 없으므로 사람이 확인한다.
+1. **대장을 읽을 수 있는지 확인한다.** `jq -es length <대장>`이 0보다 큰 줄 수를 출력해야 한다. 아니면 Owner에게 알린다.
+2. **트래픽을 닫는다.** 가입, 로그인, refresh, 핸드오프, OAuth, MCP, Snapshot 모두다.
+3. **`identity`, `account-status`, `oauth-state`를 같은 시점으로 복원한다.** 일부만 복원했으면 서비스를 열기 전에 따로 검토를 받는다.
+4. **차단을 다시 적용한다.**
+   - 기존 행의 `revokedAfter`와 `mcpRevokedAfter`를 올린다([`account-status-pitr-restore.md`](account-status-pitr-restore.md) §3). 올린 두 값을 대장에 남긴다.
+
+     ```bash
+     printf '{"accountId":null,"step":"restore_markers_raised","ticket":"<복원 작업 Jira 키>","at":"%s","revokedAfter":<값>,"mcpRevokedAfter":<값>}\n' "$(date -u +%FT%TZ)" >> <대장>
+     ```
+   - 복원 시점 뒤에 한 정지와 회수를 작업 기록에서 찾아 다시 적용한다([`dev-ai-access-operator.md`](dev-ai-access-operator.md) §3-1, §3-2).
+   - 탈퇴 처리 전 시점으로 복원된 계정은 `start` 뒤에 `withdraw`를 복원용 입력과 함께 다시 한다(같은 문서 §3-2). 시각은 대장에서 이 계정의 줄 가운데 `withdrawn_at`이 비어 있지 않은 **첫 줄**의 값이다. 91일과 100일은 그 시각부터 센다. 그 값이 한 번도 없으면 임의로 정하지 않고 Owner에게 알린다.
+5. **대장의 완료 계정과 진행 중 계정을 모두 다시 지운다.** 계정마다 `start`, §4-1, `plan`, `execute` 순서로 하고, 91일이 지났으면 `finish`까지 한다. `plan`이 `NOTHING_TO_ERASE`로 끝나면 `execute`는 건너뛴다. 인증 전 계정은 §5-2로 한다. 회수 시각이 올라간 인증 전 계정은 `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`로 멈춘다. 지우지 않고 사람이 확인한다.
+6. **계정마다 `remaining`이 0인지 확인한 뒤에 트래픽을 연다.**
+7. **연결 해제는 끈 채로 둔다.** 백링크 점검이 PASS한 뒤에만 켠다.
 
 ## 4. 탈퇴한 계정
 
@@ -63,6 +72,7 @@ T=scripts/dev_ai_account_erasure.py
 python3 $T inventory <공통 인자>                                   # 읽기만
 python3 $T start     <공통 인자> <기록>                            # 대장에 접수(W1)
 <dev-ai-grant-cli 실행 파일> withdraw ...                          # 탈퇴 처리(W2). dev-ai-access-operator.md §3-2
+python3 $T start     <공통 인자> <기록>                            # 다시 실행해 탈퇴 시각을 대장에 남긴다
 python3 $T plan      <공통 인자> --ticket <접수 번호> --plan <새 파일>   # 읽기만. plan_hash와 confirm을 출력
 python3 $T execute   <공통 인자> <기록> --plan <파일> --plan-hash <값> \
                      --mail-suppression <not-listed|deleted|failed> \
@@ -74,6 +84,7 @@ python3 $T finish    <공통 인자> <기록>                            # 미�
 python3 $T finish    <공통 인자> <기록> --confirm "FINISH <접수 번호> <건수>" --execute   # W6, W7
 ```
 
+- `withdraw` 뒤의 `start`가 `"withdrawal_time_recorded": true`를 출력해야 다음으로 간다. 여러 번 실행해도 시각은 한 줄만 남는다.
 - `other_accounts_with_same_email`이 0이 아니면 같은 이메일로 가입한 다른 계정이 있다. 이 계정을 지우기 **전에** 확인해 계정마다 따로 처리한다.
 - 계획은 30분 뒤 만료된다. `execute`는 끝에 확인을 한 번 한다. `remaining`이 0이면 가입 정보와 이력 삭제가 끝난 것이다. **모든 정보를 지웠다고 통지하지 않고** 남은 정보와 기간을 함께 알린다.
 - 완료 뒤 계획 파일을 지운다.
@@ -114,7 +125,17 @@ suppression() {   # get-suppressed-destination | delete-suppressed-destination
   elif [[ $out == *NotFoundException* ]]; then echo NOT_LISTED
   else echo FAILED; fi
 }
-read -rs ADDR
+```
+
+주소를 두 번 입력한다. 화면에는 보이지 않는다. **아래 한 줄만 따로 실행한다.** `SAME`이 아니면 다시 입력한다.
+
+```bash
+read -rs ADDR; read -rs ADDR2; if [[ -n $ADDR && $ADDR == "$ADDR2" ]]; then echo SAME; else unset ADDR; echo DIFFERENT; fi; unset ADDR2
+```
+
+`SAME`을 확인한 뒤 한 줄씩 실행한다.
+
+```bash
 suppression get-suppressed-destination       # NOT_LISTED면 not-listed로 끝낸다. OK면 목록에 있다
 suppression delete-suppressed-destination    # OK면 아래에서 다시 확인한다
 suppression get-suppressed-destination       # NOT_LISTED면 deleted
@@ -128,6 +149,7 @@ unset ADDR
 | `FAILED`이거나 확인하지 못함 | `--mail-suppression failed` | 대장에 `FAILED`를 남기고 **지우지 않는다** |
 
 - 대장에는 결과만 남는다. 주소는 도구에 넘기지 않으며, 도구는 넘긴 값이 사실인지 확인하지 못한다.
+- `failed` 뒤에는 같은 접수 번호로 이어서 끝낸다. §4-1을 다시 하고 `execute`를 다시 실행한다.
 - `execute`가 도중에 멈춰 다시 실행할 때는 처음에 확인한 값을 그대로 쓴다.
 - §5-1의 일괄 정리(`cleanup-unverified`)는 계정마다 이 확인을 하지 않는다.
 
@@ -145,6 +167,7 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 - `--min-days`로 기준을 늘릴 수 있다. 7일보다 줄이려면 계약과 코드의 기준값을 함께 바꾼다.
 - 한 번에 50개까지 지운다. `over_limit`이 0이 아니면 종료 코드 8로 끝난다. 갑자기 늘었으면 이유를 먼저 확인한다.
 - 그 사이 인증을 마친 계정은 지워지지 않고 `changed`로 센다.
+- 이 정리는 수신 거부 목록을 확인하지 않아 그 목록에 주소가 남을 수 있다. 실행 승인을 요청할 때 함께 알린다.
 - 도중에 멈췄으면 같은 접수 번호로 미리보기와 실행을 다시 한다. 지난 실행에서 끝을 확인하지 못한 계정도 함께 확인한다.
 
 ### 5-2. 한 계정만 (본인이 요청한 경우)
@@ -186,6 +209,7 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 | `UNKNOWN_ROWS_FOUND` | 이 계정 번호가 든 모르는 종류의 기록이다. 지우지 않고 개발 세션에 알린다 |
 | `TOO_MANY_ROWS` | 한 트랜잭션에 담을 수 없다. 나누지 않고 사람이 확인한다 |
 | `MAIL_SUPPRESSION_NOT_CLEARED` | 수신 거부 목록을 정리하지 못했다. §4-1을 다시 한다. 아무것도 지우지 않았다 |
+| `WITHDRAWN_AT_MISMATCH` | 상태 행의 탈퇴 시각이 대장의 처음 값과 다르다. 어느 쪽도 고치지 말고 Owner에게 알린다 |
 | `FINISH_BLOCKED` | §4의 표를 본다 |
 | `LEDGER_UNREADABLE` | 대장의 형식이 맞지 않는다. 줄을 지우거나 고치지 말고 사본을 보존한 뒤 Owner에게 알린다 |
 | `OTHER_REQUEST_IN_PROGRESS` | 같은 계정의 끝나지 않은 접수가 있다. 그 접수 번호로 이어서 한다 |
