@@ -8,6 +8,7 @@ import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore.ConfirmResult;
 import com.ranikunlabs.platform.identity.application.port.devai.GoogleAccountPort;
 import com.ranikunlabs.platform.identity.application.port.devai.TermsConsent;
+import com.ranikunlabs.platform.identity.core.Product;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -104,7 +105,7 @@ class DynamoEmailLockPreservationLocalTest {
 
         assertThat(new DynamoAccountRegistrationAdapter(client, IDENTITY, STATUS, CLOCK, Duration.ofHours(24), 0, KEYER)
                 .register(new NewPasswordAccount(candidate, email, "login-" + candidate, "$2a$10$hash",
-                        new TermsConsent("1.0", "1.0", TermsConsent.EMAIL, true, NOW))))
+                        new TermsConsent(Product.DEV_HARNESS, "1.0", "1.0", TermsConsent.EMAIL, true, null, NOW))))
                 .isInstanceOf(AccountRegistrationPort.DuplicateEmail.class);
 
         assertThat(lock()).isEqualTo(lock);
