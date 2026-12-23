@@ -12,4 +12,17 @@ public interface CredentialPort {
      * {@link InvalidCredentialsException}.
      */
     AuthenticatedIdentity authenticate(String loginId, String password) throws InvalidCredentialsException;
+
+    /**
+     * Same verification as {@link #authenticate}, but an adapter that limits consecutive attempts keeps the
+     * attempt counted until {@link #loginCompleted} is called. Use it when the login needs another decision
+     * after the password check.
+     */
+    default AuthenticatedIdentity verify(String loginId, String password) throws InvalidCredentialsException {
+        return authenticate(loginId, password);
+    }
+
+    /** Clears the attempts counted by {@link #verify}. Adapters without an attempt limit do nothing. */
+    default void loginCompleted(AuthenticatedIdentity identity) {
+    }
 }

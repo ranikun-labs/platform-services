@@ -145,6 +145,8 @@ class PlatformCoreFinanceReferenceSignupIntegrationTest {
 
         assertThat(scalar("SELECT COUNT(*) FROM identity.platform_accounts WHERE primary_email = ?", EMAIL))
                 .isEqualTo("1");
+        // Dev AI Open Beta 자격은 Finance 가입 계정에 생기지 않는다(RPL-446).
+        assertThat(scalar("SELECT COUNT(*) FROM identity.platform_accounts WHERE dev_ai_access IS NOT NULL", null)).isEqualTo("0");
         assertThat(scalar("SELECT COUNT(*) FROM identity.external_identities WHERE provider = 'finance-reference'", null))
                 .isEqualTo("1");
     }

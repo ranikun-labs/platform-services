@@ -115,7 +115,7 @@ class GoogleOidcLoginServiceTest {
         when(google.exchange(eq("code-1"), any(), eq(REDIRECT))).thenReturn(validToken(nonce, true));
         when(accounts.resolve(eq("sub-1"), eq("user@gmail.com"), any(), anyLong(), anyBoolean()))
                 .thenReturn(new GoogleAccountPort.Created(account));
-        when(session.openSession(account)).thenReturn(new DevAiSessionService.LoginSuccess(
+        when(session.openSession(eq(account), any())).thenReturn(new DevAiSessionService.LoginSuccess(
                 new IssuedDevAiAccessToken("x", Instant.ofEpochSecond(NOW + 900)), "refresh-raw", 3600));
 
         GoogleOidcLoginService service = service();
@@ -167,7 +167,7 @@ class GoogleOidcLoginServiceTest {
         when(accounts.resolve(any(), any(), any(), anyLong(), eq(false))).thenReturn(new GoogleAccountPort.NotAuthoritative());
         var callback = service().complete("code-1", state, null, started.bindingCookie());
         assertThat(callback).isEqualTo(new Failed(GoogleOidcLoginService.GENERAL_ERROR, ENTRY));
-        verify(session, never()).openSession(any());
+        verify(session, never()).openSession(any(), any());
     }
 
     @Test
@@ -178,7 +178,7 @@ class GoogleOidcLoginServiceTest {
         UUID account = UUID.randomUUID();
         when(google.exchange(any(), any(), any())).thenReturn(validToken(nonce, true, "user@corp.example", "corp.example", NOW - 5));
         when(accounts.resolve(any(), any(), any(), anyLong(), eq(true))).thenReturn(new GoogleAccountPort.Created(account));
-        when(session.openSession(account)).thenReturn(new DevAiSessionService.LoginNotGranted());
+        when(session.openSession(eq(account), any())).thenReturn(new DevAiSessionService.LoginNotGranted());
         var callback = service().complete("code-1", state, null, started.bindingCookie());
         assertThat(callback).isEqualTo(new Failed(GoogleOidcLoginService.NOT_GRANTED, ENTRY));
     }
@@ -189,10 +189,10 @@ class GoogleOidcLoginServiceTest {
         String state = param(started.authorizationUrl(), "state");
         String nonce = param(started.authorizationUrl(), "nonce");
         when(google.exchange(any(), any(), any())).thenReturn(validToken(nonce, true));
-        when(accounts.resolve(any(), any(), any(), anyLong(), anyBoolean())).thenReturn(new GoogleAccountPort.EmailInUse());
+        when(accounts.resolve(any(), any(), any(), anyLong(), anyBoolean())).thenReturn(new GoogleAccountPort.EmailInUse(UUID.randomUUID()));
         var callback = service().complete("code-1", state, null, started.bindingCookie());
         assertThat(callback).isEqualTo(new Failed(GoogleOidcLoginService.EMAIL_IN_USE, ENTRY));
-        verify(session, never()).openSession(any());
+        verify(session, never()).openSession(any(), any());
     }
 
     @Test
@@ -251,5 +251,18 @@ class GoogleOidcLoginServiceTest {
         assertThat(GoogleOidcLoginService.emailAuthoritative("a@googlemail.com", null)).isTrue();
         assertThat(GoogleOidcLoginService.emailAuthoritative("a@corp.example", null)).isFalse();
         assertThat(GoogleOidcLoginService.emailAuthoritative("a@corp.example", "corp.example")).isTrue();
+    }
+
+    @Test
+    void aFailedRefusalAuditKeepsTheSameRefusal() {
+        org.mockito.Mockito.doThrow(new AccountStatusStoreException("down", null))
+                .when(accounts).recordRefusal(any(), any(), any(), anyLong());
+        Started started = start();
+        when(google.exchange(any(), any(), any())).thenReturn(validToken(param(started.authorizationUrl(), "nonce"), true));
+        when(accounts.resolve(any(), any(), any(), anyLong(), anyBoolean()))
+                .thenReturn(new GoogleAccountPort.EmailInUse(UUID.randomUUID()));
+        assertThat(service().complete("c", param(started.authorizationUrl(), "state"), null, started.bindingCookie()))
+                .isEqualTo(new Failed(GoogleOidcLoginService.EMAIL_IN_USE, ENTRY));
+        verify(accounts).recordRefusal(any(), eq("DEV_AI_GOOGLE_EMAIL_IN_USE"), eq("connect"), anyLong());
     }
 }

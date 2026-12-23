@@ -52,7 +52,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Dev AI 인증용 DynamoDB 어댑터를 실제 엔진(DynamoDB Local, Testcontainers)으로 확인한다(RPL-446 검수 MINOR-3).
- * 메모리 대체가 가정한 조건식 의미를 실제 엔진으로 다시 본다: 가입 → 인증(4개 항목 Transact) → 자격 부여(운영자) → 로그인·refresh·재사용,
+ * 메모리 대체가 가정한 조건식 의미를 실제 엔진으로 다시 본다: 가입 → 인증(Open Beta 자격 포함 5개 항목 Transact) → 로그인·refresh·재사용,
  * 시도 상한의 원자적 예약, 재발급 누적, 이메일 잠금 인수, 동의 토큰 단일 소비, 핸드오프 scope 기록.
  * 자격증명은 더미이고 실제 AWS에는 연결하지 않는다. Docker가 없으면 컨테이너 시작에서 실패한다.
  */
@@ -184,24 +184,119 @@ class DevAiDynamoLocalIntegrationTest {
             assertThat(services.signup().signup(loginId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
             assertThat(services.verification().request(loginId)).isEqualTo(RequestResult.ACCEPTED);
             String code = DevMailboxes.of(services).peek(email).orElseThrow();
-            // 4개 항목 Transact(코드 소비, ACTIVE, verifiedAt, 감사)가 실제 엔진에서 한 번에 통과한다. 자격 부여는 하지 않는다(RPL-446).
+            // 5개 항목 Transact(코드 소비, ACTIVE+GRANTED, verifiedAt, 감사, 회수 표식 확인)가 실제 엔진에서 한 번에 통과한다(RPL-446).
             assertThat(services.verification().confirm(loginId, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
             UUID account = accountOf(loginId);
             assertThat(item(STATUS, Map.of("accountId", s(account.toString()))).get("accountStatus").s()).isEqualTo("ACTIVE");
-            assertThat(item(STATUS, Map.of("accountId", s(account.toString())))).doesNotContainKey("devAiAccess");
+            assertThat(item(STATUS, Map.of("accountId", s(account.toString()))).get("devAiAccess").s()).isEqualTo("GRANTED");
             assertThat(item(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT")))).isEmpty();
-            assertThat(services.session().login(loginId, "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
-            // 운영자 부여 결과를 흉내 낸다(테스트 전용 DB 설정). 이 뒤에만 로그인이 열린다.
-            client.updateItem(software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest.builder().tableName(STATUS)
-                    .key(Map.of("accountId", s(account.toString())))
-                    .updateExpression("SET devAiAccess = :g")
-                    .expressionAttributeValues(Map.of(":g", s("GRANTED"))).build());
 
             LoginSuccess login = (LoginSuccess) services.session().login(loginId, "correct-horse");
             RefreshSuccess next = (RefreshSuccess) services.session().refresh(login.refreshToken());
             assertThat(services.session().refresh(login.refreshToken())).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
             assertThat(services.session().refresh(next.refreshToken())).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
         });
+    }
+
+    @Test
+    void concurrentVerificationAndOperatorRevokeAlwaysEndRevokedOnTheRealEngine() {
+        withServices((services, clock) -> {
+            var revoker = new com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService(
+                    new DynamoAccountStatusStoreAdapter(client, STATUS, IDENTITY, clock), clock, 30);
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            try {
+                for (int round = 0; round < 10; round++) {
+                    String loginId = unique("revrace");
+                    String email = loginId + "@example.com";
+                    services.signup().signup(loginId, email, "correct-horse");
+                    services.verification().request(loginId);
+                    String code = DevMailboxes.of(services).peek(email).orElseThrow();
+                    UUID account = accountOf(loginId);
+                    CountDownLatch start = new CountDownLatch(1);
+                    var confirm = pool.submit(() -> {
+                        start.await();
+                        return services.verification().confirm(loginId, code);
+                    });
+                    var revoke = pool.submit(() -> {
+                        start.await();
+                        // CLI(revoke --execute)와 같은 호출이다. 경합 상한(종료 코드 7)이면 운영자처럼 다시 실행한다.
+                        for (int run = 1; ; run++) {
+                            try {
+                                return revoker.revokeDevAiByOperator(account,
+                                        "arn:aws:sts::123456789012:assumed-role/ops/session-1", "승인 티켓 기준 회수");
+                            } catch (com.ranikunlabs.platform.identity.application.port.accountstatus
+                                    .AccountStatusMirrorConflictException conflict) {
+                                if (run == 5) {
+                                    throw conflict;
+                                }
+                            }
+                        }
+                    });
+                    start.countDown();
+                    try {
+                        confirm.get();
+                    } catch (java.util.concurrent.ExecutionException conflict) {
+                        // 충돌이 재시도 상한까지 이어지면 저장소 장애(503)로 끝난다. 그 밖의 예외는 허용하지 않는다.
+                        assertThat(conflict).hasCauseInstanceOf(
+                                com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException.class);
+                    }
+                    revoke.get();
+                    assertThat(item(STATUS, Map.of("accountId", s(account.toString()))).get("devAiAccess").s()).isEqualTo("REVOKED");
+                    DevAiAuthFlowTest.assertLoginDenied(services, accountOf(loginId), loginId);
+                }
+            } finally {
+                pool.shutdown();
+            }
+        });
+    }
+
+    @Test
+    void googleStateIsConsumedOnceWithinTheAllowedActionsOnTheRealEngine() throws Exception {
+        var adapter = new DynamoOAuthStateAdapter(new IamBoundedDynamoDb(client).client(), IDENTITY);
+        long now = Instant.now().getEpochSecond();
+        String hash = UUID.randomUUID().toString();
+        var state = new com.ranikunlabs.platform.identity.application.port.devai.OAuthStatePort.OAuthState(
+                "verifier", "nonce", "client-42", "uid-1", "b".repeat(64), "read write", "c".repeat(64), now + 300);
+        adapter.save(hash, state);
+        assertThat(DynamoOAuthStateAdapterTest.winners(adapter, hash, now)).isEqualTo(1);
+        var row = item(IDENTITY, Map.of("pk", s("OAUTHSTATE#" + hash), "sk", s("STATE")));
+        assertThat(row).containsKey("consumedAt").doesNotContainKey("codeVerifier");
+
+        String second = UUID.randomUUID().toString();
+        adapter.save(second, state);
+        assertThat(adapter.consume(second, now + 300)).as("만료").isEmpty();
+        assertThat(adapter.consume(second, now)).contains(state);
+        assertThat(adapter.consume(second, now)).as("재사용").isEmpty();
+        assertThat(adapter.consume(UUID.randomUUID().toString(), now)).as("없음").isEmpty();
+    }
+
+    @Test
+    void concurrentSendReservationsNeverExceedTheLimitOnTheRealEngine() throws Exception {
+        var clock = new MutableClock(Instant.now());
+        String index = "k1#" + UUID.randomUUID();
+        var quota = new DynamoEmailSendQuota(client, IDENTITY, email -> index, clock, 10);
+        ExecutorService pool = Executors.newFixedThreadPool(24);
+        try {
+            CountDownLatch start = new CountDownLatch(1);
+            List<Future<Boolean>> futures = new ArrayList<>();
+            for (int i = 0; i < 24; i++) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    return quota.reserve("a@example.com");
+                }));
+            }
+            start.countDown();
+            int granted = 0;
+            for (Future<Boolean> f : futures) {
+                granted += f.get() ? 1 : 0;
+            }
+            assertThat(granted).isEqualTo(10);
+            clock.now = clock.now.plusSeconds(86_400);
+            assertThat(quota.reserve("a@example.com")).isTrue();
+            assertThat(item(IDENTITY, Map.of("pk", s("EMAIL#" + index), "sk", s("CODESENDS"))).get("attemptCount").n()).isEqualTo("1");
+        } finally {
+            pool.shutdown();
+        }
     }
 
     @Test
@@ -362,5 +457,23 @@ class DevAiDynamoLocalIntegrationTest {
         // 같은 nonce의 두 번째 쓰기는 거부된다.
         assertThat(handoff.putIfAbsent(HandoffRecord.loginBridge(nonceHash, account, "b".repeat(64), 1L, 61L,
                 Instant.now().getEpochSecond() + 3600, 1L, "client-42", "interaction-uid-0001", "read write"))).isFalse();
+    }
+
+    /** 감사가 함께 들어가는 세션 트랜잭션이 실제 엔진에서 통과한다. */
+    @Test
+    void googleSessionWithAuditOpensOnTheRealEngine() {
+        withServices((services, clock) -> {
+            var iam = new IamBoundedDynamoDb(client);
+            UUID account = UUID.randomUUID();
+            String sub = UUID.randomUUID().toString();
+            new DynamoGoogleAccountAdapter(iam.client(), IDENTITY, STATUS, clock, e -> "k9#" + sub, 5)
+                    .resolve(sub, "real@gmail.com", account, clock.instant().getEpochSecond(), true);
+            var families = new DynamoRefreshTokenAdapter(iam.client(), IDENTITY, STATUS, clock, 5);
+            var first = com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-1");
+            assertThat(families.open(account, first, new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening(new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening.Audit("DEV_AI_GOOGLE_LOGIN", "connect"))))
+                    .isInstanceOf(com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.OpenResult.Opened.class);
+            assertThat(families.rotate(first, com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-2")))
+                    .isInstanceOf(com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.RotationResult.Rotated.class);
+        });
     }
 }

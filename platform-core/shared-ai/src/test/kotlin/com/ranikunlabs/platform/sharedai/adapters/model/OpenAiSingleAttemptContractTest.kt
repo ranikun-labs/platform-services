@@ -101,10 +101,7 @@ class OpenAiSingleAttemptContractTest {
             runCatching { respond(exchange, 200, SUCCESS_BODY) }
         }
 
-        // 알려진 분류 한계: SDK 응답 대기 시간 초과는 OkHttp의 InterruptedIOException("timeout")으로 올라와
-        // OpenAiProviderFailureMapper가 TIMEOUT이 아니라 PROVIDER_UNAVAILABLE로 분류한다(후속 수정 대상).
-        // 이 시험은 분류가 아니라 "실패 + 모델 요청 1회"만 고정한다.
-        assertFailure(null, timeout = Duration.ofSeconds(1))
+        assertFailure(OpenAiFailureReason.TIMEOUT, timeout = Duration.ofSeconds(1))
         assertSingleModelRequest()
     }
 

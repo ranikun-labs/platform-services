@@ -253,7 +253,9 @@ class ReviewKnowledgeSkillHandlerTest {
         category: TechnicalFailureCategory,
         telemetry: RecordingTelemetry,
     ) {
-        assertThat(result).isEqualTo(ExecutionResult.TechnicalFailure("execution-a", category))
+        val failure = result as ExecutionResult.TechnicalFailure
+        assertThat(failure.executionReference).isEqualTo("execution-a")
+        assertThat(failure.category).isEqualTo(category)
         val total = telemetry.measurements.single { it.stage == ExecutionStage.TOTAL }
         assertThat(total.failureCategory).isEqualTo(category.name)
         assertThat(total.toString()).doesNotContain("sensitive", "approved guidance", "reviewed")

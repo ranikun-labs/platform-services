@@ -14,6 +14,7 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapte
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiAccountDirectory;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailSendQuota;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailVerificationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRefreshTokenAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoGoogleAccountAdapter;
@@ -108,7 +109,7 @@ public class DevAiAuthConfiguration {
         var hmac = new HmacEmailIndexKeyer(emailKeys);
 
         var statusStore = new DynamoAccountStatusStoreAdapter(dynamo, statusTable, identity, clock);
-        // 자동 부여 없음(RPL-446). 판정은 읽기만 한다. 부여 표식(GRANT_PENDING#)은 더 이상 쓰이지 않는다.
+        // 판정은 읽기만 한다. Open Beta 자격은 인증 완료·Google 신규 가입의 Transact가 쓴다(RPL-446). 부여 표식(GRANT_PENDING#)은 더 이상 쓰이지 않는다.
         var entitlement = new DevAiEntitlementService(statusStore);
 
         VerificationCodeSender sender;
@@ -131,6 +132,7 @@ public class DevAiAuthConfiguration {
         var verification = new DevAiEmailVerificationService(
                 new DynamoDevAiAccountDirectory(dynamo, identity, hmac), statusStore,
                 new DynamoEmailVerificationAdapter(dynamo, identity, statusTable, clock, hmac),
+                new DynamoEmailSendQuota(dynamo, identity, hmac, clock, properties.emailSendDailyLimit()),
                 hmac, sender, clock,
                 new DevAiEmailVerificationService.Settings(
                         properties.codeTtlSeconds(), properties.maxAttempts(), properties.resendCooldownSeconds(),
@@ -141,7 +143,7 @@ public class DevAiAuthConfiguration {
                 new DynamoCredentialAdapter(dynamo, identity, passwordEncoder, clock,
                         properties.loginFailureLimit(), properties.loginLockoutSeconds(), emailKeys), entitlement,
                 new DynamoRefreshTokenAdapter(dynamo, identity, statusTable, clock, CONFLICT_RETRY_DELAY_MILLIS),
-                new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock), clock);
+                new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock), clock, floor);
         return new DevAiAuthServices(signup, verification, session, signingKeys);
     }
 

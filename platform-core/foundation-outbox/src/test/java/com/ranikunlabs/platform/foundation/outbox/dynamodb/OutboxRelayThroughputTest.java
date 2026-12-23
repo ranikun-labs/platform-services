@@ -556,9 +556,65 @@ class OutboxRelayThroughputTest {
         OutboxRelayRunner runner = new OutboxRelayRunner(adapter, event -> new OutboxPublisher.Published(), () -> NOW,
                 Duration.ofSeconds(20), Duration.ofSeconds(5));
 
-        runner.runOnce(50, "relay-1");
+        OutboxRelayRunner.RunSummary summary = runner.runOnce(50, "relay-1");
 
         assertThat(index.queries).isEqualTo(4);
+        assertThat(summary.emptyClaimLimitReached()).isFalse();
+        assertThat(summary.stalled()).isFalse();
+    }
+
+    /** 샤드 9개, 기본 상한 10(이어 읽기 예산은 호출당 1페이지). 샤드마다 막힌 항목 뒤에 정상 1건을 둔다. */
+    private static FakeIndex nineShards(int blockedPerShard) {
+        FakeIndex index = new FakeIndex();
+        int seq = 1;
+        for (int shard = 0; shard < 9; shard++) {
+            for (int i = 0; i < blockedPerShard; i++) {
+                index.items.add(item("B" + shard + "-" + i, shard, seq++, BLOCKED_STATUS));
+            }
+            index.items.add(item("N" + shard, shard, seq++, "PENDING"));
+        }
+        return index;
+    }
+
+    private static OutboxRelayRunner nineShardRunner(FakeIndex index) {
+        DynamoOutboxAdapter adapter = new DynamoOutboxAdapter(clientOver(index), "t", "outbox-due", 9, POLICY,
+                new NoopObserver());
+        return new OutboxRelayRunner(adapter, event -> new OutboxPublisher.Published(), () -> NOW,
+                Duration.ofSeconds(20), Duration.ofSeconds(5));
+    }
+
+    /** 실행마다 새 어댑터를 만들면 같은 앞부분만 다시 읽어 정상 건에 영영 닿지 못한다. 매 실행이 그 상태를 알려야 한다. */
+    @Test
+    void everyFreshAdapterRunReportsTheStallWhenTheBlockIsDeeperThanOneRunCanRead() {
+        FakeIndex index = nineShards(240);
+
+        for (int run = 1; run <= 3; run++) {
+            OutboxRelayRunner.RunSummary summary = nineShardRunner(index).runOnce(50, "relay-1");
+            assertThat(summary.claimed()).as("run %d claimed", run).isZero();
+            assertThat(summary.stalled()).as("run %d stalled", run).isTrue();
+        }
+        assertThat(index.countStatus("PENDING")).isEqualTo(9);
+    }
+
+    /** 어댑터를 유지하면 다음 실행이 이어 읽어 정상 건을 내보내고 멈춤 신호가 사라진다. */
+    @Test
+    void aKeptAdapterLeavesTheStallOnTheNextRun() {
+        OutboxRelayRunner runner = nineShardRunner(nineShards(240));
+
+        assertThat(runner.runOnce(50, "relay-1").stalled()).isTrue();
+        OutboxRelayRunner.RunSummary second = runner.runOnce(50, "relay-1");
+
+        assertThat(second.published()).isPositive();
+        assertThat(second.stalled()).isFalse();
+    }
+
+    /** README의 단발 실행 깊이 식: 25 × (1 + ⌊64 × (10 − 9) / 9⌋) = 200건 안쪽의 정상 건은 새 어댑터 한 실행에서도 전부 나간다. */
+    @Test
+    void aFreshAdapterRunReachesEventsWithinTheDocumentedDepth() {
+        OutboxRelayRunner.RunSummary summary = nineShardRunner(nineShards(199)).runOnce(50, "relay-1");
+
+        assertThat(summary.published()).isEqualTo(9);
+        assertThat(summary.stalled()).isFalse();
     }
 
     /**
@@ -591,8 +647,10 @@ class OutboxRelayThroughputTest {
         OutboxRelayRunner runner = new OutboxRelayRunner(adapter, event -> new OutboxPublisher.Published(), () -> NOW,
                 Duration.ofSeconds(20), Duration.ofSeconds(5));
 
-        runner.runOnce(50, "relay-1");
+        OutboxRelayRunner.RunSummary summary = runner.runOnce(50, "relay-1");
 
+        assertThat(summary.stalled()).as("a blocked queue is not an empty queue").isTrue();
+        assertThat(summary.deadlineReached()).isFalse();
         // 반복 상한 = 임대 수(50) + 빈 상한 호출 수(64). 호출당 조회는 페이지 상한 이하다.
         assertThat(index.queries).isLessThanOrEqualTo((50 + OutboxRelayRunner.MAX_EMPTY_CAPPED_CLAIM_CALLS_PER_RUN)
                 * DynamoOutboxAdapter.DEFAULT_MAX_PAGES_PER_CLAIM);

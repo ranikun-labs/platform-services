@@ -13,12 +13,17 @@ import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPor
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyStoreException;
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial;
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshTokenLifetime;
+import com.ranikunlabs.platform.identity.application.port.devai.SessionOpening;
 import com.ranikunlabs.platform.identity.core.DevAiLoginId;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  * Dev AI 세션 Use Case: 로그인·갱신·로그아웃. 제품 클레임이나 제품 HTTP 호출은 없다.
@@ -28,6 +33,8 @@ import java.util.Optional;
  * 유효하다. 전체 기기 로그아웃·계정 차단·자격 회수는 별개 Use Case다.
  */
 public class DevAiSessionService {
+
+    private static final Logger LOG = LoggerFactory.getLogger(DevAiSessionService.class);
 
     public sealed interface LoginResult permits LoginSuccess, LoginInvalidInput, LoginUnauthenticated, LoginNotGranted, LoginUnavailable {
     }
@@ -46,6 +53,7 @@ public class DevAiSessionService {
     public record LoginUnauthenticated() implements LoginResult {
     }
 
+    /** {@link #openSession} 전용. 비밀번호 로그인({@link #login})은 이 결과를 돌려주지 않는다. */
     public record LoginNotGranted() implements LoginResult {
     }
 
@@ -79,29 +87,66 @@ public class DevAiSessionService {
     private final RefreshFamilyPort families;
     private final DevAiAccessTokenPort accessTokens;
     private final Clock clock;
+    private final ResponseTimeFloor loginFailureFloor;
 
+    /** @param loginFailureFloor 비밀번호 로그인 실패(LoginUnauthenticated)에만 쓰는 최소 응답 시간. 성공은 늦추지 않는다. */
     public DevAiSessionService(
             CredentialPort credentials, DevAiEntitlementService entitlement, RefreshFamilyPort families,
-            DevAiAccessTokenPort accessTokens, Clock clock) {
+            DevAiAccessTokenPort accessTokens, Clock clock, ResponseTimeFloor loginFailureFloor) {
         this.credentials = Objects.requireNonNull(credentials);
         this.entitlement = Objects.requireNonNull(entitlement);
         this.families = Objects.requireNonNull(families);
         this.accessTokens = Objects.requireNonNull(accessTokens);
         this.clock = Objects.requireNonNull(clock);
+        this.loginFailureFloor = Objects.requireNonNull(loginFailureFloor);
     }
 
+    /**
+     * 비밀번호 로그인. 로그인할 수 없는 이유는 구분하지 않고 하나의 결과({@link LoginUnauthenticated})로, 같은 최소 응답 시간
+     * 뒤에 돌려준다(RPL-627). 시도 횟수는 세션을 발급한 뒤에만 초기화한다.
+     */
     public LoginResult login(String loginId, String password) {
         Optional<String> normalized = DevAiLoginId.normalize(loginId);
         if (normalized.isEmpty() || password == null) {
             return new LoginInvalidInput();
         }
+        long start = loginFailureFloor.begin();
+        LoginResult result = passwordLogin(normalized.get(), password);
+        if (result instanceof LoginUnauthenticated) {
+            // 이유와 식별자는 남기지 않는다. 실패 로그는 여기 한 곳뿐이다.
+            LOG.warn("Identity login failed");
+            loginFailureFloor.finish(start);
+        }
+        return result;
+    }
+
+    private LoginResult passwordLogin(String loginId, String password) {
+        AuthenticatedIdentity identity;
         try {
-            AuthenticatedIdentity identity = credentials.authenticate(normalized.get(), password);
-            return openSessionOrDeny(identity.accountId());
+            identity = credentials.verify(loginId, password);
         } catch (InvalidCredentialsException invalid) {
-            return new LoginUnauthenticated();
-        } catch (AccountStatusStoreException | RefreshFamilyStoreException | IllegalStateException unavailable) {
+            // 자격 판정과 같은 조회를 한 번 한다. 처리량과 저장소 장애 때의 응답(503)을 맞춘다.
+            return entitlement.ensureGranted(UUID.randomUUID()) == DevAiEntitlementService.Result.UNAVAILABLE
+                    ? new LoginUnavailable() : new LoginUnauthenticated();
+        } catch (AccountStatusStoreException | IllegalStateException unavailable) {
             return new LoginUnavailable();
+        }
+        LoginResult result = openSession(identity.accountId());
+        if (result instanceof LoginNotGranted) {
+            return new LoginUnauthenticated();
+        }
+        if (result instanceof LoginSuccess) {
+            clearAttempts(identity);
+        }
+        return result;
+    }
+
+    private void clearAttempts(AuthenticatedIdentity identity) {
+        try {
+            credentials.loginCompleted(identity);
+        } catch (AccountStatusStoreException | IllegalStateException notCleared) {
+            // 세션은 이미 열렸다. 카운터가 남으면 제한이 더 엄격해질 뿐이라 로그인을 되돌리지 않는다.
+            LOG.warn("login attempt counter reset failed");
         }
     }
 
@@ -109,15 +154,20 @@ public class DevAiSessionService {
      * 이미 신원이 확인된 계정(Google 로그인 등)에 세션을 연다. 자격 판정(ACTIVE + GRANTED)과 refresh family 발급은
      * 이메일 로그인과 같다. 비밀번호 확인만 건너뛴다.
      */
-    public LoginResult openSession(java.util.UUID accountId) {
+    public LoginResult openSession(UUID accountId) {
+        return openSession(accountId, SessionOpening.PLAIN);
+    }
+
+    /** @param opening 세션과 함께 기록할 감사 */
+    public LoginResult openSession(UUID accountId, SessionOpening opening) {
         try {
-            return openSessionOrDeny(accountId);
+            return openSessionOrDeny(accountId, opening);
         } catch (AccountStatusStoreException | RefreshFamilyStoreException | IllegalStateException unavailable) {
             return new LoginUnavailable();
         }
     }
 
-    private LoginResult openSessionOrDeny(java.util.UUID accountId) {
+    private LoginResult openSessionOrDeny(UUID accountId, SessionOpening opening) {
         DevAiEntitlementService.Result entitled = entitlement.ensureGranted(accountId);
         if (entitled == DevAiEntitlementService.Result.UNAVAILABLE) {
             return new LoginUnavailable();
@@ -127,7 +177,7 @@ public class DevAiSessionService {
         }
         accessTokens.ensureReady();
         String raw = SecureTokenGenerator.urlToken();
-        OpenResult opened = families.open(accountId, RefreshMaterial.fromRawToken(raw));
+        OpenResult opened = families.open(accountId, RefreshMaterial.fromRawToken(raw), opening);
         return switch (opened) {
             case OpenResult.Opened ok -> new LoginSuccess(
                     accessTokens.issue(accountId), raw, maxAge(ok.absoluteExpiresAt()));

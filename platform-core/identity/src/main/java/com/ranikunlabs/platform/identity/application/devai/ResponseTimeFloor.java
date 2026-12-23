@@ -6,7 +6,7 @@ import org.slf4j.LoggerFactory;
 import java.util.Objects;
 
 /**
- * 인증 코드 요청·확인의 응답 하한(RPL-446). 모든 분기를 같은 최소 시간 뒤에 돌려주어, 계정이 있는지에 따라 달라지는
+ * 인증 코드 요청·확인(RPL-446)과 비밀번호 로그인 실패(RPL-627)의 응답 하한. 해당 분기를 같은 최소 시간 뒤에 돌려주어, 계정이 있는지에 따라 달라지는
  * 처리 시간(메일 발송, 추가 쓰기 등)으로 로그인 ID가 드러나지 않게 한다.
  *
  * <p>실제 처리 시간이 하한을 넘으면 그대로 돌려주고 초과 사실만 시간(밀리초)으로 남긴다. 하한을 넘는 차이는 여전히 드러날 수 있다
@@ -61,7 +61,7 @@ public final class ResponseTimeFloor {
         long elapsed = timing.nanoTime() - startNanos;
         long remaining = minNanos - elapsed;
         if (remaining <= 0) {
-            LOG.info("verification response exceeded the minimum floor (elapsedMillis={})", elapsed / NANOS_PER_MILLI);
+            LOG.info("response exceeded the minimum floor (elapsedMillis={})", elapsed / NANOS_PER_MILLI);
             return;
         }
         try {

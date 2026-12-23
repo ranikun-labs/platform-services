@@ -15,6 +15,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 
 import java.time.Clock;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -151,32 +152,41 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
     }
 
     /**
-     * 운영자 회수 한 Transact. 계정 항목이 GRANTED이고 version·마커가 읽은 값과 같을 때만 REVOKED로 쓰고,
+     * 운영자 회수 한 Transact. 자격 값(GRANTED 또는 없음)·version·마커가 읽은 값과 같을 때만 REVOKED로 쓰고,
      * 같은 Transact에서 감사 기록을 남긴다. 회수 미완료 표식은 확인하지 않는다(회수는 부여를 막는 쪽이라 항상 허용한다).
+     * 값이 없으면 Dev AI 가입 기록이 있는 계정만 쓴다. 인증 전에 회수해도 기록이 남아 이후 자동 부여를 막는다(RPL-446).
      */
     @Override
     public WriteResult revokeDevAiByOperator(UUID accountId, AccountStatusMirror expected, long newVersion,
                                              long newMcpRevokedAfter, Audit audit) {
         Objects.requireNonNull(audit);
+        boolean empty = expected.devAiAccess() == null;
         Map<String, AttributeValue> values = new HashMap<>();
         Map<String, String> names = Map.of("#d", DEV_AI_ACCESS, "#v", VERSION, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT,
                 "#um", UPDATED_AT_MICROS);
-        values.put(":granted", s("GRANTED"));
+        if (!empty) {
+            values.put(":granted", s("GRANTED"));
+        }
         values.put(":revoked", s("REVOKED"));
         values.put(":newV", n(newVersion));
         values.put(":newMRA", n(newMcpRevokedAfter));
         values.put(":now", n(clock.instant().getEpochSecond()));
         values.put(":readV", n(expected.version()));
         String update = "REMOVE #um SET #d = :revoked, #v = :newV, #mra = :newMRA, #u = :now";
-        String condition = "#d = :granted AND #v = :readV AND "
+        String condition = (empty ? "attribute_not_exists(#d)" : "#d = :granted") + " AND #v = :readV AND "
                 + markerCondition("#mra", ":readMRA", expected.mcpRevokedAfter(), values);
-        List<TransactWriteItem> items = List.of(
+        List<TransactWriteItem> items = new ArrayList<>(List.of(
                 DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
                         update, condition, names, values),
                 DynamoTransactions.put(identityTable, auditItem(accountId, audit), "attribute_not_exists(#pk)",
-                        Map.of("#pk", "pk"), Map.of()));
+                        Map.of("#pk", "pk"), Map.of())));
+        if (empty) {
+            items.add(DynamoTransactions.check(identityTable, Map.of("pk", s(ACCOUNT_PREFIX + accountId), "sk", s("PROFILE")),
+                    "attribute_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
+        }
         return switch (transactions.execute(items, SecureTokenGenerator.uuidV4().toString())) {
             case DynamoTransactions.Committed ignored -> WriteResult.COMMITTED;
+            case DynamoTransactions.ConditionFailed failed when failed.index() == 2 -> WriteResult.NOT_DEV_AI_ACCOUNT;
             // 계정 조건 실패(이미 회수됨·부여 없음·경합)와 충돌은 모두 "쓰지 않음"이다. 호출자가 다시 읽는다.
             case DynamoTransactions.ConditionFailed ignored -> WriteResult.CONDITION_FAILED;
             case DynamoTransactions.Conflict ignored -> WriteResult.CONDITION_FAILED;
@@ -208,7 +218,7 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
         List<TransactWriteItem> items = List.of(
                 DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
                         update, condition, names, values),
-                pendingCheck(accountId));
+                pendingCheck(identityTable, accountId));
         return switch (transactions.execute(items, SecureTokenGenerator.uuidV4().toString())) {
             case DynamoTransactions.Committed ignored -> WriteResult.COMMITTED;
             // 인덱스 1은 회수 표식 확인이다. 계정 조건 실패(0)와 구분해 돌려준다.
@@ -245,7 +255,7 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
         List<TransactWriteItem> items = List.of(
                 DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
                         update, condition, names, values),
-                pendingCheck(accountId),
+                pendingCheck(identityTable, accountId),
                 DynamoTransactions.put(identityTable, auditItem, "attribute_not_exists(#pk)",
                         Map.of("#pk", "pk"), Map.of()));
         return switch (transactions.execute(items, SecureTokenGenerator.uuidV4().toString())) {
@@ -323,8 +333,8 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
     }
 
 
-    /** 미완료 회수 표식이 없어야 한다(종결된 항목은 허용). 부여 Transact의 두 번째 항목이다. */
-    private TransactWriteItem pendingCheck(UUID accountId) {
+    /** 미완료 회수 표식이 없어야 한다(종결된 항목은 허용). 운영자 부여와 이메일 인증 자동 부여가 같은 조건을 쓴다. */
+    static TransactWriteItem pendingCheck(String identityTable, UUID accountId) {
         return DynamoTransactions.check(identityTable, pendingKey(accountId),
                 "attribute_not_exists(#pk) OR attribute_exists(#res)",
                 Map.of("#pk", "pk", "#res", RESOLVED_AT), Map.of());

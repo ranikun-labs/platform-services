@@ -329,7 +329,9 @@ class FinanceGeneralAnalysisConsumerContractTest {
         executionReference: String,
         category: TechnicalFailureCategory,
     ) {
-        assertThat(result).isEqualTo(ExecutionResult.TechnicalFailure(executionReference, category))
+        val failure = result as ExecutionResult.TechnicalFailure
+        assertThat(failure.executionReference).isEqualTo(executionReference)
+        assertThat(failure.category).isEqualTo(category)
     }
 
     private object NoOpTelemetry : ExecutionTelemetry {

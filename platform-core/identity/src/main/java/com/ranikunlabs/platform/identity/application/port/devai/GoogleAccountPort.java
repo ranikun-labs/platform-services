@@ -8,7 +8,7 @@ import java.util.UUID;
  * <p>규칙: 외부 계정 잠금 EXT#google#sub가 있으면 그 계정으로 로그인한다(이메일 조건 없음).
  * 없으면 이메일 권위 조건을 먼저 본다. {@code emailAuthoritative}가 false면 가입·인수·연결 판정을 하지 않는다({@link NotAuthoritative}).
  * 권위가 있을 때 EMAIL# 잠금이 인증 완료(verifiedAt)이거나 표식(legacyUnverified)이 있으면 {@link EmailInUse}(자동 연결 금지).
- * 없거나 표식 없는 인증 전 잠금만 있으면 새 계정을 만들고 잠금을 인수한다. 새 계정은 ACTIVE이고 devAiAccess와 GRANT_PENDING#을 쓰지 않는다.
+ * 없거나 표식 없는 인증 전 잠금만 있으면 새 계정을 만들고 잠금을 인수한다. 새 계정은 ACTIVE이고 devAiAccess=GRANTED다(Open Beta, RPL-446).
  */
 public interface GoogleAccountPort {
 
@@ -20,6 +20,15 @@ public interface GoogleAccountPort {
      */
     Resolution resolve(String sub, String normalizedEmail, UUID candidateAccountId, long now, boolean emailAuthoritative);
 
+    /**
+     * 계정을 확정한 뒤의 거부를 감사에 남긴다(부록 M.4). 사건 이름·계정·시각·결과·진입 종류만 쓴다.
+     *
+     * @param action 고정 사건 이름
+     * @param entry  web 또는 connect
+     * @throws com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException 저장소 장애. 호출자의 거부는 그대로다.
+     */
+    void recordRefusal(UUID accountId, String action, String entry, long now);
+
     sealed interface Resolution permits Linked, Created, EmailInUse, NotAuthoritative, SignupClosed {
     }
 
@@ -29,7 +38,8 @@ public interface GoogleAccountPort {
     record Created(UUID accountId) implements Resolution {
     }
 
-    record EmailInUse() implements Resolution {
+    /** @param accountId 같은 이메일의 잠금을 가진 계정(인증을 마쳤거나 표식이 있음). 감사에만 쓰고 응답에는 싣지 않는다. */
+    record EmailInUse(UUID accountId) implements Resolution {
     }
 
     /** 이메일 권위가 없어 가입·인수·이메일 중복 판정을 하지 않았다. 쓰기는 없었다. */
