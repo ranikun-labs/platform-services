@@ -23,7 +23,7 @@ AWS 공식 문서 본문은 이 세션에서 열지 못했다. AWS 동작에 대
 
 - 해결할 문제: 제품 API를 ECS에서 Lambda로 옮길 때 Gateway가 한 요청을 한 곳으로만 보내고, 설정 하나로 ECS로 되돌릴 수 있어야 한다.
 - 추천 호출 방식: Gateway가 인프라의 전용 HTTP API(route별 `AWS_IAM`)를 SigV4로 서명해 호출한다. 직접 Lambda Invoke는 쓰지 않는다.
-- 차단 1 (이벤트 형식): 인프라는 HTTP API payload 1.0을 쓰고 [INFRA] `modules/product-lambda/main.tf:245-252`, 제품 핸들러는 REST v1 프록시 이벤트를 전제한다 [FIN] `docs/lambda-runtime.md:9`, [CARE] `src/lambda/java/carelog/carelog/lambda/StreamLambdaHandler.java:21-23`. payload 1.0 이벤트를 v1 모델로 읽을 수 있는지는 확정하지 못했다 (4절). 실측(S0) 전에는 Lambda 모드를 켜지 않는다.
+- 차단 1 (이벤트 형식): 인프라는 HTTP API payload 1.0을 쓰고 [INFRA] `modules/product-lambda/main.tf:245-252`, 제품 핸들러는 REST v1 프록시 이벤트를 전제한다 [FIN] `docs/lambda-runtime.md:9`, [CARE] `src/lambda/java/carelog/carelog/lambda/StreamLambdaHandler.java:21-23`. AWS 문서는 payload 1.0 이벤트에 `headers`와 `multiValueHeaders`가 모두 있다고 밝힌다. 그러나 제품 핸들러의 v1 모델이 이를 그대로 읽는지는 실측 전까지 확정하지 않는다 (4절). 실측(S0) 전에는 Lambda 모드를 켜지 않는다.
 - 차단 2 (Authorization): 사용자 Bearer와 SigV4 `Authorization`이 같은 헤더를 쓴다. Finance는 `authorization` 헤더가 있으면 거절한다 [FIN] `src/main/kotlin/labs/ranikun/finance/identity/web/FinanceTrustedContextFilter.kt:206`. 따라서 Lambda 입구에서 SigV4 `Authorization`을 걷어내는 처리가 필요하다 (3절). 이 처리는 Owner 위임 조각이다.
 - 차단 3 (쓰기 저장소): ECS와 Lambda가 같은 멱등 저장소를 쓴다는 근거가 아직 없다. 확인 전에는 쓰기 경로를 Lambda로 옮기지 않는다 (6절).
 - 되돌리기: 제품별 설정을 `ecs`로 바꾸고 재시작한다. 롤링 중에는 인스턴스마다 경로가 다를 수 있으므로, 진행 중 쓰기를 확인한 뒤에 전환을 완료한다 (7절).
@@ -79,6 +79,8 @@ AWS 공식 문서 본문은 이 세션에서 열지 못했다. AWS 동작에 대
 - SigV4는 본문 해시가 필요하므로 본문을 메모리에 모은 뒤 SHA-256을 구한다. 스트리밍 전달은 쓰지 않는다.
 - 추천 한도: 1 MiB. 넘으면 `413`으로 닫는다. 근거: 제품 요청은 JSON이고 업로드 처리가 코드에서 확인되지 않았다 [FIN] `docs/lambda-runtime.md` 한계 절. 1 MiB는 추천값이며 측정하지 않았다.
 - WebFlux 영향: 요청마다 최대 한도만큼 힙을 쓴다. 동시 요청 수 × 1 MiB가 메모리 예산이다. Gateway에는 본문 한도 설정이 없다 [PS] `gateway-app/src/main/resources/application.yml`.
+- 본문 상한은 AWS HTTP API 본문 상한 10 MB보다 낮게 둔다 [AWS: http-api-quotas]. 1 MiB는 그 안이다. Lambda 동기 호출의 본문 한도는 별도로 확인이 필요하다(UNKNOWN).
+- 헤더 크기 규칙: 요청 줄과 헤더의 합계는 10,240바이트를 넘을 수 없다 [AWS: http-api-quotas]. Gateway는 서명, `X-Amz-Security-Token`, 신뢰 헤더를 더한 최종 크기를 계산해 보낸다. 넘으면 전송하지 않고 `431 request_headers_too_large`로 거절한다. 이 계산은 클라이언트 헤더가 원인인지 Gateway가 더한 헤더가 원인인지 구분하지 않으므로, 두 경우 모두 지표 `reason=header_limit`으로 기록한다. 지표에는 헤더 값을 넣지 않는다.
 - 이 항목은 Owner 위임 조각(S4)에 속한다 (9절).
 
 ### 2.5 자격 증명
@@ -105,14 +107,14 @@ AWS 공식 문서 본문은 이 세션에서 열지 못했다. AWS 동작에 대
 - Gateway: 사용자 `Authorization`은 JWT 검증에만 쓰고(`JwtGlobalFilter.kt:73-79`), 제품 경로 전달 전에 Finance에서는 제거한다(`FinanceTrustedContextGatewayFilter.kt:77`).
 
 확정하지 못한 점 (UNKNOWN, S0에서 실측):
-- API Gateway가 SigV4 `Authorization` 헤더를 Lambda 이벤트에 그대로 넘기는지.
-- HTTP API 1.0 이벤트의 헤더 필드 구성.
-- AWS 문서 본문을 확인하지 못했으므로, 이 두 항목을 문서로 단정하지 않는다.
+- API Gateway가 SigV4 `Authorization` 헤더를 Lambda 이벤트에 그대로 넘기는지. AWS 문서는 이를 명시하지 않는다. `Authorization`은 매개변수 매핑의 예약 헤더라 매핑으로 지울 수 없다 [AWS: http-api-parameter-mapping].
+- `requestContext.identity`의 IAM 필드가 채워지는지 [AWS: http-api-develop-integrations-lambda].
+- 근거 출처: 위 AWS 문서 항목은 코디네이터가 확인해 보고한 내용이다. 이 작성자는 AWS 문서 본문을 직접 열어 확인하지 않았다.
 
-추천 1개 (넘어온다는 전제, Owner 위임 조각):
+추천 1개 (넘어온다는 전제, Owner 위임 조각. 넘어오지 않으면 이 절은 적용되지 않는다):
 - Lambda 입구(제품 핸들러 진입 직후, 다른 필터보다 먼저)에서 다음 순서로 처리한다.
-  1. 이벤트의 요청 컨텍스트(`requestContext`)에 IAM 인증 정보(호출자 ARN 또는 계정 ID)가 있는지 확인한다. 없으면 403.
-  2. 요청 컨텍스트에 IAM 인증이 확인된 요청에 한해서만, `Authorization` 값이 `AWS4-HMAC-SHA256`으로 시작하는 헤더를 제거한다.
+  1. 이벤트의 `requestContext.identity`에 IAM 신원 필드(`accessKey`, `accountId`, `caller`, `userArn` 중 하나 이상)가 채워져 있는지 확인한다. 비어 있거나 없으면 403으로 거절한다. AWS 문서는 IAM 요청에서 이 필드가 채워지는지 명시하지 않았으므로 S0에서 실측한다.
+  2. IAM 신원이 확인된 요청에 한해서만, `Authorization` 값이 `AWS4-HMAC-SHA256`으로 시작하는 헤더를 제거한다. 이 헤더는 매핑으로 지울 수 없는 예약 헤더이므로 입구 코드에서 지운다.
   3. 그 밖의 `Authorization`(사용자 Bearer 포함)은 제거하지 않고 거절한다. 즉 Finance의 현재 금지 규칙을 그대로 둔다.
 - 근거: Gateway가 사용자 Bearer를 서명 전에 지우므로 정상 요청에는 사용자 Bearer가 없다. 입구에서 IAM 확인이 된 SigV4 헤더만 지우면, IAM 없이 들어온 요청은 여전히 닫힌다.
 - 버리는 대안: 원래 Bearer를 별도 헤더로 옮기는 안. 토큰이 로그와 추적에 남을 위험이 크고, 제품이 읽지 않는다.
@@ -133,8 +135,9 @@ AWS 공식 문서 본문은 이 세션에서 열지 못했다. AWS 동작에 대
 
 판단:
 - payload 1.0 이벤트를 v1 모델이 그대로 읽는지, `multiValueHeaders`가 채워지는지는 이 세션에서 확정하지 못했다(UNKNOWN). 라이브러리 소스나 실행 시험은 하지 않았다.
-- 추천 1개: 전용 API를 REST API(v1 이벤트)로 바꾸고, payload 1.0 HTTP API는 쓰지 않는다. 근거는 핸들러 타입과 제품 문서가 이미 v1을 전제하기 때문이다. 인프라 변경이므로 Owner 승인 조각이다.
-- 대안: payload 1.0 HTTP API를 유지하려면 S0 실측에서 `multiValueHeaders`와 헤더 필드가 v1 모델과 맞는지 확인해야 한다. 맞지 않으면 REST API로 바꾼다.
+- AWS 문서 확인 사항(코디네이터 보고, 이 작성자가 직접 열어 확인하지 않음): payload 1.0 이벤트에는 `headers`와 `multiValueHeaders`가 모두 있고, 헤더 이름은 소문자다 [AWS: http-api-develop-integrations-lambda]. HTTP API 통합 시간 상한 30초는 바꿀 수 없다 [AWS: http-api-quotas]. 본문 상한 10 MB, 요청 줄과 헤더 합계 10,240바이트 [AWS: http-api-quotas].
+- 추천 1개: 현재 HTTP API + payload 1.0을 유지하고 S0에서 실측한다. 실측 항목은 (a) 제품 핸들러의 v1 모델이 payload 1.0 이벤트를 읽는지, (b) `multiValueHeaders`가 채워지는지, (c) IAM 요청에서 `requestContext.identity` 필드가 채워지는지, (d) SigV4 `Authorization`이 전달되는지다.
+- 실측이 실패할 때만 대안을 검토한다. 대안은 REST API(v1 이벤트)로 교체하는 안이다. 이 교체는 인프라 변경이므로 별도 Owner 승인이다.
 - S0 실측 전에는 Lambda 모드를 켜지 않는다.
 
 ## 5. 시간 제한, 재시도, 504 후 처리
@@ -253,15 +256,14 @@ AWS 공식 문서 본문은 이 세션에서 열지 못했다. AWS 동작에 대
 | S1 | 제품별 `product-upstream` 설정, 값 검증, 기본 `ecs` | 없음·잘못된 값·lambda인데 서명 빈 없음이면 시작 실패 | 불필요 |
 | S2 | 오류 변환(403→502, 429→503, 502, 504), 지표 태그 | 상태 매핑 단위 시험, 지표에 경로·ID 없음 | 불필요 |
 | S3 | Lambda 라우트 응답 제한 32초, Lambda 함수 28초(인프라 값), route 대상 선택, 마커 제외 | 시간 초과 504 매핑, 제품 route 대상이 정확히 1개, Dev AI·Platform Core 라우트 불변 | 불필요(인프라 값 변경은 S0과 묶어 승인) |
-| S4 | 서명 필터: 자격 증명 캐시, SigV4 서명, 서명 대상 헤더(2.2), 본문 버퍼링과 1 MiB 한도 | 서명 값 고정 시험(알려진 입력), 신뢰 헤더 한 개 변경 시 검증 거절, `host` 변경 거절, 자격 증명 실패 시 502, 이벤트 루프 블로킹 없음, 413 | **Owner 위임 필요** |
+| S4 | 서명 필터: 자격 증명 캐시, SigV4 서명, 서명 대상 헤더(2.2), 본문 버퍼링과 1 MiB 한도, 헤더 합계 10,240바이트 거절(431) | 서명 값 고정 시험(알려진 입력), 신뢰 헤더 한 개 변경 시 검증 거절, `host` 변경 거절, 자격 증명 실패 시 502, 이벤트 루프 블로킹 없음, 413 | **Owner 위임 필요** |
 | S5 | `Forwarded`·`X-Forwarded-*` 제거(2.3), `Authorization` 처리(Gateway 쪽 제거와 Lambda 입구 규칙 3.2) | Lambda 모드에서 사용자 Bearer 미전달, IAM 없는 요청 거절, ECS 모드 회귀 없음 | **Owner 위임 필요** |
-| S6 | Lambda 입구의 SigV4 `Authorization` 처리(3.2 추천안) | IAM 확인된 SigV4 헤더만 제거, 사용자 Bearer 거절, 제품 두 곳 동일 | **Owner 위임 필요** (제품 핸들러 변경) |
+| S6 | Lambda 입구의 SigV4 `Authorization` 처리(3.2 추천안) | IAM 신원 필드가 비면 403, IAM 확인된 SigV4 헤더만 제거, 사용자 Bearer 거절, 제품 두 곳 동일 | **Owner 위임 필요** (제품 핸들러 변경) |
 | S7 (Owner 확인 조각) | 종료·드레이닝 설정(`server.shutdown`), 롤링 중 진행 쓰기 확인 절차 | 재시작 드레이닝 시험 (NOT_RUN) | **Owner 위임 필요** |
 | S8 (운영 상태) | Gateway 역할에 호출 정책 연결, 제품 경로 점진 전환, 쓰기 경로는 6절 조건 뒤 | 제품 경로 하나씩 | **Owner 승인** (인프라 상태 변경) |
-| S9 (인프라) | API 형식 확정(REST v1 전환 또는 payload 1.0 유지) | S0 결과 | **Owner 승인** |
 
 - 위임 필요 조각(S4, S5, S6, S7)은 인증 경계 핵심이다. Owner 위임 없이 시작하지 않는다.
-- S0과 S9는 Lambda 모드 전환 전 필수다.
+- S0은 Lambda 모드 전환 전 필수다. 실측 실패 때만 인프라 교체(Owner 승인)를 검토한다.
 
 ## 10. Dev AI 영향 0 확인
 
@@ -292,3 +294,12 @@ AWS 공식 문서 본문은 이 세션에서 열지 못했다. AWS 동작에 대
 - 변경 파일: 이 문서 하나. 코드, 설정, 다른 문서는 바꾸지 않았다.
 - 인용한 파일 경로와 줄 번호는 위 기준 커밋에서 확인했다(검사: 경로 존재와 줄 범위, 68개 중 문제 0건이던 이전 확인을 이번 개정 뒤에 다시 수행함).
 - 실행하지 않은 것: Gradle 시험, 실제 AWS 호출, 배포.
+
+## 참고 링크 (AWS 공식 문서)
+
+이 링크들은 코디네이터가 확인해 보고한 문서다. 이 작성자는 본문을 직접 열어 확인하지 않았다.
+
+- [AWS: http-api-develop-integrations-lambda] https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-develop-integrations-lambda.html
+- [AWS: http-api-parameter-mapping] https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-parameter-mapping.html
+- [AWS: http-api-quotas] https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-quotas.html
+- [AWS: http-api-access-control-iam] https://docs.aws.amazon.com/apigateway/latest/developerguide/http-api-access-control-iam.html
