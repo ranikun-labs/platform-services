@@ -29,7 +29,7 @@ public interface GoogleAccountPort {
      */
     void recordRefusal(UUID accountId, String action, String entry, long now);
 
-    sealed interface Resolution permits Linked, Created, EmailInUse, NotAuthoritative, SignupClosed {
+    sealed interface Resolution permits Linked, Created, EmailInUse, NotAuthoritative, SignupClosed, TakeoverRefused {
     }
 
     record Linked(UUID accountId) implements Resolution {
@@ -40,6 +40,13 @@ public interface GoogleAccountPort {
 
     /** @param accountId 같은 이메일로 이미 인증을 마친 계정. 감사에만 쓰고 응답에는 싣지 않는다. */
     record EmailInUse(UUID accountId) implements Resolution {
+    }
+
+    /**
+     * 인증 전 잠금의 주인이 인수할 수 있는 상태가 아니다: INACTIVE가 아니거나, 이용 자격이 회수됐거나, 회수 미완료 표식이 있다.
+     * 쓰기는 없었다.
+     */
+    record TakeoverRefused() implements Resolution {
     }
 
     /** 이메일 권위가 없어 가입·인수·이메일 중복 판정을 하지 않았다. 쓰기는 없었다. */
