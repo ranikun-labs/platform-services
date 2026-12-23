@@ -691,6 +691,13 @@ class AccountStatusCommandServiceTest {
             return WriteResult.COMMITTED;
         }
 
+        /** 운영자 상태 변경은 실제 엔진으로 시험한다(DynamoOperatorStatusLocalTest). */
+        @Override
+        public WriteResult changeStatusByOperator(UUID accountId, AccountStatusMirror expected, AccountStatus next,
+                                                  long marker, Audit audit) {
+            throw new UnsupportedOperationException();
+        }
+
         @Override
         public synchronized WriteResult revokeDevAi(UUID accountId, AccountStatusMirror expected, long newVersion,
                                                     long newMcpRevokedAfter) {

@@ -38,6 +38,8 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
     static final String REVOKED_AFTER = "revokedAfter";
     static final String MCP_REVOKED_AFTER = "mcpRevokedAfter";
     static final String DEV_AI_ACCESS = "devAiAccess";
+    /** 탈퇴 처리가 커밋된 서버 시각(epoch 초). 한 번만 쓰고 바꾸지 않는다(계약 부록 N.2). */
+    static final String WITHDRAWN_AT = "withdrawnAt";
     static final String UPDATED_AT = "updatedAt";
     static final String PENDING_PREFIX = "REVOKE_PENDING#";
     static final String PENDING_SK = "REVOKE";
@@ -117,6 +119,48 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
                 DynamoTransactions.put(identityTable, auditItem(accountId, audit), "attribute_not_exists(#pk)",
                         Map.of("#pk", "pk"), Map.of()));
         return toWriteResult(transactions.execute(items, SecureTokenGenerator.uuidV4().toString()));
+    }
+
+    @Override
+    public WriteResult changeStatusByOperator(
+            UUID accountId, AccountStatusMirror expected, AccountStatus next, long marker, Audit audit) {
+        Map<String, String> names = new HashMap<>(Map.of(
+                "#s", STATUS, "#v", VERSION, "#ra", REVOKED_AFTER, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT));
+        Map<String, AttributeValue> values = new HashMap<>(Map.of(
+                ":next", s(next.name()), ":readS", s(expected.status().name()),
+                ":newV", n(expected.version() + 1), ":readV", n(expected.version()),
+                ":now", n(clock.instant().getEpochSecond())));
+        String update = "SET #s = :next, #v = :newV, #u = :now";
+        String condition = "#s = :readS AND #v = :readV AND "
+                + markerCondition("#ra", ":readRA", expected.revokedAfter(), values)
+                + " AND " + markerCondition("#mra", ":readMRA", expected.mcpRevokedAfter(), values);
+        if (next != AccountStatus.ACTIVE) {
+            update += ", #ra = :ra, #mra = :mra";
+            values.put(":ra", n(raised(expected.revokedAfter(), marker)));
+            values.put(":mra", n(raised(expected.mcpRevokedAfter(), marker)));
+        }
+        if (next == AccountStatus.WITHDRAWN) {
+            update += ", #d = :revoked, #w = :withdrawnAt";
+            condition += " AND attribute_not_exists(#w)";
+            names.put("#d", DEV_AI_ACCESS);
+            names.put("#w", WITHDRAWN_AT);
+            values.put(":revoked", s("REVOKED"));
+            values.put(":withdrawnAt", n(audit.at().getEpochSecond()));
+        }
+        List<TransactWriteItem> items = List.of(
+                DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
+                        update, condition, names, values),
+                DynamoTransactions.put(identityTable, auditItem(accountId, audit), "attribute_not_exists(#pk)",
+                        Map.of("#pk", "pk"), Map.of()),
+                DynamoTransactions.check(identityTable, Map.of("pk", s(ACCOUNT_PREFIX + accountId), "sk", s("PROFILE")),
+                        "attribute_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
+        DynamoTransactions.Outcome outcome = transactions.execute(items, SecureTokenGenerator.uuidV4().toString());
+        return outcome instanceof DynamoTransactions.ConditionFailed failed && failed.index() == 2
+                ? WriteResult.NOT_DEV_AI_ACCOUNT : toWriteResult(outcome);
+    }
+
+    private static long raised(Long current, long marker) {
+        return current == null ? marker : Math.max(current, marker);
     }
 
     @Override
