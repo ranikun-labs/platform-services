@@ -54,7 +54,7 @@ class DocumentHubItemsTest {
     @Test
     void usage() {
         Map<String, AttributeValue> item = DocumentHubItems.usage(ACCOUNT, USAGE_ROW);
-        assertThat(item).isEqualTo(Map.of("PK", s(PK), "SK", s("USAGE"), "type", s("USAGE"), "schemaVersion", n(1),
+        assertThat(item).isEqualTo(Map.of("pk", s(PK), "sk", s("USAGE"), "type", s("USAGE"), "schemaVersion", n(1),
                 "usedBytes", n(20), "documentCount", n(1), "categoryCount", n(2), "status", s("OPEN")));
         assertThat(DocumentHubItems.toUsage(item)).isEqualTo(USAGE_ROW);
 
@@ -67,7 +67,7 @@ class DocumentHubItemsTest {
     @Test
     void category() {
         Map<String, AttributeValue> item = DocumentHubItems.category(ACCOUNT, CATEGORY_ROW);
-        assertThat(item).isEqualTo(Map.ofEntries(Map.entry("PK", s(PK)), Map.entry("SK", s("CAT#" + CATEGORY)),
+        assertThat(item).isEqualTo(Map.ofEntries(Map.entry("pk", s(PK)), Map.entry("sk", s("CAT#" + CATEGORY)),
                 Map.entry("type", s("CAT")), Map.entry("schemaVersion", n(1)), Map.entry("name", s("Work")),
                 Map.entry("nameHash", s(WORK_HASH)), Map.entry("documentCount", n(3)), Map.entry("version", n(2)),
                 Map.entry("createdAt", n(1_700_000_000_001L)), Map.entry("updatedAt", n(1_700_000_000_002L))));
@@ -79,7 +79,7 @@ class DocumentHubItemsTest {
         String hash = DocumentHubItems.nameHash(DisplayText.categoryName(" WORK "));
         assertThat(hash).isEqualTo(WORK_HASH);
         Map<String, AttributeValue> item = DocumentHubItems.categoryName(ACCOUNT, hash, CATEGORY_ID);
-        assertThat(item).isEqualTo(Map.of("PK", s(PK), "SK", s("CATNAME#" + WORK_HASH), "type", s("CATNAME"),
+        assertThat(item).isEqualTo(Map.of("pk", s(PK), "sk", s("CATNAME#" + WORK_HASH), "type", s("CATNAME"),
                 "schemaVersion", n(1), "categoryId", s(CATEGORY)));
         assertThat(DocumentHubItems.toCategoryName(item)).isEqualTo(CATEGORY_ID);
     }
@@ -87,7 +87,7 @@ class DocumentHubItemsTest {
     @Test
     void document() {
         Map<String, AttributeValue> item = DocumentHubItems.document(ACCOUNT, DOCUMENT_ROW);
-        assertThat(item).isEqualTo(Map.ofEntries(Map.entry("PK", s(PK)), Map.entry("SK", s("DOC#" + DOCUMENT)),
+        assertThat(item).isEqualTo(Map.ofEntries(Map.entry("pk", s(PK)), Map.entry("sk", s("DOC#" + DOCUMENT)),
                 Map.entry("type", s("DOC")), Map.entry("schemaVersion", n(1)), Map.entry("title", s("My  Title")),
                 Map.entry("titleNorm", s("my title")), Map.entry("categoryId", s(CATEGORY)),
                 Map.entry("sizeBytes", n(20)), Map.entry("version", n(5)), Map.entry("contentVersion", n(4)),
@@ -106,7 +106,7 @@ class DocumentHubItemsTest {
     @Test
     void bodyIncludingAnEmptyOne() {
         Map<String, AttributeValue> item = DocumentHubItems.body(ACCOUNT, DOCUMENT_ID, new BodyRow("# 글\r\n", 4));
-        assertThat(item).isEqualTo(Map.of("PK", s(PK), "SK", s("BODY#" + DOCUMENT), "type", s("BODY"),
+        assertThat(item).isEqualTo(Map.of("pk", s(PK), "sk", s("BODY#" + DOCUMENT), "type", s("BODY"),
                 "schemaVersion", n(1), "content", s("# 글\r\n"), "version", n(4)));
         assertThat(DocumentHubItems.toBody(item)).isEqualTo(new BodyRow("# 글\r\n", 4));
 
@@ -119,19 +119,19 @@ class DocumentHubItemsTest {
         IdempotencyRow row = new IdempotencyRow("f1", DOCUMENT_ID.value(), CREATED);
         Map<String, AttributeValue> item =
                 DocumentHubItems.idempotency(ACCOUNT, Operation.DOCUMENT_CREATE, "k1", row);
-        assertThat(item).isEqualTo(Map.of("PK", s(PK), "SK", s("IDEM#document.create#k1"), "type", s("IDEM"),
+        assertThat(item).isEqualTo(Map.of("pk", s(PK), "sk", s("IDEM#document.create#k1"), "type", s("IDEM"),
                 "schemaVersion", n(1), "fingerprint", s("f1"), "resultId", s(DOCUMENT),
                 "expiresAt", n(1_700_000_000_001L), "ttl", n(1_700_000_001L)));
         assertThat(DocumentHubItems.toIdempotency(item)).isEqualTo(row);
         assertThat(DocumentHubItems.idempotencyKey(ACCOUNT, Operation.CATEGORY_CREATE, "k1"))
-                .containsEntry("SK", s("IDEM#category.create#k1"));
+                .containsEntry("sk", s("IDEM#category.create#k1"));
     }
 
     @Test
     void contentFingerprint() {
         ContentFingerprintRow row = new ContentFingerprintRow(DOCUMENT_ID, Instant.ofEpochSecond(1_700_000_000L));
         Map<String, AttributeValue> item = DocumentHubItems.contentFingerprint(ACCOUNT, "f1", row);
-        assertThat(item).isEqualTo(Map.of("PK", s(PK), "SK", s("IDEM#mcp-fp#f1"), "type", s("MCP_FP"),
+        assertThat(item).isEqualTo(Map.of("pk", s(PK), "sk", s("IDEM#mcp-fp#f1"), "type", s("MCP_FP"),
                 "schemaVersion", n(1), "resultId", s(DOCUMENT), "expiresAt", n(1_700_000_000_000L),
                 "ttl", n(1_700_000_000L)));
         assertThat(DocumentHubItems.toContentFingerprint(item)).isEqualTo(row);
@@ -160,7 +160,7 @@ class DocumentHubItemsTest {
                 Map.entry("contentVersion", n(6)), Map.entry("contentVersion", n(0)), Map.entry("version", n(1L << 40)),
                 Map.entry("sizeBytes", n(-1)), Map.entry("version", AttributeValue.fromN("5.5")),
                 Map.entry("source", s("web")), Map.entry("title", s("")), Map.entry("categoryId", s("1-1-1-1-1")),
-                Map.entry("SK", s("DOC#secret-value")))) {
+                Map.entry("sk", s("DOC#secret-value")))) {
             Map<String, AttributeValue> item = new HashMap<>(document);
             item.put(damage.getKey(), damage.getValue());
             assertThatThrownBy(() -> DocumentHubItems.toDocument(item)).as(damage.toString())
@@ -182,7 +182,7 @@ class DocumentHubItemsTest {
     private static void rejectsDamage(Map<String, AttributeValue> item,
                                       Function<Map<String, AttributeValue>, ?> decode, Set<String> optional) {
         for (String name : item.keySet()) {
-            if (Set.of("PK", "SK", "ttl").contains(name)) {
+            if (Set.of("pk", "sk", "ttl").contains(name)) {
                 continue;
             }
             Map<String, AttributeValue> mistyped = new HashMap<>(item);
