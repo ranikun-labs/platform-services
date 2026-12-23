@@ -131,6 +131,44 @@ class IdentityRoundTripTest {
         return i -> i.table() == Table.IDENTITY && ("ACCT#" + id).equals(i.pk()) && "PROFILE".equals(i.sk());
     }
 
+    private static MigratedItem finance(UUID id, Map<String, Object> attributes) {
+        return new MigratedItem(Table.IDENTITY, "ACCT#" + id, "ENT#FINANCE_HARNESS", attributes);
+    }
+
+    private static List<MigratedItem> plus(List<MigratedItem> items, MigratedItem... more) {
+        List<MigratedItem> out = new ArrayList<>(items);
+        out.addAll(List.of(more));
+        return out;
+    }
+
+    @Test
+    void 멈추는_종류가_하나라도_있으면_아무_계정도_되돌리지_않는다() {
+        Map<IdentityItemKind, MigratedItem> stops = Map.of(
+                IdentityItemKind.UNKNOWN, new MigratedItem(Table.IDENTITY, "NEWKIND#1", "X", Map.of()),
+                IdentityItemKind.REVOKE_PENDING_OPEN,
+                new MigratedItem(Table.IDENTITY, "REVOKE_PENDING#" + ANN, "REVOKE", Map.of()),
+                IdentityItemKind.FINANCE_ENTITLEMENT, finance(ANN, Map.of("state", "GRANTED")));
+        // 새 STOP 종류를 추가하면 여기에도 예를 넣어야 한다.
+        assertThat(stops.keySet()).containsExactlyInAnyOrderElementsOf(Arrays.stream(IdentityItemKind.values())
+                .filter(kind -> kind.disposition() == IdentityItemKind.Disposition.STOP).toList());
+        stops.forEach((kind, item) -> assertStopped(reverse(plus(forward(sample()).items(), item)), kind));
+    }
+
+    @Test
+    void 회수된_Finance_자격이_있으면_아무_계정도_되돌리지_않는다() {
+        ReverseResult rev = reverse(plus(forward(sample()).items(), finance(ANN, Map.of("state", "REVOKED",
+                "grantedAt", 1_700_000_000L, "revokedAt", 1_700_000_500L, "source", "finance-reference"))));
+
+        assertStopped(rev, null);
+        assertThat(rev.issues()).extracting(i -> i.attribute()).containsExactly("ENT#FINANCE_HARNESS");
+    }
+
+    private static void assertStopped(ReverseResult rev, IdentityItemKind kind) {
+        assertThat(rev.passed()).as("%s", kind).isFalse();
+        assertThat(rev.issues()).as("%s", kind).hasSize(1);
+        assertThat(rev.snapshot()).as("%s", kind).isEqualTo(new Snapshot(List.of(), List.of(), List.of()));
+    }
+
     private static boolean sameAs(ReverseResult rev, Snapshot expected) {
         return rev.passed() && rev.snapshot().equals(expected);
     }

@@ -5,6 +5,7 @@ import com.ranikunlabs.platform.identity.application.port.CredentialPort;
 import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException.Reason;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -209,7 +210,7 @@ public class DynamoCredentialAdapter implements CredentialPort {
         } catch (ConditionalCheckFailedException raced) {
             return false;
         } catch (SdkException failure) {
-            throw new AccountStatusStoreException("login attempt reservation write failed", failure);
+            throw new AccountStatusStoreException(Reason.IDENTITY_TABLE, "login attempt reservation write failed", failure);
         }
     }
 
@@ -224,7 +225,7 @@ public class DynamoCredentialAdapter implements CredentialPort {
                     .expressionAttributeValues(Map.of(":zero", n(0), ":ttl", n(now + FAILURE_ROW_TTL_SECONDS)))
                     .build());
         } catch (SdkException failure) {
-            throw new AccountStatusStoreException("login failure reset failed", failure);
+            throw new AccountStatusStoreException(Reason.IDENTITY_TABLE, "login failure reset failed", failure);
         }
     }
 
@@ -241,7 +242,7 @@ public class DynamoCredentialAdapter implements CredentialPort {
             key = anonymousKeys.hmacKey();
         } catch (RuntimeException keyUnavailable) {
             // 키 장애는 저장소 장애(503)와 같은 경로로 보낸다. 원인 메시지는 싣지 않는다.
-            throw new AccountStatusStoreException("login counter key is unavailable", null);
+            throw new AccountStatusStoreException(Reason.KEY, "login counter key is unavailable", null);
         }
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
@@ -274,7 +275,7 @@ public class DynamoCredentialAdapter implements CredentialPort {
                     .build()).item();
             return item == null ? Map.of() : item;
         } catch (SdkException failure) {
-            throw new AccountStatusStoreException("credential lookup failed", failure);
+            throw new AccountStatusStoreException(Reason.IDENTITY_TABLE, "credential lookup failed", failure);
         }
     }
 
@@ -286,7 +287,7 @@ public class DynamoCredentialAdapter implements CredentialPort {
         try {
             return Long.parseLong(value.n());
         } catch (NumberFormatException malformed) {
-            throw new AccountStatusStoreException("login failure counter is malformed", malformed);
+            throw new AccountStatusStoreException(Reason.MALFORMED_ITEM, "login failure counter is malformed", malformed);
         }
     }
 
@@ -294,14 +295,14 @@ public class DynamoCredentialAdapter implements CredentialPort {
         try {
             return UUID.fromString(requiredString(login, "accountId"));
         } catch (IllegalArgumentException malformed) {
-            throw new AccountStatusStoreException("login item has a malformed accountId", malformed);
+            throw new AccountStatusStoreException(Reason.MALFORMED_ITEM, "login item has a malformed accountId", malformed);
         }
     }
 
     private static String requiredString(Map<String, AttributeValue> item, String name) {
         String value = optionalString(item, name);
         if (value == null) {
-            throw new AccountStatusStoreException("identity item is missing " + name, null);
+            throw new AccountStatusStoreException(Reason.MALFORMED_ITEM, "identity item is missing " + name, null);
         }
         return value;
     }

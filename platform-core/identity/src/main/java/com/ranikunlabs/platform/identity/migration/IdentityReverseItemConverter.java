@@ -211,14 +211,10 @@ public final class IdentityReverseItemConverter {
         for (MigratedItem item : items) {
             kinds.merge(IdentityItemKind.of(item), 1, Integer::sum);
         }
-        if (kinds.containsKey(IdentityItemKind.UNKNOWN)) {
-            issues.add(Issue.of(Code.COUNT_MISMATCH, "unexpected_item"));
-        }
-        if (kinds.containsKey(IdentityItemKind.REVOKE_PENDING_OPEN)) {
-            issues.add(Issue.of(Code.REVOKE_NOT_FINISHED, "REVOKE_PENDING#"));
-        }
-        if (kinds.containsKey(IdentityItemKind.FINANCE_ENTITLEMENT)) {
-            issues.add(Issue.of(Code.COUNT_MISMATCH, "ENT#FINANCE_HARNESS"));
+        for (IdentityItemKind kind : kinds.keySet()) {
+            if (kind.disposition() == IdentityItemKind.Disposition.STOP) {
+                issues.add(stopIssue(kind));
+            }
         }
         boolean stop = !issues.isEmpty();
         Map<UUID, CredentialRow> existingCredentials = new HashMap<>();
@@ -486,6 +482,16 @@ public final class IdentityReverseItemConverter {
                 .thenComparing(ExternalRow::providerSubject));
 
         return new ReverseResult(target.markers(), new Snapshot(accounts, creds, externals), issues, kinds, losses, targetOnly);
+    }
+
+    /** 멈추는 종류의 보고. 여기에 따로 적지 않은 종류도 이름으로 보고하고 멈춘다. */
+    private static Issue stopIssue(IdentityItemKind kind) {
+        return switch (kind) {
+            case UNKNOWN -> Issue.of(Code.COUNT_MISMATCH, "unexpected_item");
+            case REVOKE_PENDING_OPEN -> Issue.of(Code.REVOKE_NOT_FINISHED, "REVOKE_PENDING#");
+            case FINANCE_ENTITLEMENT -> Issue.of(Code.COUNT_MISMATCH, "ENT#FINANCE_HARNESS");
+            default -> Issue.of(Code.COUNT_MISMATCH, kind.name());
+        };
     }
 
     /** 입력에 항목이 하나도 없는 기존 계정 수. */
