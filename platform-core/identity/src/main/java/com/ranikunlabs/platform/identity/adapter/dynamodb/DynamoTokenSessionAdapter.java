@@ -11,10 +11,10 @@ import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
-import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.Put;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -23,6 +23,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -35,7 +36,7 @@ import java.util.UUID;
  * Aurora 없이 처리한다. JPA 구현({@code TokenSessionJpaAdapter})과 같은 판정을 한다.
  *
  * <p>JPA 구현의 의미를 그대로 옮긴다: 계정당 세션은 최대 1개이고(로그인이 기존 세션을 교체), 회전은 옛 토큰을 무효로 하며,
- * 회수는 계정의 세션을 지운다. 이 포트는 재사용 감지(family 폐기)를 하지 않는다. 그것은 Dev AI 경로({@link DynamoRefreshTokenAdapter})의
+ * 회수한 세션은 없는 세션과 같다. 이 포트는 재사용 감지(family 폐기)를 하지 않는다. 그것은 Dev AI 경로({@link DynamoRefreshTokenAdapter})의
  * 규칙이고 일반 경로의 기존 JPA 동작에는 없다. Access JWT는 이 포트가 무효화하지 않는다(Gateway 블랙리스트가 맡는다).
  *
  * <p>키 설계(identity 테이블, 원문 토큰은 저장하지 않고 SHA-256 hex만 쓴다).
@@ -52,7 +53,8 @@ import java.util.UUID;
  *       새 역참조 쓰기. 차단이 먼저 커밋되면 상태 조건이 실패해 세션이 생기지 않는다(JPA의 행 잠금과 같은 효과).</li>
  *   <li>회전은 TransactWriteItems 1회다: 세션 항목을 "현재 해시 = 제시된 해시"일 때만 새 해시로 갱신(compare-and-swap)하고 새 역참조를
  *       쓴다. 동시 회전의 패자와 이미 회전·회수된 토큰은 조건 실패로 {@link IllegalStateException}이다(JPA와 같다).</li>
- *   <li>회수는 세션 항목 DeleteItem 1회다(무조건). 로그아웃·차단 모두 이 경로다.</li>
+ *   <li>회수는 세션 항목 조건부 UpdateItem 1회다: 현재 해시를 지우고 {@code revokedAt}을 쓴다. 로그아웃·차단 모두 이 경로다.
+ *       Identity 역할에는 DeleteItem이 없으므로(계약 §17.3) 행은 TTL이 정리한다. 다음 로그인은 해시가 없을 때만 새로 쓴다.</li>
  * </ul>
  * 트랜잭션 충돌은 같은 요청으로 최대 3회 다시 보낸다. 그 뒤에도 실패하거나 SDK 실패면 {@link TokenSessionStoreException}이다(fail-closed).
  */
@@ -69,6 +71,7 @@ public class DynamoTokenSessionAdapter implements TokenSessionPort {
     static final String ACCOUNT_ID = "accountId";
     static final String EXPIRES_AT = "expiresAt";
     static final String UPDATED_AT = "updatedAt";
+    static final String REVOKED_AT = "revokedAt";
     static final String SCHEMA_VERSION = "schemaVersion";
     static final String TTL = "ttl";
     static final long CURRENT_SCHEMA_VERSION = 1;
@@ -138,8 +141,8 @@ public class DynamoTokenSessionAdapter implements TokenSessionPort {
         }
         UUID accountId = uuid(reference, ACCOUNT_ID);
         Map<String, AttributeValue> session = readSession(accountId);
-        if (session == null || !hash.equals(str(session, TOKEN_HASH))) {
-            // 세션이 없거나 이미 다른 토큰으로 회전·교체됐다.
+        if (session == null || revoked(session) || !hash.equals(str(session, TOKEN_HASH))) {
+            // 세션이 없거나 회수됐거나 이미 다른 토큰으로 회전·교체됐다.
             return Optional.empty();
         }
         return Optional.of(new RefreshSession(rawToken, accountId, expiresAt(session)));
@@ -172,29 +175,39 @@ public class DynamoTokenSessionAdapter implements TokenSessionPort {
     @Override
     public void deleteForAccount(UUID accountId) {
         Objects.requireNonNull(accountId);
-        try {
-            dynamo.deleteItem(DeleteItemRequest.builder().tableName(identityTable).key(sessionKey(accountId)).build());
-        } catch (SdkException failure) {
-            throw new TokenSessionStoreException("session revoke failed", failure);
-        }
+        revoke(accountId, "attribute_exists(#pk)", Map.of("#pk", PK), Map.of());
     }
 
     @Override
     public void delete(RefreshSession session) {
         Objects.requireNonNull(session);
+        revoke(session.accountId(), "#th = :hash", Map.of(), Map.of(":hash", s(hash(session.tokenValue()))));
+    }
+
+    /** 조건이 맞을 때만 회수한다. 세션이 없거나 이미 회전·회수됐으면 할 일이 없다(JPA의 "있으면 지운다"와 같다). */
+    private void revoke(UUID accountId, String condition, Map<String, String> names, Map<String, AttributeValue> values) {
+        Map<String, String> allNames = new HashMap<>(names);
+        allNames.putAll(Map.of("#th", TOKEN_HASH, "#ra", REVOKED_AT, "#ua", UPDATED_AT, "#sv", SCHEMA_VERSION, "#ttl", TTL));
+        Map<String, AttributeValue> allValues = new HashMap<>(values);
+        long now = nowSeconds();
+        allValues.putAll(Map.of(":now", n(now), ":sv", n(CURRENT_SCHEMA_VERSION), ":ttl", n(now + TTL_GRACE_SECONDS)));
         try {
-            dynamo.deleteItem(DeleteItemRequest.builder()
-                    .tableName(identityTable)
-                    .key(sessionKey(session.accountId()))
-                    .conditionExpression("#th = :hash")
-                    .expressionAttributeNames(Map.of("#th", TOKEN_HASH))
-                    .expressionAttributeValues(Map.of(":hash", s(hash(session.tokenValue()))))
+            dynamo.updateItem(UpdateItemRequest.builder().tableName(identityTable).key(sessionKey(accountId))
+                    .updateExpression("REMOVE #th SET #ra = :now, #ua = :now, #sv = :sv, #ttl = :ttl")
+                    .conditionExpression(condition)
+                    .expressionAttributeNames(allNames)
+                    .expressionAttributeValues(allValues)
                     .build());
-        } catch (ConditionalCheckFailedException alreadyGone) {
-            // 이미 회전·회수됐다. JPA의 "있으면 지운다"와 같다.
+        } catch (ConditionalCheckFailedException nothingToRevoke) {
+            // 회수할 세션이 없다.
         } catch (SdkException failure) {
-            throw new TokenSessionStoreException("session delete failed", failure);
+            throw new TokenSessionStoreException("session revoke failed", failure);
         }
+    }
+
+    /** 회수한 행은 해시가 없고 회수 시각이 있다. 회수 시각 없이 해시만 없는 행은 손상이므로 여기에 들지 않는다. */
+    private static boolean revoked(Map<String, AttributeValue> session) {
+        return session.containsKey(REVOKED_AT) && !session.containsKey(TOKEN_HASH);
     }
 
     private RuntimeException statusRefusal(UUID accountId) {
@@ -214,6 +227,10 @@ public class DynamoTokenSessionAdapter implements TokenSessionPort {
                 TTL, n(ttl(expiresAt)));
         if (current == null) {
             return DynamoTransactions.put(identityTable, item, "attribute_not_exists(#pk)", Map.of("#pk", PK), Map.of());
+        }
+        if (revoked(current)) {
+            // 회수된 자리에 새 세션을 쓴다. 그 사이 다른 로그인이 먼저 썼으면 해시가 있어 실패하고 다시 읽는다.
+            return DynamoTransactions.put(identityTable, item, "attribute_not_exists(#th)", Map.of("#th", TOKEN_HASH), Map.of());
         }
         return DynamoTransactions.put(identityTable, item, "#th = :old", Map.of("#th", TOKEN_HASH),
                 Map.of(":old", current.get(TOKEN_HASH)));
@@ -245,6 +262,9 @@ public class DynamoTokenSessionAdapter implements TokenSessionPort {
             long version = num(row, SCHEMA_VERSION);
             if (version < 1 || version > CURRENT_SCHEMA_VERSION) {
                 throw new TokenSessionStoreException("unsupported session row schemaVersion");
+            }
+            if (revoked(row)) {
+                return row;
             }
             // 해시가 없거나 비어 있으면 비교할 수 없다. NPE 대신 fail-closed로 끝낸다.
             AttributeValue hash = row.get(TOKEN_HASH);
