@@ -13,7 +13,7 @@ public interface PasswordResetStore {
     /** 요청 처리에 쓰는 저장소를 계정과 무관하게 확인한다. 아무것도 남기지 않는다. */
     void requireAvailable();
 
-    /** 이메일 잠금의 현재 주인. 인증을 마쳤고 ACTIVE인 계정만 돌려준다. */
+    /** 이메일 잠금의 현재 주인. 인증을 마쳤고 ACTIVE인 계정만 돌려준다. Finance 자격만 있는 계정은 제외한다(부록 P.3). */
     Optional<Account> activeOwner(String normalizedEmail);
 
     /** @param loginId 비밀번호 로그인 아이디. 비밀번호가 없는 계정(Google 가입)은 null */

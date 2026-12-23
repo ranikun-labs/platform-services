@@ -93,11 +93,17 @@ public class DynamoPasswordResetStore implements PasswordResetStore {
             return Optional.empty();
         }
         UUID accountId = UUID.fromString(text(lock, "accountId"));
-        if (!"ACTIVE".equals(textOrNull(status(accountId), DynamoAccountStatusStoreAdapter.STATUS))) {
+        Map<String, AttributeValue> status = status(accountId);
+        if (!"ACTIVE".equals(textOrNull(status, DynamoAccountStatusStoreAdapter.STATUS))) {
             return Optional.empty();
         }
         // 메일은 계정에 저장된 이메일로만 보낸다. 이메일 잠금과 맞지 않으면 대상으로 보지 않는다.
         if (!normalizedEmail.equals(textOrNull(identity(acct(accountId), "PROFILE"), "primaryEmail"))) {
+            return Optional.empty();
+        }
+        // Dev AI 자격 기록이 없고 Finance 자격 항목만 있는 계정은 부록 P의 범위가 아니다(P.3). 항목의 state는 보지 않는다.
+        if (!status.containsKey(DynamoAccountStatusStoreAdapter.DEV_AI_ACCESS)
+                && !identity(acct(accountId), DynamoFinanceEnrollmentAdapter.ENTITLEMENT_SK).isEmpty()) {
             return Optional.empty();
         }
         Map<String, AttributeValue> credential = credential(accountId);

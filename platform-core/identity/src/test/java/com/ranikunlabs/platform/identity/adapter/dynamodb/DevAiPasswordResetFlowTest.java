@@ -414,8 +414,16 @@ class DevAiPasswordResetFlowTest {
     }
 
     private void status(UUID id, String status, String access) {
-        engine.putItem(put -> put.tableName(STATUS).item(Map.of("accountId", s(id.toString()), "accountStatus", s(status),
-                "devAiAccess", s(access), "version", n(1))));
+        Map<String, AttributeValue> item = new HashMap<>(Map.of(
+                "accountId", s(id.toString()), "accountStatus", s(status), "version", n(1)));
+        if (access != null) {
+            item.put("devAiAccess", s(access));
+        }
+        engine.putItem(put -> put.tableName(STATUS).item(item));
+    }
+
+    private static void financeEntitlement(User user, String state) {
+        put("ACCT#" + user.id, "ENT#FINANCE_HARNESS", Map.of("state", s(state), "grantedAt", n(1), "source", s("operator")));
     }
 
     private static void put(String pk, String sk, Map<String, AttributeValue> attributes) {
@@ -607,7 +615,12 @@ class DevAiPasswordResetFlowTest {
         User unknown = user("SOMETHING_NEW", "GRANTED");
         User noStatus = user();
         engine.deleteItem(delete -> delete.tableName(STATUS).key(Map.of("accountId", s(noStatus.id.toString()))));
-        return Map.of("missing", newUser(), "google", google, "unverified", unverified, "suspended", user("SUSPENDED", "GRANTED"),
+        User finance = user("ACTIVE", null);
+        financeEntitlement(finance, "GRANTED");
+        User financeRevoked = user("ACTIVE", null);
+        financeEntitlement(financeRevoked, "REVOKED");
+        return Map.of("finance only", finance, "finance only, revoked", financeRevoked,
+                "missing", newUser(), "google", google, "unverified", unverified, "suspended", user("SUSPENDED", "GRANTED"),
                 "withdrawn", user("WITHDRAWN", "REVOKED"), "unknown status", unknown, "no status row", noStatus);
     }
 
@@ -696,6 +709,42 @@ class DevAiPasswordResetFlowTest {
             advance(SKEW + 1);
             assertThat(app.canLogin(user, NEW)).isFalse();
             assertThat(status(user)).containsEntry("devAiAccess", s("REVOKED"));
+        });
+    }
+
+    /** Dev AI 자격 기록이 있으면 Finance 자격과 관계없이 대상이다. 두 자격이 모두 없는 계정도 그대로 대상이다. */
+    @Test
+    void aFinanceEntitlementDoesNotTakeTheResetAwayFromDevAiAccounts() {
+        with(app -> {
+            User granted = user("ACTIVE", "GRANTED");
+            financeEntitlement(granted, "GRANTED");
+            User revoked = user("ACTIVE", "REVOKED");
+            financeEntitlement(revoked, "GRANTED");
+            User noEntitlement = user("ACTIVE", null);
+            for (User user : List.of(granted, revoked, noEntitlement)) {
+                Map<String, AttributeValue> before = status(user);
+                assertChanged(app.confirm(user.email, app.codeFor(user), NEW));
+                assertThat(credential(user)).containsEntry("credentialRevision", n(2));
+                assertThat(status(user).get("devAiAccess")).isEqualTo(before.get("devAiAccess"));
+            }
+        });
+    }
+
+    /** Finance 자격을 읽는 것은 Dev AI 자격 기록이 없을 때뿐이다. 읽지 못하면 대상으로 보지 않고 응답은 같다. */
+    @Test
+    void theFinanceEntitlementIsReadOnlyWithoutADevAiRecordAndFailsClosed() {
+        with(app -> {
+            User devAi = user();
+            User undecided = user("ACTIVE", null);
+            beforeCall = request -> {
+                if (request instanceof GetItemRequest get && s("ENT#FINANCE_HARNESS").equals(get.key().get("sk"))) {
+                    throw outage();
+                }
+            };
+            assertChanged(app.confirm(devAi.email, app.codeFor(devAi), NEW));
+            assertThat(app.request(undecided.email).getStatus()).isEqualTo(202);
+            assertThat(app.mailbox.sentTo(undecided.email)).isEmpty();
+            assertCodeInvalid(app.confirm(undecided.email, "123456", NEW));
         });
     }
 
