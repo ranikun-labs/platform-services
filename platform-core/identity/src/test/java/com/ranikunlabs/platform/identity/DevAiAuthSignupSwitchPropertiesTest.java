@@ -10,14 +10,14 @@ class DevAiAuthSignupSwitchPropertiesTest {
     @Test
     void signupIsEnabledWhenTheSwitchIsUnset() {
         var unset = new DevAiAuthProperties(true, null, null, null, null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null, null, null, null, null);
+                null, null, null, null, null, null, null, null, null, null, null, null, null);
         assertThat(unset.signupEnabled()).isTrue();
     }
 
     @Test
     void signupCanBeSwitchedOffWithoutAffectingOtherSettings() {
         var off = new DevAiAuthProperties(true, null, null, null, null, null, null, null, null, null, null, null,
-                null, null, null, null, null, null, null, null, null, false, null);
+                null, null, null, null, null, null, null, null, null, false, null, null, null);
         assertThat(off.signupEnabled()).isFalse();
         assertThat(off.enabled()).isTrue();
     }

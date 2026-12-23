@@ -1,5 +1,7 @@
 package com.ranikunlabs.platform.identity.application.port;
 
+import com.ranikunlabs.platform.identity.application.port.devai.TermsConsent;
+
 import java.util.Objects;
 import java.util.UUID;
 
@@ -30,14 +32,19 @@ public interface AccountRegistrationPort {
     record DuplicateLoginId() implements RegistrationResult {
     }
 
-    /** 자격증명 해시는 이미 만들어진 값이다. 원문 비밀번호는 이 포트에 오지 않는다. */
-    record NewPasswordAccount(UUID accountId, String email, String loginId, String passwordHash) {
+    /**
+     * 자격증명 해시는 이미 만들어진 값이다. 원문 비밀번호는 이 포트에 오지 않는다.
+     *
+     * @param consent 가입과 함께 남길 동의 기록. 같은 Transact라서 기록을 못 쓰면 계정도 생기지 않는다
+     */
+    record NewPasswordAccount(UUID accountId, String email, String loginId, String passwordHash, TermsConsent consent) {
 
         public NewPasswordAccount {
             Objects.requireNonNull(accountId);
             Objects.requireNonNull(email);
             Objects.requireNonNull(loginId);
             Objects.requireNonNull(passwordHash);
+            Objects.requireNonNull(consent);
             if (email.isBlank() || loginId.isBlank() || passwordHash.isBlank()) {
                 throw new IllegalArgumentException("email, loginId, and passwordHash must not be blank");
             }

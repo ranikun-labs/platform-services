@@ -136,6 +136,8 @@ class DevAiDisconnectDynamoFlowTest {
                             "platform.identity.dev-ai-auth.email-key-id=k1",
                             "platform.identity.dev-ai-auth.allowed-origins[0]=" + ORIGIN,
                             "platform.identity.dev-ai-auth.sender=dev",
+                            "platform.identity.dev-ai-auth.terms=1.0|2020-01-01|reagree",
+                            "platform.identity.dev-ai-auth.privacy-notice-version=1.0",
                             "platform.identity.dev-ai-auth.pending-window-seconds=86400",
                             "platform.identity.dev-ai-auth.code-ttl-seconds=600",
                             "platform.identity.dev-ai-auth.max-attempts=3",
@@ -155,7 +157,7 @@ class DevAiDisconnectDynamoFlowTest {
                 String loginId = "disc." + UUID.randomUUID().toString().substring(0, 8);
                 this.loginId = loginId;
                 String email = loginId + "@example.com";
-                services.signup().signup(loginId, email, "correct-horse");
+                services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
                 services.verification().request(loginId);
                 assertThat(services.verification().confirm(loginId, DevMailboxes.of(services).peek(email).orElseThrow()))
                         .isEqualTo(ConfirmOutcome.CONFIRMED);

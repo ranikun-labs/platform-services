@@ -3,12 +3,16 @@ package com.ranikunlabs.platform.identity.application.devai;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.NewPasswordAccount;
 import com.ranikunlabs.platform.identity.application.port.devai.PasswordHashPort;
+import com.ranikunlabs.platform.identity.application.port.devai.TermsConsent;
 import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeSender;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
 import com.ranikunlabs.platform.identity.core.DevAiLoginId;
+import com.ranikunlabs.platform.identity.core.TermsCatalog;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -26,7 +30,7 @@ public class DevAiSignupService {
     /** BCrypt 입력 상한. 기존 자격증명 어댑터와 같다. */
     public static final int MAX_PASSWORD_BYTES = 72;
 
-    public sealed interface Result permits Created, InvalidInput, Conflict {
+    public sealed interface Result permits Created, InvalidInput, Conflict, ConsentRequired, TermsChanged, Unavailable {
     }
 
     public record Created(UUID accountId) implements Result {
@@ -38,17 +42,52 @@ public class DevAiSignupService {
     public record Conflict() implements Result {
     }
 
+    /** 연령 확인이나 약관 동의가 없다. */
+    public record ConsentRequired() implements Result {
+    }
+
+    /** 동의한 약관이 현재 버전이 아니다. */
+    public record TermsChanged() implements Result {
+    }
+
+    /** 시행 중인 약관이 설정돼 있지 않아 가입을 받을 수 없다. */
+    public record Unavailable() implements Result {
+    }
+
+    /** 가입자가 이 요청에서 한 확인. 동의한 버전은 화면이 보여 준 값이고 서버의 현재 버전과 같아야 한다. */
+    public record Agreement(boolean ageConfirmed, boolean termsAgreed, String termsVersion) {
+    }
+
+    private final TermsCatalog terms;
+    private final Clock clock;
     private final AccountRegistrationPort registration;
     private final PasswordHashPort passwordHash;
     private final VerificationCodeSender notifier;
 
-    public DevAiSignupService(AccountRegistrationPort registration, PasswordHashPort passwordHash, VerificationCodeSender notifier) {
+    public DevAiSignupService(AccountRegistrationPort registration, PasswordHashPort passwordHash, VerificationCodeSender notifier,
+                              TermsCatalog terms, Clock clock) {
+        this.terms = Objects.requireNonNull(terms);
+        this.clock = Objects.requireNonNull(clock);
         this.registration = Objects.requireNonNull(registration);
         this.passwordHash = Objects.requireNonNull(passwordHash);
         this.notifier = Objects.requireNonNull(notifier);
     }
 
-    public Result signup(String loginId, String email, String password) {
+    /** 동의 확인이 가장 먼저다. 계정을 조회하기 전에 끝나므로 거부 응답은 계정 유무와 무관하다. */
+    public Result signup(String loginId, String email, String password, Agreement agreement) {
+        Instant now = clock.instant();
+        switch (terms.check(agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion(), now)) {
+            case ACCEPTED -> { }
+            case CONSENT_REQUIRED -> {
+                return new ConsentRequired();
+            }
+            case TERMS_CHANGED -> {
+                return new TermsChanged();
+            }
+            case UNAVAILABLE -> {
+                return new Unavailable();
+            }
+        }
         var normalizedLogin = DevAiLoginId.normalize(loginId);
         var normalizedEmail = DevAiEmail.normalize(email);
         if (normalizedLogin.isEmpty() || normalizedEmail.isEmpty() || !passwordAcceptable(password)) {
@@ -56,7 +95,8 @@ public class DevAiSignupService {
         }
         UUID accountId = SecureTokenGenerator.uuidV4();
         var result = registration.register(new NewPasswordAccount(
-                accountId, normalizedEmail.get(), normalizedLogin.get(), passwordHash.hash(password)));
+                accountId, normalizedEmail.get(), normalizedLogin.get(), passwordHash.hash(password),
+                new TermsConsent(agreement.termsVersion(), terms.privacyNoticeVersion(), TermsConsent.EMAIL, true, now.getEpochSecond())));
         return switch (result) {
             case AccountRegistrationPort.Registered registered -> new Created(registered.accountId());
             case AccountRegistrationPort.DuplicateEmail ignored -> notCreated(normalizedEmail.get());

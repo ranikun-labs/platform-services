@@ -102,7 +102,7 @@ class DevAiGoogleLoginFlowTest {
 
     /** 이메일로 가입만 하고 인증하지 않은 상태. 코드를 돌려준다. */
     private String pendingSignup(DevAiAuthServices services) {
-        services.signup().signup(LOGIN, EMAIL, PASSWORD);
+        services.signup().signup(LOGIN, EMAIL, PASSWORD, DevMailboxes.AGREED);
         services.verification().request(LOGIN);
         return DevMailboxes.of(services).peek(EMAIL).orElseThrow();
     }
