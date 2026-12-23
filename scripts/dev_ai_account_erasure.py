@@ -49,6 +49,8 @@ DAY = 86400
 FLOOR_SECONDS, CEILING_SECONDS = 91 * DAY, 100 * DAY
 UNVERIFIED_DAYS = 7  # 부록 N.3.1의 잠정값. 실행할 때는 --min-days로 늘릴 수만 있다.
 MAX_ACCOUNTS_PER_RUN = 50
+# 메일 발송 서비스의 수신 거부 목록 확인 결과(runbook §4-1). 가입 정보를 지운 뒤에는 주소를 알 수 없어 먼저 확인한다.
+MAIL_SUPPRESSION = {"not-listed": "NOT_LISTED", "deleted": "DELETED", "failed": "FAILED"}
 
 UUID_RE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 TICKET_RE = re.compile(r"DSR-[0-9]{8}-[0-9]{4}")
@@ -709,7 +711,7 @@ def run_execute(args, target, account):
         step = ledger.open_step()
         if status is None and plan["accountStatus"] != UNVERIFIED:
             raise Stop("STATUS_ROW_MISSING", REFUSED)
-        if status is None and step:  # 미인증 계정: 지난 실행이 상태 행까지 지웠지만 끝을 확인하지 못했다.
+        if status is None and step and step != "mail_suppression":  # 미인증 계정: 지난 실행이 상태 행까지 지웠지만 끝을 확인하지 못했다.
             return report_verify(target, account, ledger, settle=True)
         if plan["expiresAt"] <= time.time():
             raise Stop("PLAN_EXPIRED", REFUSED)
@@ -720,6 +722,9 @@ def run_execute(args, target, account):
         if not found.unverified and not step:
             raise Stop("REQUEST_NOT_STARTED", REFUSED)
         require_unchanged(plan, hasher, found)
+        ledger.write("mail_suppression", {}, MAIL_SUPPRESSION[args.mail_suppression])
+        if args.mail_suppression == "failed":
+            raise Stop("MAIL_SUPPRESSION_NOT_CLEARED", REFUSED)
         with recorded(ledger, "erase", {**counts(found.signup), "account_status": int(found.unverified)}):
             erase_signup(target, account, status, found)
         if not found.unverified:
@@ -957,6 +962,9 @@ def parser():
                                  help="미인증 계정의 본인이 메일함 소유를 확인하고 요청했을 때만 쓴다")
         if name in ("execute", "verify"):
             command.add_argument("--plan-hash")
+        if name == "execute":
+            command.add_argument("--mail-suppression", required=True, choices=MAIL_SUPPRESSION,
+                                 help="수신 거부 목록 확인 결과. 주소는 넣지 않는다")
         if name not in ("inventory", "plan"):
             command.add_argument("--ledger")
             command.add_argument("--approval", type=approval)
