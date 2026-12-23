@@ -7,7 +7,7 @@
 
 - 지우는 명령은 --execute와 확인 문자열이 모두 맞을 때만 지운다. 그 밖에는 미리보기다.
 - 외부 AI 연결 기록과 토큰은 지우지 않고 건수만 알린다(retained). ttl로 만료된다.
-- 다른 제품의 이용 기록(일반 로그인 세션, Finance 이용 자격)이 있으면 지우지 않고 멈춘다(undecided).
+- 다른 제품의 이용 기록(일반 로그인 세션, Finance 이용 자격과 동의)이 있으면 지우지 않고 멈춘다(undecided).
 - 계정 번호는 표준 입력으로만 받는다. 화면에는 건수만 남긴다. 계정 번호는 복원 뒤 재삭제용 대장에만 적는다.
 - 계정 번호로 바로 찾을 색인이 없어 테이블을 강한 일관성 Scan으로 끝까지 읽는다.
   한계: 한 테이블을 메모리에 올린다. 수십만 행이 되면 accountId 색인을 추가한다.
@@ -60,9 +60,13 @@ APPROVAL_RE = re.compile(r"[A-Z]{2,10}-[0-9]{1,6}(:[0-9]{1,10})?")
 OK, FAILED, USAGE, REFUSED, NOTHING, CHANGED, LEFTOVER = 0, 1, 2, 3, 4, 7, 8
 WITHDRAWN, UNVERIFIED = "WITHDRAWN", "INACTIVE"
 
+# 이메일 잠금의 이관 표식. 인증하지 않은 예전 가입이라는 뜻이며, 있으면 어떤 확인을 지정해도 지우지 않고 사람이 정한다.
+LEGACY_MARK = "legacyUnverified"
 # 연령 확인과 약관 동의 기록(버전마다 한 행). 가입 동의 구현(RPL-557)과 같은 이름이다.
 # 동의 확인 토큰은 다른 파티션(pk가 CONSENT#...)이고 이것은 ACCT#<accountId> 아래의 sk라 겹치지 않는다.
+# 버전에는 #이 없다. 접두 뒤에 #이 더 있으면 다른 제품의 동의(CONSENT_TERMS#<제품>#<버전>, 부록 R.5)이고 지우지 않는다.
 TERMS_CONSENT_PREFIX = "CONSENT_TERMS#"
+FINANCE_CONSENT_PREFIX = TERMS_CONSENT_PREFIX + "FINANCE_HARNESS#"
 # 부록 M·O·P의 단기 기록. ttl로만 정리되므로 지우지 않으며, ttl이 없으면 모르는 종류로 본다.
 # PWRESETCODE는 RPL-631, 나머지 셋은 RPL-557 구현과 같은 이름이다.
 SHORT_LIVED_ACCOUNT_ROWS = {"PWRESETCODE": "reset_code", "CONNECTCHECK#": "connect_check", "LOGINUSE#": "login_use"}
@@ -89,6 +93,7 @@ UNDECIDED = {
     "general_session": "일반 로그인 세션을 삭제 절차에서 어떻게 다룰지 정해지지 않았다",
     "general_session_token": "일반 로그인 세션을 찾는 토큰 기록을 삭제 절차에서 어떻게 다룰지 정해지지 않았다",
     "finance_entitlement": "회수 사실을 남겨야 하는지와 회수 목록의 보관 위치(O-28)가 정해지지 않았다",
+    "finance_consent": "Finance 동의 기록을 언제 지울지 정해지지 않았다",
 }
 FINANCE_ENTITLEMENT_SK = "ENT#FINANCE_HARNESS"  # 다른 ENT#는 모르는 종류로 두어 멈춘다.
 # 활성화된 적이 없는 계정에 있을 수 없는 기록. 하나라도 있으면 사람이 확인한다(N.3 U5·U6).
@@ -209,7 +214,7 @@ class Inventory:
         self.signup, self.history, self.final, self.seen = [], [], [], []
         self.retained, self.undecided = Counter(), Counter()
         self.foreign = self.unknown = self.same_email = self.open_markers = self.live_tokens = 0
-        self.lock_verified = False
+        self.lock_verified = self.lock_marked = False
         self.signed_up_at = None
         self.waiting_until = 0  # 가입 대기 기한과 인증 코드 만료 중 늦은 쪽(N.3 U3)
 
@@ -238,12 +243,16 @@ def identity_kind(item, account):
     pk, sk, owner = text(item, "pk"), text(item, "sk"), text(item, "accountId")
     if pk == "ACCT#" + account and sk == FINANCE_ENTITLEMENT_SK:
         return "finance_entitlement"
+    if pk == "ACCT#" + account and sk.startswith(FINANCE_CONSENT_PREFIX):
+        return "finance_consent"
     if (pk, sk) == ("GSESS#" + account, "SESSION"):
         return "general_session"
     if owner == account and pk.startswith("GSESS_TOKEN#") and sk == "TOKEN":
         return "general_session_token"
     short_lived = None
     if pk == "ACCT#" + account:
+        if sk.startswith(TERMS_CONSENT_PREFIX) and "#" in sk[len(TERMS_CONSENT_PREFIX):]:
+            return None  # 모르는 제품의 동의
         known = ACCOUNT_ROWS.get(sk) or next((k for p, k in ACCOUNT_ROW_PREFIXES.items() if sk.startswith(p)), None)
         if known:
             return known
@@ -280,6 +289,7 @@ def read_identity(rows, account, found):
             elif kind == "email_lock":
                 owned_email_keys.add(pk)
                 found.lock_verified = "verifiedAt" in item
+                found.lock_marked |= LEGACY_MARK in item
                 found.waiting_until = max(found.waiting_until, epoch(item, "pendingExpiresAt", sys.maxsize))
             elif kind == "email_code":
                 found.waiting_until = max(found.waiting_until, epoch(item, "expiresAt", sys.maxsize))
@@ -384,6 +394,8 @@ def require_unverified(status, found, min_days, mailbox_confirmed):
 
 
 def require_eligible(status, found, mailbox_confirmed=False, min_days=UNVERIFIED_DAYS):
+    if found.lock_marked:
+        raise Stop("LEGACY_SIGNUP_NEEDS_REVIEW", REFUSED)
     if status and status["state"] == UNVERIFIED:
         require_unverified(status, found, min_days, mailbox_confirmed)
     else:
@@ -475,10 +487,14 @@ def require_unchanged(plan, hasher, found):
 def unchanged_delete(target, item):
     """읽은 속성이 모두 그대로일 때만 지우는 Delete. 이메일·아이디 잠금의 주인(accountId)도 여기서 함께 확인된다."""
     names = sorted(item)
+    same = [f"#n{i} = :v{i}" for i in range(len(names))]
+    aliases = {f"#n{i}": name for i, name in enumerate(names)}
+    if text(item, "pk").startswith("EMAIL#") and LEGACY_MARK not in item:  # 읽은 뒤 표식이 생겼으면 지우지 않는다.
+        same.append("attribute_not_exists(#mark)")
+        aliases["#mark"] = LEGACY_MARK
     return {"Delete": {
         "TableName": target.tables["identity"], "Key": key_of("identity", item),
-        "ConditionExpression": " AND ".join(f"#n{i} = :v{i}" for i in range(len(names))),
-        "ExpressionAttributeNames": {f"#n{i}": name for i, name in enumerate(names)},
+        "ConditionExpression": " AND ".join(same), "ExpressionAttributeNames": aliases,
         "ExpressionAttributeValues": {f":v{i}": item[name] for i, name in enumerate(names)}}}
 
 

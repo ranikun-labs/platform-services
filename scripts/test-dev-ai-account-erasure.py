@@ -655,6 +655,8 @@ class ErasureTest(unittest.TestCase):
         return [("general_session", {**session, "pk": "GSESS#" + person.id, "sk": "SESSION", "tokenHash": sha("g")}),
                 ("general_session", {**session, "pk": "GSESS#" + person.id, "sk": "SESSION", "revokedAt": NOW}),
                 ("general_session_token", {**session, "pk": "GSESS_TOKEN#" + sha("g" + person.id), "sk": "TOKEN"}),
+                ("finance_consent", {"pk": acct["pk"], "sk": "CONSENT_TERMS#FINANCE_HARNESS#1.0", "agreedAt": NOW,
+                                     "privacyNoticeVersion": "1.0", "channel": "email"}),
                 ("finance_entitlement", {**acct, "state": "GRANTED"}),
                 ("finance_entitlement", {**acct, "state": "REVOKED", "revokedAt": NOW})]
 
@@ -680,6 +682,16 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(seen, set(tool.UNDECIDED), "멈추는 종류마다 시험이 있어야 한다")
         self.assertTrue(all(tool.UNDECIDED.values()), "멈추는 이유를 적어야 한다")
         self.assertFalse(set(tool.UNDECIDED) & (tool.SIGNUP | tool.HISTORY | tool.FINAL))
+
+    def test_consent_of_an_unknown_product_stops_everything(self):
+        me = self.add(Person("me"))
+        for sk in ("CONSENT_TERMS#LATER_PRODUCT#1.0", "CONSENT_TERMS##1.0", "CONSENT_TERMS#FINANCE_HARNESS_2#1.0"):
+            row = {"pk": "ACCT#" + me.id, "sk": sk, "agreedAt": NOW}
+            with self.subTest(sk=sk):
+                self.put("identity", row)
+                self.refuses(me, tool.REFUSED, "UNKNOWN_ROWS_FOUND", self.plan_args())
+                self.drop("identity", row)
+        self.make_plan(me)
 
     def test_product_record_written_after_plan_or_erase_is_not_missed(self):
         me = self.add(Person("me"))
@@ -1111,6 +1123,29 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(code, tool.OK, lines)
         self.assertEqual(self.run_tool(me, *self.execute_args(lines[0]))[0], tool.OK)
         self.assertIsNone(tool.read_status(self.target, me.id))
+
+    def test_a_marked_email_lock_always_needs_a_person(self):
+        """표식이 있는 이메일 잠금의 계정은 메일함 확인을 지정해도 지우지 않는다. 계획 뒤에 생긴 표식도 같다."""
+        for verified in (False, True):
+            for value in (True, False):  # 값이 아니라 속성이 있는지를 본다.
+                with self.subTest(verified=verified, value=value):
+                    me = self.add(Person("me", verified=verified))
+                    marked = {**me.identity[0], "legacyUnverified": value}
+                    self.put("identity", marked)
+                    for extra in ([], ["--mailbox-owner-confirmed"]):
+                        self.refuses(me, tool.REFUSED, "LEGACY_SIGNUP_NEEDS_REVIEW", [*self.plan_args(), *extra])
+                    self.put("identity", me.identity[0])
+                    plan = self.make_plan(me)
+                    self.put("identity", marked)
+                    self.refuses(me, tool.REFUSED, "LEGACY_SIGNUP_NEEDS_REVIEW", self.execute_args(plan))
+                    before = self.dump()
+                    self.put("identity", me.identity[0])
+                    code, lines = self.during_erase(me, plan, lambda: self.put("identity", marked))
+                    self.assertEqual((code, lines[-1]["stopped"]), (tool.CHANGED, "ROW_CHANGED_DURING_ERASE"), lines)
+                    self.assertEqual(self.dump(), before, "읽은 뒤 표식이 생겨도 아무것도 지우지 않아야 한다")
+                    self.plan_file.unlink()
+                    for row in me.identity:
+                        self.drop("identity", row)
 
     def cleanup_args(self, confirm=None, *extra):
         return ["cleanup-unverified", *BASE, *extra] + (
