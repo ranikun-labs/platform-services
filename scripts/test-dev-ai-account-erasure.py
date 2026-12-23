@@ -828,8 +828,74 @@ class ErasureTest(unittest.TestCase):
             self.put("status", {**me.status, "withdrawnAt": NOW - 91 * DAY + seconds_short})
             code, lines = self.run_tool(me, *self.finish_args(me, execute=False))
             self.assertEqual((code == tool.OK, lines[0]["past_upper_bound"]), (allowed, False), lines)
-        self.put("status", {**me.status, "withdrawnAt": NOW - 131 * DAY})
-        self.assertTrue(self.run_tool(me, *self.finish_args(me, execute=False))[1][0]["past_upper_bound"])
+        # 시험이 도는 동안 시간이 흐르므로 100일 직전은 10분 여유를 둔다.
+        for withdrawn_at, over in ((NOW - 100 * DAY + 600, False), (NOW - 100 * DAY - 1, True)):
+            self.put("status", {**me.status, "withdrawnAt": withdrawn_at})
+            code, lines = self.run_tool(me, *self.finish_args(me, execute=False))
+            self.assertEqual((code, lines[0]["past_upper_bound"]), (tool.OK, over), lines)
+        # 상한을 넘겨도 끝나지 않은 폐기 재시도가 있으면 지우지 않고, 미리보기는 넘긴 사실을 그대로 알린다.
+        self.put("oauth", {"pk": "RevokeRetry#" + me.grant, "retryGrantId": me.grant})
+        shown = self.run_tool(me, *self.finish_args(me, execute=False))[1][0]
+        self.assertEqual((shown["past_upper_bound"], shown["finish_blockers"]["revoke_retry"]), (True, 1), shown)
+        self.refuses(me, tool.REFUSED, "FINISH_BLOCKED", self.finish_args(me))
+
+    def test_finish_runs_past_the_ceiling_when_nothing_blocks_it(self):
+        me = self.finishable(days=101)
+        shown = self.run_tool(me, *self.finish_args(me, execute=False))[1][0]
+        self.assertEqual((shown["past_upper_bound"], set(shown["finish_blockers"].values())), (True, {0}), shown)
+        code, lines = self.run_tool(me, *self.finish_args(me))
+        self.assertEqual((code, lines[0]["deleted"], lines[1]["remaining"]), (tool.OK, 3, 0), lines)
+        self.assertIsNone(tool.read_status(self.target, me.id))
+
+    # ----- 백업 복원 뒤 다시 지우기 (N-T22, N-T25) -----
+
+    def restore(self, person, status, identity):
+        """백업 시점의 행을 되돌리고, 복원 절차대로 두 회수 시각을 복원 시각 + 10초 이상으로 올린다."""
+        for table, rows in (("identity", identity), ("oauth", person.oauth), ("handoff", person.handoff)):
+            for row in rows:
+                self.put(table, row)
+        raised = {name: max(status.get(name, 0), NOW + 10) for name in ("revokedAfter", "mcpRevokedAfter")}
+        self.put("status", {**status, **raised})
+
+    def test_account_restored_from_a_backup_is_erased_again_from_every_point(self):
+        me = self.finishable(days=95)
+        self.assertEqual(self.run_tool(me, *self.finish_args(me))[0], tool.OK)
+        gone = self.dump()
+        withdrawn, everything = dict(me.status), [r for r in me.identity if r["pk"] != me.login_token["pk"]] + [me.login_token]
+
+        def finish_again():
+            code, lines = self.run_tool(me, *self.finish_args(me))
+            self.assertEqual((code, lines[-1]["remaining"], lines[-1]["account_status"]), (tool.OK, 0, None), lines)
+            left = {k: v for k, v in self.dump().items() if k not in gone}
+            self.assertEqual({k: v for k, v in left.items() if '"identity"' in k or '"status"' in k}, {})
+            self.assertEqual(self.entries()[-1]["step"], "completed")
+
+        with self.subTest("상태 행을 지우기 전 시점"):
+            self.restore(me, withdrawn, [me.login_token])
+            self.assertEqual(self.start(me)[0], tool.OK)
+            finish_again()
+
+        with self.subTest("가입 정보를 지우기 전 시점. 기간은 복원된 처음 withdrawnAt으로 센다"):
+            self.restore(me, withdrawn, everything)
+            code, lines = self.run_tool(me, *self.execute_args(self.make_plan(me)))
+            self.assertEqual((code, self.left(lines[1]), lines[1]["finish_blockers"]["days_until_allowed"]), (tool.OK, 0, 0), lines)
+            finish_again()
+
+        with self.subTest("탈퇴 처리 전 시점. 탈퇴 처리를 다시 하기 전에는 지우지 않는다"):
+            before = {"accountId": me.id, "accountStatus": "ACTIVE", "version": 2, "devAiAccess": "GRANTED", "updatedAt": NOW}
+            self.restore(me, before, everything)
+            self.assertEqual(self.start(me)[0], tool.OK)
+            self.refuses(me, tool.REFUSED, "ACCOUNT_NOT_WITHDRAWN", self.plan_args())
+            # 운영자 CLI withdraw가 쓰는 값과 같다(DynamoOperatorStatusLocalTest). withdrawnAt은 다시 처리한 시각이다.
+            self.put("status", {**before, "accountStatus": "WITHDRAWN", "version": 3, "devAiAccess": "REVOKED",
+                                "withdrawnAt": NOW, "revokedAfter": NOW + 10, "mcpRevokedAfter": NOW + 10})
+            code, lines = self.run_tool(me, *self.execute_args(self.make_plan(me)))
+            self.assertEqual((code, lines[1]["remaining"], self.left(lines[1])), (tool.OK, 0, 0), lines)
+            self.assertEqual(lines[1]["finish_blockers"]["days_until_allowed"], 91)
+            # 대장에는 처음 탈퇴 시각이 그대로 남아 있다.
+            self.assertEqual(self.entries()[0]["accountId"], me.id)
+            self.assertIn(withdrawn["withdrawnAt"], [e["withdrawn_at"] for e in self.entries()])
+        self.assert_no_personal_data(me, self.other)
 
     def test_finish_is_blocked_by_anything_unfinished(self):
         me = self.finishable()
