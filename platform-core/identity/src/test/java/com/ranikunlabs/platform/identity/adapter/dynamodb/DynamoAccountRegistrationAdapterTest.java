@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
+import com.ranikunlabs.platform.identity.core.Product;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.DuplicateEmail;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.DuplicateLoginId;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.NewPasswordAccount;
@@ -41,7 +42,8 @@ class DynamoAccountRegistrationAdapterTest {
 
     private static NewPasswordAccount account(UUID id, String email, String loginId) {
         return new NewPasswordAccount(id, email, loginId, "$2a$10$hash",
-                new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent("1.0", "1.0", "email", true, 1L));
+                new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent(
+                        Product.DEV_HARNESS, "1.0", "1.0", "email", true, null, 1L));
     }
 
     private static TransactionCanceledException canceledAt(int index, int size) {
