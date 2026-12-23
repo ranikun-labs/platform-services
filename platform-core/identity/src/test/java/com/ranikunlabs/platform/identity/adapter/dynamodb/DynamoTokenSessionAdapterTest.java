@@ -48,7 +48,8 @@ class DynamoTokenSessionAdapterTest extends IdentityPortContractTest<TokenSessio
     protected TokenSessionPort createPort() {
         db = new InMemoryDynamoDb(Map.of(IDENTITY, List.of("pk", "sk"), STATUS, List.of("accountId")));
         seedStatus(account, "ACTIVE");
-        return new DynamoTokenSessionAdapter(db, IDENTITY, STATUS, CLOCK, 0);
+        // Identity 역할에 있는 동작만 통과시킨다(계약 §17.3).
+        return new DynamoTokenSessionAdapter(new IamBoundedDynamoDb(db).client(), IDENTITY, STATUS, CLOCK, 0);
     }
 
     private void seedStatus(UUID id, String status) {
@@ -167,6 +168,36 @@ class DynamoTokenSessionAdapterTest extends IdentityPortContractTest<TokenSessio
         port.deleteForAccount(UUID.randomUUID());
 
         assertThat(port.findByToken("token-1")).isEmpty();
+    }
+
+    @Test
+    void aRevokedSessionStaysRevokedUntilTheNextLogin() {
+        TokenSessionPort port = createPort();
+        for (int round = 0; round < 2; round++) {
+            port.replaceForAccount(account, "token-" + round, EXP);
+            RefreshSession session = port.findByToken("token-" + round).orElseThrow();
+            port.deleteForAccount(account);
+
+            assertThat(port.findByToken("token-" + round)).isEmpty();
+            assertThatThrownBy(() -> port.rotate(session, "stolen", EXP2)).isInstanceOf(IllegalStateException.class);
+            port.delete(session);
+        }
+        assertThat(db.items(IDENTITY)).filteredOn(i -> i.get("pk").s().startsWith("GSESS#")).singleElement().satisfies(row ->
+                assertThat(row).containsKeys("revokedAt", "ttl").doesNotContainKey("tokenHash"));
+
+        port.replaceForAccount(account, "token-new", EXP);
+        assertThat(port.findByToken("token-new")).isPresent();
+        assertThat(port.findByToken("token-0")).isEmpty();
+        assertThat(port.findByToken("token-1")).isEmpty();
+    }
+
+    @Test
+    void revokingAnAccountWithoutASessionWritesNothing() {
+        TokenSessionPort port = createPort();
+
+        port.deleteForAccount(account);
+
+        assertThat(db.items(IDENTITY)).isEmpty();
     }
 
     @Test
