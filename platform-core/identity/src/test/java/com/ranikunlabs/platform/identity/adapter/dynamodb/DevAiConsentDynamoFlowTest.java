@@ -277,6 +277,8 @@ class DevAiConsentDynamoFlowTest {
                     .isEqualTo(OperatorStatusResult.CHANGED);
             env.clock.now = env.clock.now.plusSeconds(31);
             assertThat(services.session().refresh(refresh)).isNotInstanceOf(RefreshSuccess.class);
+            assertThat(issue(mvc, token).getResponse().getStatus()).isEqualTo(401);
+            assertThat(confirm(mvc, token, consent).getResponse().getStatus()).isEqualTo(401);
             LoginSuccess again = (LoginSuccess) services.session().login(loginId, "correct-horse");
             String freshConsent = JSON.readTree(issue(mvc, again.access().value()).getResponse().getContentAsString())
                     .get("consentToken").asString();
