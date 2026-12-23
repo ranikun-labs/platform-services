@@ -56,7 +56,13 @@ import java.util.UUID;
  *   <li>회수는 세션 항목 조건부 UpdateItem 1회다: 현재 해시를 지우고 {@code revokedAt}을 쓴다. 로그아웃·차단 모두 이 경로다.
  *       Identity 역할에는 DeleteItem이 없으므로(계약 §17.3) 행은 TTL이 정리한다. 다음 로그인은 해시가 없을 때만 새로 쓴다.</li>
  * </ul>
- * 트랜잭션 충돌은 같은 요청으로 최대 3회 다시 보낸다. 그 뒤에도 실패하거나 SDK 실패면 {@link TokenSessionStoreException}이다(fail-closed).
+ *
+ * <p>폐기 시각(계약 §3.5). 세션 항목은 로그인 시각 {@code createdAt}(초)을 가지며 회전해도 바뀌지 않는다. 계정의
+ * {@code revokedAfter}가 로그인 시각 이상이면(같은 초 포함) 찾기는 빈 값, 회전은 실패다. 회전은 계정 ACTIVE와 이 비교를 같은
+ * 트랜잭션의 조건으로 확인하므로, 읽은 뒤에 끝난 폐기·차단도 회전을 막는다. 로그인 시각이 없는 행은 비교할 수 없어 회수된
+ * 세션처럼 다룬다(다시 로그인하면 새 행이 된다).
+ *
+ * <p>트랜잭션 충돌은 같은 요청으로 최대 3회 다시 보낸다. 그 뒤에도 실패하거나 SDK 실패면 {@link TokenSessionStoreException}이다(fail-closed).
  */
 public class DynamoTokenSessionAdapter implements TokenSessionPort {
 
@@ -70,6 +76,7 @@ public class DynamoTokenSessionAdapter implements TokenSessionPort {
     static final String TOKEN_HASH = "tokenHash";
     static final String ACCOUNT_ID = "accountId";
     static final String EXPIRES_AT = "expiresAt";
+    static final String CREATED_AT = "createdAt";
     static final String UPDATED_AT = "updatedAt";
     static final String REVOKED_AT = "revokedAt";
     static final String SCHEMA_VERSION = "schemaVersion";
@@ -145,6 +152,9 @@ public class DynamoTokenSessionAdapter implements TokenSessionPort {
             // 세션이 없거나 회수됐거나 이미 다른 토큰으로 회전·교체됐다.
             return Optional.empty();
         }
+        if (!session.containsKey(CREATED_AT) || revokedSinceLogin(accountId, num(session, CREATED_AT))) {
+            return Optional.empty();
+        }
         return Optional.of(new RefreshSession(rawToken, accountId, expiresAt(session)));
     }
 
@@ -156,15 +166,26 @@ public class DynamoTokenSessionAdapter implements TokenSessionPort {
         UUID accountId = session.accountId();
         String oldHash = hash(session.tokenValue());
         String newHash = hash(newToken);
+        Map<String, AttributeValue> current = readSession(accountId);
+        if (current == null || revoked(current) || !current.containsKey(CREATED_AT)) {
+            throw new IllegalStateException(ROTATION_TARGET_GONE);
+        }
+        long createdAt = num(current, CREATED_AT);
         DynamoTransactions.Outcome outcome = run(List.of(
-                // [0] compare-and-swap: 현재 해시가 제시된 해시일 때만 바꾼다.
+                // [0] compare-and-swap: 현재 해시가 제시된 해시이고 로그인 시각이 읽은 값일 때만 바꾼다. 로그인 시각은 쓰지 않는다.
                 DynamoTransactions.update(identityTable, sessionKey(accountId),
                         "SET #th = :new, #ea = :exp, #ua = :now, #ttl = :ttl",
-                        "attribute_exists(#pk) AND #th = :old",
-                        Map.of("#pk", PK, "#th", TOKEN_HASH, "#ea", EXPIRES_AT, "#ua", UPDATED_AT, "#ttl", TTL),
-                        Map.of(":old", s(oldHash), ":new", s(newHash), ":exp", s(instant(newExpiresAt)),
+                        "attribute_exists(#pk) AND #th = :old AND #ca = :ca",
+                        Map.of("#pk", PK, "#th", TOKEN_HASH, "#ca", CREATED_AT, "#ea", EXPIRES_AT, "#ua", UPDATED_AT, "#ttl", TTL),
+                        Map.of(":old", s(oldHash), ":ca", n(createdAt), ":new", s(newHash), ":exp", s(instant(newExpiresAt)),
                                 ":now", n(nowSeconds()), ":ttl", n(ttl(newExpiresAt)))),
-                tokenPut(accountId, newHash, newExpiresAt)));
+                tokenPut(accountId, newHash, newExpiresAt),
+                // [2] 계정이 ACTIVE이고 폐기 시각이 로그인 시각보다 과거(또는 없음)다. 엄격 부등호라 같은 초의 폐기는 거부한다.
+                DynamoTransactions.check(accountStatusTable,
+                        Map.of(ACCOUNT_ID, s(accountId.toString())),
+                        "#s = :active AND (attribute_not_exists(#rv) OR #rv < :ca)",
+                        Map.of("#s", "accountStatus", "#rv", DynamoAccountStatusStoreAdapter.REVOKED_AFTER),
+                        Map.of(":active", s("ACTIVE"), ":ca", n(createdAt)))));
         switch (outcome) {
             case DynamoTransactions.Committed ignored -> { }
             case DynamoTransactions.ConditionFailed ignored -> throw new IllegalStateException(ROTATION_TARGET_GONE);
@@ -210,6 +231,13 @@ public class DynamoTokenSessionAdapter implements TokenSessionPort {
         return session.containsKey(REVOKED_AT) && !session.containsKey(TOKEN_HASH);
     }
 
+    /** 계정의 폐기 시각이 로그인 시각 이상인지. 계정 상태 자체는 호출자와 회전 조건이 판정한다. */
+    private boolean revokedSinceLogin(UUID accountId, long createdAt) {
+        Map<String, AttributeValue> status = getItemFrom(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())));
+        return status != null && status.containsKey(DynamoAccountStatusStoreAdapter.REVOKED_AFTER)
+                && num(status, DynamoAccountStatusStoreAdapter.REVOKED_AFTER) >= createdAt;
+    }
+
     private RuntimeException statusRefusal(UUID accountId) {
         Map<String, AttributeValue> row = getItemFrom(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())));
         // 같은 거절을 자격 증명 검사와 같은 응답으로 내려, 경로에 따라 응답이 달라지지 않게 한다.
@@ -217,12 +245,14 @@ public class DynamoTokenSessionAdapter implements TokenSessionPort {
     }
 
     private TransactWriteItem sessionPut(UUID accountId, String hash, OffsetDateTime expiresAt, Map<String, AttributeValue> current) {
+        long now = nowSeconds();
         Map<String, AttributeValue> item = Map.of(
                 PK, s(SESSION_PREFIX + accountId), SK, s(SESSION_SK),
                 ACCOUNT_ID, s(accountId.toString()),
                 TOKEN_HASH, s(hash),
                 EXPIRES_AT, s(instant(expiresAt)),
-                UPDATED_AT, n(nowSeconds()),
+                CREATED_AT, n(now),
+                UPDATED_AT, n(now),
                 SCHEMA_VERSION, n(CURRENT_SCHEMA_VERSION),
                 TTL, n(ttl(expiresAt)));
         if (current == null) {
