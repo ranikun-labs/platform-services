@@ -49,9 +49,18 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
     private final DynamoTransactions transactions;
     private final DynamoRevokePendingAdapter revokePending;
     private final DynamoEmailWindowCounter emailAttempts;
+    private final boolean grantDevAi;
 
     public DynamoEmailVerificationAdapter(
             DynamoDbClient dynamo, String identityTable, String accountStatusTable, Clock clock, EmailIndexKeyer emailKeyer) {
+        this(dynamo, identityTable, accountStatusTable, clock, emailKeyer, true);
+    }
+
+    /** @param grantDevAi 인증 완료와 함께 Open Beta 자격을 줄지. 제품 가입은 false다(계약 §3.10: 제품 계정은 Dev AI 자격의 대상이 아니다) */
+    public DynamoEmailVerificationAdapter(
+            DynamoDbClient dynamo, String identityTable, String accountStatusTable, Clock clock, EmailIndexKeyer emailKeyer,
+            boolean grantDevAi) {
+        this.grantDevAi = grantDevAi;
         this.dynamo = Objects.requireNonNull(dynamo);
         this.identityTable = Objects.requireNonNull(identityTable);
         this.accountStatusTable = Objects.requireNonNull(accountStatusTable);
@@ -177,7 +186,7 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
         String emailPk = "EMAIL#" + emailKeyer.indexKey(profile.get("primaryEmail").s());
         long now = clock.instant().getEpochSecond();
         String acct = accountId.toString();
-        boolean grant = !status.containsKey(DynamoAccountStatusStoreAdapter.DEV_AI_ACCESS) && !revokePending.isOpen(accountId);
+        boolean grant = grantDevAi && !status.containsKey(DynamoAccountStatusStoreAdapter.DEV_AI_ACCESS) && !revokePending.isOpen(accountId);
 
         Map<String, String> statusNames = new HashMap<>(Map.of("#s", "accountStatus", "#v", "version", "#u", "updatedAt",
                 "#um", DynamoAccountStatusStoreAdapter.UPDATED_AT_MICROS));

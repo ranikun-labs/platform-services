@@ -24,6 +24,7 @@ import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -77,11 +78,21 @@ public class DevAiEmailVerificationService {
     private final Clock clock;
     private final Settings settings;
     private final ResponseTimeFloor floor;
+    private final Function<String, Optional<String>> loginIds;
 
     public DevAiEmailVerificationService(
             DevAiAccountDirectory directory, AccountStatusStorePort status, EmailVerificationStore store, EmailSendQuota sendQuota,
             VerificationCodeHasher hasher, VerificationCodeSender sender,
             Clock clock, Settings settings, ResponseTimeFloor floor) {
+        this(directory, status, store, sendQuota, hasher, sender, clock, settings, floor, DevAiLoginId::normalize);
+    }
+
+    /** @param loginIds 로그인 ID 정규화. 규칙에 맞지 않으면 빈 값이다. 제품마다 로그인 ID 형식이 달라 밖에서 받는다 */
+    public DevAiEmailVerificationService(
+            DevAiAccountDirectory directory, AccountStatusStorePort status, EmailVerificationStore store, EmailSendQuota sendQuota,
+            VerificationCodeHasher hasher, VerificationCodeSender sender,
+            Clock clock, Settings settings, ResponseTimeFloor floor, Function<String, Optional<String>> loginIds) {
+        this.loginIds = Objects.requireNonNull(loginIds);
         this.directory = Objects.requireNonNull(directory);
         this.status = Objects.requireNonNull(status);
         this.store = Objects.requireNonNull(store);
@@ -104,7 +115,7 @@ public class DevAiEmailVerificationService {
     }
 
     private RequestResult requestBody(String loginId) {
-        Optional<String> normalized = DevAiLoginId.normalize(loginId);
+        Optional<String> normalized = loginIds.apply(loginId);
         if (normalized.isEmpty()) {
             return RequestResult.INVALID_INPUT;
         }
@@ -184,7 +195,7 @@ public class DevAiEmailVerificationService {
     }
 
     private ConfirmOutcome confirmBody(String loginId, String code) {
-        Optional<String> normalized = DevAiLoginId.normalize(loginId);
+        Optional<String> normalized = loginIds.apply(loginId);
         if (normalized.isEmpty() || code == null || !CODE.matcher(code).matches()) {
             return ConfirmOutcome.INVALID_INPUT;
         }
