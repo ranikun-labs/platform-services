@@ -15,7 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class LambdaZipMailTemplateTest {
 
     @Test
-    void theIdentityJarInTheZipCarriesTheVerificationMailFiles() throws Exception {
+    void theIdentityJarInTheZipCarriesTheMailFiles() throws Exception {
         List<String> files = new ArrayList<>();
         try (ZipFile zip = new ZipFile(System.getProperty("platform.lambda.zip"))) {
             for (ZipEntry jar : zip.stream().filter(entry -> entry.getName().matches("lib/identity[^/]*\\.jar")).toList()) {
@@ -27,6 +27,10 @@ class LambdaZipMailTemplateTest {
             }
         }
         assertThat(files).contains("devai-mail/verify-code-ko.html", "devai-mail/verify-code-ko-noart.html",
-                "devai-mail/verify-code-ko.txt", "devai-mail/devai-verify.png");
+                "devai-mail/verify-code-ko.txt", "devai-mail/devai-verify.png",
+                "devai-mail/password-reset-ko.html", "devai-mail/password-reset-ko.txt",
+                "devai-mail/password-changed-ko.html", "devai-mail/password-changed-ko.txt",
+                "devai-mail/google-notice-ko.html", "devai-mail/google-notice-ko.txt",
+                "devai-mail/connect-code-ko.html", "devai-mail/connect-code-ko.txt");
     }
 }

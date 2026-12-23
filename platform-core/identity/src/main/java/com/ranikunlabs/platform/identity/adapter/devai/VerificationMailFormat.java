@@ -2,7 +2,10 @@ package com.ranikunlabs.platform.identity.adapter.devai;
 
 import java.util.function.Supplier;
 
-/** 가입 인증 메일의 모양. 설정 {@code verification-mail}로 고르고, 비었거나 모르는 값이면 {@link #TEXT}다. */
+/**
+ * Dev AI 메일의 모양. 설정 {@code verification-mail} 하나로 고르고, 비었거나 모르는 값이면 {@link #TEXT}다.
+ * 그림은 가입 인증 메일에만 있다. {@link #HTML_IMAGE}에서도 나머지 메일은 그림 없는 HTML이다.
+ */
 public enum VerificationMailFormat {
 
     /** 글자만 있는 메일(기본). */
