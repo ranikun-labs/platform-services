@@ -568,6 +568,24 @@ class DevAiGoogleSignupFlowTest {
         });
     }
 
+    /** 부록 P.6: 이미 발급한 해제 전용 Access도 그 뒤에 올라간 폐기 시각을 따른다. */
+    @Test
+    void aRevocationAfterIssuanceClosesTheDisconnectOnlyAccess() {
+        with(app -> {
+            UUID account = signedUp(app);
+            dropConsents(account);
+            String token = accessOf(disconnectAccess(app, pending(app, false, null)).getContentAsString());
+            long issuedAt = env.clock.instant().getEpochSecond();
+            env.clock.now = env.clock.now.plusSeconds(30);
+            status(account, "revokedAfter", n(issuedAt - 1));
+            assertThat(DevAiDisconnectDynamoFlowTest.start(app.mvc(), token, DevAiDisconnectDynamoFlowTest.BODY).getResponse().getStatus())
+                    .as("발급보다 이른 폐기").isEqualTo(200);
+            status(account, "revokedAfter", n(issuedAt + 30));
+            var refused = DevAiDisconnectDynamoFlowTest.start(app.mvc(), token, DevAiDisconnectDynamoFlowTest.BODY).getResponse();
+            assertThat(refused.getStatus() + " " + refused.getContentAsString()).isEqualTo("401 {\"error\":\"UNAUTHENTICATED\"}");
+        });
+    }
+
     /** O-T28: 해제 전용 Access를 실제 동의 경로 두 곳에 보낸다. */
     @Test
     void theDisconnectOnlyAccessIsRefusedByBothConsentRoutes() {
@@ -635,6 +653,18 @@ class DevAiGoogleSignupFlowTest {
             "PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE=another-value", "platform.identity.dev-ai-auth.audience=devai-identity-disconnect"})
     void googleStartsOnlyWithTheContractDisconnectAudience(String setting) {
         env.runner(ON).withPropertyValues(setting).run(context -> assertThat(context).hasFailed());
+    }
+
+    /** Google이 꺼져 있어도 해제 경로가 켜져 있으면 aud를 확인한다. 비어 있으면 해제 전용 Access를 받지 않을 뿐이다. */
+    @Test
+    void theDisconnectRouteAloneAlsoRequiresTheContractAudience() {
+        String name = "PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE=";
+        String on = "platform.identity.disconnect.enabled=true";
+        env.runner(on, name + "another-value").run(context -> assertThat(context).hasFailed().getFailure()
+                .rootCause().hasMessageContaining("disconnect-only audience"));
+        for (String allowed : new String[] {"", "devai-identity-disconnect"}) {
+            env.runner(on, name + allowed).run(context -> assertThat(context).hasNotFailed());
+        }
     }
 
     @Test
