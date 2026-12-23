@@ -62,7 +62,7 @@ class DynamoGoogleAccountSignupSwitchTest {
     @Test
     void switchOffRefusesANewGoogleAccountWithoutWriting() {
         answer(Map.of(), Map.of());
-        var resolution = adapter(false).resolve(SUB, EMAIL, CANDIDATE, 1_000L, true);
+        var resolution = adapter(false).resolve(SUB, EMAIL, true);
         assertThat(resolution).isInstanceOf(GoogleAccountPort.SignupClosed.class);
         verifyNoWrite();
     }
@@ -71,15 +71,23 @@ class DynamoGoogleAccountSignupSwitchTest {
     void switchOffRefusesTakingOverAPendingEmailLockWithoutWriting() {
         // 인증 전(pending) 잠금이 있으면 인수 경로다. 스위치가 꺼졌으면 인수도 새 계정 생성이므로 막는다.
         answer(Map.of(), s("accountId", EXISTING.toString()));
-        var resolution = adapter(false).resolve(SUB, EMAIL, CANDIDATE, 1_000L, true);
+        var resolution = adapter(false).resolve(SUB, EMAIL, true);
         assertThat(resolution).isInstanceOf(GoogleAccountPort.SignupClosed.class);
+        verifyNoWrite();
+    }
+
+    @Test
+    void switchOffAlsoRefusesTheConfirmationOfASignupThatHadStarted() {
+        var consent = new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent("1.0", "1.0", "google", true, 1_000L);
+        assertThat(adapter(false).confirmSignup("hash", SUB, EMAIL, CANDIDATE, 1_000L, consent))
+                .isInstanceOf(GoogleAccountPort.SignupClosed.class);
         verifyNoWrite();
     }
 
     @Test
     void switchOffKeepsExistingLinkedGoogleLoginWorking() {
         answer(s("accountId", EXISTING.toString()));
-        var resolution = adapter(false).resolve(SUB, EMAIL, CANDIDATE, 1_000L, true);
+        var resolution = adapter(false).resolve(SUB, EMAIL, true);
         assertThat(resolution).isEqualTo(new GoogleAccountPort.Linked(EXISTING));
         verifyNoWrite();
     }
@@ -87,8 +95,8 @@ class DynamoGoogleAccountSignupSwitchTest {
     @Test
     void switchOffKeepsEmailInUseForAVerifiedLock() {
         answer(Map.of(), Map.of("accountId", AttributeValue.builder().s(EXISTING.toString()).build(),
-                "verifiedAt", AttributeValue.builder().n("1").build()));
-        var resolution = adapter(false).resolve(SUB, EMAIL, CANDIDATE, 1_000L, true);
+                "verifiedAt", AttributeValue.builder().n("1").build()), Map.of());
+        var resolution = adapter(false).resolve(SUB, EMAIL, true);
         assertThat(resolution).isInstanceOf(GoogleAccountPort.EmailInUse.class);
         verifyNoWrite();
     }
@@ -96,7 +104,7 @@ class DynamoGoogleAccountSignupSwitchTest {
     @Test
     void switchOffLeavesANonAuthoritativeEmailUntouched() {
         answer(Map.of());
-        var resolution = adapter(false).resolve(SUB, EMAIL, CANDIDATE, 1_000L, false);
+        var resolution = adapter(false).resolve(SUB, EMAIL, false);
         assertThat(resolution).isInstanceOf(GoogleAccountPort.NotAuthoritative.class);
         verifyNoWrite();
     }

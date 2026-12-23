@@ -17,10 +17,16 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiAccountDire
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailSendQuota;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailVerificationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRefreshTokenAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusMirrorAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRevokePendingAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoGoogleAccountAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoGoogleSignupPendingAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoTermsConsent;
+import com.ranikunlabs.platform.identity.adapter.devai.DevAiDisconnectAccessIssuer;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoOAuthStateAdapter;
 import com.ranikunlabs.platform.identity.adapter.devai.GoogleTokenClient;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
+import com.ranikunlabs.platform.identity.application.devai.GoogleSignupService;
 import java.nio.charset.StandardCharsets;
 import java.util.function.Supplier;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
@@ -174,8 +180,40 @@ public class DevAiAuthConfiguration {
      */
     @Bean
     @ConditionalOnExpression("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED:false}")
+    GoogleSignupService googleSignupService(
+            DevAiAuthServices services, DevAiAuthProperties properties, IdentityAccountStatusProperties accountStatus, DynamoDbClient dynamo,
+            ObjectProvider<Clock> clockProvider, ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
+            @Value("${PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE:}") String disconnectAudience
+    ) {
+        TermsCatalog terms = TermsCatalog.parse(properties.terms(), properties.privacyNoticeVersion());
+        if (terms.isEmpty()) {
+            throw new IllegalStateException("Google login is enabled but terms and privacy-notice-version are missing");
+        }
+        Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);
+        String identity = properties.identityTable();
+        String statusTable = accountStatus.accountStatusTable();
+        var hmac = googleEmailKeyer(properties, fetcherProvider);
+        return new GoogleSignupService(
+                new DynamoGoogleSignupPendingAdapter(dynamo, identity, statusTable, CONFLICT_RETRY_DELAY_MILLIS),
+                new DynamoGoogleAccountAdapter(dynamo, identity, statusTable, clock, hmac, CONFLICT_RETRY_DELAY_MILLIS, properties.signupEnabled()),
+                new DynamoTermsConsent(dynamo, identity), terms,
+                new DynamoAccountStatusMirrorAdapter(dynamo, statusTable, clock), new DynamoRevokePendingAdapter(dynamo, identity),
+                new DynamoDevAiAccountDirectory(dynamo, identity, hmac), services.session(),
+                new DevAiDisconnectAccessIssuer(services.signingKeys(), properties.issuer(), disconnectAudience, properties.audience(), clock),
+                clock);
+    }
+
+    private static HmacEmailIndexKeyer googleEmailKeyer(DevAiAuthProperties properties,
+                                                        ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider) {
+        return new HmacEmailIndexKeyer(LazySecretKeyProvider.forEmailIndex(properties.emailKeySecretId(), properties.emailKeyId(),
+                fetcherProvider.getIfAvailable(SecretsManagerSecretFetcher::new)));
+    }
+
+    @Bean
+    @ConditionalOnExpression("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED:false}")
     GoogleOidcLoginService googleOidcLoginService(
             DevAiAuthServices services,
+            GoogleSignupService googleSignup,
             DevAiAuthProperties properties,
             IdentityAccountStatusProperties accountStatus,
             DynamoDbClient dynamo,
@@ -194,12 +232,11 @@ public class DevAiAuthConfiguration {
         String identity = properties.identityTable();
         LazySecretKeyProvider.SecretFetcher secrets = fetcherProvider.getIfAvailable(SecretsManagerSecretFetcher::new);
         Supplier<String> clientSecret = () -> new String(secrets.fetch(googleClientSecretId), StandardCharsets.UTF_8);
-        var emailKeys = LazySecretKeyProvider.forEmailIndex(properties.emailKeySecretId(), properties.emailKeyId(), secrets);
         return new GoogleOidcLoginService(
                 new DynamoOAuthStateAdapter(dynamo, identity),
                 GoogleTokenClient.create(googleClientId, clientSecret),
                 new DynamoGoogleAccountAdapter(dynamo, identity, accountStatus.accountStatusTable(), clock,
-                        new HmacEmailIndexKeyer(emailKeys), CONFLICT_RETRY_DELAY_MILLIS, properties.signupEnabled()),
-                services.session(), clock, googleClientId, googleRedirectUri, properties.tokenClockSkewSeconds());
+                        googleEmailKeyer(properties, fetcherProvider), CONFLICT_RETRY_DELAY_MILLIS, properties.signupEnabled()),
+                services.session(), googleSignup, clock, googleClientId, googleRedirectUri, properties.tokenClockSkewSeconds());
     }
 }

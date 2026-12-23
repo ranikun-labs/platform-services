@@ -469,7 +469,7 @@ class DevAiDynamoLocalIntegrationTest {
             for (int round = 0; round < 10; round++) {
                 String loginId = unique("take");
                 String email = loginId + "@gmail.com";
-                services.signup().signup(loginId, email, "correct-horse");
+                services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
                 UUID earlier = accountOf(loginId);
                 String index = "k9#" + UUID.randomUUID();
                 var lockKey = Map.of("pk", s("EMAIL#" + index), "sk", s("OWNER"));
@@ -486,7 +486,7 @@ class DevAiDynamoLocalIntegrationTest {
                     suspend.run();
                 }
                 try (var pool = Executors.newFixedThreadPool(2)) {
-                    var taken = pool.submit(() -> google.resolve(sub, email, candidate, now, true));
+                    var taken = pool.submit(() -> GoogleSignups.confirm(iam.client(), IDENTITY, STATUS, google, sub, email, candidate, now));
                     var suspended = pool.submit(suspend);
                     boolean created;
                     try {
@@ -520,8 +520,24 @@ class DevAiDynamoLocalIntegrationTest {
             var iam = new IamBoundedDynamoDb(client);
             UUID account = UUID.randomUUID();
             String sub = UUID.randomUUID().toString();
-            new DynamoGoogleAccountAdapter(iam.client(), IDENTITY, STATUS, clock, e -> "k9#" + sub, 5)
-                    .resolve(sub, "real@gmail.com", account, clock.instant().getEpochSecond(), true);
+            GoogleSignups.confirm(iam.client(), IDENTITY, STATUS,
+                    new DynamoGoogleAccountAdapter(iam.client(), IDENTITY, STATUS, clock, e -> "k9#" + sub, 5),
+                    sub, "real@gmail.com", account, clock.instant().getEpochSecond());
+            assertThat(item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("CONSENT_TERMS#1.0"))).get("channel").s()).isEqualTo("google");
+            // 재동의도 실제 엔진에서 한 번만 되고, 같은 버전의 기록은 하나다.
+            var pendings = new DynamoGoogleSignupPendingAdapter(iam.client(), IDENTITY, STATUS, 5);
+            long now = clock.instant().getEpochSecond();
+            for (String version : new String[] {"2.0", "2.0"}) {
+                String hash = UUID.randomUUID().toString();
+                pendings.save(hash, new com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Pending(
+                        com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Kind.REAGREEMENT,
+                        null, null, account, null, null, null, null, now, now + 600));
+                var consent = new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent(version, "1.0", "google", false, now);
+                assertThat(pendings.confirmReagreement(hash, account, now, consent, now))
+                        .isEqualTo(com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Reagreement.DONE);
+                assertThat(pendings.confirmReagreement(hash, account, now, consent, now))
+                        .isEqualTo(com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Reagreement.EXPIRED);
+            }
             var families = new DynamoRefreshTokenAdapter(iam.client(), IDENTITY, STATUS, clock, 5);
             var first = com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-1");
             assertThat(families.open(account, first, new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening(new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening.Audit("DEV_AI_GOOGLE_LOGIN", "connect"))))

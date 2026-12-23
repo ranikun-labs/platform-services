@@ -74,7 +74,7 @@ class DevAiConsentBearerFilterTest {
 
         assertThat(run(new DevAiConsentBearerFilter(verifier, mirror, mock(RevokePendingPort.class)), bearer).getStatus())
                 .isEqualTo(consent);
-        assertThat(run(DevAiConsentBearerFilter.activeAccountOnly(verifier, mirror), bearer).getStatus()).isEqualTo(disconnect);
+        assertThat(run(DevAiConsentBearerFilter.activeAccountOnly(verifier, null, mirror), bearer).getStatus()).isEqualTo(disconnect);
     }
 
     @Test
@@ -83,7 +83,7 @@ class DevAiConsentBearerFilterTest {
         AccountStatusMirrorPort mirror = mock(AccountStatusMirrorPort.class);
         var verifier = new DevAiAccessTokenVerifier(() -> key, "iss", "aud", Clock.systemUTC());
         String bearer = "Bearer " + token(UUID.randomUUID(), key).compact();
-        assertThat(run(DevAiConsentBearerFilter.activeAccountOnly(verifier, mirror), bearer).getStatus()).isEqualTo(401);
+        assertThat(run(DevAiConsentBearerFilter.activeAccountOnly(verifier, null, mirror), bearer).getStatus()).isEqualTo(401);
         verifyNoInteractions(mirror);
     }
 

@@ -386,6 +386,11 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
      * 마커와 family 시각 비교는 엄격 부등호라 같은 초의 차단은 거부한다.
      */
     private TransactWriteItem accountStatusCheck(UUID accountId, long familyCreatedAt) {
+        return usableSince(accountStatusTable, accountId, familyCreatedAt);
+    }
+
+    /** ACTIVE와 GRANTED이고, 폐기 시각이 없거나 authenticatedAt보다 앞이다. 재동의도 같은 조건을 쓴다. */
+    static TransactWriteItem usableSince(String accountStatusTable, UUID accountId, long authenticatedAt) {
         return DynamoTransactions.check(accountStatusTable,
                 Map.of(ACCOUNT_ID, s(accountId.toString())),
                 "#s = :active AND #d = :granted"
@@ -393,7 +398,7 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
                         + " AND (attribute_not_exists(#mrv) OR #mrv < :fc)",
                 Map.of("#s", "accountStatus", "#d", "devAiAccess",
                         "#rv", "revokedAfter", "#mrv", "mcpRevokedAfter"),
-                Map.of(":active", s("ACTIVE"), ":granted", s("GRANTED"), ":fc", n(familyCreatedAt)));
+                Map.of(":active", s("ACTIVE"), ":granted", s("GRANTED"), ":fc", n(authenticatedAt)));
     }
 
     /** 미완료 회수 표식이 없어야 한다(종결된 표식은 허용). */

@@ -60,11 +60,11 @@ class DevAiDisconnectDynamoFlowTest {
     private static final String SIGNING_SECRET = "secret/signing";
     private static final String EMAIL_SECRET = "secret/email";
     private static final String ORIGIN = "https://fe.example.test";
-    private static final String BODY = "{\"clientId\":\"client-42\",\"disconnectKey\":\"disconnect-key-0001\","
+    static final String BODY = "{\"clientId\":\"client-42\",\"disconnectKey\":\"disconnect-key-0001\","
             + "\"bindingHash\":\"" + "c".repeat(64) + "\",\"interactionUid\":\"interaction-uid-0001\"}";
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    private static final class Env {
+    static final class Env {
         final MutableClock clock = new MutableClock(Instant.now());
         final InMemoryDynamoDb db = new InMemoryDynamoDb(Map.of(
                 IDENTITY, List.of("pk", "sk"), STATUS, List.of("accountId"), HANDOFF, List.of("nonceHash")));
@@ -177,12 +177,12 @@ class DevAiDisconnectDynamoFlowTest {
         return AttributeValue.builder().s(v).build();
     }
 
-    private static MockMvc mvc(ApplicationContext context) {
+    static MockMvc mvc(ApplicationContext context) {
         return MockMvcBuilders.webAppContextSetup((WebApplicationContext) context)
                 .addFilters(context.getBean("springSecurityFilterChain", Filter.class)).build();
     }
 
-    private static MvcResult start(MockMvc mvc, String bearer, String body) throws Exception {
+    static MvcResult start(MockMvc mvc, String bearer, String body) throws Exception {
         var request = post(PATH).contentType(MediaType.APPLICATION_JSON).header("Origin", ORIGIN).content(body);
         if (bearer != null) {
             request.header("Authorization", "Bearer " + bearer);
