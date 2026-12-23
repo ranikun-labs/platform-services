@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
 import com.ranikunlabs.platform.identity.application.port.FinanceEntitlementGrantPort;
+import com.ranikunlabs.platform.identity.application.port.FinanceRevocationHistoryPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import software.amazon.awssdk.core.exception.SdkException;
@@ -19,7 +20,7 @@ import java.util.UUID;
  * {@link FinanceEntitlementGrantPort}의 DynamoDB 구현(RPL-564).
  *
  * <p>한 Transact의 항목 순서(고정): [0] 계정이 ACTIVE인지 확인 [1] 자격 항목이 없을 때만 GRANTED로 생성 [2] 감사.
- * 자격 항목이 하나라도 있으면 상태와 상관없이 쓰지 않으므로 회수된 자격을 되살릴 수 없다.
+ * 자격 항목이 하나라도 있으면 상태와 상관없이 쓰지 않는다. 항목이 없어도 회수된 적이 없음을 확인했을 때만 쓴다(부록 M.4).
  */
 public class DynamoFinanceEntitlementGrantAdapter implements FinanceEntitlementGrantPort {
 
@@ -33,20 +34,30 @@ public class DynamoFinanceEntitlementGrantAdapter implements FinanceEntitlementG
     private final DynamoDbClient dynamo;
     private final String identityTable;
     private final String accountStatusTable;
+    private final FinanceRevocationHistoryPort history;
     private final Clock clock;
     private final DynamoTransactions transactions;
 
     public DynamoFinanceEntitlementGrantAdapter(
-            DynamoDbClient dynamo, String identityTable, String accountStatusTable, Clock clock, long conflictRetryDelayMillis) {
+            DynamoDbClient dynamo, String identityTable, String accountStatusTable, FinanceRevocationHistoryPort history,
+            Clock clock, long conflictRetryDelayMillis) {
         this.dynamo = Objects.requireNonNull(dynamo);
         this.identityTable = Objects.requireNonNull(identityTable);
         this.accountStatusTable = Objects.requireNonNull(accountStatusTable);
+        this.history = Objects.requireNonNull(history);
         this.clock = Objects.requireNonNull(clock);
         this.transactions = new DynamoTransactions(dynamo, conflictRetryDelayMillis);
     }
 
     @Override
     public Result grant(UUID accountId) {
+        FinanceRevocationHistoryPort.Result revocation = history.check(accountId);
+        if (revocation == FinanceRevocationHistoryPort.Result.REVOKED) {
+            return Result.REFUSED;
+        }
+        if (revocation != FinanceRevocationHistoryPort.Result.CONFIRMED_NOT_REVOKED) {
+            return Result.HISTORY_UNCONFIRMED;
+        }
         String account = "ACCT#" + accountId;
         long now = clock.instant().getEpochSecond();
         List<TransactWriteItem> items = List.of(
