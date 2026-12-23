@@ -32,10 +32,19 @@ class DynamoAdapterArchitectureTest {
 
     /** 표 전체를 훑는 호출과, 조건을 묶지 못하는 쓰기를 막는다. 거래는 공통 모듈이 보낸다. */
     @ArchTest
-    static final ArchRule onlyKeyedReadsAndTheFirstUsageItemAreDirectCalls = noClasses().should().callMethodWhere(
+    static final ArchRule onlyKeyedReadsAndTheFirstUsageItemAreDirectCalls = noClasses().that()
+            .doNotBelongToAnyOf(DynamoRequestLimiter.class).should().callMethodWhere(
             DescribedPredicate.describe("a DynamoDB call other than keyed reads and putItem",
                     call -> call.getTargetOwner().isAssignableTo(DynamoDbClient.class)
                             && !List.of("query", "getItem", "batchGetItem", "putItem").contains(call.getName())));
+
+    /** 요청 횟수는 항목 하나짜리 조건부 갱신으로만 센다. */
+    @ArchTest
+    static final ArchRule requestsAreCountedOnlyWithUpdates = noClasses().that()
+            .belongToAnyOf(DynamoRequestLimiter.class).should().callMethodWhere(
+                    DescribedPredicate.describe("a DynamoDB call other than updateItem",
+                            call -> call.getTargetOwner().isAssignableTo(DynamoDbClient.class)
+                                    && !call.getName().equals("updateItem")));
 
     @Test
     void everyReadRequiresAnAccount() {

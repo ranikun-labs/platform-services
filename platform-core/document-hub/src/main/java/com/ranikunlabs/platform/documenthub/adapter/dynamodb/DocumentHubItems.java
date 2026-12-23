@@ -7,6 +7,8 @@ import com.ranikunlabs.platform.documenthub.domain.DisplayText;
 import com.ranikunlabs.platform.documenthub.domain.Document;
 import com.ranikunlabs.platform.documenthub.domain.DocumentId;
 import com.ranikunlabs.platform.documenthub.domain.DocumentSource;
+import com.ranikunlabs.platform.documenthub.domain.RequestKind;
+import com.ranikunlabs.platform.documenthub.domain.RequestLimits.Period;
 import com.ranikunlabs.platform.documenthub.domain.Sha256;
 import com.ranikunlabs.platform.documenthub.domain.StorageUsage;
 import com.ranikunlabs.platform.documenthub.domain.TitleNormalizer;
@@ -54,6 +56,7 @@ final class DocumentHubItems {
     static final String RESULT_ID = "resultId";
     static final String EXPIRES_AT = "expiresAt";
     static final String TTL = "ttl";
+    static final String COUNT = "count";
 
     /** {@link #STATUS}의 값. */
     static final String STATUS_OPEN = "OPEN";
@@ -63,10 +66,13 @@ final class DocumentHubItems {
     static final String DOCUMENT_PREFIX = "DOC#";
 
     private static final String BODY_PREFIX = "BODY#";
-    private static final int CURRENT_SCHEMA_VERSION = 1;
+    static final int CURRENT_SCHEMA_VERSION = 1;
+
+    /** 구간이 끝난 뒤 요청 횟수를 더 두는 시간. 서버 시계가 조금 늦어도 세는 중에 지워지지 않게 한다. */
+    private static final long REQUEST_COUNT_GRACE_SECONDS = 60;
 
     /** 항목의 {@code type} 값. 정렬 키의 앞부분과 같은 이름을 쓴다. */
-    enum Type { USAGE, CAT, CATNAME, DOC, BODY, IDEM, MCP_FP }
+    enum Type { USAGE, CAT, CATNAME, DOC, BODY, IDEM, MCP_FP, RL }
 
     /** 멱등 키가 묶이는 동작. 같은 키라도 동작이 다르면 다른 기록이다. */
     enum Operation {
@@ -137,6 +143,16 @@ final class DocumentHubItems {
 
     static Map<String, AttributeValue> contentFingerprintKey(AccountId accountId, String fingerprint) {
         return key(accountId, "IDEM#mcp-fp#" + fingerprint);
+    }
+
+    /** 계정 자료와 파티션을 나눈다. 요청이 몰려도 문서를 저장하는 파티션에 부담을 주지 않는다. */
+    static Map<String, AttributeValue> requestCountKey(AccountId accountId, RequestKind kind, Period period,
+                                                       long startsAt) {
+        return Map.of(PK, s("RL#" + accountId.value() + "#" + kind.name()), SK, s(period.name() + "#" + startsAt));
+    }
+
+    static long requestCountTtl(long endsAt) {
+        return endsAt + REQUEST_COUNT_GRACE_SECONDS;
     }
 
     static String nameHash(DisplayText name) {
