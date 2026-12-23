@@ -45,7 +45,8 @@ CONFLICT_ATTEMPTS = 3
 CLEANUP_GRACE_SECONDS = 3600
 DAY = 86400
 # 부록 N.2의 잠정 기간. 하한보다 오래 사는 토큰이 남아 있으면 live_tokens가 finish를 막는다.
-FLOOR_SECONDS, CEILING_SECONDS = 91 * DAY, 130 * DAY
+# 하한은 동의 재사용 8시간 + refresh 절대 수명 90일 + 10초를 날 단위로 올린 값이다. 상한을 넘기면 past_upper_bound로 알린다.
+FLOOR_SECONDS, CEILING_SECONDS = 91 * DAY, 100 * DAY
 UNVERIFIED_DAYS = 7  # 부록 N.3.1의 잠정값. 실행할 때는 --min-days로 늘릴 수만 있다.
 MAX_ACCOUNTS_PER_RUN = 50
 
