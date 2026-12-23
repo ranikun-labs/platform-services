@@ -131,7 +131,7 @@ public class DevAiSessionService {
         } catch (AccountStatusStoreException | IllegalStateException unavailable) {
             return new LoginUnavailable();
         }
-        LoginResult result = openSession(identity.accountId());
+        LoginResult result = openPasswordSession(identity);
         if (result instanceof LoginNotGranted) {
             return new LoginUnauthenticated();
         }
@@ -139,6 +139,15 @@ public class DevAiSessionService {
             clearAttempts(identity);
         }
         return result;
+    }
+
+    /** 비밀번호를 확인한 뒤 자격증명이 바뀌었으면 세션이 열리지 않는다(부록 P.5). */
+    private LoginResult openPasswordSession(AuthenticatedIdentity identity) {
+        try {
+            return openSession(identity.accountId(), SessionOpening.password(identity.credentialVersion()));
+        } catch (IllegalStateException versionMissing) {
+            return new LoginUnavailable();
+        }
     }
 
     private void clearAttempts(AuthenticatedIdentity identity) {

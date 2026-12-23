@@ -64,7 +64,7 @@ class DynamoCredentialAdapterTest {
     void validLoginReturnsAccountAndUsesThreeConsistentReadsAndOneMatch() {
         AuthenticatedIdentity identity = adapter.authenticate("alice", password);
 
-        assertThat(identity).isEqualTo(new AuthenticatedIdentity(account, "alice"));
+        assertThat(identity).isEqualTo(new AuthenticatedIdentity(account, "alice", 0L));
         verify(encoder, times(1)).matches(any(), any());
         verify(dynamo, times(3)).getItem(any(GetItemRequest.class));
     }

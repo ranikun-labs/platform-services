@@ -57,9 +57,9 @@ class DynamoCredentialLoginLockTest {
     @Test
     void correctLoginResetsTheConsecutiveFailureCount() {
         wrongTimes(9);
-        assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice"));
+        assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice", 0L));
         wrongTimes(9);
-        assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice"));
+        assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice", 0L));
     }
 
     @Test
@@ -75,7 +75,7 @@ class DynamoCredentialLoginLockTest {
         clock.now = Instant.ofEpochSecond(T0 + 899);
         assertThatThrownBy(() -> adapter.authenticate("alice", PASSWORD)).isExactlyInstanceOf(InvalidCredentialsException.class);
         clock.now = Instant.ofEpochSecond(T0 + 900);
-        assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice"));
+        assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice", 0L));
     }
 
     @Test
@@ -101,7 +101,7 @@ class DynamoCredentialLoginLockTest {
         clock.now = Instant.ofEpochSecond(T0 + 500);
         wrongTimes(3);
         clock.now = Instant.ofEpochSecond(T0 + 900);
-        assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice"));
+        assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice", 0L));
     }
 
     @Test
@@ -111,7 +111,7 @@ class DynamoCredentialLoginLockTest {
         wrongTimes(1);
         assertThat(failureCount()).isEqualTo("1");
         wrongTimes(8); // 연속 9회: 아직 잠기지 않는다
-        assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice"));
+        assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice", 0L));
     }
 
     @Test
@@ -154,7 +154,7 @@ class DynamoCredentialLoginLockTest {
     void conflictingReservationsRetryUpToFiveTimesBeforeBcryptAndThenSucceed() {
         ConflictingDynamo flaky = new ConflictingDynamo(db, 4);
         DynamoCredentialAdapter retrying = new DynamoCredentialAdapter(flaky, IDENTITY, encoder, clock, 10, 900, keys(SHARED_KEY));
-        assertThat(retrying.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice"));
+        assertThat(retrying.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice", 0L));
         // 충돌 4회 + 성공한 예약 1회 + 성공 뒤 초기화 1회
         assertThat(flaky.updateCalls).isEqualTo(6);
     }
@@ -177,7 +177,7 @@ class DynamoCredentialLoginLockTest {
             assertThatThrownBy(() -> adapter.authenticate("ghost-user", "wrong-password"))
                     .isExactlyInstanceOf(InvalidCredentialsException.class);
         }
-        assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice"));
+        assertThat(adapter.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice", 0L));
     }
 
     @Test
@@ -282,7 +282,7 @@ class DynamoCredentialLoginLockTest {
         assertThat(keys.calls.get()).as("없는 ID 실패 1회").isEqualTo(1);
         assertThatThrownBy(() -> counted.authenticate("alice", "wrong-password")).isExactlyInstanceOf(InvalidCredentialsException.class);
         assertThat(keys.calls.get()).as("있는 계정 실패 1회 추가").isEqualTo(2);
-        assertThat(counted.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice"));
+        assertThat(counted.authenticate("alice", PASSWORD)).isEqualTo(new AuthenticatedIdentity(account, "alice", 0L));
         assertThat(keys.calls.get()).as("있는 계정 성공 1회 추가").isEqualTo(3);
     }
 
