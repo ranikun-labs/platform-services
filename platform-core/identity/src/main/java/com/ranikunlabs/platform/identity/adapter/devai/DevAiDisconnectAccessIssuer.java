@@ -20,6 +20,9 @@ import java.util.UUID;
  */
 public final class DevAiDisconnectAccessIssuer implements DisconnectAccessPort {
 
+    /** 계약이 정한 해제 전용 aud(부록 O.5·J.8). 다른 값으로는 기동하지 않는다. */
+    public static final String AUDIENCE = "devai-identity-disconnect";
+
     private final SigningKeyProvider keys;
     private final String issuer;
     private final String audience;
@@ -29,10 +32,15 @@ public final class DevAiDisconnectAccessIssuer implements DisconnectAccessPort {
         this.keys = Objects.requireNonNull(keys);
         this.issuer = Objects.requireNonNull(issuer);
         this.clock = Objects.requireNonNull(clock);
-        if (audience == null || audience.isBlank() || audience.equals(generalAudience)) {
-            throw new IllegalStateException("the disconnect-only audience is required and must differ from the general audience");
+        this.audience = requireAudience(audience, generalAudience);
+    }
+
+    /** 발급하는 쪽과 받는 쪽이 같은 검사를 쓴다. */
+    public static String requireAudience(String audience, String generalAudience) {
+        if (!AUDIENCE.equals(audience) || audience.equals(generalAudience)) {
+            throw new IllegalStateException("the disconnect-only audience must be " + AUDIENCE + " and differ from the general audience");
         }
-        this.audience = audience;
+        return audience;
     }
 
     @Override

@@ -50,8 +50,8 @@ public interface GoogleSignupPendingPort {
     /** 만료 전이고 소비되지 않은 대기. 상태를 바꾸지 않는다. */
     Optional<Pending> find(String cookieHash, long now);
 
-    /** 대기 소비, 계정 상태 확인, 동의 기록, 감사를 한 트랜잭션으로 한다. 같은 버전의 기록이 이미 있으면 기록과 감사는 쓰지 않는다. */
-    Reagreement confirmReagreement(String cookieHash, UUID accountId, long authenticatedAt, TermsConsent consent, long now);
+    /** 대기 소비, 계정 상태 확인, 동의 기록, 감사를 한 트랜잭션으로 한다. 같은 버전의 기록이 이미 있으면 기록과 감사는 쓰지 않는다. entry는 감사의 진입 종류다. */
+    Reagreement confirmReagreement(String cookieHash, UUID accountId, long authenticatedAt, TermsConsent consent, String entry, long now);
 
     /** 해제 전용 Access 발급 감사. 실패하면 예외이고 호출자는 발급하지 않는다. */
     void recordDisconnectAccess(UUID accountId, String entry, long now);

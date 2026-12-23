@@ -196,7 +196,7 @@ public class GoogleSignupService {
     private Result reagree(String cookie, Pending pending, TermsConsent consent) {
         ConsentEntry entry = entryOf(pending);
         return switch (pendings.confirmReagreement(GoogleOidcLoginService.sha256Hex(cookie), pending.accountId(), pending.authenticatedAt(),
-                consent, consent.at())) {
+                consent, GoogleOidcLoginService.entryKind(entry), consent.at())) {
             case DONE -> open(pending.accountId(), entry);
             case EXPIRED -> refused("signup_expired", new Expired());
             case NOT_GRANTED -> {

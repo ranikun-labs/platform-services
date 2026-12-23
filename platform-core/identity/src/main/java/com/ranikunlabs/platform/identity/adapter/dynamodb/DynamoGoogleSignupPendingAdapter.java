@@ -97,7 +97,8 @@ public class DynamoGoogleSignupPendingAdapter implements GoogleSignupPendingPort
     }
 
     @Override
-    public Reagreement confirmReagreement(String cookieHash, UUID accountId, long authenticatedAt, TermsConsent consent, long now) {
+    public Reagreement confirmReagreement(String cookieHash, UUID accountId, long authenticatedAt, TermsConsent consent, String entry,
+                                          long now) {
         var consents = new DynamoTermsConsent(dynamo, identityTable);
         for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
             List<TransactWriteItem> items = new ArrayList<>(List.of(
@@ -112,7 +113,7 @@ public class DynamoGoogleSignupPendingAdapter implements GoogleSignupPendingPort
                 // [3] 동의 기록, [4] 감사
                 items.add(DynamoTermsConsent.put(identityTable, accountId, consent));
                 items.add(DynamoTransactions.put(identityTable,
-                        DynamoGoogleAccountAdapter.auditItem(accountId, "DEV_AI_TERMS_REAGREED", "web", "SUCCESS", now),
+                        DynamoGoogleAccountAdapter.auditItem(accountId, "DEV_AI_TERMS_REAGREED", entry, "SUCCESS", now),
                         "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
             }
             switch (transactions.executeWithRetry(items, SecureTokenGenerator.uuidV4().toString())) {

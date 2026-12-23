@@ -60,7 +60,7 @@ class DevAiGoogleSignupFlowTest {
             "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTID=google-client",
             "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTSECRETID=secret/google",
             "PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_REDIRECTURI=https://api.example.test/callback",
-            "PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE=test-disconnect-only",
+            "PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE=devai-identity-disconnect",
             "platform.identity.dev-ai.fe-origin=" + ORIGIN,
             "platform.identity.disconnect.enabled=true"};
 
@@ -422,7 +422,8 @@ class DevAiGoogleSignupFlowTest {
             }
             assertThat(consents()).extracting(i -> i.get("sk").s()).containsExactlyInAnyOrder("CONSENT_TERMS#1.0", "CONSENT_TERMS#2.0");
             assertThat(consents()).filteredOn(i -> i.get("sk").s().endsWith("2.0")).allSatisfy(i -> assertThat(i).doesNotContainKey("ageConfirmedAt"));
-            assertThat(audits("DEV_AI_TERMS_REAGREED")).isEqualTo(1);
+            assertThat(rows("ACCT#", "AUDIT#")).filteredOn(i -> i.get("action").s().equals("DEV_AI_TERMS_REAGREED")).singleElement()
+                    .satisfies(i -> assertThat(i.get("entry").s()).as("연결 중에 한 재동의").isEqualTo("connect"));
             assertThat(account(SUB)).isEqualTo(account);
             assertThat(callback(app, SUB, EMAIL, null)).isInstanceOf(Succeeded.class);
         }, TERMS + "1.0|2020-01-01|reagree;2.0|2020-03-01|reagree");
@@ -442,6 +443,56 @@ class DevAiGoogleSignupFlowTest {
             assertThat(consents()).singleElement().satisfies(row ->
                     assertThat(row.get("ageConfirmedAt").n()).isEqualTo(Long.toString(env.clock.instant().getEpochSecond())));
             assertThat(env.db.itemCount(STATUS)).isEqualTo(1);
+            assertThat(rows("ACCT#", "AUDIT#")).filteredOn(i -> i.get("action").s().equals("DEV_AI_TERMS_REAGREED")).singleElement()
+                    .satisfies(i -> assertThat(i.get("entry").s()).as("연결 없이 한 재동의").isEqualTo("web"));
+        });
+    }
+
+    /** 같은 대기는 한 번만 확인되고, 두 탭의 대기는 각각 끝난다. 어느 쪽이든 동의 기록과 감사는 하나다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void concurrentReagreementsLeaveOneRecordAndOneAudit(boolean samePending) {
+        with(app -> {
+            dropConsents(signedUp(app));
+            for (int round = 0; round < 10; round++) {
+                String first = pending(app, false, null);
+                String second = samePending ? first : pending(app, false, null);
+                CountDownLatch start = new CountDownLatch(1);
+                List<Future<GoogleSignupService.Result>> results = new ArrayList<>();
+                try (var pool = Executors.newFixedThreadPool(2)) {
+                    for (String cookie : List.of(first, second)) {
+                        results.add(pool.submit(() -> {
+                            start.await();
+                            return app.signup().confirm(cookie, true, true, "1.0");
+                        }));
+                    }
+                    start.countDown();
+                    int confirmed = 0;
+                    for (var result : results) {
+                        confirmed += result.get() instanceof GoogleSignupService.Confirmed ? 1 : 0;
+                    }
+                    assertThat(confirmed).isEqualTo(samePending ? 1 : 2);
+                }
+                assertThat(consents()).hasSize(1);
+                assertThat(audits("DEV_AI_TERMS_REAGREED")).isEqualTo(round + 1);
+                dropConsents(account(SUB));
+            }
+        });
+    }
+
+    /** 저장됐는지 알 수 없으면 성공으로 답하지 않는다. 저장된 동의는 남아 있어 다시 로그인하면 이어진다. */
+    @Test
+    void aReagreementStoredWithoutAnAnswerIsUnavailableAndTheNextLoginSucceeds() {
+        with(app -> {
+            dropConsents(signedUp(app));
+            String cookie = pending(app, false, null);
+            env.db.inject(new InMemoryDynamoDb.Fault(InMemoryDynamoDb.FaultKind.COMMIT_THEN_THROW, InMemoryDynamoDb.sdkFailure("lost"), null));
+            assertError(confirm(app, cookie, AGREED), 503, "temporarily_unavailable");
+            assertThat(consents()).hasSize(1);
+            assertError(confirm(app, cookie, AGREED), 410, "SIGNUP_EXPIRED");
+            assertThat(callback(app, SUB, EMAIL, null)).isInstanceOf(Succeeded.class);
+            assertThat(consents()).hasSize(1);
+            assertThat(audits("DEV_AI_TERMS_REAGREED")).isEqualTo(1);
         });
     }
 
@@ -497,7 +548,7 @@ class DevAiGoogleSignupFlowTest {
             assertThat(response.getHeaders("Set-Cookie")).as("refresh를 만들지 않고 대기도 유지한다").isEmpty();
             String token = response.getContentAsString().replaceAll(".*\"accessToken\":\"([^\"]+)\".*", "$1");
             Claims claims = Jwts.parser().verifyWith(Keys.hmacShaKeyFor(env.signingKey)).build().parseSignedClaims(token).getPayload();
-            assertThat(claims.getAudience()).containsExactly("test-disconnect-only");
+            assertThat(claims.getAudience()).containsExactly("devai-identity-disconnect");
             assertThat(claims.getSubject()).isEqualTo(account.toString());
             assertThat(claims.getExpiration().toInstant().getEpochSecond()).as("대기의 만료를 넘지 않는다").isEqualTo(callbackAt + 600);
             assertThat(claims.get("login_completed_at", Long.class)).isEqualTo(callbackAt);
@@ -517,6 +568,35 @@ class DevAiGoogleSignupFlowTest {
         });
     }
 
+    /** O-T28: 해제 전용 Access를 실제 동의 경로 두 곳에 보낸다. */
+    @Test
+    void theDisconnectOnlyAccessIsRefusedByBothConsentRoutes() {
+        env.runner(ON).withPropertyValues("platform.identity.dev-ai.consent-confirm.enabled=true",
+                "platform.identity.dev-ai.consent-clients[0].client-id=client-42", "platform.identity.dev-ai.consent-clients[0].name=Test App",
+                "platform.identity.dev-ai.consent-clients[0].scopes-cap=read write")
+                .withUserConfiguration(com.ranikunlabs.platform.identity.adapter.http.DevAiConsentHttpConfiguration.class).run(context -> {
+                    assertThat(context).hasNotFailed();
+                    var app = new App(DevAiDisconnectDynamoFlowTest.mvc(context), DevMailboxes.services(context),
+                            context.getBean(GoogleSignupService.class), true);
+                    var signedUp = confirm(app, pending(app, true, CONNECT), AGREED);
+                    dropConsents(account(SUB));
+                    String narrow = disconnectAccess(app, pending(app, false, CONNECT)).getContentAsString();
+                    String base = "/api/v1/auth/dev-ai/consent/";
+                    String values = "{\"clientId\":\"client-42\",\"interactionUid\":\"uid-A\",\"scope\":\"read write\"";
+                    for (var request : Map.of(base + "token", values + "}", base + "confirm",
+                            values + ",\"bindingHash\":\"" + "a".repeat(64) + "\",\"consentToken\":\"" + "x".repeat(43) + "\"}").entrySet()) {
+                        assertError(send(app, post(request.getKey()).header("Authorization", "Bearer " + accessOf(narrow)), null, ORIGIN,
+                                request.getValue()), 401, "UNAUTHENTICATED");
+                        assertThat(send(app, post(request.getKey()).header("Authorization", "Bearer " + accessOf(signedUp.getContentAsString())),
+                                null, ORIGIN, request.getValue()).getStatus()).as("일반 Access는 인증을 통과한다").isNotEqualTo(401);
+                    }
+                });
+    }
+
+    private static String accessOf(String body) {
+        return body.replaceAll(".*\"accessToken\":\"([^\"]+)\".*", "$1");
+    }
+
     @Test
     void aSignupPendingGetsNoDisconnectAccessAndTheKindsNeverMix() {
         with(app -> {
@@ -526,7 +606,7 @@ class DevAiGoogleSignupFlowTest {
             long now = env.clock.instant().getEpochSecond();
             String signupHash = rows("GSIGNUP#", "").get(0).get("pk").s().substring("GSIGNUP#".length());
             var consent = new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent("1.0", "1.0", "google", true, now);
-            assertThat(pendings.confirmReagreement(signupHash, UUID.randomUUID(), now, consent, now))
+            assertThat(pendings.confirmReagreement(signupHash, UUID.randomUUID(), now, consent, "web", now))
                     .isEqualTo(com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Reagreement.EXPIRED);
             assertNoAccount();
         });
@@ -551,8 +631,9 @@ class DevAiGoogleSignupFlowTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE=", "PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE=test-audience"})
-    void googleDoesNotStartWithoutASeparateDisconnectAudience(String setting) {
+    @ValueSource(strings = {"PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE=", "PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE=test-audience",
+            "PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE=another-value", "platform.identity.dev-ai-auth.audience=devai-identity-disconnect"})
+    void googleStartsOnlyWithTheContractDisconnectAudience(String setting) {
         env.runner(ON).withPropertyValues(setting).run(context -> assertThat(context).hasFailed());
     }
 

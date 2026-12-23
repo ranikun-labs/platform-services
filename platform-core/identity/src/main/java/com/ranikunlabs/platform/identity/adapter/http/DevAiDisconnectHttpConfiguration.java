@@ -70,7 +70,8 @@ public class DevAiDisconnectHttpConfiguration {
                 clockProvider.getIfAvailable(Clock::systemUTC), properties.tokenClockSkewSeconds());
         // 재동의가 필요한 이용자의 해제 전용 Access(부록 O.5)는 이 경로에서만 받는다.
         var disconnectOnly = disconnectAudience.isBlank() ? null
-                : new DevAiAccessTokenVerifier(services.signingKeys(), properties.issuer(), disconnectAudience,
+                : new DevAiAccessTokenVerifier(services.signingKeys(), properties.issuer(),
+                        com.ranikunlabs.platform.identity.adapter.devai.DevAiDisconnectAccessIssuer.requireAudience(disconnectAudience, properties.audience()),
                         clockProvider.getIfAvailable(Clock::systemUTC), properties.tokenClockSkewSeconds());
         http
                 .securityMatcher(PATHS.toArray(String[]::new))
