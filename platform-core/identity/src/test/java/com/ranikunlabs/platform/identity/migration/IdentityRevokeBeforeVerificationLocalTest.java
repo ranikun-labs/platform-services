@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity.migration;
 
+import com.ranikunlabs.platform.identity.migration.FinanceEntitlement.RevocationList;
 import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.ExistingRows;
 import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.ReverseResult;
 import com.ranikunlabs.platform.identity.migration.IdentityReverseItemConverter.RevocationMarkers;
@@ -40,7 +41,8 @@ class IdentityRevokeBeforeVerificationLocalTest {
 
     private static void assertRestored(RuntimeItemsFixture runtime, String access) {
         ReverseResult result = new IdentityReverseItemConverter().reverse(runtime.dump(), new Target(
-                IdentityReverseItemConverter.LATEST_SCHEMA_VERSION, RevocationMarkers.NOT_CONFIRMED, new ExistingRows.ConfirmedEmpty()));
+                IdentityReverseItemConverter.LATEST_SCHEMA_VERSION, RevocationMarkers.NOT_CONFIRMED, new ExistingRows.ConfirmedEmpty()),
+                new RevocationList.Confirmed(java.util.List.of()));
         assertThat(result.issues()).isEmpty();
         assertThat(result.snapshot().accounts()).singleElement().satisfies(row -> {
             assertThat(row.status()).isEqualTo("ACTIVE");

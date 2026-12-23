@@ -84,10 +84,15 @@ class IdentityRoundTripTest {
     }
 
     private static ReverseResult reverse(List<MigratedItem> items) {
+        return reverse(items, new IdentityReverseItemConverter.ExistingRows.ConfirmedEmpty(), confirmed());
+    }
+
+    private static ReverseResult reverse(List<MigratedItem> items, IdentityReverseItemConverter.ExistingRows existing,
+                                         RevocationList list) {
         return new IdentityReverseItemConverter().reverse(items,
                 new IdentityReverseItemConverter.Target(IdentityReverseItemConverter.LATEST_SCHEMA_VERSION,
                         IdentityReverseItemConverter.RevocationMarkers.EXISTING_TABLE_PRESERVED,
-                        new IdentityReverseItemConverter.ExistingRows.ConfirmedEmpty()));
+                        existing), list);
     }
 
     /** 왕복 기준. 시각은 원천 마이크로초 그대로, 이메일은 정규화만 적용한다. 그 밖의 값은 원천 그대로다. */
@@ -286,6 +291,69 @@ class IdentityRoundTripTest {
             assertThat(rev.snapshot().externals()).as("%s", bad.attributes())
                     .noneMatch(e -> "finance-reference".equals(e.provider()));
         }
+    }
+
+    private static final Revocation ANN_REVOKED = new Revocation(ANN, 1_700_000_500L);
+    private static final IdentityReverseItemConverter.ExistingRows EMPTY =
+            new IdentityReverseItemConverter.ExistingRows.ConfirmedEmpty();
+
+    /** 회수 전 시점으로 복원하면 회수 흔적 없는 GRANTED가 돌아온다. 목록만이 회수를 안다. */
+    @Test
+    void 회수_전_백업을_복원한_GRANTED는_회수_목록에_있으면_되돌리지_않는다() {
+        List<MigratedItem> restored = forward(withFinance(ANN.toString()), confirmed()).items();
+
+        ReverseResult rev = reverse(restored, EMPTY, confirmed(ANN_REVOKED));
+
+        assertStopped(rev, null);
+        assertThat(rev.issues()).containsExactly(IdentityMigrationModel.Issue.of(Code.REVOCATION_NOT_PRESERVED,
+                "ENT#FINANCE_HARNESS", ANN.toString()));
+        assertThat(reverse(restored, EMPTY, confirmed(new Revocation(BOB, 1L))).passed()).as("다른 계정의 회수").isTrue();
+    }
+
+    @Test
+    void 회수_목록을_확인하지_못했으면_역변환을_멈춘다() {
+        assertStopped(reverse(forward(withFinance(ANN.toString()), confirmed()).items(), EMPTY,
+                new RevocationList.NotConfirmed()), null);
+        assertStopped(reverse(forward(sample()).items(), EMPTY, new RevocationList.NotConfirmed()), null);
+    }
+
+    @Test
+    void 되돌린_결과에_없는_Aurora_Finance_행이_남아_있으면_실패한다() {
+        List<ExternalRow> rows = withFinance(ANN.toString()).externals().stream()
+                .filter(e -> "finance-reference".equals(e.provider())).toList();
+        var existing = new IdentityReverseItemConverter.ExistingRows.AllRows(Set.of(ANN, BOB), List.of(), rows);
+
+        ReverseResult left = reverse(forward(sample()).items(), existing, confirmed());
+        assertThat(left.passed()).isFalse();
+        assertThat(left.issues()).containsExactly(IdentityMigrationModel.Issue.of(Code.TARGET_ONLY_FINANCE_ROW,
+                "external_identities", ANN.toString()));
+
+        assertThat(reverse(forward(withFinance(ANN.toString()), confirmed()).items(), existing, confirmed()).passed())
+                .as("같은 자격이 결과에 있으면 통과").isTrue();
+    }
+
+    @Test
+    void 회수_목록의_계정이_원천에_없으면_정방향과_역변환이_모두_실패한다() {
+        RevocationList wrong = confirmed(new Revocation(GHOST, 1_700_000_500L));
+        Snapshot source = withFinance(ANN.toString());
+
+        ConversionResult fwd = forward(source, wrong);
+        assertThat(fwd.issues()).containsExactly(IdentityMigrationModel.Issue.of(Code.ORPHAN_REFERENCE,
+                "finance_revocations", GHOST.toString()));
+        assertThat(verified(source, fwd, wrong)).isFalse();
+        assertThat(verified(source, forward(source, confirmed()), wrong)).as("변환이 빠뜨려도 검증이 잡는다").isFalse();
+        assertStopped(reverse(forward(source, confirmed()).items(), EMPTY, wrong), null);
+    }
+
+    @Test
+    void 회수된_계정에_자격_행만_없으면_실패로_보지_않고_건수로_남긴다() {
+        ConversionResult fwd = forward(sample(), confirmed(ANN_REVOKED));
+
+        assertThat(fwd.issues()).isEmpty();
+        assertThat(entitlements(fwd)).isEmpty();
+        assertThat(fwd.revokedWithoutFinanceRow()).isEqualTo(1);
+        assertThat(verified(sample(), fwd, confirmed(ANN_REVOKED))).isTrue();
+        assertThat(forward(withFinance(ANN.toString()), confirmed(ANN_REVOKED)).revokedWithoutFinanceRow()).isZero();
     }
 
     @Test

@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.identity.migration;
 
 import com.ranikunlabs.platform.identity.adapter.persistence.IdentityDatabaseSchema;
 import com.ranikunlabs.platform.identity.migration.IdentityItemKind.Disposition;
+import com.ranikunlabs.platform.identity.migration.FinanceEntitlement.RevocationList;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Code;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.CredentialRow;
@@ -459,8 +460,8 @@ class IdentityReverseRuntimeItemsLocalTest {
                 .isInstanceOf(NullPointerException.class);
         assertThatThrownBy(() -> new Target(LATEST, RevocationMarkers.EXISTING_TABLE_PRESERVED, null))
                 .isInstanceOf(NullPointerException.class);
-        assertThatThrownBy(() -> new ExistingRows.AllRows(Set.of(), List.of())).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new ExistingRows.AllRows(Set.of(UUID.randomUUID()), List.of(row)))
+        assertThatThrownBy(() -> new ExistingRows.AllRows(Set.of(), List.of(), List.of())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ExistingRows.AllRows(Set.of(UUID.randomUUID()), List.of(row), List.of()))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -487,11 +488,11 @@ class IdentityReverseRuntimeItemsLocalTest {
     }
 
     private static Target existing(Set<UUID> accounts, List<CredentialRow> credentials) {
-        return new Target(LATEST, RevocationMarkers.EXISTING_TABLE_PRESERVED, new ExistingRows.AllRows(accounts, credentials));
+        return new Target(LATEST, RevocationMarkers.EXISTING_TABLE_PRESERVED, new ExistingRows.AllRows(accounts, credentials, List.of()));
     }
 
     private static ReverseResult reverse(List<MigratedItem> items, Target target) {
-        return new IdentityReverseItemConverter().reverse(items, target);
+        return new IdentityReverseItemConverter().reverse(items, target, new RevocationList.Confirmed(List.of()));
     }
 
     private static void assertRefused(ReverseResult result, Issue expected) {

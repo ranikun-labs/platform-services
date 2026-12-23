@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.identity.migration;
 
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
 import com.ranikunlabs.platform.identity.migration.FinanceEntitlement.Revocation;
+import com.ranikunlabs.platform.identity.migration.FinanceEntitlement.RevocationList;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Code;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.CredentialRow;
@@ -115,21 +116,25 @@ public final class IdentityReverseItemConverter {
     /** 되돌릴 데이터베이스에 이미 들어 있는 행. "비어 있음"과 "전체 목록"을 구분해 빠뜨린 목록이 빈 목록처럼 보이지 않게 한다. */
     public sealed interface ExistingRows {
 
-        /** platform_accounts와 password_credentials가 모두 비어 있음을 확인했다. */
+        /** platform_accounts와 password_credentials와 external_identities가 모두 비어 있음을 확인했다. */
         record ConfirmedEmpty() implements ExistingRows {
         }
 
         /**
-         * 두 테이블의 모든 행. 일부만 넘기면 안 된다. 둘 다 비어 있으면 {@link ConfirmedEmpty}를 써야 한다.
+         * 이미 있는 모든 행. 일부만 넘기면 안 된다. 둘 다 비어 있으면 {@link ConfirmedEmpty}를 써야 한다.
          *
          * @param allAccountIds  platform_accounts의 모든 계정
          * @param allCredentials password_credentials의 모든 행. V3 트리거는 비밀번호가 바뀌는 UPDATE의 재발급 번호를 "기존 + 1"로
          *                       정하고, 번호가 줄어드는 UPDATE를 거부한다. 그래서 맞출 수 있는지 먼저 본다
+         * @param allFinanceRows external_identities의 모든 finance-reference 행. Aurora는 이 행이 있으면 자격이 있다고 읽으므로,
+         *                       되돌린 결과에 없는 행이 남아 있으면 실패로 보고한다. 행을 지우지는 않는다
          */
-        record AllRows(Set<UUID> allAccountIds, List<CredentialRow> allCredentials) implements ExistingRows {
+        record AllRows(Set<UUID> allAccountIds, List<CredentialRow> allCredentials,
+                       List<ExternalRow> allFinanceRows) implements ExistingRows {
             public AllRows {
                 allAccountIds = Set.copyOf(allAccountIds);
                 allCredentials = List.copyOf(allCredentials);
+                allFinanceRows = List.copyOf(allFinanceRows);
                 if (allAccountIds.isEmpty()) {
                     throw new IllegalArgumentException("no existing accounts: confirm the tables are empty instead");
                 }
@@ -137,6 +142,11 @@ public final class IdentityReverseItemConverter {
                     // password_credentials.account_id는 외래 키다. 계정이 없으면 목록이 덜 온 것이다.
                     if (!allAccountIds.contains(row.accountId())) {
                         throw new IllegalArgumentException("existing accounts are incomplete");
+                    }
+                }
+                for (ExternalRow row : allFinanceRows) {
+                    if (!FinanceEntitlement.isFinance(row) || !allAccountIds.contains(row.accountId())) {
+                        throw new IllegalArgumentException("existing finance rows are not usable");
                     }
                 }
             }
@@ -205,9 +215,14 @@ public final class IdentityReverseItemConverter {
         }
     }
 
-    public ReverseResult reverse(List<MigratedItem> items, Target target) {
+    /**
+     * @param revocationList 확인한 회수 목록. 확인하지 못했거나, 목록의 계정이 GRANTED로 들어오면(회수 전 백업을 복원한 경우 등)
+     *                       아무 계정도 되돌리지 않는다
+     */
+    public ReverseResult reverse(List<MigratedItem> items, Target target, RevocationList revocationList) {
         Objects.requireNonNull(items, "items");
         Objects.requireNonNull(target, "target");
+        Objects.requireNonNull(revocationList, "revocationList");
         List<Issue> issues = new ArrayList<>();
         Map<Loss, Integer> losses = new EnumMap<>(Loss.class);
 
@@ -221,6 +236,7 @@ public final class IdentityReverseItemConverter {
                 issues.add(stopIssue(kind));
             }
         }
+        checkRevocationList(items, revocationList, issues);
         boolean stop = !issues.isEmpty();
         List<Revocation> financeRevocations = financeRevocations(items, issues);
         Map<UUID, CredentialRow> existingCredentials = new HashMap<>();
@@ -510,12 +526,48 @@ public final class IdentityReverseItemConverter {
             externals.add(new ExternalRow(UUID.fromString(id), FinanceEntitlement.PROVIDER, id, grantedAtMicros));
             countLoss(losses, Loss.EXTERNAL_COLUMNS, true);
         }
+        if (target.existingRows() instanceof ExistingRows.AllRows rows) {
+            Set<UUID> restored = new HashSet<>();
+            externals.stream().filter(FinanceEntitlement::isFinance).forEach(row -> restored.add(row.accountId()));
+            for (ExternalRow row : rows.allFinanceRows()) {
+                if (!restored.contains(row.accountId()) || !FinanceEntitlement.subjectMatches(row)) {
+                    issues.add(Issue.of(Code.TARGET_ONLY_FINANCE_ROW, "external_identities", row.accountId().toString()));
+                }
+            }
+        }
         externals.sort(Comparator.comparing((ExternalRow e) -> e.accountId().toString())
                 .thenComparing(ExternalRow::provider)
                 .thenComparing(ExternalRow::providerSubject));
 
         return new ReverseResult(target.markers(), new Snapshot(accounts, creds, externals), issues, kinds, losses,
                 financeRevocations, targetOnly);
+    }
+
+    /** 회수 목록을 자격보다 먼저 적용한다(인증 계약 부록 M.2). 목록과 어긋나는 입력이면 전체를 멈춘다. */
+    private static void checkRevocationList(List<MigratedItem> items, RevocationList revocationList, List<Issue> issues) {
+        if (!(revocationList instanceof RevocationList.Confirmed list)) {
+            issues.add(Issue.of(Code.REVOCATION_NOT_PRESERVED, "finance_revocations"));
+            return;
+        }
+        Set<String> accounts = new HashSet<>();
+        Set<String> granted = new HashSet<>();
+        for (MigratedItem item : items) {
+            switch (IdentityItemKind.of(item)) {
+                case PROFILE, ACCOUNT_STATUS -> accounts.add(ownerIdOf(item));
+                case FINANCE_ENTITLEMENT -> granted.add(ownerIdOf(item));
+                default -> {
+                    // 회수 목록과 비교할 항목이 아니다.
+                }
+            }
+        }
+        for (Revocation revocation : list.revocations()) {
+            String id = revocation.accountId().toString();
+            if (granted.contains(id)) {
+                issues.add(Issue.of(Code.REVOCATION_NOT_PRESERVED, FinanceEntitlement.SK, id));
+            } else if (!accounts.contains(id)) {
+                issues.add(Issue.of(Code.ORPHAN_REFERENCE, "finance_revocations", id));
+            }
+        }
     }
 
     /** 회수된 자격을 목록으로 모은다. 상태를 알 수 없는 항목은 목록에 넣지 않지만 종류가 멈춤이라 전체가 실패한다. */

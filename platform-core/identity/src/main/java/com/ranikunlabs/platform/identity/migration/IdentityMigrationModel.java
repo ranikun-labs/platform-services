@@ -140,6 +140,8 @@ public final class IdentityMigrationModel {
         TARGET_CREDENTIAL_CONFLICT,
         /** 되돌릴 데이터베이스에만 있는 계정이 있다. 건수만 보고하고 계정은 싣지 않는다(역변환). */
         TARGET_ONLY_ACCOUNT,
+        /** 되돌린 결과에 없는 finance-reference 행이 되돌릴 데이터베이스에 남아 있다(역변환). 그대로 두면 자격이 있다고 읽힌다. */
+        TARGET_ONLY_FINANCE_ROW,
         /** 뜻을 모르는 속성이 있다. 버리면 무엇을 잃는지 알 수 없어 되돌리지 않는다(역변환). */
         UNKNOWN_ATTRIBUTE
     }
@@ -158,8 +160,18 @@ public final class IdentityMigrationModel {
         }
     }
 
-    /** 변환 결과. {@code acceptedAccountIds}에 든 계정만 항목을 가진다. */
-    public record ConversionResult(List<MigratedItem> items, List<Issue> issues, Set<UUID> acceptedAccountIds) {
+    /**
+     * 변환 결과. {@code acceptedAccountIds}에 든 계정만 항목을 가진다.
+     *
+     * @param revokedWithoutFinanceRow 회수 목록에 있고 계정도 있지만 Finance 자격 행이 없는 계정 수. 행을 이미 정리했으면 정상이라
+     *                                 실패로 보지 않고 건수만 남긴다
+     */
+    public record ConversionResult(List<MigratedItem> items, List<Issue> issues, Set<UUID> acceptedAccountIds,
+                                   int revokedWithoutFinanceRow) {
+        public ConversionResult(List<MigratedItem> items, List<Issue> issues, Set<UUID> acceptedAccountIds) {
+            this(items, issues, acceptedAccountIds, 0);
+        }
+
         public ConversionResult {
             items = List.copyOf(items);
             issues = List.copyOf(issues);

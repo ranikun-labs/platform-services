@@ -122,7 +122,20 @@ public final class IdentityItemConverter {
             }
             items.addAll(externalItems(external));
         }
-        return new ConversionResult(items, issues, accepted);
+        int revokedWithoutFinanceRow = 0;
+        if (financeRevocations instanceof RevocationList.Confirmed list) {
+            Set<UUID> withFinanceRow = new HashSet<>();
+            source.externals().stream().filter(FinanceEntitlement::isFinance).forEach(row -> withFinanceRow.add(row.accountId()));
+            for (FinanceEntitlement.Revocation revocation : list.revocations()) {
+                if (!accountIds.contains(revocation.accountId())) {
+                    // 계정 UUID가 틀린 목록은 다른 계정의 회수를 놓쳤다는 뜻일 수 있다.
+                    issues.add(Issue.of(Code.ORPHAN_REFERENCE, "finance_revocations", id(revocation.accountId())));
+                } else if (!withFinanceRow.contains(revocation.accountId())) {
+                    revokedWithoutFinanceRow++;
+                }
+            }
+        }
+        return new ConversionResult(items, issues, accepted, revokedWithoutFinanceRow);
     }
 
     /** 검증기와 같이 쓰는 판정: provider와 subject가 변환 가능한 외부 계정만 항목을 만든다. */

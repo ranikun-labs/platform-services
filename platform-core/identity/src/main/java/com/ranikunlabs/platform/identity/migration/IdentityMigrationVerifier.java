@@ -94,6 +94,15 @@ public final class IdentityMigrationVerifier {
             }
         }
 
+        if (financeRevocations instanceof RevocationList.Confirmed list) {
+            for (FinanceEntitlement.Revocation revocation : list.revocations()) {
+                String id = revocation.accountId().toString();
+                if (!sourceIds.contains(revocation.accountId()) && !reportedIds.contains(id)) {
+                    out.add(Issue.of(Code.ORPHAN_REFERENCE, "finance_revocations", id));
+                }
+            }
+        }
+
         int acceptedCount = 0;
         for (AccountRow account : source.accounts()) {
             if (!result.acceptedAccountIds().contains(account.id())) {
