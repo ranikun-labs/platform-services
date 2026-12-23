@@ -6,9 +6,9 @@ import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
-import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.ReturnValue;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 
 import java.util.Map;
 import java.util.Objects;
@@ -16,7 +16,9 @@ import java.util.Optional;
 
 /**
  * {@link OAuthStatePort}의 DynamoDB 구현(RPL-557). 항목: pk {@code OAUTHSTATE#<sha256(state)>}, sk {@code STATE}, ttl = 만료 시각.
- * consume은 조건부 DeleteItem(ALL_OLD)이라 같은 state는 한 번만 성공한다. 기존 identity 테이블을 재사용하고 새 테이블을 만들지 않는다.
+ * consume은 조건부 UpdateItem 1회다(계약 L.3 (b)): 있고, 소비 전이고, 만료 전일 때만 {@code consumedAt}을 쓰고 {@code codeVerifier}를
+ * 지운다. 그래서 같은 state는 한 번만 성공한다. 지운 값은 ALL_OLD로 같은 호출에서 받는다. Identity 역할에 DeleteItem이 없으므로 행은
+ * TTL이 정리한다(판정은 expiresAt). 기존 identity 테이블을 재사용하고 새 테이블을 만들지 않는다.
  */
 public class DynamoOAuthStateAdapter implements OAuthStatePort {
 
@@ -60,10 +62,11 @@ public class DynamoOAuthStateAdapter implements OAuthStatePort {
     @Override
     public Optional<OAuthState> consume(String stateHash, long now) {
         try {
-            var response = dynamo.deleteItem(DeleteItemRequest.builder().tableName(identityTable)
+            var response = dynamo.updateItem(UpdateItemRequest.builder().tableName(identityTable)
                     .key(Map.of("pk", s(PREFIX + stateHash), "sk", s(SORT)))
-                    .conditionExpression("attribute_exists(#pk) AND #exp > :now")
-                    .expressionAttributeNames(Map.of("#pk", "pk", "#exp", "expiresAt"))
+                    .updateExpression("REMOVE #cv SET #c = :now")
+                    .conditionExpression("attribute_exists(#pk) AND attribute_not_exists(#c) AND #exp > :now")
+                    .expressionAttributeNames(Map.of("#pk", "pk", "#exp", "expiresAt", "#c", "consumedAt", "#cv", "codeVerifier"))
                     .expressionAttributeValues(Map.of(":now", n(now)))
                     .returnValues(ReturnValue.ALL_OLD).build());
             Map<String, AttributeValue> old = response.attributes();

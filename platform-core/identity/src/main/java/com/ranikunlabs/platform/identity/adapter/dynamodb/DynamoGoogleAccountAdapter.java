@@ -7,6 +7,7 @@ import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 
@@ -21,7 +22,10 @@ import java.util.UUID;
  *
  * <p>신규 가입 Transact 항목 순서(고정): [0] EMAIL# 잠금(HMAC 키, 인증 완료 시각 기록) [1] EXT#google#sub 잠금
  * [2] PROFILE [3] ACCT 역참조 EXT#google#sub(linkedAt) [4] account-status ACTIVE version 1 [5] 감사.
- * LOGIN#·CRED#PASSWORD·GRANT_PENDING#은 쓰지 않는다. 그래서 Beta 권한은 자동으로 붙지 않는다.
+ * LOGIN#·CRED#PASSWORD·GRANT_PENDING#은 쓰지 않는다.
+ *
+ * <p>Open Beta(RPL-446, 2026-12-22 Owner 결정): 검증된 신규 계정은 [4]에서 {@code devAiAccess=GRANTED}로 만든다.
+ * 조건은 [4]의 "행 없음"과 마지막 항목의 회수 미완료 표식 없음이다. 그래서 기존 값(REVOKED 등)을 덮어쓰지 않는다. 연결된 계정 로그인은 쓰기가 없다.
  *
  * <p>[0]의 조건은 "잠금이 없거나, 인증 완료가 아니고 표식이 없음"이다. 표식이 있는 이메일 잠금은 가입으로 넘겨받을 수 없다(RPL-562).
  * 인증 전 잠금(비밀번호 가입의 pending)은 Google 검증 소유자가 인수한다.
@@ -81,7 +85,7 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
             Map<String, AttributeValue> emailOwner = get(identityTable, Map.of("pk", s(emailPk), "sk", s("OWNER")));
             if (emailOwner.containsKey("verifiedAt") || emailOwner.containsKey(LEGACY_UNVERIFIED)) {
                 // 같은 이메일의 인증 완료 계정 또는 표식이 있는 잠금이 있다. 자동 연결하지 않고 같은 결과로 끝낸다.
-                return new EmailInUse();
+                return new EmailInUse(UUID.fromString(emailOwner.get("accountId").s()));
             }
             if (!signupEnabled) {
                 // 새 계정이 만들어질 자리다. 스위치가 꺼졌으면 아무것도 쓰지 않고 끝낸다(인수 포함).
@@ -136,15 +140,17 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
                                 "pk", s("ACCT#" + acct), "sk", s(EXT_PREFIX + sub),
                                 "linkedAt", n(now)),
                         "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()),
-                // [4] ACTIVE, devAiAccess 없음. 자격(Beta)은 별도 쓰기다.
+                // [4] ACTIVE와 Open Beta 자격을 한 번에 만든다. 행이 이미 있으면 전체가 실패한다.
                 DynamoTransactions.put(accountStatusTable, Map.of(
                                 "accountId", s(acct), "accountStatus", s("ACTIVE"),
+                                DynamoAccountStatusStoreAdapter.DEV_AI_ACCESS, s("GRANTED"),
                                 "version", n(1), "updatedAt", n(now)),
                         "attribute_not_exists(#k)", Map.of("#k", "accountId"), Map.of()),
                 // [5] 가입 감사(계약 L.8)
                 DynamoTransactions.put(identityTable, Map.of(
                                 "pk", s("ACCT#" + acct), "sk", s(auditSk),
-                                "action", s("DEV_AI_GOOGLE_SIGNUP"), "at", n(now)),
+                                "action", s("DEV_AI_GOOGLE_SIGNUP"), "at", n(now),
+                                "reason", s(DynamoEmailVerificationAdapter.AUTO_GRANT_REASON)),
                         "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of())));
         if (pendingOwner != null) {
             // [6] 인수당한 pending 계정 쪽 감사(계약 L.8). 같은 Transact라서 인수와 감사가 함께 성공하거나 함께 실패한다.
@@ -154,6 +160,8 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
                             "takenOverBy", s(acct)),
                     "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
         }
+        // [마지막] 회수 미완료 표식이 열려 있으면 계정과 자격을 만들지 않는다(전체 실패).
+        items.add(DynamoAccountStatusStoreAdapter.pendingCheck(identityTable, accountId));
         DynamoTransactions.Outcome outcome = transactions.executeWithRetry(items,
                 SecureTokenGenerator.uuidV4().toString());
         return switch (outcome) {
@@ -166,6 +174,24 @@ public class DynamoGoogleAccountAdapter implements GoogleAccountPort {
             case DynamoTransactions.Conflict ignored ->
                     throw new AccountStatusStoreException("google registration kept conflicting", new IllegalStateException("conflict"));
         };
+    }
+
+    @Override
+    public void recordRefusal(UUID accountId, String action, String entry, long now) {
+        try {
+            dynamo.putItem(PutItemRequest.builder().tableName(identityTable)
+                    .item(auditItem(accountId, action, entry, "REFUSED", now))
+                    .conditionExpression("attribute_not_exists(#pk)")
+                    .expressionAttributeNames(Map.of("#pk", "pk")).build());
+        } catch (SdkException failure) {
+            throw new AccountStatusStoreException("google audit write failed", failure);
+        }
+    }
+
+    /** 부록 M.4의 감사 항목. 계정은 pk에만 있고 이메일·sub·토큰·연결 요청 값은 넣지 않는다. */
+    static Map<String, AttributeValue> auditItem(UUID accountId, String action, String entry, String result, long now) {
+        return Map.of("pk", s("ACCT#" + accountId), "sk", s(DynamoAuditKeys.sk(now)),
+                "action", s(action), "at", n(now), "result", s(result), "entry", s(entry));
     }
 
     private Map<String, AttributeValue> get(String table, Map<String, AttributeValue> key) {

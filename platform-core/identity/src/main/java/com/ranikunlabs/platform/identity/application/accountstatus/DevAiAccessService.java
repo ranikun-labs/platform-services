@@ -17,8 +17,9 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 /**
- * Grants and revokes Dev AI eligibility (contract §3.10, O-18). This is the only writer of
- * {@code devAiAccess} besides the reconciler's revoke direction.
+ * Grants and revokes Dev AI eligibility (contract §3.10, O-18). Other writers of
+ * {@code devAiAccess} are the reconciler's revoke direction and the Dev AI Open Beta signup transactions
+ * (email verification, new Google account), which only fill an empty value (RPL-446).
  *
  * <p>Grant is two phases. Phase 1 writes Aurora {@code GRANTED} under the account lock. Phase 2 writes the
  * mirror copy outside the lock with conditions on version and status. A failed phase 2 is not retried. It

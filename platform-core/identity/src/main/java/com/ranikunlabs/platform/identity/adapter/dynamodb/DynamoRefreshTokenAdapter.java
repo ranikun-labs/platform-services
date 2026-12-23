@@ -5,6 +5,7 @@ import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPor
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyStoreException;
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial;
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshTokenLifetime;
+import com.ranikunlabs.platform.identity.application.port.devai.SessionOpening;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
@@ -21,6 +22,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
@@ -121,9 +123,10 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
     }
 
     @Override
-    public OpenResult open(UUID accountId, RefreshMaterial initial) {
+    public OpenResult open(UUID accountId, RefreshMaterial initial, SessionOpening opening) {
         Objects.requireNonNull(accountId);
         Objects.requireNonNull(initial);
+        Objects.requireNonNull(opening);
         try {
             long now = nowSeconds();
             long absolute = now + RefreshTokenLifetime.ABSOLUTE.getSeconds();
@@ -131,13 +134,19 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
             Map<String, AttributeValue> family = Map.of(
                     PK, s(ACCOUNT_PREFIX + accountId), SK, s(FAMILY_PREFIX + familyId),
                     CREATED_AT, n(now), ABSOLUTE_EXPIRES_AT, n(absolute), SCHEMA_VERSION, n(RefreshTokenLifetime.SCHEMA_VERSION));
-            List<TransactWriteItem> items = List.of(
+            List<TransactWriteItem> items = new ArrayList<>(List.of(
                     DynamoTransactions.put(identityTable, family, NOT_EXISTS_PK, NAMES_PK, Map.of()),
                     DynamoTransactions.put(identityTable,
                             tokenItem(initial, accountId, familyId, now, now, absolute),
                             NOT_EXISTS_PK, NAMES_PK, Map.of()),
                     accountStatusCheck(accountId, now),
-                    pendingCheck(accountId));
+                    pendingCheck(accountId)));
+            if (opening.audit() != null) {
+                // [4] 로그인 감사. 못 쓰면 세션도 열리지 않는다.
+                items.add(DynamoTransactions.put(identityTable, DynamoGoogleAccountAdapter.auditItem(
+                                accountId, opening.audit().action(), opening.audit().entry(), "SUCCESS", now),
+                        NOT_EXISTS_PK, NAMES_PK, Map.of()));
+            }
 
             String requestToken = SecureTokenGenerator.uuidV4().toString();
             DynamoTransactions.Outcome outcome = null;

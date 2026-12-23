@@ -7,6 +7,7 @@ import com.ranikunlabs.platform.identity.application.port.devai.GoogleTokenExcha
 import com.ranikunlabs.platform.identity.application.port.devai.GoogleTokenExchangePort.GoogleIdToken;
 import com.ranikunlabs.platform.identity.application.port.devai.OAuthStatePort;
 import com.ranikunlabs.platform.identity.application.port.devai.OAuthStatePort.OAuthState;
+import com.ranikunlabs.platform.identity.application.port.devai.SessionOpening;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import org.slf4j.Logger;
@@ -62,6 +63,12 @@ public class GoogleOidcLoginService {
     static final String REASON_STORE_UNAVAILABLE = "store_unavailable";
     static final String REASON_AUTH_TIME_STALE = "auth_time_stale";
     static final String REASON_SIGNUP_CLOSED = "signup_closed";
+    static final String REASON_AUDIT_FAILED = "audit_failed";
+
+    /** 감사 사건(계약 L.8). SIGNUP·PENDING_TAKEOVER는 가입 Transact가 쓴다. */
+    static final String AUDIT_LOGIN = "DEV_AI_GOOGLE_LOGIN";
+    static final String AUDIT_EMAIL_IN_USE = "DEV_AI_GOOGLE_EMAIL_IN_USE";
+    static final String AUDIT_NOT_GRANTED = "DEV_AI_GOOGLE_NOT_GRANTED";
 
     /** FE 동의 진입값. 없으면 null(웹 로그인 진입). 있으면 형식 검증을 끝낸 값이다. */
     public record ConsentEntry(String clientId, String interactionUid, String bindingHash, String scope) {
@@ -198,23 +205,44 @@ public class GoogleOidcLoginService {
             return general(REASON_STORE_UNAVAILABLE, entry);
         }
         return switch (resolution) {
-            case GoogleAccountPort.EmailInUse ignored -> new Failed(EMAIL_IN_USE, entry);
+            case GoogleAccountPort.EmailInUse inUse -> {
+                auditRefusal(inUse.accountId(), AUDIT_EMAIL_IN_USE, entry, now);
+                yield new Failed(EMAIL_IN_USE, entry);
+            }
             case GoogleAccountPort.NotAuthoritative ignored -> general(REASON_EMAIL_NOT_AUTHORITATIVE, entry);
             // 가입 스위치가 꺼졌다. 리디렉트 흐름이라 HTTP 503 대신 일반 실패 코드로 돌리고, 사유는 로그에만 남긴다.
             case GoogleAccountPort.SignupClosed ignored -> general(REASON_SIGNUP_CLOSED, entry);
-            case GoogleAccountPort.Linked linked -> open(linked.accountId(), entry);
-            case GoogleAccountPort.Created created -> open(created.accountId(), entry);
+            case GoogleAccountPort.Linked linked -> open(linked.accountId(), entry, now);
+            case GoogleAccountPort.Created created -> open(created.accountId(), entry, now);
         };
     }
 
-    private Callback open(UUID accountId, ConsentEntry entry) {
-        return switch (session.openSession(accountId)) {
+    /** 로그인 감사는 세션과 같은 트랜잭션에 기록한다. */
+    private Callback open(UUID accountId, ConsentEntry entry, long now) {
+        SessionOpening opening = new SessionOpening(new SessionOpening.Audit(AUDIT_LOGIN, entryKind(entry)));
+        return switch (session.openSession(accountId, opening)) {
             case DevAiSessionService.LoginSuccess ok -> new Succeeded(ok.refreshToken(), ok.refreshMaxAgeSeconds(), entry);
-            case DevAiSessionService.LoginNotGranted ignored -> new Failed(NOT_GRANTED, entry);
+            case DevAiSessionService.LoginNotGranted ignored -> {
+                auditRefusal(accountId, AUDIT_NOT_GRANTED, entry, now);
+                yield new Failed(NOT_GRANTED, entry);
+            }
             case DevAiSessionService.LoginInvalidInput ignored -> general("session_invalid_input", entry);
             case DevAiSessionService.LoginUnauthenticated ignored -> general("session_unauthenticated", entry);
             case DevAiSessionService.LoginUnavailable ignored -> general(REASON_STORE_UNAVAILABLE, entry);
         };
+    }
+
+    /** 거부는 감사 결과와 무관하게 그대로다. 못 남겼으면 식별자 없는 고정 코드만 로그에 남긴다. */
+    private void auditRefusal(UUID accountId, String action, ConsentEntry entry, long now) {
+        try {
+            accounts.recordRefusal(accountId, action, entryKind(entry), now);
+        } catch (RuntimeException notRecorded) {
+            LOG.warn("google login audit failed: reason={} action={}", REASON_AUDIT_FAILED, action);
+        }
+    }
+
+    private static String entryKind(ConsentEntry entry) {
+        return entry == null ? "web" : "connect";
     }
 
     /** 사용자에게는 general_error만 보이고, 내부 사유는 로그에만 남는다(이메일·토큰 값은 싣지 않는다). */

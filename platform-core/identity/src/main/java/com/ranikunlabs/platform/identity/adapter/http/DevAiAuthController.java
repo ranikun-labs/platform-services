@@ -131,7 +131,8 @@ public class DevAiAuthController {
                     cookie.issue(ok.refreshToken(), ok.refreshMaxAgeSeconds()));
             case DevAiSessionService.LoginInvalidInput ignored -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
             case DevAiSessionService.LoginUnauthenticated ignored -> error(HttpStatus.UNAUTHORIZED, "UNAUTHENTICATED");
-            case DevAiSessionService.LoginNotGranted ignored -> error(HttpStatus.FORBIDDEN, "DEV_AI_NOT_GRANTED");
+            // 로그인할 수 없는 이유는 응답에서 구분하지 않는다(RPL-627).
+            case DevAiSessionService.LoginNotGranted ignored -> error(HttpStatus.UNAUTHORIZED, "UNAUTHENTICATED");
             case DevAiSessionService.LoginUnavailable ignored -> error(HttpStatus.SERVICE_UNAVAILABLE, "temporarily_unavailable");
         };
     }

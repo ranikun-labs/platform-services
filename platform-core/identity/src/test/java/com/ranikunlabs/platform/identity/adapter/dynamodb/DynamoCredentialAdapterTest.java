@@ -1,9 +1,13 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.ranikunlabs.platform.identity.application.port.AuthenticatedIdentity;
 import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import software.amazon.awssdk.core.exception.SdkException;
@@ -13,6 +17,7 @@ import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -112,6 +117,36 @@ class DynamoCredentialAdapterTest {
         table.put("LOGIN#alice|OWNER", Map.of("accountId", s("not-a-uuid")));
 
         assertThatThrownBy(() -> adapter.authenticate("alice", password)).isInstanceOf(AccountStatusStoreException.class);
+    }
+
+    @Test
+    void authenticateLogsEachFailureOnceWithoutTheReasonOrLoginId() {
+        String[][] failures = {{"unknown-user", password}, {"alice", "wrong-password"}, {"alice", ""}};
+        for (String[] failure : failures) {
+            assertThat(logged(() -> assertThatThrownBy(() -> adapter.authenticate(failure[0], failure[1]))
+                    .isInstanceOf(InvalidCredentialsException.class))).containsExactly("WARN Identity login failed");
+        }
+        assertThat(logged(() -> adapter.authenticate("alice", password))).isEmpty();
+    }
+
+    /** verify를 부르는 Use Case가 스스로 기록한다. 여기서도 남기면 한 번의 실패가 두 줄이 된다. */
+    @Test
+    void verifyLeavesTheFailureLogToItsCaller() {
+        assertThat(logged(() -> assertThatThrownBy(() -> adapter.verify("alice", "wrong-password"))
+                .isInstanceOf(InvalidCredentialsException.class))).isEmpty();
+    }
+
+    private static List<String> logged(Runnable action) {
+        Logger logger = (Logger) LoggerFactory.getLogger("com.ranikunlabs");
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+        try {
+            action.run();
+            return logs.list.stream().map(e -> e.getLevel() + " " + e.getFormattedMessage()).toList();
+        } finally {
+            logger.detachAppender(logs);
+        }
     }
 
     private static AttributeValue s(String value) {

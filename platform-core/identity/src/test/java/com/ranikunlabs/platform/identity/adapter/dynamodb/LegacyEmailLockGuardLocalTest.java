@@ -183,18 +183,9 @@ class LegacyEmailLockGuardLocalTest {
     void requestAndConfirmActivateAnInactiveAccountOnlyWhenTheLockHasNoMarker(boolean marked) {
         Map<String, AttributeValue> lock = putLock(marked, 0);
         putInactiveAccount();
-        String loginId = "legacy." + owner.toString().substring(0, 8);
-        client.putItem(b -> b.tableName(IDENTITY).item(Map.of("pk", s("LOGIN#" + loginId), "sk", s("OWNER"),
-                "accountId", s(owner.toString()))));
+        String loginId = putLogin();
         List<String> codes = new ArrayList<>();
-        DevAiEmailVerificationService service = new DevAiEmailVerificationService(
-                new DynamoDevAiAccountDirectory(client, IDENTITY, KEYER),
-                new DynamoAccountStatusStoreAdapter(client, STATUS, IDENTITY, CLOCK),
-                new DynamoEmailVerificationAdapter(client, IDENTITY, STATUS, CLOCK, KEYER),
-                (account, code) -> "hash-" + account + "-" + code,
-                (to, code, ttlSeconds) -> codes.add(code),
-                CLOCK, new DevAiEmailVerificationService.Settings(600, 3, 1, 900),
-                new ResponseTimeFloor(1, ResponseTimeFloor.Timing.system()));
+        DevAiEmailVerificationService service = verification(CLOCK, 10, codes);
 
         assertThat(service.request(loginId)).isEqualTo(DevAiEmailVerificationService.RequestResult.ACCEPTED);
         assertThat(codes).hasSize(1);
@@ -208,6 +199,32 @@ class LegacyEmailLockGuardLocalTest {
             assertThat(outcome).isEqualTo(DevAiEmailVerificationService.ConfirmOutcome.CONFIRMED);
             assertThat(status(owner).get("accountStatus").s()).isEqualTo("ACTIVE");
         }
+    }
+
+    /** 하루 발송 상한(RPL-450)과 잠금 보호를 함께 쓴다. 횟수 행은 잠금과 pk가 같지만 서로를 바꾸지 않는다. */
+    @Test
+    void theDailySendLimitAndTheMarkedLockHoldTogether() {
+        Map<String, AttributeValue> lock = putLock(true, 0);
+        putInactiveAccount();
+        String loginId = putLogin();
+        List<String> codes = new ArrayList<>();
+        DevAiEmailVerificationService last = null;
+        for (int i = 0; i < 4; i++) {
+            last = verification(Clock.fixed(Instant.ofEpochSecond(NOW + 2 * i), ZoneOffset.UTC), 2, codes);
+            assertThat(last.request(loginId)).isEqualTo(DevAiEmailVerificationService.RequestResult.ACCEPTED);
+        }
+
+        assertThat(codes).hasSize(2);
+        assertThat(lock()).isEqualTo(lock);
+        assertThat(last.confirm(loginId, codes.get(1))).isEqualTo(DevAiEmailVerificationService.ConfirmOutcome.REJECTED);
+        UUID candidate = UUID.randomUUID();
+        assertThat(register(candidate)).isInstanceOf(AccountRegistrationPort.DuplicateEmail.class);
+        assertThat(google(client, true, candidate)).isInstanceOf(GoogleAccountPort.EmailInUse.class);
+        assertNothingCreatedFor(candidate);
+        assertThat(lock()).isEqualTo(lock);
+        assertOwnerStaysInactiveWithoutAccess();
+        assertThat(client.getItem(b -> b.tableName(IDENTITY).consistentRead(true).key(Map.of(
+                "pk", s("EMAIL#" + KEYER.indexKey(email)), "sk", s("CODESENDS")))).item().get("attemptCount").n()).isEqualTo("2");
     }
 
     // ---- 표식이 없는 잠금: 기존 동작 그대로 -------------------------------------------
@@ -256,6 +273,25 @@ class LegacyEmailLockGuardLocalTest {
     private GoogleAccountPort.Resolution google(DynamoDbClient dynamo, boolean signupEnabled, UUID candidate) {
         return new DynamoGoogleAccountAdapter(dynamo, IDENTITY, STATUS, CLOCK, KEYER, 0, signupEnabled)
                 .resolve("sub-" + candidate, email, candidate, NOW, true);
+    }
+
+    private String putLogin() {
+        String loginId = "legacy." + owner.toString().substring(0, 8);
+        client.putItem(b -> b.tableName(IDENTITY).item(Map.of("pk", s("LOGIN#" + loginId), "sk", s("OWNER"),
+                "accountId", s(owner.toString()))));
+        return loginId;
+    }
+
+    private static DevAiEmailVerificationService verification(Clock clock, int dailyLimit, List<String> codes) {
+        return new DevAiEmailVerificationService(
+                new DynamoDevAiAccountDirectory(client, IDENTITY, KEYER),
+                new DynamoAccountStatusStoreAdapter(client, STATUS, IDENTITY, clock),
+                new DynamoEmailVerificationAdapter(client, IDENTITY, STATUS, clock, KEYER),
+                new DynamoEmailSendQuota(client, IDENTITY, KEYER, clock, dailyLimit),
+                (account, code) -> "hash-" + account + "-" + code,
+                (to, code, ttlSeconds) -> codes.add(code),
+                clock, new DevAiEmailVerificationService.Settings(600, 3, 1, 900),
+                new ResponseTimeFloor(1, ResponseTimeFloor.Timing.system()));
     }
 
     private ConfirmResult confirm() {

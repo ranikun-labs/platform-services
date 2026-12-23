@@ -4,14 +4,14 @@ import java.util.Optional;
 
 /**
  * Google 인가 요청 상태 저장 포트(RPL-557). 키는 state 원문이 아니라 그 SHA-256 해시다.
- * 항목은 5분 뒤 만료하고, consume은 조건부 삭제로 한 번만 성공한다(재사용 방지).
+ * 항목은 5분 뒤 만료하고, consume은 조건부 갱신으로 한 번만 성공한다(재사용 방지).
  */
 public interface OAuthStatePort {
 
     /** 같은 해시가 이미 있으면 실패한다(무작위 state 충돌·재저장 방지). 장애는 AccountStatusStoreException. */
     void save(String stateHash, OAuthState state);
 
-    /** 있고 만료 전이면 꺼내면서 삭제한다. 없거나 만료·이미 소비됐으면 empty. */
+    /** 있고 만료 전이면 소비 표시를 남기고 값을 돌려준다. 없거나 만료·이미 소비됐으면 empty. */
     Optional<OAuthState> consume(String stateHash, long now);
 
     /**

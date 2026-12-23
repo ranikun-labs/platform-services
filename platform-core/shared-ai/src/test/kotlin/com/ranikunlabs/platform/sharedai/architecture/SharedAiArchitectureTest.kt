@@ -9,10 +9,12 @@ import com.ranikunlabs.platform.sharedai.core.ExecutionContext
 import com.ranikunlabs.platform.sharedai.core.ExecutionScope
 import com.ranikunlabs.platform.sharedai.ports.ExecutionMeasurement
 import com.ranikunlabs.platform.sharedai.ports.ExecutionStage
+import com.ranikunlabs.platform.sharedai.ports.ModelCallException
 import com.ranikunlabs.platform.sharedai.ports.ModelGateway
 import com.ranikunlabs.platform.sharedai.ports.ModelRequest
 import com.ranikunlabs.platform.sharedai.ports.ModelResult
 import com.ranikunlabs.platform.sharedai.ports.ModelUsage
+import com.ranikunlabs.platform.sharedai.ports.NormalizedUsage
 import com.ranikunlabs.platform.sharedai.ports.ProductFact
 import com.ranikunlabs.platform.sharedai.ports.ProductToolPort
 import com.ranikunlabs.platform.sharedai.ports.RetrieverPort
@@ -125,6 +127,8 @@ class SharedAiArchitectureTest {
             ModelGateway::class.java,
             ModelResult::class.java,
             ModelUsage::class.java,
+            NormalizedUsage::class.java,
+            ModelCallException::class.java,
             ExecutionStage::class.java,
             ExecutionMeasurement::class.java,
         )
