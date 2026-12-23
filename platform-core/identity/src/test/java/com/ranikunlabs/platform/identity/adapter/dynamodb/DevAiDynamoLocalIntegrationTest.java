@@ -573,4 +573,54 @@ class DevAiDynamoLocalIntegrationTest {
                     .as("거부된 확정은 토큰을 소비하지 않는다").isEqualTo(ConsentConfirmTokenPort.Outcome.CONSUMED);
         });
     }
+
+    /** 연결 확인(부록 M.7)의 조건식을 실제 엔진에서 돌린다. 쓰는 동작은 허용된 네 가지뿐이다. */
+    @Test
+    void theConnectConfirmationRunsOnTheRealEngineWithTheFourAllowedActions() {
+        withServices((services, clock) -> {
+            var iam = new IamBoundedDynamoDb(client);
+            var store = new DynamoConnectCodeStore(iam.client(), IDENTITY, email -> "k1#" + email, 5);
+            var tokens = new DynamoConsentConfirmTokenAdapter(iam.client(), IDENTITY, clock);
+            UUID account = UUID.randomUUID();
+            String email = unique("connect") + "@example.com";
+            long now = clock.instant().getEpochSecond();
+            var key = new com.ranikunlabs.platform.identity.application.port.devai.ConnectCodeStore.Key(account, "uid-A");
+            java.util.function.BiFunction<String, Integer, com.ranikunlabs.platform.identity.application.port.devai.ConnectCodeStore.Check> check =
+                    (hash, sends) -> new com.ranikunlabs.platform.identity.application.port.devai.ConnectCodeStore.Check(
+                            "client-42", "ref-1", hash, now + 300, 0, sends, now, null);
+            assertThat(store.find(key)).isEmpty();
+            assertThat(store.saveCode(key, null, check.apply("h1", 1))).isTrue();
+            assertThat(store.saveCode(key, null, check.apply("h0", 1))).as("동시 첫 발송").isFalse();
+            var first = store.find(key).orElseThrow();
+            assertThat(store.raiseAttempts(key, first)).isTrue();
+            assertThat(store.raiseAttempts(key, first)).isFalse();
+            assertThat(store.saveCode(key, first, check.apply("h2", 2))).isTrue();
+            assertThat(store.markVerified(key, first, now)).as("바뀐 코드").isFalse();
+            var second = store.find(key).orElseThrow();
+            assertThat(second.attempts()).as("재발송은 시도 횟수를 되돌리지 않는다").isEqualTo(1);
+            assertThat(store.markVerified(key, second, now + 300)).as("만료").isFalse();
+
+            var login = com.ranikunlabs.platform.identity.core.LoginEvidence.google(now, "uid-A", "ref-1");
+            String bearer = "b".repeat(64);
+            String token = tokens.issue(account, "client-42", "uid-A", bearer, "read write");
+            var claim = new ConsentConfirmTokenPort.Claim(token, account, "client-42", "uid-A", bearer, "read write", login);
+            assertThat(tokens.connectConfirmed(account, "client-42", "uid-A", "ref-1")).isFalse();
+            assertThat(tokens.consume(claim)).isEqualTo(ConsentConfirmTokenPort.Outcome.CONNECT_NOT_CONFIRMED);
+            assertThat(store.markVerified(key, second, now)).isTrue();
+            assertThat(store.markVerified(key, second, now)).isFalse();
+            assertThat(store.saveCode(key, second, check.apply("h3", 3))).as("확인을 덮어쓰지 않는다").isFalse();
+            assertThat(tokens.connectConfirmed(account, "client-42", "uid-A", "ref-1")).isTrue();
+            assertThat(tokens.connectConfirmed(account, "client-42", "uid-A", "ref-2")).isFalse();
+            assertThat(tokens.consume(claim)).isEqualTo(ConsentConfirmTokenPort.Outcome.CONSUMED);
+            assertThat(tokens.consume(claim)).isEqualTo(ConsentConfirmTokenPort.Outcome.INVALID);
+
+            for (int i = 0; i < 10; i++) {
+                assertThat(store.reserveSend(email, now)).isTrue();
+            }
+            assertThat(store.reserveSend(email, now)).isFalse();
+            assertThat(store.attemptsExhausted(email, now)).isFalse();
+            store.audit(account, "DEV_AI_CONNECT_CODE_SENT", "client-42", true, now);
+            assertThat(iam.used()).isSubsetOf(IamBoundedDynamoDb.GET, IamBoundedDynamoDb.PUT, IamBoundedDynamoDb.UPDATE, IamBoundedDynamoDb.CHECK);
+        });
+    }
 }

@@ -194,6 +194,7 @@ public class IdentityBridgeHandoffService {
             case EXPIRED -> throw new HandoffFailureException(Reason.CONSENT_TOKEN_EXPIRED);
             // 같은 인증을 다른 연결 요청이 이미 썼다. 토큰은 소비되지 않았다.
             case LOGIN_ALREADY_USED -> throw recentLoginRequired();
+            case CONNECT_NOT_CONFIRMED -> throw connectConfirmationRequired();
             case INVALID -> throw new HandoffFailureException(Reason.CONSENT_TOKEN_INVALID);
         }
 
@@ -257,6 +258,9 @@ public class IdentityBridgeHandoffService {
             throw new HandoffFailureException(Reason.DEV_AI_NOT_GRANTED);
         }
         requireLoginFor(login, interactionUid);
+        if (login.isGoogle() && !consentIssuer.connectConfirmed(accountId, clientId, interactionUid, login.ref())) {
+            throw connectConfirmationRequired();
+        }
         return consentIssuer.issue(accountId, clientId, interactionUid, bearerSha256, scope);
     }
 
@@ -321,12 +325,19 @@ public class IdentityBridgeHandoffService {
 
     /**
      * 연결 동의에는 이 연결 요청으로 시작한 로그인이 필요하고, 비밀번호 로그인은 최근이어야 한다(부록 M.3). 발급과 확정이 각각 검사한다.
+     * Google 로그인은 이어서 연결 확인(부록 M.7)을 본다. 로그인 방법이 없거나 모르는 값이면 거부한다.
      * 로그에는 식별자 없는 고정 코드만 남긴다.
      */
     private void requireLoginFor(LoginEvidence login, String interactionUid) {
-        if (login == null || !login.boundTo(interactionUid) || !login.recentPassword(clock.instant().getEpochSecond())) {
+        if (login == null || !login.boundTo(interactionUid)
+                || !(login.recentPassword(clock.instant().getEpochSecond()) || login.isGoogle() && login.ref() != null)) {
             throw recentLoginRequired();
         }
+    }
+
+    private static HandoffFailureException connectConfirmationRequired() {
+        LOG.info("dev ai request refused: reason=connect_confirmation_required");
+        return new HandoffFailureException(Reason.CONNECT_CONFIRMATION_REQUIRED);
     }
 
     private static HandoffFailureException recentLoginRequired() {

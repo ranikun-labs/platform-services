@@ -15,6 +15,8 @@ public class HandoffFailureException extends RuntimeException {
         DEV_AI_NOT_GRANTED,
         /** 이 연결 요청에 쓸 수 있는 최근 로그인이 아니다(부록 M.3). 이유는 응답에서 구분하지 않는다. */
         RECENT_LOGIN_REQUIRED,
+        /** Google 로그인이고 연결 요청은 맞지만 유효한 연결 확인이 없다(부록 M.3·M.7). */
+        CONNECT_CONFIRMATION_REQUIRED,
         NONCE_COLLISION,
         /** The disconnect feature switch is OFF (contract §10.2.b rollout rule). Nothing is written. */
         DISCONNECT_DISABLED,

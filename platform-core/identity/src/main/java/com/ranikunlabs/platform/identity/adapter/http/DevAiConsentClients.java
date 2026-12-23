@@ -47,6 +47,12 @@ final class DevAiConsentClients {
         }
     }
 
+    /** 등록된 client의 고정 이름. 없으면 400에 해당하는 예외다. */
+    String requireName(String clientId) {
+        return Optional.ofNullable(byId.get(clientId)).map(Client::name)
+                .orElseThrow(() -> new HandoffFailureException(HandoffFailureException.Reason.INVALID_CLIENT));
+    }
+
     /**
      * 등록된 client이고 scope가 상한 안일 때만 그 client를 돌려준다. 아니면 400에 해당하는 예외다(값은 싣지 않는다).
      *

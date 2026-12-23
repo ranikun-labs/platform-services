@@ -23,7 +23,9 @@ public interface ConsentConfirmTokenPort {
         /** The token existed but its 300-second lifetime has passed. */
         EXPIRED,
         /** 같은 계정의 같은 인증 시각이 이미 다른 연결 요청의 동의에 쓰였다(부록 M.3). 토큰은 소비되지 않는다. */
-        LOGIN_ALREADY_USED
+        LOGIN_ALREADY_USED,
+        /** Google 로그인인데 이 로그인·연결 요청·앱의 유효한 연결 확인이 없다(부록 M.7.3). 토큰은 소비되지 않는다. */
+        CONNECT_NOT_CONFIRMED
     }
 
     /** Refuses every token. The default when no store adapter is wired (fail-closed). */
