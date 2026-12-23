@@ -980,6 +980,56 @@ class ErasureTest(unittest.TestCase):
         self.assertFalse([i for i in tool.scan(self.target, "identity") if i["pk"]["S"][5:] in accounts])
         self.assertEqual({e["accountId"] for e in self.entries() if e["step"] == "completed"}, accounts)
 
+    def test_leftover_lock_taken_by_a_new_signup_is_never_erased(self):
+        """상태 행까지 지운 뒤 남은 잠금을 이어서 지울 때도, 읽은 뒤 새 가입자에게 넘어간 잠금은 그대로 둔다."""
+        for prefix in ("EMAIL#", "LOGIN#", "EXT#google#"):
+            with self.subTest(prefix=prefix):
+                self.setUp()
+                me, winner = self.add(Person("me", verified=False)), str(uuid.uuid4())
+                args, real_signup, real_later = self.execute_args(self.make_plan(me)), tool.erase_signup, tool.erase_later
+                lock = {"pk": prefix + "left", "sk": "OWNER", "accountId": me.id}
+
+                def lost(*arguments):
+                    real_signup(*arguments)
+                    self.put("identity", lock)
+                    raise ConnectionError(me.id)
+                with mock.patch.object(tool, "erase_signup", lost):
+                    self.assertEqual(self.run_tool(me, *args)[0], tool.FAILED)
+
+                def raced(*arguments):
+                    self.put("identity", {**lock, "accountId": winner})
+                    return real_later(*arguments)
+                with mock.patch.object(tool, "erase_later", raced):
+                    code, lines = self.run_tool(me, *args)
+                left = self.db.get_item(TableName=T["identity"], Key={k: {"S": lock[k]} for k in ("pk", "sk")}).get("Item", {})
+                self.assertEqual(left.get("accountId"), {"S": winner})
+                self.assertEqual((code, lines[-1].get("stopped")), (tool.CHANGED, "ROW_CHANGED_DURING_ERASE"))
+                self.assertNotEqual(self.entries()[-1]["step"], "completed")
+                self.assertEqual(self.run_tool(me, *args)[0], tool.OK)
+                self.assertEqual(self.entries()[-1]["step"], "completed")
+
+    def test_withdrawn_account_without_a_status_row_is_never_completed(self):
+        """finish를 거치지 않았는데 상태 행이 없으면 정상이 아니다. 어떤 명령도 완료로 적지 않고 멈춘다."""
+        for erased, last_step in ((False, None), (True, None), (True, "verify_found_rows")):
+            with self.subTest(erased=erased, last_step=last_step):
+                self.setUp()
+                me = self.add(Person("me"))
+                plan = self.make_plan(me)
+                if erased:
+                    self.assertEqual(self.run_tool(me, *self.execute_args(plan))[0], tool.OK)
+                if last_step:
+                    self.put("identity", me.identity[6])
+                    self.assertEqual(self.verify(me, plan)[0], tool.LEFTOVER)
+                    self.assertEqual(self.entries()[-1]["step"], last_step)
+                self.db.delete_item(TableName=T["status"], Key={"accountId": {"S": me.id}})
+                self.refuses(me, tool.REFUSED, "STATUS_ROW_MISSING", self.execute_args(plan))
+                self.refuses(me, tool.REFUSED, "STATUS_ROW_MISSING", self.finish_args(me))
+                before = self.dump()
+                self.assertEqual(self.verify(me, plan)[1], [{"stopped": "STATUS_ROW_MISSING"}])
+                self.run_tool(None, *self.cleanup_args(self.run_tool(None, *self.cleanup_args())[1][0]["confirm"]))
+                self.assertEqual(self.dump(), before)
+                self.assertNotIn("completed", [e["step"] for e in self.entries()])
+
     # ----- 서비스 코드와의 대조 -----
 
     def test_every_identity_key_in_service_code_is_known(self):

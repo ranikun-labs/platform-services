@@ -483,7 +483,13 @@ def status_guard(target, account, status, delete=False):
 
 
 def later_delete(target, kind, item, account):
-    """W5-1과 W6의 Delete. 키나 accountId로 이 계정의 행임이 정해지고, 표식은 종결된 것만 지운다."""
+    """여러 트랜잭션으로 나눠 지울 때의 Delete.
+
+    가입 정보는 읽은 내용 그대로일 때만 지운다. 잠금은 이메일·아이디가 키라서 그 사이 새 가입자의 것이 될 수 있다.
+    로그인 묶음과 감사 행은 키에, 연결 기록은 조건에 계정 번호가 있다. 표식은 종결된 것만 지운다.
+    """
+    if kind in SIGNUP:
+        return unchanged_delete(target, item)
     table = "oauth" if kind in FINAL else "identity"
     delete = {"TableName": target.tables[table], "Key": key_of(table, item)}
     if kind == "access_marker":
@@ -569,21 +575,21 @@ class Ledger:
             raise Stop("LEDGER_NOT_WRITABLE", REFUSED) from None
 
     def last_steps(self):
-        """계정마다 마지막 (접수 번호, 단계)."""
+        """계정마다 마지막 (접수 번호, 단계, 대상 종류)."""
         last = {}
         try:
             self.stream.seek(0)
             for line in self.stream:
                 entry = json.loads(line)
                 if entry["accountId"]:
-                    last[entry["accountId"]] = (entry["ticket"], entry["step"])
+                    last[entry["accountId"]] = (entry["ticket"], entry["step"], entry.get("target"))
         except (OSError, ValueError, KeyError, TypeError):
             raise Stop("LEDGER_UNREADABLE", REFUSED) from None
         return last
 
     def open_step(self):
         """이 접수로 진행 중이면 마지막 단계, 진행 중인 접수가 없으면 None. 다른 접수가 끝나지 않았으면 멈춘다."""
-        ticket_id, step = self.last_steps().get(self.base["accountId"], (None, None))
+        ticket_id, step, _ = self.last_steps().get(self.base["accountId"], (None, None, None))
         if ticket_id is None or step in self.CLOSED:
             return None
         if ticket_id != self.base["ticket"]:
@@ -699,6 +705,8 @@ def run_execute(args, target, account):
         status = read_status(target, account)
         ledger = ledger_for(book, account, plan, status)
         step = ledger.open_step()
+        if status is None and plan["accountStatus"] != UNVERIFIED:
+            raise Stop("STATUS_ROW_MISSING", REFUSED)
         if status is None and step:  # 미인증 계정: 지난 실행이 상태 행까지 지웠지만 끝을 확인하지 못했다.
             return report_verify(target, account, ledger, settle=True)
         if plan["expiresAt"] <= time.time():
@@ -722,6 +730,10 @@ def run_execute(args, target, account):
 
 def report_verify(target, account, ledger, settle=False):
     status = read_status(target, account)
+    finishing = status is None and ledger.base["target"] == "withdrawn_account"
+    if finishing and not (ledger.open_step() or "finish_").startswith("finish_"):
+        # 탈퇴한 계정의 상태 행은 finish만 지운다. 그 전에 없어졌으면 정상이 아니므로 완료로 적지 않는다.
+        raise Stop("STATUS_ROW_MISSING", REFUSED)
     found = take_inventory(target, account, status)
     if settle and status is None and (found.signup or found.history):
         # 삭제와 겹친 요청이 주인 없는 행을 남긴 경우(N.4). 상태 행이 없음을 조건으로 이어서 지운다.
@@ -731,7 +743,7 @@ def report_verify(target, account, ledger, settle=False):
     remaining = len(found.signup) + len(found.history) + found.unknown
     remaining += len(found.final) if status is None else status["state"] != WITHDRAWN
     done = "completed" if status is None else "signup_and_history_zero"
-    ledger.write(done if remaining == 0 else "verify_found_rows",
+    ledger.write(done if remaining == 0 else "finish_verify_found_rows" if finishing else "verify_found_rows",
                  {"remaining": remaining, "retained": sum(found.retained.values()), "finish_rows": len(found.final)},
                  "OK" if remaining == 0 else "ROWS_REMAIN")
     say(step="verify", remaining=remaining, **summary(found, status))
@@ -768,7 +780,7 @@ def run_finish(args, target, account):
         step = ledger.open_step()
         if not step:
             raise Stop("REQUEST_NOT_STARTED", REFUSED)
-        if status is None and (step.startswith("finish_") or step == "verify_found_rows"):
+        if status is None and step.startswith("finish_"):
             return report_verify(target, account, ledger, settle=True)  # 지난 실행이 상태 행까지 지웠다.
         require_closed(status)
         found = take_inventory(target, account, status)
@@ -849,8 +861,9 @@ def run_cleanup_unverified(args, target, _account):
                 result["changed"] += 1
                 ledger.write("closed_unchanged", {}, stop.code)
         # 이번에 지운 계정과, 이 접수의 지난 실행이 끝을 확인하지 못한 계정을 다시 읽어 확인한다.
-        for account, (ticket_id, step) in book.last_steps().items():
-            if ticket_id == args.ticket and step not in Ledger.CLOSED and read_status(target, account) is None:
+        for account, (ticket_id, step, kind) in book.last_steps().items():
+            unfinished = (ticket_id, kind) == (args.ticket, "unverified_account") and step not in Ledger.CLOSED
+            if unfinished and read_status(target, account) is None:
                 code = report_verify(target, account, book.about(account, "unverified_account"), settle=True)
                 result["unconfirmed"] += code != OK
     say(step="cleanup-unverified", over_limit=over_limit, **result)

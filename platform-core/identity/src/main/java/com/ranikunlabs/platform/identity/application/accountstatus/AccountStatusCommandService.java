@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.EnumSet;
 import java.util.HexFormat;
 import java.util.Locale;
@@ -286,8 +287,11 @@ public class AccountStatusCommandService {
             if (expectedVersion != null && expectedVersion != stored.version()) {
                 return OperatorStatusResult.VERSION_CHANGED;
             }
-            WriteResult result = store.changeStatusByOperator(accountId, stored, command.next, target(),
-                    new Audit("DEV_AI_" + command.name(), clock.instant(), operator, checkedReason));
+            // 탈퇴 시각(감사 시각)과 폐기 시각은 같은 순간에서 계산한다. 따로 읽으면 초가 바뀔 때 탈퇴 시각이 더 늦을 수 있다.
+            Instant now = clock.instant();
+            WriteResult result = store.changeStatusByOperator(accountId, stored, command.next,
+                    now.getEpochSecond() + clockSkewSeconds,
+                    new Audit("DEV_AI_" + command.name(), now, operator, checkedReason));
             if (result == WriteResult.COMMITTED) {
                 if (command == OperatorStatusCommand.WITHDRAW) {
                     closeAfterOperatorRevoke(accountId, stored.version() + 1);

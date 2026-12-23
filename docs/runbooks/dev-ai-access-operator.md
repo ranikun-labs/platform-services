@@ -161,6 +161,7 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
 ```
 
 - `--execute`가 없으면 확인 모드다. 상태, 자격, `version`과 실행했을 때의 결과만 보이고 쓰지 않는다.
+- 실행 전에 이 컴퓨터의 시계가 동기화됐는지 확인한다(`timedatectl`의 `System clock synchronized: yes`). 탈퇴 시각과 폐기 시각을 이 시계로 쓴다.
 - `withdraw`는 삭제 요청 처리의 한 단계다. 먼저 [`dev-ai-account-erasure.md`](dev-ai-account-erasure.md) §4의 `start`로 대장에 접수를 남긴 뒤 실행한다. 확인 모드 뒤 `version`이 바뀌면 7로 끝나고 쓰지 않는다.
 - 종료 코드: 0 변경함(확인 모드: 변경할 수 있음), 1 저장소 장애(결과를 모를 수 있다. 같은 명령을 다시 실행한다), 2 입력 오류, 3 거부, 4 대상 없음, 5 이미 그 상태, 6 할 수 없는 변경, 7 경합 또는 `version` 불일치.
   - 6은 인증 전(`INACTIVE`) 계정, `WITHDRAWN` 계정의 정지·해제, Dev AI 가입 기록이 없는 다른 제품 계정이다. 쓰지 않는다.

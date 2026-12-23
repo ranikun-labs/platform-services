@@ -131,6 +131,7 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 | `stopped` | 조치 |
 |---|---|
 | `ACCOUNT_NOT_WITHDRAWN`, `WITHDRAWAL_NOT_COMPLETE` | 탈퇴 처리가 끝나지 않았다. `withdraw`를 확인하기 전에는 진행하지 않는다 |
+| `STATUS_ROW_MISSING` | 상태 행이 없다. 탈퇴한 계정이면 `finish` 전에 없어질 수 없으므로 완료로 보지 않고 Owner에게 알린다 |
 | `REQUEST_NOT_STARTED` | 대장에 접수가 없다. `start`부터 한다 |
 | `ACCESS_CHANGE_NOT_FINISHED` | 회수·부여가 끝나지 않았다. 탈퇴한 계정이면 `withdraw`를 다시 실행해 종결한다 |
 | `SIGNUP_STILL_OPEN`, `SIGNUP_TIME_UNKNOWN` | 아직 기다려야 하거나 가입 시각을 읽을 수 없다. 뒤쪽은 사람이 확인한다 |
