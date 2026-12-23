@@ -165,7 +165,7 @@ class DevAiVerificationFailureUniformityTest {
         Map<String, String> accounts = new LinkedHashMap<>();
         accounts.put("nobody.dev", "000000");
         for (String id : List.of("fresh.dev", "coded.dev", "locked.dev", "capped.dev", "recent.dev")) {
-            services.signup().signup(id, email(id), PASSWORD);
+            services.signup().signup(id, email(id), PASSWORD, DevMailboxes.AGREED);
             accounts.put(id, "000000");
         }
         for (String id : List.of("active.dev", "revoked.dev", "suspended.dev")) {
@@ -244,7 +244,7 @@ class DevAiVerificationFailureUniformityTest {
     @EnumSource(value = Fault.class, names = {"STATUS_READ", "IDENTITY_READ", "IDENTITY_UPDATE", "LOOKUP_READ", "CODE_READ", "CODE_UPDATE"})
     void aFailedRequestChangesNothingAndTheSameCodeWorksAfterRecovery(Fault failing) {
         with((services, mvc) -> {
-            services.signup().signup("retry.dev", email("retry.dev"), PASSWORD);
+            services.signup().signup("retry.dev", email("retry.dev"), PASSWORD, DevMailboxes.AGREED);
             services.verification().request("retry.dev");
             String code = codeOf(services, "retry.dev");
             env.clock.now = env.clock.now.plusSeconds(5);
@@ -267,7 +267,7 @@ class DevAiVerificationFailureUniformityTest {
     @EnumSource(value = Fault.class, names = {"PROFILE_READ", "EMAIL_COUNT_UPDATE"})
     void anUncheckedCodeIsNeverAcceptedAndWorksAfterRecovery(Fault failing) {
         with((services, mvc) -> {
-            services.signup().signup("retry.dev", email("retry.dev"), PASSWORD);
+            services.signup().signup("retry.dev", email("retry.dev"), PASSWORD, DevMailboxes.AGREED);
             services.verification().request("retry.dev");
             String code = codeOf(services, "retry.dev");
             fault = failing;
@@ -281,7 +281,7 @@ class DevAiVerificationFailureUniformityTest {
     @Test
     void aFailedFinalWriteIsReportedAndTheSameCodeWorksAfterRecovery() {
         with((services, mvc) -> {
-            services.signup().signup("retry.dev", email("retry.dev"), PASSWORD);
+            services.signup().signup("retry.dev", email("retry.dev"), PASSWORD, DevMailboxes.AGREED);
             services.verification().request("retry.dev");
             String code = codeOf(services, "retry.dev");
             transactionsFail = true;
@@ -296,7 +296,7 @@ class DevAiVerificationFailureUniformityTest {
     @EnumSource(Fault.class)
     void operatorsSeeAFixedCodeWithoutIdentifiers(Fault failing) {
         with((services, mvc) -> {
-            services.signup().signup("retry.dev", email("retry.dev"), PASSWORD);
+            services.signup().signup("retry.dev", email("retry.dev"), PASSWORD, DevMailboxes.AGREED);
             services.verification().request("retry.dev");
             env.clock.now = env.clock.now.plusSeconds(5);
             String account = env.accountOf("retry.dev").toString();

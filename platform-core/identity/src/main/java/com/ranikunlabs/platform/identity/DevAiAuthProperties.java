@@ -33,6 +33,9 @@ import java.util.Set;
  *                           이메일 인증 완료는 그대로 둔다. Finance·Carelog·공용 가입·Kakao는 대상이 아니다.
  *                           `enabled=false`(기능 전체 끄기)와 다르다. 그쪽은 로그인까지 끈다.
  * @param emailSendDailyLimit 한 이메일 주소로 24시간 안에 보내는 인증 메일 수의 상한(RPL-450). 기본 10. 1 미만이면 기동에 실패한다
+ * @param terms              약관 목록 {@code 버전|시행일|reagree 또는 notice}를 {@code ;}로 이은 값({@link com.ranikunlabs.platform.identity.core.TermsCatalog}).
+ *                           비어 있거나 시행 중인 버전이 없으면 이메일 가입은 503으로 닫힌다. 로그인에는 영향이 없다
+ * @param privacyNoticeVersion 가입 화면이 보여 주는 개인정보 고지의 버전. terms와 함께 설정한다
  */
 @ConfigurationProperties(prefix = "platform.identity.dev-ai-auth")
 public record DevAiAuthProperties(
@@ -58,7 +61,9 @@ public record DevAiAuthProperties(
         Long loginLockoutSeconds,
         Long verificationMinResponseMillis,
         Boolean signupEnabled,
-        Integer emailSendDailyLimit
+        Integer emailSendDailyLimit,
+        String terms,
+        String privacyNoticeVersion
 ) {
 
     /** 시도 상한 뒤 임시 제한 기본값(15분). */

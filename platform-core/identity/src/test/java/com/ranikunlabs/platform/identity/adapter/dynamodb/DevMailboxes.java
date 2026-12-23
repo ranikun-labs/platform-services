@@ -14,6 +14,10 @@ import java.util.concurrent.ConcurrentHashMap;
 final class DevMailboxes {
     private static final Map<DevAiAuthServices, DevVerificationMailbox> BY_SERVICES = new ConcurrentHashMap<>();
 
+    /** 시험 설정의 현재 약관(1.0)에 한 정상 동의. */
+    static final com.ranikunlabs.platform.identity.application.devai.DevAiSignupService.Agreement AGREED =
+            new com.ranikunlabs.platform.identity.application.devai.DevAiSignupService.Agreement(true, true, "1.0");
+
     private DevMailboxes() {
     }
 

@@ -28,6 +28,7 @@ import com.ranikunlabs.platform.identity.application.devai.DevAiEntitlementServi
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSignupService;
 import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeSender;
+import com.ranikunlabs.platform.identity.core.TermsCatalog;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.beans.factory.annotation.Value;
@@ -98,6 +99,10 @@ public class DevAiAuthConfiguration {
         // 빈 값이나 이름 오타면 기본 true로 남는다. 적용된 값을 기동 로그 한 줄로 남긴다(비밀값 없음).
         LOG.info("dev-ai signup switch applied: signupEnabled={}", properties.signupEnabled());
         Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);
+        TermsCatalog terms = TermsCatalog.parse(properties.terms(), properties.privacyNoticeVersion());
+        if (terms.isEmpty()) {
+            LOG.warn("dev-ai signup is closed: no terms version is configured");
+        }
         String identity = properties.identityTable();
         String statusTable = accountStatus.accountStatusTable();
 
@@ -124,7 +129,7 @@ public class DevAiAuthConfiguration {
 
         var registration = new DynamoAccountRegistrationAdapter(dynamo, identity, statusTable, clock,
                 Duration.ofSeconds(properties.pendingWindowSeconds()), CONFLICT_RETRY_DELAY_MILLIS, hmac);
-        var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder), sender);
+        var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder), sender, terms, clock);
 
         var floor = new com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor(
                 properties.verificationMinResponseMillis(),

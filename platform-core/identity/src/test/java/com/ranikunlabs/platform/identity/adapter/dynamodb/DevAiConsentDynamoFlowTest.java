@@ -121,6 +121,8 @@ class DevAiConsentDynamoFlowTest {
                             "platform.identity.dev-ai-auth.email-key-id=k1",
                             "platform.identity.dev-ai-auth.allowed-origins[0]=" + ORIGIN,
                             "platform.identity.dev-ai-auth.sender=dev",
+                            "platform.identity.dev-ai-auth.terms=1.0|2020-01-01|reagree",
+                            "platform.identity.dev-ai-auth.privacy-notice-version=1.0",
                             "platform.identity.dev-ai-auth.pending-window-seconds=86400",
                             "platform.identity.dev-ai-auth.code-ttl-seconds=600",
                             "platform.identity.dev-ai-auth.max-attempts=3",
@@ -143,7 +145,7 @@ class DevAiConsentDynamoFlowTest {
                 DevAiAuthServices services = DevMailboxes.services(context);
                 String loginId = "cons." + UUID.randomUUID().toString().substring(0, 8);
                 String email = loginId + "@example.com";
-                services.signup().signup(loginId, email, "correct-horse");
+                services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
                 services.verification().request(loginId);
                 assertThat(services.verification().confirm(loginId, DevMailboxes.of(services).peek(email).orElseThrow()))
                         .isEqualTo(ConfirmOutcome.CONFIRMED);
@@ -293,7 +295,7 @@ class DevAiConsentDynamoFlowTest {
             assertThat(context).hasNotFailed();
             DevAiAuthServices services = DevMailboxes.services(context);
             String loginId = "cons." + UUID.randomUUID().toString().substring(0, 8);
-            services.signup().signup(loginId, loginId + "@example.com", "correct-horse");
+            services.signup().signup(loginId, loginId + "@example.com", "correct-horse", DevMailboxes.AGREED);
             services.verification().request(loginId);
             services.verification().confirm(loginId, DevMailboxes.of(services).peek(loginId + "@example.com").orElseThrow());
             env.db.setAttribute(STATUS, Map.of("accountId", s(env.db.item(IDENTITY, Map.of("pk", s("LOGIN#" + loginId), "sk", s("OWNER")))
