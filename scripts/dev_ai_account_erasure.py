@@ -7,6 +7,7 @@
 
 - 지우는 명령은 --execute와 확인 문자열이 모두 맞을 때만 지운다. 그 밖에는 미리보기다.
 - 외부 AI 연결 기록과 토큰은 지우지 않고 건수만 알린다(retained). ttl로 만료된다.
+- 다른 제품의 이용 기록(일반 로그인 세션, Finance 이용 자격)이 있으면 지우지 않고 멈춘다(undecided).
 - 계정 번호는 표준 입력으로만 받는다. 화면에는 건수만 남긴다. 계정 번호는 복원 뒤 재삭제용 대장에만 적는다.
 - 계정 번호로 바로 찾을 색인이 없어 테이블을 강한 일관성 Scan으로 끝까지 읽는다.
   한계: 한 테이블을 메모리에 올린다. 수십만 행이 되면 accountId 색인을 추가한다.
@@ -82,6 +83,14 @@ OAUTH_KINDS = TOKEN_KINDS | {
 SIGNUP = frozenset({"profile", "password", "login_failures", "email_code", "google_link", "terms_consent", *LOCKS.values()})
 HISTORY = frozenset({"login_family", "audit", "access_marker"})
 FINAL = frozenset({"oauth_DisconnectOp", "oauth_LoginInteraction"})
+# 알고 있지만 삭제할 때의 처리를 계약이 정하지 않은 기록과 그 이유. 하나라도 있으면 아무것도 지우지 않고 멈춘다.
+# 다른 제품의 이용 정보가 있는 계정은 이 절차의 대상이 아니다(부록 N 적용 범위). 정해지면 여기서 빼고 처리를 구현한다.
+UNDECIDED = {
+    "general_session": "일반 로그인 세션을 삭제 절차에서 어떻게 다룰지 정해지지 않았다",
+    "general_session_token": "일반 로그인 세션을 찾는 토큰 기록을 삭제 절차에서 어떻게 다룰지 정해지지 않았다",
+    "finance_entitlement": "회수 사실을 남겨야 하는지와 회수 목록의 보관 위치(O-28)가 정해지지 않았다",
+}
+FINANCE_ENTITLEMENT_SK = "ENT#FINANCE_HARNESS"  # 다른 ENT#는 모르는 종류로 두어 멈춘다.
 # 활성화된 적이 없는 계정에 있을 수 없는 기록. 하나라도 있으면 사람이 확인한다(N.3 U5·U6).
 ACTIVE_ONLY = frozenset({"handoff", "login_token", "login_family", *SHORT_LIVED_ACCOUNT_ROWS.values(),
                          *SHORT_LIVED_PARTITIONS.values()})
@@ -198,7 +207,7 @@ class Inventory:
     def __init__(self, unverified):
         self.unverified = unverified
         self.signup, self.history, self.final, self.seen = [], [], [], []
-        self.retained = Counter()
+        self.retained, self.undecided = Counter(), Counter()
         self.foreign = self.unknown = self.same_email = self.open_markers = self.live_tokens = 0
         self.lock_verified = False
         self.signed_up_at = None
@@ -211,6 +220,8 @@ class Inventory:
             self.history.append((kind, item))
         elif kind in FINAL:
             self.final.append((kind, item))
+        elif kind in UNDECIDED:
+            self.undecided[kind] += 1
         else:
             self.retained[kind] += 1
 
@@ -225,6 +236,12 @@ def counts(rows):
 def identity_kind(item, account):
     """이 계정의 행이면 종류, 아니면 None."""
     pk, sk, owner = text(item, "pk"), text(item, "sk"), text(item, "accountId")
+    if pk == "ACCT#" + account and sk == FINANCE_ENTITLEMENT_SK:
+        return "finance_entitlement"
+    if (pk, sk) == ("GSESS#" + account, "SESSION"):
+        return "general_session"
+    if owner == account and pk.startswith("GSESS_TOKEN#") and sk == "TOKEN":
+        return "general_session_token"
     short_lived = None
     if pk == "ACCT#" + account:
         known = ACCOUNT_ROWS.get(sk) or next((k for p, k in ACCOUNT_ROW_PREFIXES.items() if sk.startswith(p)), None)
@@ -373,6 +390,8 @@ def require_eligible(status, found, mailbox_confirmed=False, min_days=UNVERIFIED
         require_closed(status)
     if found.unknown:
         raise Stop("UNKNOWN_ROWS_FOUND", REFUSED)
+    if found.undecided:
+        raise Stop("PRODUCT_RECORDS_FOUND", REFUSED)
     if found.open_markers:
         raise Stop("ACCESS_CHANGE_NOT_FINISHED", REFUSED)
     if len(found.signup) > MAX_ROWS:
@@ -665,9 +684,10 @@ def summary(found, status):
     blockers = {"days_until_allowed": None if withdrawn is None else max(0, -int((now - withdrawn - FLOOR_SECONDS) // DAY)),
                 "earlier_stage_rows": len(found.signup) + len(found.history), "open_markers": found.open_markers,
                 "revoke_retry": found.retained["oauth_RevokeRetry"], "live_tokens": found.live_tokens,
-                "unknown_rows": found.unknown}
+                "unknown_rows": found.unknown, "product_records": sum(found.undecided.values())}
     return {"rows": counts(found.signup), "history_rows": counts(found.history), "finish_rows": counts(found.final),
             "retained": dict(sorted((+found.retained).items())), "finish_blockers": blockers,
+            "undecided": dict(sorted(found.undecided.items())),
             "past_upper_bound": withdrawn is not None and now > withdrawn + CEILING_SECONDS,
             "account_status": status["state"] if status else None,
             "other_account_mentions": found.foreign, "other_accounts_with_same_email": found.same_email}
@@ -772,7 +792,7 @@ def report_verify(target, account, ledger, settle=False):
         erase_later(target, account, None, found.signup + found.history)
         found = take_inventory(target, account, status)
     # 탈퇴한 계정의 상태 행과 finish 대상은 아직 남아 있는 것이 맞다. 상태 행이 없으면 finish 대상도 없어야 한다.
-    remaining = len(found.signup) + len(found.history) + found.unknown
+    remaining = len(found.signup) + len(found.history) + found.unknown + sum(found.undecided.values())
     remaining += len(found.final) if status is None else status["state"] != WITHDRAWN
     done = "completed" if status is None else "signup_and_history_zero"
     ledger.write(done if remaining == 0 else "finish_verify_found_rows" if finishing else "verify_found_rows",

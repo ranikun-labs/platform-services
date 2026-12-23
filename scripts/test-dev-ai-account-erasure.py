@@ -292,7 +292,7 @@ class ErasureTest(unittest.TestCase):
             "oauth_Session": 1})
         self.assertEqual(report["finish_rows"], {"oauth_DisconnectOp": 1, "oauth_LoginInteraction": 1})
         self.assertEqual(report["finish_blockers"], {"days_until_allowed": 91, "earlier_stage_rows": 0, "open_markers": 0,
-                                                     "revoke_retry": 1, "live_tokens": 6, "unknown_rows": 0})
+                                                     "revoke_retry": 1, "live_tokens": 6, "unknown_rows": 0, "product_records": 0})
 
     def test_login_start_without_account_is_not_counted_as_this_account(self):
         me = self.add(Person("me"))
@@ -648,18 +648,52 @@ class ErasureTest(unittest.TestCase):
             self.drop(table, row)
         self.make_plan(me)
 
-    def test_entitlement_and_session_of_another_product_stop_everything(self):
-        me = self.add(Person("me"))
-        for row in ({"pk": "ACCT#" + me.id, "sk": "ENT#FINANCE_HARNESS", "state": "GRANTED"},
-                    {"pk": "GSESS#" + me.id, "sk": "SESSION", "ttl": NOW + 60},
-                    {"pk": "GSESS_TOKEN#x", "sk": "TOKEN", "accountId": me.id, "ttl": NOW + 60}):
-            with self.subTest(pk=row["pk"].split("#")[0], sk=row["sk"]):
+    def product_rows(self, person):
+        """서비스 코드가 쓰는 모양 그대로의 다른 제품 이용 기록. (종류, 행)"""
+        session = {"accountId": person.id, "schemaVersion": 1, "ttl": NOW + 999}
+        acct = {"pk": "ACCT#" + person.id, "sk": "ENT#FINANCE_HARNESS", "grantedAt": NOW, "source": "operator"}
+        return [("general_session", {**session, "pk": "GSESS#" + person.id, "sk": "SESSION", "tokenHash": sha("g")}),
+                ("general_session", {**session, "pk": "GSESS#" + person.id, "sk": "SESSION", "revokedAt": NOW}),
+                ("general_session_token", {**session, "pk": "GSESS_TOKEN#" + sha("g" + person.id), "sk": "TOKEN"}),
+                ("finance_entitlement", {**acct, "state": "GRANTED"}),
+                ("finance_entitlement", {**acct, "state": "REVOKED", "revokedAt": NOW})]
+
+    def test_product_records_stop_until_the_contract_decides(self):
+        """삭제할 때의 처리가 정해지지 않은 기록이다. 지우지도, 남긴 채 진행하지도 않고 종류를 알리며 멈춘다."""
+        seen = set()
+        for verified in (True, False):
+            me = self.add(Person("me", verified=verified))
+            for kind, row in self.product_rows(me):
+                with self.subTest(kind=kind, verified=verified):
+                    self.put("identity", row)
+                    code, lines = self.run_tool(me, *BASE)
+                    self.assertEqual((code, lines[0]["undecided"], lines[0]["finish_blockers"]["unknown_rows"],
+                                      lines[0]["finish_blockers"]["product_records"]), (tool.OK, {kind: 1}, 0, 1), lines)
+                    self.refuses(me, tool.REFUSED, "PRODUCT_RECORDS_FOUND", self.plan_args())
+                    self.drop("identity", row)
+                    seen.add(kind)
+            # 다른 계정의 기록은 이 계정의 삭제를 막지 않는다.
+            for _, row in self.product_rows(self.other):
                 self.put("identity", row)
-                before = self.dump()
-                self.refuses(me, tool.REFUSED, "UNKNOWN_ROWS_FOUND", self.plan_args())
-                self.assertEqual(self.dump(), before)
-                self.drop("identity", row)
-        self.make_plan(me)
+            self.make_plan(me)
+            self.plan_file.unlink()
+        self.assertEqual(seen, set(tool.UNDECIDED), "멈추는 종류마다 시험이 있어야 한다")
+        self.assertTrue(all(tool.UNDECIDED.values()), "멈추는 이유를 적어야 한다")
+        self.assertFalse(set(tool.UNDECIDED) & (tool.SIGNUP | tool.HISTORY | tool.FINAL))
+
+    def test_product_record_written_after_plan_or_erase_is_not_missed(self):
+        me = self.add(Person("me"))
+        plan = self.make_plan(me)
+        kind, row = self.product_rows(me)[-1]
+        self.put("identity", row)
+        before = self.dump()
+        code, lines = self.run_tool(me, *self.execute_args(plan))
+        self.assertEqual((code, lines[-1]["stopped"], self.dump()), (tool.REFUSED, "PRODUCT_RECORDS_FOUND", before))
+        self.drop("identity", row)
+        self.assertEqual(self.run_tool(me, *self.execute_args(plan))[0], tool.OK)
+        self.put("identity", row)
+        code, lines = self.verify(me, plan)
+        self.assertEqual((code, lines[-1]["remaining"], lines[-1]["undecided"]), (tool.LEFTOVER, 1, {kind: 1}), lines)
 
     def test_short_lived_rows_of_other_appendices_are_kept_and_need_a_ttl(self):
         me, new = self.add(Person("me")), self.add(Person("new", verified=False))
@@ -1015,7 +1049,8 @@ class ErasureTest(unittest.TestCase):
                 ("identity", {"pk": "RT#new", "sk": "TOKEN", "accountId": me.id, "expiresAt": NOW + 99}),
                 ("identity", {"pk": "REVOKE_PENDING#" + me.id, "sk": "REVOKE"}),
                 ("identity", {"pk": acct, "sk": "AUDIT#new", "at": NOW}),
-                ("identity", {"pk": acct, "sk": "CONSENT_TERMS#2027-01"})):
+                ("identity", {"pk": acct, "sk": "CONSENT_TERMS#2027-01"}),
+                *(("identity", row) for _, row in self.product_rows(me))):
             self.put(table, row)
             self.refuses(me, tool.REFUSED, "FINISH_BLOCKED", self.finish_args(me))
             self.drop(table, row)
@@ -1229,10 +1264,12 @@ class ErasureTest(unittest.TestCase):
             "CRED#", tool.TERMS_CONSENT_PREFIX, *tool.SHORT_LIVED_ACCOUNT_ROWS, *tool.SHORT_LIVED_PARTITIONS,
             # 계정 번호가 없고 ttl로 만료되는 행. 이 도구는 지우지 않는다.
             "RL#", "CONSENT#", "OAUTHSTATE#", "LOGINFAIL-ANON#", "MAILLIMIT#", "DAY#",
-            # 다른 제품의 이용 자격과 일반 로그인 세션. 이 도구는 지우지 않고 멈춘다.
+            # 삭제할 때의 처리가 정해지지 않았다. 이 도구는 종류를 알리고 멈춘다(tool.UNDECIDED).
             "ENT#", "GSESS#", "GSESS_TOKEN#"})
         self.assertLessEqual(set(re.findall(r'_SK = "([A-Z]+)"', source)), {
             "PROFILE", "REVOKE", "LOGINFAIL", "EMAILCODE", "TOKEN", "SESSION", *tool.EMAIL_COUNTERS, *tool.SHORT_LIVED_ACCOUNT_ROWS})
+        # ENT# 아래에 다른 제품의 자격이 생기면 여기서 드러난다.
+        self.assertEqual(set(re.findall(r'"(ENT#[A-Za-z_-]*)"', source)), {tool.FINANCE_ENTITLEMENT_SK})
 
 
 if __name__ == "__main__":
