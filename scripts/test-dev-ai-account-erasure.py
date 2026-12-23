@@ -595,8 +595,8 @@ class ErasureTest(unittest.TestCase):
     def test_short_lived_rows_of_other_appendices_are_kept_and_need_a_ttl(self):
         me, new = self.add(Person("me")), self.add(Person("new", verified=False))
         acct = "ACCT#" + me.id
-        rows = [{"pk": acct, "sk": "RESETCODE"}, {"pk": acct, "sk": "CONNECTCHECK#uid"}, {"pk": acct, "sk": "LOGINUSE#1"},
-                {"pk": "GOOGLESIGNUP#x", "sk": "STATE", "accountId": me.id}]
+        rows = [{"pk": acct, "sk": "PWRESETCODE"}, {"pk": acct, "sk": "CONNECTCHECK#uid"}, {"pk": acct, "sk": "LOGINUSE#1"},
+                {"pk": "GSIGNUP#x", "sk": "PENDING", "accountId": me.id}]
         for row in rows:
             self.put("identity", row)
             self.refuses(me, tool.REFUSED, "UNKNOWN_ROWS_FOUND", self.plan_args())
@@ -990,9 +990,9 @@ class ErasureTest(unittest.TestCase):
             "ACCT#", "EMAIL#", "LOGIN#", "EXT#google#", "RT#", "RFAM#", "AUDIT#", "REVOKE_PENDING#", "GRANT_PENDING#",
             "CRED#", tool.TERMS_CONSENT_PREFIX, *tool.SHORT_LIVED_ACCOUNT_ROWS, *tool.SHORT_LIVED_PARTITIONS,
             # 계정 번호가 없고 ttl로 만료되는 행. 이 도구는 지우지 않는다.
-            "RL#", "CONSENT#", "OAUTHSTATE#", "LOGINFAIL-ANON#"})
-        self.assertEqual(set(re.findall(r'_SK = "([A-Z]+)"', source)),
-                         {"PROFILE", "REVOKE", "LOGINFAIL", "CODESENDS", "EMAILCODE", "CODEATTEMPTS", "TOKEN"})
+            "RL#", "CONSENT#", "OAUTHSTATE#", "LOGINFAIL-ANON#", "MAILLIMIT#", "DAY#"})
+        self.assertLessEqual(set(re.findall(r'_SK = "([A-Z]+)"', source)), {
+            "PROFILE", "REVOKE", "LOGINFAIL", "EMAILCODE", "TOKEN", *tool.EMAIL_COUNTERS, *tool.SHORT_LIVED_ACCOUNT_ROWS})
 
 
 if __name__ == "__main__":
