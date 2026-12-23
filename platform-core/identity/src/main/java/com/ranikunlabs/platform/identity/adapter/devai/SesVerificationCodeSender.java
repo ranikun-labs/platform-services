@@ -11,8 +11,10 @@ import software.amazon.awssdk.services.sesv2.model.EmailContent;
 import software.amazon.awssdk.services.sesv2.model.Message;
 import software.amazon.awssdk.services.sesv2.model.SendEmailRequest;
 
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * SES(SesV2Client) 인증 코드 발송. {@code sender=ses}로 명시했을 때만 연결된다(기본은 꺼짐).
@@ -24,31 +26,52 @@ public final class SesVerificationCodeSender implements VerificationCodeSender {
 
     private static final Logger LOG = LoggerFactory.getLogger(SesVerificationCodeSender.class);
     private static final String SUBJECT = "Dev AI verification code";
+    private static final String TEMPLATE_SUBJECT = "Dev AI 이메일 인증번호 안내";
+    private static final Pattern CODE = Pattern.compile("[0-9]{6}");
 
     private final Supplier<SesV2Client> clientFactory;
     private volatile SesV2Client client;
     private final String fromAddress;
+    /** null이면 글자 메일만 보낸다. */
+    private final DevAiMailTemplate template;
 
-    /** 클라이언트는 첫 발송 때 만든다(SnapStart init 단계에서 만들거나 지역·자격증명을 읽지 않는다). */
+    /** 글자 메일만 보낸다. */
     public SesVerificationCodeSender(Supplier<SesV2Client> clientFactory, String fromAddress) {
+        this(clientFactory, fromAddress, VerificationMailFormat.TEXT);
+    }
+
+    /**
+     * 클라이언트는 첫 발송 때 만든다(SnapStart init 단계에서 만들거나 지역·자격증명을 읽지 않는다).
+     * 메일 서식은 여기서 한 번만 읽고, 읽지 못하면 글자 메일로 보낸다.
+     */
+    public SesVerificationCodeSender(Supplier<SesV2Client> clientFactory, String fromAddress, VerificationMailFormat format) {
+        this(clientFactory, fromAddress, format::load);
+    }
+
+    SesVerificationCodeSender(Supplier<SesV2Client> clientFactory, String fromAddress, Supplier<DevAiMailTemplate> templateSource) {
         this.clientFactory = Objects.requireNonNull(clientFactory);
         if (fromAddress == null || fromAddress.isBlank()) {
             throw new IllegalArgumentException("from address is required");
         }
         this.fromAddress = fromAddress;
+        this.template = read(templateSource);
+    }
+
+    private static DevAiMailTemplate read(Supplier<DevAiMailTemplate> source) {
+        try {
+            return source.get();
+        } catch (RuntimeException failure) {
+            LOG.warn("mail template is unusable, sending text mail ({})", failure.getClass().getSimpleName());
+            return null;
+        }
     }
 
     @Override
     public void send(String normalizedEmail, String code, long ttlSeconds) throws SendFailedException {
-        // 문구는 임시다(제품 카피 미정). 코드 외 개인정보를 넣지 않는다.
-        String text = "Your verification code is " + code + ". It expires in " + Math.max(1, ttlSeconds / 60) + " minutes.";
         SendEmailRequest request = SendEmailRequest.builder()
                 .fromEmailAddress(fromAddress)
                 .destination(Destination.builder().toAddresses(normalizedEmail).build())
-                .content(EmailContent.builder().simple(Message.builder()
-                        .subject(Content.builder().data(SUBJECT).charset("UTF-8").build())
-                        .body(Body.builder().text(Content.builder().data(text).charset("UTF-8").build()).build())
-                        .build()).build())
+                .content(EmailContent.builder().simple(message(code, Math.max(1, ttlSeconds / 60))).build())
                 .build();
         try {
             client().sendEmail(request);
@@ -58,6 +81,26 @@ public final class SesVerificationCodeSender implements VerificationCodeSender {
             LOG.warn("SES send failed ({})", failure.getClass().getSimpleName());
             throw new SendFailedException("mail send failed");
         }
+    }
+
+    /** 보내기 전에 한 통을 정한다. 서식을 채우지 못하면 글자 메일이 그 한 통이다(발송이 실패한 뒤 바꿔 보내지 않는다). */
+    private Message message(String code, long minutes) {
+        if (template != null) {
+            try {
+                if (!CODE.matcher(code).matches()) {
+                    throw new IllegalArgumentException("unexpected code format");
+                }
+                return template.fill(TEMPLATE_SUBJECT, Map.of("CODE", code, "MINUTES", Long.toString(minutes)));
+            } catch (RuntimeException failure) {
+                LOG.warn("mail template could not be filled, sending text mail ({})", failure.getClass().getSimpleName());
+            }
+        }
+        // 코드 외 개인정보를 넣지 않는다.
+        String text = "Your verification code is " + code + ". It expires in " + minutes + " minutes.";
+        return Message.builder()
+                .subject(Content.builder().data(SUBJECT).charset("UTF-8").build())
+                .body(Body.builder().text(Content.builder().data(text).charset("UTF-8").build()).build())
+                .build();
     }
 
     private SesV2Client client() {
