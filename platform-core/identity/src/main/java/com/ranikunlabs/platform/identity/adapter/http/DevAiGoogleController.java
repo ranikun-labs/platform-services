@@ -2,6 +2,8 @@ package com.ranikunlabs.platform.identity.adapter.http;
 
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Callback;
+import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.ConfirmRequired;
+import com.ranikunlabs.platform.identity.application.devai.GoogleSignupService;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.ConsentEntry;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Failed;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService.Started;
@@ -48,6 +50,7 @@ public class DevAiGoogleController {
     public static final String STATE_COOKIE = "__Secure-devai_google_state";
     static final String STATE_COOKIE_PATH = "/api/v1/auth/dev-ai/google";
     static final String COMPLETE_PATH = "/login/google/complete";
+    static final String CONFIRM_PATH = "/login/google/confirm";
     static final long STATE_COOKIE_MAX_AGE_SECONDS = GoogleOidcLoginService.STATE_TTL_SECONDS;
 
     private static final Set<String> ENTRY_FIELDS = Set.of("clientId", "interactionUid", "bindingHash", "scope");
@@ -134,6 +137,11 @@ public class DevAiGoogleController {
         if (result instanceof Succeeded ok) {
             headers.add(HttpHeaders.SET_COOKIE, refreshCookie.issue(ok.refreshToken(), ok.refreshMaxAgeSeconds()));
             return redirect(completeUrl(ok.entry(), null), headers);
+        }
+        if (result instanceof ConfirmRequired confirm) {
+            // 주소에는 결과값만 넣는다. 이메일이나 대기 식별자는 넣지 않는다.
+            headers.add(HttpHeaders.SET_COOKIE, DevAiGoogleSignupController.cookie(confirm.pendingCookie(), GoogleSignupService.PENDING_SECONDS));
+            return redirect(feOrigin + CONFIRM_PATH + "?result=" + (confirm.newAccount() ? "signup_confirm" : "terms_confirm"), headers);
         }
         Failed failed = (Failed) result;
         return redirect(completeUrl(failed.entry(), failed.errorCode()), headers);

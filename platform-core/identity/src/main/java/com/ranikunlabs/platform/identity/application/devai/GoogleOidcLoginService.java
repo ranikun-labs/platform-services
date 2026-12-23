@@ -32,7 +32,8 @@ import java.util.UUID;
  * Dev AI "Google로 계속"(RPL-557, 최소 구현). 신규 가입과 기존 로그인을 같은 경로로 처리한다.
  *
  * <p>흐름: start가 state·PKCE·nonce(·동의 진입값)를 저장하고 Google로 보낸다. callback은 state를 1회 소비하고,
- * 결합 쿠키를 대조하고, code를 id_token으로 바꿔 claim을 검사한 뒤, 계정을 확정하고 세션을 연다.
+ * 결합 쿠키를 대조하고, code를 id_token으로 바꿔 claim을 검사한 뒤, 기존 계정이면 세션을 연다.
+ * 신규 이용자와 재동의가 필요한 이용자는 {@link GoogleSignupService}의 확인 화면으로 보낸다. 콜백은 계정을 만들지 않는다.
  * 세션은 이메일 로그인과 같은 {@link DevAiSessionService#openSession}으로 발급한다(ACTIVE + GRANTED만).
  *
  * <p>FE에 나가는 오류 코드는 5종뿐이다: {@code invalid_state}, {@code google_denied}, {@code email_in_use},
@@ -63,7 +64,6 @@ public class GoogleOidcLoginService {
     static final String REASON_STORE_UNAVAILABLE = "store_unavailable";
     static final String REASON_AUTH_TIME_STALE = "auth_time_stale";
     static final String REASON_SIGNUP_CLOSED = "signup_closed";
-    static final String REASON_TAKEOVER_REFUSED = "takeover_refused";
     static final String REASON_AUDIT_FAILED = "audit_failed";
 
     /** 감사 사건(계약 L.8). SIGNUP·PENDING_TAKEOVER는 가입 Transact가 쓴다. */
@@ -83,7 +83,15 @@ public class GoogleOidcLoginService {
         }
     }
 
-    public sealed interface Callback permits Succeeded, Failed {
+    public sealed interface Callback permits Succeeded, Failed, ConfirmRequired {
+    }
+
+    /** 계정도 세션도 만들지 않았다. 확인 화면에서 연령 확인과 약관 동의를 받아야 한다(부록 O.2). 원문 쿠키는 Set-Cookie에만 쓴다. */
+    public record ConfirmRequired(boolean newAccount, String pendingCookie) implements Callback {
+        @Override
+        public String toString() {
+            return "ConfirmRequired[newAccount=" + newAccount + "]";
+        }
     }
 
     /** 원문 refresh는 응답 쿠키에만 쓴다. */
@@ -102,18 +110,20 @@ public class GoogleOidcLoginService {
     private final GoogleTokenExchangePort google;
     private final GoogleAccountPort accounts;
     private final DevAiSessionService session;
+    private final GoogleSignupService signup;
     private final Clock clock;
     private final String googleClientId;
     private final String redirectUri;
     private final long clockSkewSeconds;
 
     public GoogleOidcLoginService(OAuthStatePort states, GoogleTokenExchangePort google, GoogleAccountPort accounts,
-                                  DevAiSessionService session, Clock clock, String googleClientId, String redirectUri,
+                                  DevAiSessionService session, GoogleSignupService signup, Clock clock, String googleClientId, String redirectUri,
                                   long clockSkewSeconds) {
         this.states = Objects.requireNonNull(states);
         this.google = Objects.requireNonNull(google);
         this.accounts = Objects.requireNonNull(accounts);
         this.session = Objects.requireNonNull(session);
+        this.signup = Objects.requireNonNull(signup);
         this.clock = Objects.requireNonNull(clock);
         this.googleClientId = Objects.requireNonNull(googleClientId);
         this.redirectUri = Objects.requireNonNull(redirectUri);
@@ -200,8 +210,7 @@ public class GoogleOidcLoginService {
         }
         GoogleAccountPort.Resolution resolution;
         try {
-            resolution = accounts.resolve(token.sub(), email.get(), SecureTokenGenerator.uuidV4(), now,
-                    emailAuthoritative(email.get(), token.hd()));
+            resolution = accounts.resolve(token.sub(), email.get(), emailAuthoritative(email.get(), token.hd()));
         } catch (AccountStatusStoreException unavailable) {
             return general(REASON_STORE_UNAVAILABLE, entry);
         }
@@ -210,13 +219,36 @@ public class GoogleOidcLoginService {
                 auditRefusal(inUse.accountId(), AUDIT_EMAIL_IN_USE, entry, now);
                 yield new Failed(EMAIL_IN_USE, entry);
             }
-            case GoogleAccountPort.TakeoverRefused ignored -> general(REASON_TAKEOVER_REFUSED, entry);
             case GoogleAccountPort.NotAuthoritative ignored -> general(REASON_EMAIL_NOT_AUTHORITATIVE, entry);
             // 가입 스위치가 꺼졌다. 리디렉트 흐름이라 HTTP 503 대신 일반 실패 코드로 돌리고, 사유는 로그에만 남긴다.
             case GoogleAccountPort.SignupClosed ignored -> general(REASON_SIGNUP_CLOSED, entry);
-            case GoogleAccountPort.Linked linked -> open(linked.accountId(), entry, now);
-            case GoogleAccountPort.Created created -> open(created.accountId(), entry, now);
+            case GoogleAccountPort.Linked linked -> existing(linked.accountId(), entry, now);
+            case GoogleAccountPort.SignupEligible ignored -> confirmation(true, () -> signup.openSignup(token.sub(), email.get(), entry), entry);
         };
+    }
+
+    /** 동의가 유효하면 바로 로그인한다. 다시 동의해야 하면 이용할 수 있는 계정인지 먼저 확인하고 재동의 대기를 만든다. */
+    private Callback existing(UUID accountId, ConsentEntry entry, long now) {
+        try {
+            if (!signup.needsAgreement(accountId)) {
+                return open(accountId, entry, now);
+            }
+            if (!signup.usable(accountId, clock.instant().getEpochSecond())) {
+                auditRefusal(accountId, AUDIT_NOT_GRANTED, entry, now);
+                return new Failed(NOT_GRANTED, entry);
+            }
+        } catch (AccountStatusStoreException unavailable) {
+            return general(REASON_STORE_UNAVAILABLE, entry);
+        }
+        return confirmation(false, () -> signup.openReagreement(accountId, entry), entry);
+    }
+
+    private static Callback confirmation(boolean newAccount, java.util.function.Supplier<String> pending, ConsentEntry entry) {
+        try {
+            return new ConfirmRequired(newAccount, pending.get());
+        } catch (AccountStatusStoreException unavailable) {
+            return general(REASON_STORE_UNAVAILABLE, entry);
+        }
     }
 
     /** 로그인 감사는 세션과 같은 트랜잭션에 기록한다. */
@@ -243,7 +275,7 @@ public class GoogleOidcLoginService {
         }
     }
 
-    private static String entryKind(ConsentEntry entry) {
+    static String entryKind(ConsentEntry entry) {
         return entry == null ? "web" : "connect";
     }
 

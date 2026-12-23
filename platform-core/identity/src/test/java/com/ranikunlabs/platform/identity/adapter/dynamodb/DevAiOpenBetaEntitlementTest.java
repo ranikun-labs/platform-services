@@ -338,10 +338,14 @@ class DevAiOpenBetaEntitlementTest {
         return new DynamoGoogleAccountAdapter(env.db, IDENTITY, STATUS, env.clock, email -> "k1#test", 0);
     }
 
+    private GoogleAccountPort.Confirmation googleSignup(UUID account) {
+        return GoogleSignups.confirm(env.db, IDENTITY, STATUS, google(), "sub-1", EMAIL, account, 1_000L);
+    }
+
     @Test
     void aNewVerifiedGoogleAccountIsCreatedWithAccess() {
         UUID account = UUID.randomUUID();
-        assertThat(google().resolve("sub-1", EMAIL, account, 1_000L, true)).isEqualTo(new GoogleAccountPort.Created(account));
+        assertThat(googleSignup(account)).isEqualTo(new GoogleAccountPort.Created(account));
         assertThat(env.status(account).get("accountStatus").s()).isEqualTo("ACTIVE");
         assertThat(env.status(account).get("devAiAccess").s()).isEqualTo("GRANTED");
         assertThat(audits(account)).singleElement().satisfies(audit -> {
@@ -354,11 +358,11 @@ class DevAiOpenBetaEntitlementTest {
     @Test
     void anExistingGoogleAccountLoginNeverGainsAccess() {
         UUID account = UUID.randomUUID();
-        google().resolve("sub-1", EMAIL, account, 1_000L, true);
+        googleSignup(account);
         // Open Beta 이전에 만들어진 계정: ACTIVE이고 값이 없다.
         var legacy = Map.of("accountId", s(account.toString()), "accountStatus", s("ACTIVE"), "version", n(1));
         env.db.putRaw(STATUS, legacy);
-        assertThat(google().resolve("sub-1", EMAIL, UUID.randomUUID(), 2_000L, true)).isEqualTo(new GoogleAccountPort.Linked(account));
+        assertThat(google().resolve("sub-1", EMAIL, true)).isEqualTo(new GoogleAccountPort.Linked(account));
         assertThat(env.status(account)).isEqualTo(legacy);
     }
 
@@ -367,18 +371,19 @@ class DevAiOpenBetaEntitlementTest {
         UUID account = UUID.randomUUID();
         var revoked = Map.of("accountId", s(account.toString()), "accountStatus", s("ACTIVE"), "version", n(3), "devAiAccess", s("REVOKED"));
         env.db.putRaw(STATUS, revoked);
-        assertThatThrownBy(() -> google().resolve("sub-1", EMAIL, account, 1_000L, true)).isInstanceOf(AccountStatusStoreException.class);
+        assertThatThrownBy(() -> googleSignup(account)).isInstanceOf(AccountStatusStoreException.class);
         assertThat(env.status(account)).isEqualTo(revoked);
-        assertThat(env.db.items(IDENTITY)).isEmpty();
+        assertThat(env.db.items(IDENTITY)).as("가입 대기만 남는다").singleElement()
+                .satisfies(i -> assertThat(i.get("pk").s()).startsWith("GSIGNUP#"));
     }
 
     @Test
     void googleSignupIsRefusedWhileARevokeMarkerIsOpen() {
         UUID account = UUID.randomUUID();
         env.db.putRaw(IDENTITY, Map.of("pk", s("REVOKE_PENDING#" + account), "sk", s("REVOKE"), "createdAt", n(1)));
-        assertThatThrownBy(() -> google().resolve("sub-1", EMAIL, account, 1_000L, true)).isInstanceOf(AccountStatusStoreException.class);
+        assertThatThrownBy(() -> googleSignup(account)).isInstanceOf(AccountStatusStoreException.class);
         assertThat(env.status(account)).isNull();
-        assertThat(env.db.itemCount(IDENTITY)).isEqualTo(1);
+        assertThat(env.db.itemCount(IDENTITY)).as("회수 표식과 가입 대기만 있다").isEqualTo(2);
     }
 
     /** 가입 스위치를 꺼도 이미 받은 코드로는 인증을 끝낼 수 있고, 그 계정은 자격도 받는다. */

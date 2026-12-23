@@ -57,9 +57,11 @@ class GoogleOidcLoginServiceTest {
     private final GoogleTokenExchangePort google = mock(GoogleTokenExchangePort.class);
     private final GoogleAccountPort accounts = mock(GoogleAccountPort.class);
     private final DevAiSessionService session = mock(DevAiSessionService.class);
+    /** 동의가 유효한 이용자(needsAgreement=false)를 기본으로 한다. */
+    private final GoogleSignupService signup = mock(GoogleSignupService.class);
 
     private GoogleOidcLoginService service() {
-        return new GoogleOidcLoginService(states, google, accounts, session, clock, CLIENT, REDIRECT, 10);
+        return new GoogleOidcLoginService(states, google, accounts, session, signup, clock, CLIENT, REDIRECT, 10);
     }
 
     private static String param(String url, String name) {
@@ -107,14 +109,14 @@ class GoogleOidcLoginServiceTest {
     }
 
     @Test
-    void newOrLinkedAccountGetsSessionAndStateIsSingleUse() {
+    void aLinkedAccountGetsSessionAndStateIsSingleUse() {
         UUID account = UUID.randomUUID();
         Started started = start();
         String state = param(started.authorizationUrl(), "state");
         String nonce = param(started.authorizationUrl(), "nonce");
         when(google.exchange(eq("code-1"), any(), eq(REDIRECT))).thenReturn(validToken(nonce, true));
-        when(accounts.resolve(eq("sub-1"), eq("user@gmail.com"), any(), anyLong(), anyBoolean()))
-                .thenReturn(new GoogleAccountPort.Created(account));
+        when(accounts.resolve(eq("sub-1"), eq("user@gmail.com"), anyBoolean()))
+                .thenReturn(new GoogleAccountPort.Linked(account));
         when(session.openSession(eq(account), any())).thenReturn(new DevAiSessionService.LoginSuccess(
                 new IssuedDevAiAccessToken("x", Instant.ofEpochSecond(NOW + 900)), "refresh-raw", 3600));
 
@@ -144,7 +146,7 @@ class GoogleOidcLoginServiceTest {
         when(google.exchange(any(), any(), any())).thenReturn(validToken(nonce, true, "u@gmail.com", null, NOW - 3600));
         var callback = service().complete("code-1", state, null, started.bindingCookie());
         assertThat(callback).isEqualTo(new Failed(GoogleOidcLoginService.INVALID_STATE, ENTRY));
-        verify(accounts, never()).resolve(any(), any(), any(), anyLong(), anyBoolean());
+        verify(accounts, never()).resolve(any(), any(), anyBoolean());
     }
 
     @Test
@@ -155,7 +157,7 @@ class GoogleOidcLoginServiceTest {
         when(google.exchange(any(), any(), any())).thenReturn(validToken(nonce, false));
         var callback = service().complete("code-1", state, null, started.bindingCookie());
         assertThat(callback).isEqualTo(new Failed(GoogleOidcLoginService.GENERAL_ERROR, ENTRY));
-        verify(accounts, never()).resolve(any(), any(), any(), anyLong(), anyBoolean());
+        verify(accounts, never()).resolve(any(), any(), anyBoolean());
     }
 
     @Test
@@ -164,7 +166,7 @@ class GoogleOidcLoginServiceTest {
         String state = param(started.authorizationUrl(), "state");
         String nonce = param(started.authorizationUrl(), "nonce");
         when(google.exchange(any(), any(), any())).thenReturn(validToken(nonce, true, "user@corp.example", null, NOW - 5));
-        when(accounts.resolve(any(), any(), any(), anyLong(), eq(false))).thenReturn(new GoogleAccountPort.NotAuthoritative());
+        when(accounts.resolve(any(), any(), eq(false))).thenReturn(new GoogleAccountPort.NotAuthoritative());
         var callback = service().complete("code-1", state, null, started.bindingCookie());
         assertThat(callback).isEqualTo(new Failed(GoogleOidcLoginService.GENERAL_ERROR, ENTRY));
         verify(session, never()).openSession(any(), any());
@@ -177,7 +179,7 @@ class GoogleOidcLoginServiceTest {
         String nonce = param(started.authorizationUrl(), "nonce");
         UUID account = UUID.randomUUID();
         when(google.exchange(any(), any(), any())).thenReturn(validToken(nonce, true, "user@corp.example", "corp.example", NOW - 5));
-        when(accounts.resolve(any(), any(), any(), anyLong(), eq(true))).thenReturn(new GoogleAccountPort.Created(account));
+        when(accounts.resolve(any(), any(), eq(true))).thenReturn(new GoogleAccountPort.Linked(account));
         when(session.openSession(eq(account), any())).thenReturn(new DevAiSessionService.LoginNotGranted());
         var callback = service().complete("code-1", state, null, started.bindingCookie());
         assertThat(callback).isEqualTo(new Failed(GoogleOidcLoginService.NOT_GRANTED, ENTRY));
@@ -189,7 +191,7 @@ class GoogleOidcLoginServiceTest {
         String state = param(started.authorizationUrl(), "state");
         String nonce = param(started.authorizationUrl(), "nonce");
         when(google.exchange(any(), any(), any())).thenReturn(validToken(nonce, true));
-        when(accounts.resolve(any(), any(), any(), anyLong(), anyBoolean())).thenReturn(new GoogleAccountPort.EmailInUse(UUID.randomUUID()));
+        when(accounts.resolve(any(), any(), anyBoolean())).thenReturn(new GoogleAccountPort.EmailInUse(UUID.randomUUID()));
         var callback = service().complete("code-1", state, null, started.bindingCookie());
         assertThat(callback).isEqualTo(new Failed(GoogleOidcLoginService.EMAIL_IN_USE, ENTRY));
         verify(session, never()).openSession(any(), any());
@@ -201,7 +203,7 @@ class GoogleOidcLoginServiceTest {
         String state = param(started.authorizationUrl(), "state");
         String nonce = param(started.authorizationUrl(), "nonce");
         when(google.exchange(any(), any(), any())).thenReturn(validToken(nonce, true));
-        when(accounts.resolve(any(), any(), any(), anyLong(), anyBoolean())).thenThrow(new AccountStatusStoreException("down", null));
+        when(accounts.resolve(any(), any(), anyBoolean())).thenThrow(new AccountStatusStoreException("down", null));
         var callback = service().complete("code-1", state, null, started.bindingCookie());
         assertThat(callback).isEqualTo(new Failed(GoogleOidcLoginService.GENERAL_ERROR, ENTRY));
     }
@@ -259,7 +261,7 @@ class GoogleOidcLoginServiceTest {
                 .when(accounts).recordRefusal(any(), any(), any(), anyLong());
         Started started = start();
         when(google.exchange(any(), any(), any())).thenReturn(validToken(param(started.authorizationUrl(), "nonce"), true));
-        when(accounts.resolve(any(), any(), any(), anyLong(), anyBoolean()))
+        when(accounts.resolve(any(), any(), anyBoolean()))
                 .thenReturn(new GoogleAccountPort.EmailInUse(UUID.randomUUID()));
         assertThat(service().complete("c", param(started.authorizationUrl(), "state"), null, started.bindingCookie()))
                 .isEqualTo(new Failed(GoogleOidcLoginService.EMAIL_IN_USE, ENTRY));
