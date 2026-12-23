@@ -970,6 +970,27 @@ class ErasureTest(unittest.TestCase):
             finish_again()
         self.assert_no_personal_data(me, self.other)
 
+    def test_inventory_confirms_accounts_that_were_already_erased_when_restored(self):
+        """runbook §3의 6번. 다시 지울 행이 없는 계정도 0건을 확인할 수 있고, 모르는 행이 있으면 드러난다."""
+        me = self.finishable(days=95)
+
+        def shown():
+            code, lines = self.run_tool(me, "inventory", *BASE)
+            self.assertEqual(code, tool.OK, lines)
+            found = lines[0]
+            return found["account_status"], found["rows"], found["history_rows"], found["finish_rows"], \
+                found["finish_blockers"]["unknown_rows"]
+        self.refuses(me, tool.NOTHING, "NOTHING_TO_ERASE", self.plan_args())
+        status, rows, history, final, unknown = shown()
+        self.assertEqual((status, rows, history, unknown), ("WITHDRAWN", {}, {}, 0))
+        self.assertTrue(final)
+
+        self.assertEqual(self.run_tool(me, *self.finish_args(me))[0], tool.OK)
+        self.assertEqual(self.start(me)[1], [{"stopped": "STATUS_ROW_MISSING"}])
+        self.assertEqual(shown(), (None, {}, {}, {}, 0))
+        self.put("identity", {"pk": "ACCT#" + me.id, "sk": "NEWKIND#1"})
+        self.assertEqual(shown()[-1], 1)
+
     def test_finish_is_blocked_by_anything_unfinished(self):
         me = self.finishable()
         acct = "ACCT#" + me.id
