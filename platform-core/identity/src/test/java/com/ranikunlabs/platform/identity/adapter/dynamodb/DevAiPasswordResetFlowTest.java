@@ -119,6 +119,7 @@ class DevAiPasswordResetFlowTest {
                 .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("local", "local"))).build();
         createTable(STATUS, "accountId");
         createTable(IDENTITY, "pk", "sk");
+        createTable("handoff", "nonceHash");
     }
 
     private static void createTable(String name, String... keys) {
@@ -188,6 +189,67 @@ class DevAiPasswordResetFlowTest {
         SecurityFilterChain everythingElse(HttpSecurity http) throws Exception {
             return http.authorizeHttpRequests(requests -> requests.anyRequest().authenticated()).build();
         }
+    }
+
+    /** 재설정이 막아야 하는 동의·해제 경로(부록 P.6). 운영에서는 계정 상태 설정이 만드는 Bean을 직접 만든다. */
+    @Configuration(proxyBeanMethods = false)
+    @Import({com.ranikunlabs.platform.identity.DevAiConsentTokenStoreConfiguration.class,
+            com.ranikunlabs.platform.identity.adapter.http.DevAiConsentHttpConfiguration.class,
+            com.ranikunlabs.platform.identity.adapter.http.DevAiDisconnectHttpConfiguration.class})
+    static class ConnectRoutes {
+        @Bean
+        com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort mirror(DynamoDbClient dynamo, Clock clock) {
+            return new DynamoAccountStatusMirrorAdapter(dynamo, STATUS, clock);
+        }
+
+        @Bean
+        com.ranikunlabs.platform.identity.application.handoff.IdentityBridgeHandoffService handoff(
+                com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort mirror, DynamoDbClient dynamo,
+                DynamoConsentConfirmTokenAdapter tokens, Clock clock) {
+            return new com.ranikunlabs.platform.identity.application.handoff.IdentityBridgeHandoffService(mirror,
+                    new DynamoIdentityHandoffAdapter(dynamo, "handoff"), tokens, tokens, clock, SKEW, new java.security.SecureRandom(), true);
+        }
+    }
+
+    /** P-T17: 재설정 전에 발급된 access는 만료 전이라도 동의 확정과 연결 해제에 쓸 수 없다. 재설정 뒤의 로그인은 쓸 수 있다. */
+    @Test
+    void anAccessIssuedBeforeTheResetIsRefusedByConsentAndDisconnect() {
+        runner("platform.identity.dev-ai.consent-confirm.enabled=true", "platform.identity.disconnect.enabled=true",
+                "platform.identity.dev-ai.fe-origin=" + ORIGIN, "platform.identity.dev-ai.consent-clients[0].client-id=client-42",
+                "platform.identity.dev-ai.consent-clients[0].name=Test App", "platform.identity.dev-ai.consent-clients[0].scopes-cap=read write")
+                .withUserConfiguration(ConnectRoutes.class).run(context -> {
+                    assertThat(context).hasNotFailed();
+                    App app = new App((WebApplicationContext) context.getSourceApplicationContext());
+                    User user = user();
+                    String before = ((LoginSuccess) app.services.session().login(user.loginId, OLD)).access().value();
+                    assertThat(disconnect(app, before)).startsWith("200 ");
+                    assertThat(consentConfirm(app, before)).as("인증은 통과하고 동의 토큰에서 거부된다").startsWith("403 ");
+
+                    assertThat(app.confirm(user.email, app.codeFor(user), NEW).getStatus()).isEqualTo(200);
+                    clock.now = clock.now.plusSeconds(SKEW + 1);
+                    assertThat(disconnect(app, before)).isEqualTo("401 {\"error\":\"UNAUTHENTICATED\"}");
+                    assertThat(consentConfirm(app, before)).isEqualTo("401 {\"error\":\"UNAUTHENTICATED\"}");
+
+                    String after = ((LoginSuccess) app.services.session().login(user.loginId, NEW)).access().value();
+                    assertThat(disconnect(app, after)).startsWith("200 ");
+                    assertThat(consentConfirm(app, after)).startsWith("403 ");
+                });
+    }
+
+    private static String disconnect(App app, String access) throws Exception {
+        return connectRoute(app, "disconnect/handoff", access, "{\"clientId\":\"client-42\",\"disconnectKey\":\"key-" + UUID.randomUUID()
+                + "\",\"bindingHash\":\"" + "c".repeat(64) + "\",\"interactionUid\":\"uid-A\"}");
+    }
+
+    private static String consentConfirm(App app, String access) throws Exception {
+        return connectRoute(app, "consent/confirm", access, "{\"clientId\":\"client-42\",\"interactionUid\":\"uid-A\",\"bindingHash\":\""
+                + "c".repeat(64) + "\",\"consentToken\":\"" + "x".repeat(43) + "\",\"scope\":\"read write\"}");
+    }
+
+    private static String connectRoute(App app, String path, String access, String json) throws Exception {
+        var response = app.mvc.perform(post("/api/v1/auth/dev-ai/" + path).contentType(MediaType.APPLICATION_JSON).header("Origin", ORIGIN)
+                .header("Authorization", "Bearer " + access).content(json)).andReturn().getResponse();
+        return response.getStatus() + " " + response.getContentAsString();
     }
 
     private WebApplicationContextRunner runner(String... extra) {
