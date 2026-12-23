@@ -190,11 +190,13 @@ class DynamoDocumentHubStoreIntegrationTest {
     void accountClosedAfterTheCheckRejectsEveryWrite() {
         Document document = document("b");
         CategoryId empty = category("빈 곳");
+        store.createDocument(createSame(account, document.categoryId(), "같은 글", "first"));
         List<Write> writes = List.of(
                 late -> late.createCategory(createCategory("새것", "n", LIMITS)),
                 late -> late.renameCategory(rename(empty, 1, "새것")),
                 late -> late.deleteCategory(account, empty, 1),
                 late -> late.createDocument(create(empty, "t", "b", "n", LIMITS)),
+                late -> late.createDocument(createSame(account, document.categoryId(), "같은 글", "n")),
                 late -> late.updateDocument(update(document.id(), 1, content("늘어난 내용"), LIMITS)),
                 late -> late.updateDocument(update(document.id(), 1, content(""), LIMITS)),
                 late -> late.updateDocument(update(document.id(), 1, move(empty), LIMITS)),
