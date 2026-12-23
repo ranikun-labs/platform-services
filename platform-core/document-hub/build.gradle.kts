@@ -24,6 +24,8 @@ dependencies {
     // 문서 허브 표의 어댑터(RPL-633). SDK 타입은 adapter.dynamodb 밖으로 나가지 않는다. 버전은 identity와 같다.
     implementation(platform("software.amazon.awssdk:bom:2.60.3"))
     implementation("software.amazon.awssdk:dynamodb")
+    // Identity의 본인 확인 호출용. SDK 타입은 adapter.identity 밖으로 나가지 않는다.
+    implementation("software.amazon.awssdk:lambda")
     implementation("org.slf4j:slf4j-api")
 
     testImplementation("org.junit.jupiter:junit-jupiter")
