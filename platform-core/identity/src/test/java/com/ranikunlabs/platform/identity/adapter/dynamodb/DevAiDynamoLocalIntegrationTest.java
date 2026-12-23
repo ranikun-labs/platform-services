@@ -154,6 +154,8 @@ class DevAiDynamoLocalIntegrationTest {
                         "platform.identity.dev-ai-auth.email-key-id=k1",
                         "platform.identity.dev-ai-auth.allowed-origins[0]=https://fe.example.test",
                         "platform.identity.dev-ai-auth.sender=dev",
+                            "platform.identity.dev-ai-auth.terms=1.0|2020-01-01|reagree",
+                            "platform.identity.dev-ai-auth.privacy-notice-version=1.0",
                         "platform.identity.dev-ai-auth.pending-window-seconds=86400",
                         "platform.identity.dev-ai-auth.code-ttl-seconds=600",
                         "platform.identity.dev-ai-auth.max-attempts=3",
@@ -181,7 +183,7 @@ class DevAiDynamoLocalIntegrationTest {
         withServices((services, clock) -> {
             String loginId = unique("real");
             String email = loginId + "@example.com";
-            assertThat(services.signup().signup(loginId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED)).isInstanceOf(DevAiSignupService.Created.class);
             assertThat(services.verification().request(loginId)).isEqualTo(RequestResult.ACCEPTED);
             String code = DevMailboxes.of(services).peek(email).orElseThrow();
             // 5개 항목 Transact(코드 소비, ACTIVE+GRANTED, verifiedAt, 감사, 회수 표식 확인)가 실제 엔진에서 한 번에 통과한다(RPL-446).
@@ -208,7 +210,7 @@ class DevAiDynamoLocalIntegrationTest {
                 for (int round = 0; round < 10; round++) {
                     String loginId = unique("revrace");
                     String email = loginId + "@example.com";
-                    services.signup().signup(loginId, email, "correct-horse");
+                    services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
                     services.verification().request(loginId);
                     String code = DevMailboxes.of(services).peek(email).orElseThrow();
                     UUID account = accountOf(loginId);
@@ -304,7 +306,7 @@ class DevAiDynamoLocalIntegrationTest {
         withServices((services, clock) -> {
             String loginId = unique("race");
             String email = loginId + "@example.com";
-            services.signup().signup(loginId, email, "correct-horse");
+            services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
             services.verification().request(loginId);
             String right = DevMailboxes.of(services).peek(email).orElseThrow();
             String wrong = right.equals("000000") ? "000001" : "000000";
@@ -333,7 +335,7 @@ class DevAiDynamoLocalIntegrationTest {
         withServices((services, clock) -> {
             String loginId = unique("reissue");
             String email = loginId + "@example.com";
-            services.signup().signup(loginId, email, "correct-horse");
+            services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
             services.verification().request(loginId);
             String first = DevMailboxes.of(services).peek(email).orElseThrow();
             String wrong = first.equals("000000") ? "000001" : "000000";
@@ -352,11 +354,11 @@ class DevAiDynamoLocalIntegrationTest {
             String oldId = unique("old");
             String newId = unique("new");
             String email = "shared-" + UUID.randomUUID().toString().substring(0, 8) + "@example.com";
-            assertThat(services.signup().signup(oldId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(services.signup().signup(oldId, email, "correct-horse", DevMailboxes.AGREED)).isInstanceOf(DevAiSignupService.Created.class);
             services.verification().request(oldId);
             String oldCode = DevMailboxes.of(services).peek(email).orElseThrow();
             clock.now = clock.now.plusSeconds(86_400 + 5);
-            assertThat(services.signup().signup(newId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(services.signup().signup(newId, email, "correct-horse", DevMailboxes.AGREED)).isInstanceOf(DevAiSignupService.Created.class);
             // 잠금을 빼앗긴 옛 계정의 confirm은 실제 엔진에서도 Transact 조건(EMAIL# 소유자) 때문에 거부된다.
             assertThat(services.verification().confirm(oldId, oldCode)).isEqualTo(ConfirmOutcome.REJECTED);
             UUID oldAccount = accountOf(oldId);
@@ -369,7 +371,7 @@ class DevAiDynamoLocalIntegrationTest {
         withServices((services, clock) -> {
             String loginId = unique("burst");
             String email = loginId + "@example.com";
-            services.signup().signup(loginId, email, "correct-horse");
+            services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
             services.verification().request(loginId);
             assertThat(DevMailboxes.of(services).sentCount(email)).isEqualTo(1);
             clock.now = clock.now.plusSeconds(5);
@@ -396,7 +398,7 @@ class DevAiDynamoLocalIntegrationTest {
     // ---- G4 동의 토큰 단일 소비 ------------------------------------------------------
 
     private static ConsentConfirmTokenPort.Claim claim(String token, UUID account, String scope) {
-        return new ConsentConfirmTokenPort.Claim(token, account, "client-42", "interaction-uid-0001", "b".repeat(64), scope);
+        return new ConsentConfirmTokenPort.Claim(token, account, "client-42", "interaction-uid-0001", "b".repeat(64), scope, com.ranikunlabs.platform.identity.core.LoginEvidence.password(1_800_000_000L, "interaction-uid-0001", "r"));
     }
 
     @Test
@@ -459,21 +461,166 @@ class DevAiDynamoLocalIntegrationTest {
                 Instant.now().getEpochSecond() + 3600, 1L, "client-42", "interaction-uid-0001", "read write"))).isFalse();
     }
 
-    /** 감사가 함께 들어가는 세션 트랜잭션이 실제 엔진에서 통과한다. */
+    /** 인수 조건(상태·자격·회수 표식)이 실제 엔진에서도 같은 트랜잭션으로 판정된다. 정지가 먼저면 인수가 없고, 정지는 항상 남는다. */
     @Test
-    void googleSessionWithAuditOpensOnTheRealEngine() {
+    void takeoverAndSuspensionAtTheSameTimeKeepTheSuspensionOnTheRealEngine() {
+        withServices((services, clock) -> {
+            var iam = new IamBoundedDynamoDb(client);
+            for (int round = 0; round < 10; round++) {
+                String loginId = unique("take");
+                String email = loginId + "@gmail.com";
+                services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
+                UUID earlier = accountOf(loginId);
+                String index = "k9#" + UUID.randomUUID();
+                var lockKey = Map.of("pk", s("EMAIL#" + index), "sk", s("OWNER"));
+                client.putItem(b -> b.tableName(IDENTITY).item(Map.of("pk", lockKey.get("pk"), "sk", lockKey.get("sk"),
+                        "accountId", s(earlier.toString()))));
+                var google = new DynamoGoogleAccountAdapter(iam.client(), IDENTITY, STATUS, clock, e -> index, 5);
+                String sub = UUID.randomUUID().toString();
+                UUID candidate = UUID.randomUUID();
+                long now = clock.instant().getEpochSecond();
+                boolean suspendFirst = round == 0;
+                Runnable suspend = () -> client.updateItem(b -> b.tableName(STATUS).key(Map.of("accountId", s(earlier.toString())))
+                        .updateExpression("SET accountStatus = :s").expressionAttributeValues(Map.of(":s", s("SUSPENDED"))));
+                if (suspendFirst) {
+                    suspend.run();
+                }
+                try (var pool = Executors.newFixedThreadPool(2)) {
+                    var taken = pool.submit(() -> GoogleSignups.confirm(iam.client(), IDENTITY, STATUS, google, sub, email, candidate, now));
+                    var suspended = pool.submit(suspend);
+                    boolean created;
+                    try {
+                        created = taken.get() instanceof com.ranikunlabs.platform.identity.application.port.devai.GoogleAccountPort.Created;
+                    } catch (java.util.concurrent.ExecutionException conflict) {
+                        assertThat(conflict).hasCauseInstanceOf(
+                                com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException.class);
+                        created = false;
+                    }
+                    try {
+                        suspended.get();
+                    } catch (java.util.concurrent.ExecutionException conflict) {
+                        // 단일 UpdateItem이 트랜잭션과 부딪히면 엔진이 거부할 수 있다. 운영자처럼 다시 실행한다.
+                        suspend.run();
+                    }
+                    if (suspendFirst) {
+                        assertThat(created).isFalse();
+                    }
+                    assertThat(item(IDENTITY, lockKey).get("accountId").s()).isEqualTo((created ? candidate : earlier).toString());
+                    assertThat(item(IDENTITY, Map.of("pk", s("EXT#google#" + sub), "sk", s("OWNER"))).isEmpty()).isNotEqualTo(created);
+                    assertThat(item(STATUS, Map.of("accountId", s(earlier.toString()))).get("accountStatus").s()).isEqualTo("SUSPENDED");
+                }
+            }
+        });
+    }
+
+    /** 감사가 함께 들어가는 세션 트랜잭션과 회전이 실제 엔진에서 통과하고 로그인 증거가 유지된다. */
+    @Test
+    void googleSessionWithAuditOpensAndRotatesKeepingItsEvidenceOnTheRealEngine() {
         withServices((services, clock) -> {
             var iam = new IamBoundedDynamoDb(client);
             UUID account = UUID.randomUUID();
             String sub = UUID.randomUUID().toString();
-            new DynamoGoogleAccountAdapter(iam.client(), IDENTITY, STATUS, clock, e -> "k9#" + sub, 5)
-                    .resolve(sub, "real@gmail.com", account, clock.instant().getEpochSecond(), true);
+            GoogleSignups.confirm(iam.client(), IDENTITY, STATUS,
+                    new DynamoGoogleAccountAdapter(iam.client(), IDENTITY, STATUS, clock, e -> "k9#" + sub, 5),
+                    sub, "real@gmail.com", account, clock.instant().getEpochSecond());
+            assertThat(item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("CONSENT_TERMS#1.0"))).get("channel").s()).isEqualTo("google");
+            // 재동의도 실제 엔진에서 한 번만 되고, 같은 버전의 기록은 하나다.
+            var pendings = new DynamoGoogleSignupPendingAdapter(iam.client(), IDENTITY, STATUS, 5);
+            long now = clock.instant().getEpochSecond();
+            for (String version : new String[] {"2.0", "2.0"}) {
+                String hash = UUID.randomUUID().toString();
+                pendings.save(hash, new com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Pending(
+                        com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Kind.REAGREEMENT,
+                        null, null, account, null, null, null, null, now, now + 600));
+                var consent = new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent(version, "1.0", "google", false, now);
+                assertThat(pendings.confirmReagreement(hash, account, now, consent, "web", now))
+                        .isEqualTo(com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Reagreement.DONE);
+                assertThat(pendings.confirmReagreement(hash, account, now, consent, "web", now))
+                        .isEqualTo(com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Reagreement.EXPIRED);
+            }
             var families = new DynamoRefreshTokenAdapter(iam.client(), IDENTITY, STATUS, clock, 5);
+            var evidence = com.ranikunlabs.platform.identity.core.LoginEvidence.google(now - 42, "uid-A", "login-ref");
             var first = com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-1");
-            assertThat(families.open(account, first, new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening(new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening.Audit("DEV_AI_GOOGLE_LOGIN", "connect"))))
+            assertThat(families.open(account, first, new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening(evidence,
+                    new com.ranikunlabs.platform.identity.application.port.devai.SessionOpening.Audit("DEV_AI_GOOGLE_LOGIN", "connect", null))))
                     .isInstanceOf(com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.OpenResult.Opened.class);
-            assertThat(families.rotate(first, com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-2")))
-                    .isInstanceOf(com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.RotationResult.Rotated.class);
+            clock.now = clock.now.plusSeconds(30);
+            var second = com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-2");
+            var rotated = (com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.RotationResult.Rotated) families.rotate(first, second);
+            assertThat(rotated.login()).isEqualTo(evidence);
+            var again = (com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilyPort.RotationResult.Rotated)
+                    families.rotate(second, com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial.fromRawToken(sub + "-3"));
+            assertThat(again.login()).isEqualTo(evidence);
+        });
+    }
+
+    @Test
+    void oneLoginServesOneConnectionRequestOnTheRealEngine() {
+        withServices((services, clock) -> {
+            var adapter = new DynamoConsentConfirmTokenAdapter(new IamBoundedDynamoDb(client).client(), IDENTITY, clock);
+            UUID account = UUID.randomUUID();
+            long at = clock.instant().getEpochSecond();
+            String bearer = "b".repeat(64);
+            java.util.function.BiFunction<String, String, ConsentConfirmTokenPort.Outcome> confirm = (token, uid) -> adapter.consume(
+                    new ConsentConfirmTokenPort.Claim(token, account, "client-42", uid, bearer, "read write", com.ranikunlabs.platform.identity.core.LoginEvidence.password(at, uid, "r")));
+            for (int retry = 0; retry < 2; retry++) {
+                assertThat(confirm.apply(adapter.issue(account, "client-42", "uid-A", bearer, "read write"), "uid-A"))
+                        .isEqualTo(ConsentConfirmTokenPort.Outcome.CONSUMED);
+            }
+            String other = adapter.issue(account, "client-42", "uid-B", bearer, "read write");
+            assertThat(confirm.apply(other, "uid-B")).isEqualTo(ConsentConfirmTokenPort.Outcome.LOGIN_ALREADY_USED);
+            assertThat(adapter.consume(new ConsentConfirmTokenPort.Claim(other, account, "client-42", "uid-B", bearer, "read write", com.ranikunlabs.platform.identity.core.LoginEvidence.password(at + 1, "uid-B", "r"))))
+                    .as("거부된 확정은 토큰을 소비하지 않는다").isEqualTo(ConsentConfirmTokenPort.Outcome.CONSUMED);
+        });
+    }
+
+    /** 연결 확인(부록 M.7)의 조건식을 실제 엔진에서 돌린다. 쓰는 동작은 허용된 네 가지뿐이다. */
+    @Test
+    void theConnectConfirmationRunsOnTheRealEngineWithTheFourAllowedActions() {
+        withServices((services, clock) -> {
+            var iam = new IamBoundedDynamoDb(client);
+            var store = new DynamoConnectCodeStore(iam.client(), IDENTITY, email -> "k1#" + email, 5);
+            var tokens = new DynamoConsentConfirmTokenAdapter(iam.client(), IDENTITY, clock);
+            UUID account = UUID.randomUUID();
+            String email = unique("connect") + "@example.com";
+            long now = clock.instant().getEpochSecond();
+            var key = new com.ranikunlabs.platform.identity.application.port.devai.ConnectCodeStore.Key(account, "uid-A");
+            java.util.function.BiFunction<String, Integer, com.ranikunlabs.platform.identity.application.port.devai.ConnectCodeStore.Check> check =
+                    (hash, sends) -> new com.ranikunlabs.platform.identity.application.port.devai.ConnectCodeStore.Check(
+                            "client-42", "ref-1", hash, now + 300, 0, sends, now, null);
+            assertThat(store.find(key)).isEmpty();
+            assertThat(store.saveCode(key, null, check.apply("h1", 1))).isTrue();
+            assertThat(store.saveCode(key, null, check.apply("h0", 1))).as("동시 첫 발송").isFalse();
+            var first = store.find(key).orElseThrow();
+            assertThat(store.raiseAttempts(key, first)).isTrue();
+            assertThat(store.raiseAttempts(key, first)).isFalse();
+            assertThat(store.saveCode(key, first, check.apply("h2", 2))).isTrue();
+            assertThat(store.markVerified(key, first, now)).as("바뀐 코드").isFalse();
+            var second = store.find(key).orElseThrow();
+            assertThat(second.attempts()).as("재발송은 시도 횟수를 되돌리지 않는다").isEqualTo(1);
+            assertThat(store.markVerified(key, second, now + 300)).as("만료").isFalse();
+
+            var login = com.ranikunlabs.platform.identity.core.LoginEvidence.google(now, "uid-A", "ref-1");
+            String bearer = "b".repeat(64);
+            String token = tokens.issue(account, "client-42", "uid-A", bearer, "read write");
+            var claim = new ConsentConfirmTokenPort.Claim(token, account, "client-42", "uid-A", bearer, "read write", login);
+            assertThat(tokens.connectConfirmed(account, "client-42", "uid-A", "ref-1")).isFalse();
+            assertThat(tokens.consume(claim)).isEqualTo(ConsentConfirmTokenPort.Outcome.CONNECT_NOT_CONFIRMED);
+            assertThat(store.markVerified(key, second, now)).isTrue();
+            assertThat(store.markVerified(key, second, now)).isFalse();
+            assertThat(store.saveCode(key, second, check.apply("h3", 3))).as("확인을 덮어쓰지 않는다").isFalse();
+            assertThat(tokens.connectConfirmed(account, "client-42", "uid-A", "ref-1")).isTrue();
+            assertThat(tokens.connectConfirmed(account, "client-42", "uid-A", "ref-2")).isFalse();
+            assertThat(tokens.consume(claim)).isEqualTo(ConsentConfirmTokenPort.Outcome.CONSUMED);
+            assertThat(tokens.consume(claim)).isEqualTo(ConsentConfirmTokenPort.Outcome.INVALID);
+
+            for (int i = 0; i < 10; i++) {
+                assertThat(store.reserveSend(email, now)).isTrue();
+            }
+            assertThat(store.reserveSend(email, now)).isFalse();
+            assertThat(store.attemptsExhausted(email, now)).isFalse();
+            store.audit(account, "DEV_AI_CONNECT_CODE_SENT", "client-42", true, now);
+            assertThat(iam.used()).isSubsetOf(IamBoundedDynamoDb.GET, IamBoundedDynamoDb.PUT, IamBoundedDynamoDb.UPDATE, IamBoundedDynamoDb.CHECK);
         });
     }
 }

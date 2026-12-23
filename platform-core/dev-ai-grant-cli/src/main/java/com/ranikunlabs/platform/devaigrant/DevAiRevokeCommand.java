@@ -2,7 +2,6 @@ package com.ranikunlabs.platform.devaigrant;
 
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService;
 import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorRevokeResult;
-import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessService;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorConflictException;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
@@ -22,7 +21,7 @@ import java.util.regex.Pattern;
  * account id and its status, and writes nothing. With {@code --execute} it calls
  * {@code AccountStatusCommandService.revokeDevAiByOperator} once. That method owns the decision and the audit write.
  *
- * <p>Gates follow {@link DevAiGrantCommand}: exact argument shape, DynamoDB store mode, trusted SSM target, operator
+ * <p>Gates follow {@link DevAiGrantCommand}: exact argument shape, then {@link OperatorGate}: DynamoDB store mode, trusted SSM target, operator
  * role, STS account, {@code PLATFORM_ENVIRONMENT=dev}, and the account-status feature flag. The reason is checked
  * before any gate and is never printed. The email and the reason do not appear in output.
  *
@@ -49,13 +48,12 @@ public final class DevAiRevokeCommand {
     static final String USAGE = "사용법: revoke --account-id <UUID> --reason <사유 1~200자> [--execute]";
     static final String OPERATION = "REVOKE";
 
-    private static final Pattern UUID_TEXT = Pattern.compile(
+    static final Pattern UUID_TEXT = Pattern.compile(
             "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
 
-    private final CallerIdentityPort caller;
+    private final OperatorGate gate;
     private final RevokeExecutor executor;
     private final DevAiAuditPort audit;
-    private final TrustedParameterSource parameters;
     private final PrintStream out;
     private final PrintStream err;
 
@@ -67,10 +65,9 @@ public final class DevAiRevokeCommand {
             PrintStream out,
             PrintStream err
     ) {
-        this.caller = Objects.requireNonNull(caller);
+        this.gate = new OperatorGate(caller, parameters);
         this.executor = Objects.requireNonNull(executor);
         this.audit = Objects.requireNonNull(audit);
-        this.parameters = Objects.requireNonNull(parameters);
         this.out = Objects.requireNonNull(out);
         this.err = Objects.requireNonNull(err);
     }
@@ -93,45 +90,12 @@ public final class DevAiRevokeCommand {
             return EXIT_USAGE;
         }
 
-        if (StoreMode.fromEnvironment(env.get(StoreMode.ENV_IDENTITY_STORE)).orElse(null) != StoreMode.DYNAMODB) {
-            return deny(accountId, "DENIED_CONFIG", null,
-                    StoreMode.ENV_IDENTITY_STORE + "가 dynamodb일 때만 회수합니다. 다른 값은 거부합니다.");
+        OperatorGate.Decision decision = gate.check(env);
+        if (decision.denied()) {
+            return deny(accountId, decision.deniedOutcome(), decision.operator(), decision.message());
         }
-
-        TrustedDevTarget target;
-        try {
-            target = TrustedDevTarget.load(parameters, StoreMode.DYNAMODB);
-        } catch (ParameterUnavailableException refused) {
-            return deny(accountId, "DENIED_CONFIG", null, refused.getMessage());
-        } catch (RuntimeException failure) {
-            return deny(accountId, "DENIED_CONFIG", null, "SSM 값을 읽지 못해 거부합니다.");
-        }
-
-        CallerIdentityPort.CallerIdentity identity;
-        try {
-            identity = caller.currentCaller();
-        } catch (RuntimeException failure) {
-            return deny(accountId, "DENIED_PRINCIPAL", null, "실행 주체를 확인하지 못해 거부합니다. 인증 상태를 확인하세요.");
-        }
-        String verifiedOperator = identity == null || !DevAiAccessService.isValidOperator(identity.arn())
-                ? null : identity.arn();
-        if (verifiedOperator == null) {
-            return deny(accountId, "DENIED_PRINCIPAL", null, "실행 주체 ARN 형식이 올바르지 않아 거부합니다.");
-        }
-        if (!OperatorRoleArn.matchesAnyTrustedRole(verifiedOperator, target.operatorRoleArns())) {
-            return deny(accountId, "DENIED_PRINCIPAL", verifiedOperator, "허용 목록에 없는 실행 주체라서 거부합니다.");
-        }
-        if (!target.accountId().equals(identity.account())) {
-            return deny(accountId, "DENIED_TARGET", verifiedOperator, "STS 계정이 DEV 대상 계정과 달라서 거부합니다.");
-        }
-        if (!DevAiGrantCommand.ALLOWED_ENVIRONMENT.equals(env.get(DevAiGrantCommand.ENV_ENVIRONMENT))) {
-            return deny(accountId, "DENIED_ENVIRONMENT", verifiedOperator,
-                    "허용되지 않은 환경(" + DevAiGrantCommand.ENV_ENVIRONMENT + ")이라서 거부합니다. dev에서만 실행합니다.");
-        }
-        if (!"true".equals(env.get(DevAiGrantCommand.ENV_ACCOUNT_STATUS_ENABLED))) {
-            return deny(accountId, "DENIED_FEATURE_OFF", verifiedOperator,
-                    DevAiGrantCommand.ENV_ACCOUNT_STATUS_ENABLED + "가 true가 아니라서 거부합니다.");
-        }
+        String verifiedOperator = decision.operator();
+        TrustedDevTarget target = decision.target();
 
         if (!execute) {
             return confirm(accountId, verifiedOperator, target);

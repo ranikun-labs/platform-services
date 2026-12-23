@@ -35,6 +35,9 @@ import java.util.Set;
 @org.springframework.web.bind.annotation.RestController
 public class DevAiAuthController {
 
+    /** 동의 토큰 발급·확정과 같은 형식. */
+    private static final java.util.regex.Pattern INTERACTION_UID = java.util.regex.Pattern.compile("^[\\x21-\\x7e]{1,128}$");
+
     public static final String SIGNUP = "/api/v1/auth/dev-ai/signup";
     public static final String VERIFY_REQUEST = "/api/v1/auth/dev-ai/email-verification/request";
     public static final String VERIFY_CONFIRM = "/api/v1/auth/dev-ai/email-verification/confirm";
@@ -75,8 +78,19 @@ public class DevAiAuthController {
         if (!signupEnabled) {
             return signupClosed();
         }
-        Map<String, String> in = strict(body, Set.of("loginId", "email", "password"));
-        return switch (signup.signup(in.get("loginId"), in.get("email"), in.get("password"))) {
+        if (body == null) {
+            throw new InvalidBodyException();
+        }
+        // 확인 필드는 불리언이 섞여 있어 따로 읽는다. 나머지 필드 규칙(정확히 세 개, 모두 문자열)은 그대로다.
+        DevAiAgreementBody agreement = DevAiAgreementBody.from(body);
+        java.util.HashMap<String, Object> rest = new java.util.HashMap<>(body);
+        rest.keySet().removeAll(DevAiAgreementBody.FIELDS);
+        Map<String, String> in = strict(rest, Set.of("loginId", "email", "password"));
+        return switch (signup.signup(in.get("loginId"), in.get("email"), in.get("password"), new DevAiSignupService.Agreement(
+                agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion()))) {
+            case DevAiSignupService.ConsentRequired ignored -> error(HttpStatus.BAD_REQUEST, "SIGNUP_CONSENT_REQUIRED");
+            case DevAiSignupService.TermsChanged ignored -> error(HttpStatus.CONFLICT, "TERMS_CHANGED");
+            case DevAiSignupService.Unavailable ignored -> signupClosed();
             case DevAiSignupService.Created ignored -> response(HttpStatus.CREATED, Map.of("status", "verification_required"));
             case DevAiSignupService.InvalidInput ignored -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
             // 이메일·로그인 ID가 이미 있어도 새 가입과 같은 응답이다(계정 존재를 드러내지 않는다). 겹침은 이메일 안내로만 전달한다.
@@ -125,8 +139,14 @@ public class DevAiAuthController {
         if (!origins.permits(origin)) {
             return error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
         }
-        Map<String, String> in = strict(body, Set.of("loginId", "password"));
-        return switch (session.login(in.get("loginId"), in.get("password"))) {
+        // interactionUid는 선택 필드다. 연결 요청에서 온 로그인만 보내며, 그 로그인만 그 연결 동의에 쓸 수 있다(부록 M.3).
+        boolean fromInteraction = body != null && body.containsKey("interactionUid");
+        Map<String, String> in = strict(body, fromInteraction
+                ? Set.of("loginId", "password", "interactionUid") : Set.of("loginId", "password"));
+        if (fromInteraction && !INTERACTION_UID.matcher(in.get("interactionUid")).matches()) {
+            throw new InvalidBodyException();
+        }
+        return switch (session.login(in.get("loginId"), in.get("password"), in.get("interactionUid"))) {
             case DevAiSessionService.LoginSuccess ok -> withCookie(HttpStatus.OK, accessBody(ok.access()),
                     cookie.issue(ok.refreshToken(), ok.refreshMaxAgeSeconds()));
             case DevAiSessionService.LoginInvalidInput ignored -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
@@ -145,8 +165,14 @@ public class DevAiAuthController {
             return error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
         }
         return switch (session.refresh(refreshCookie)) {
-            case DevAiSessionService.RefreshSuccess ok -> withCookie(HttpStatus.OK, accessBody(ok.access()),
-                    cookie.issue(ok.refreshToken(), ok.refreshMaxAgeSeconds()));
+            case DevAiSessionService.RefreshSuccess ok -> {
+                // Google 세션에만 표시용 이메일을 더한다(부록 M.7.6). 이메일 세션의 응답은 그대로다.
+                java.util.Map<String, Object> out = new java.util.LinkedHashMap<>(accessBody(ok.access()));
+                if (ok.maskedEmail() != null) {
+                    out.put("maskedEmail", ok.maskedEmail());
+                }
+                yield withCookie(HttpStatus.OK, out, cookie.issue(ok.refreshToken(), ok.refreshMaxAgeSeconds()));
+            }
             case DevAiSessionService.RefreshInvalidGrant ignored -> error(HttpStatus.UNAUTHORIZED, "invalid_grant");
             case DevAiSessionService.RefreshNotGranted ignored -> error(HttpStatus.FORBIDDEN, "DEV_AI_NOT_GRANTED");
             case DevAiSessionService.RefreshUnavailable ignored -> error(HttpStatus.SERVICE_UNAVAILABLE, "temporarily_unavailable");

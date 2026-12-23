@@ -34,7 +34,7 @@ import java.util.stream.Collectors;
  * 시험용 메모리 DynamoDB. DynamoDB Local 대신 쓴다(Docker 소켓이 없는 환경에서도 돈다).
  *
  * <p>조건식·갱신식을 문자열 그대로 해석한다. 지원 범위는 어댑터가 쓰는 것뿐이다: attribute_exists,
- * attribute_not_exists, 비교 = &lt; &gt; &lt;= &gt;=, AND·OR·괄호, 갱신 SET. 정의되지 않은 #이름·:값은 실패한다.
+ * attribute_not_exists, 비교 = &lt;&gt; &lt; &gt; &lt;= &gt;=, AND·OR·괄호, 갱신 SET. 정의되지 않은 #이름·:값은 실패한다.
  *
  * <p>모든 쓰기는 한 락 아래에서 일어나므로 트랜잭션은 원자적이다. 커밋마다 순번을 올리고 행마다 마지막 커밋 순번을 기록한다.
  */
@@ -52,6 +52,7 @@ final class InMemoryDynamoDb implements DynamoDbClient {
     private final Deque<Fault> faults = new ArrayDeque<>();
     private long sequence;
     private int transactCalls;
+    private String failingPutTable;
 
     /** @param keyAttributes 테이블 이름 → 키 속성 이름 목록 */
     InMemoryDynamoDb(Map<String, List<String>> keyAttributes) {
@@ -62,6 +63,11 @@ final class InMemoryDynamoDb implements DynamoDbClient {
 
     synchronized void inject(Fault fault) {
         faults.add(fault);
+    }
+
+    /** 이 테이블의 다음 단일 PutItem 한 번을 저장 전에 실패시킨다. */
+    synchronized void failNextPut(String table) {
+        failingPutTable = table;
     }
 
     synchronized int transactCalls() {
@@ -159,6 +165,10 @@ final class InMemoryDynamoDb implements DynamoDbClient {
         rejectEmptyExpressionMaps(request.hasExpressionAttributeNames(), request.expressionAttributeNames(),
                 request.hasExpressionAttributeValues(), request.expressionAttributeValues());
         String table = request.tableName();
+        if (table.equals(failingPutTable)) {
+            failingPutTable = null;
+            throw sdkFailure("put failed");
+        }
         String key = keyString(table, request.item());
         Map<String, AttributeValue> current = tables.getOrDefault(table, Map.of()).get(key);
         if (request.conditionExpression() != null && !new Evaluator(request.expressionAttributeNames(),
@@ -188,7 +198,9 @@ final class InMemoryDynamoDb implements DynamoDbClient {
         evaluator.applySet(request.updateExpression(), target);
         tables.computeIfAbsent(table, t -> new HashMap<>()).put(key, target);
         record(table, key);
-        return request.returnValues() == ReturnValue.ALL_OLD
+        // ALL_NEW면 갱신 뒤 항목이다.
+        return request.returnValues() == ReturnValue.ALL_NEW ? UpdateItemResponse.builder().attributes(Map.copyOf(target)).build()
+                : request.returnValues() == ReturnValue.ALL_OLD
                 ? UpdateItemResponse.builder().attributes(old).build()
                 : UpdateItemResponse.builder().build();
     }
@@ -274,7 +286,9 @@ final class InMemoryDynamoDb implements DynamoDbClient {
             rejectEmptyExpressionMaps(update.hasExpressionAttributeNames(), update.expressionAttributeNames(),
                     update.hasExpressionAttributeValues(), update.expressionAttributeValues());
             Map<String, AttributeValue> current = find(update.tableName(), update.key());
-            return new Evaluator(update.expressionAttributeNames(), update.expressionAttributeValues())
+            // 갱신에는 조건이 없어도 된다(실제 엔진과 같다).
+            return update.conditionExpression() == null
+                    || new Evaluator(update.expressionAttributeNames(), update.expressionAttributeValues())
                     .condition(update.conditionExpression(), current);
         }
         if (write.conditionCheck() != null) {
@@ -480,7 +494,7 @@ final class InMemoryDynamoDb implements DynamoDbClient {
 
         private String operator() {
             skipSpaces();
-            for (String op : new String[] {"<=", ">=", "=", "<", ">"}) {
+            for (String op : new String[] {"<>", "<=", ">=", "=", "<", ">"}) {
                 if (src.startsWith(op, pos)) {
                     pos += op.length();
                     return op;
@@ -506,6 +520,9 @@ final class InMemoryDynamoDb implements DynamoDbClient {
         }
 
         private static boolean compare(AttributeValue left, String op, AttributeValue right) {
+            if ("<>".equals(op)) {
+                return !java.util.Objects.equals(left, right);
+            }
             if (left == null || right == null) {
                 return false;
             }

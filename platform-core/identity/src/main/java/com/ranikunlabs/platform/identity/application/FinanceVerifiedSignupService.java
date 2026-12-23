@@ -4,8 +4,8 @@ import com.ranikunlabs.platform.identity.application.FinanceReferenceSignupServi
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
 import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
-import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
-import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.NewPasswordAccount;
+import com.ranikunlabs.platform.identity.application.port.CommonAccountRegistrationPort;
+import com.ranikunlabs.platform.identity.application.port.CommonAccountRegistrationPort.NewCommonAccount;
 import com.ranikunlabs.platform.identity.application.port.AuthenticatedIdentity;
 import com.ranikunlabs.platform.identity.application.port.CredentialPort;
 import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
@@ -23,7 +23,8 @@ import java.util.UUID;
  * DynamoDB 저장소의 Finance 가입(RPL-564). 가입하면 INACTIVE이고, 이메일 인증을 마쳐야 ACTIVE가 된다.
  * 로그인 ID는 정규화한 이메일이다. 입력 규칙은 기존 {@link FinanceReferenceSignupService}와 같다.
  *
- * <p>가입도 인증도 Finance 이용 자격이나 Dev AI 자격을 주지 않는다. 자격 부여는 FinanceEntitlementGrantPort의 별도 동작이다.
+ * <p>Finance 약관 동의는 받지 않는다. 처음 로그인할 때 따로 받는다(부록 R.5).
+ * 가입도 인증도 Finance 이용 자격이나 Dev AI 자격을 주지 않는다. 자격 부여는 FinanceEntitlementGrantPort의 별도 동작이다.
  * 아직 HTTP에 연결하지 않았다. 인증 요청·확인 경로는 계약에 없다.
  */
 public final class FinanceVerifiedSignupService {
@@ -32,7 +33,7 @@ public final class FinanceVerifiedSignupService {
 
     private static final Logger LOG = LoggerFactory.getLogger(FinanceVerifiedSignupService.class);
 
-    private final AccountRegistrationPort registration;
+    private final CommonAccountRegistrationPort registration;
     private final PasswordHashPort passwordHash;
     private final CredentialPort credentials;
     private final DevAiEmailVerificationService verification;
@@ -42,7 +43,7 @@ public final class FinanceVerifiedSignupService {
      * @param verification {@link #loginId}로 로그인 ID를 정규화하고 Dev AI 자격을 주지 않도록 조립한 인증 서비스
      * @param floor        가입과 인증 확인 각각의 전체에 한 번 적용할 최소 응답 시간
      */
-    public FinanceVerifiedSignupService(AccountRegistrationPort registration, PasswordHashPort passwordHash,
+    public FinanceVerifiedSignupService(CommonAccountRegistrationPort registration, PasswordHashPort passwordHash,
                                         CredentialPort credentials, DevAiEmailVerificationService verification,
                                         ResponseTimeFloor floor) {
         this.registration = Objects.requireNonNull(registration);
@@ -83,7 +84,7 @@ public final class FinanceVerifiedSignupService {
             return SignupResult.INVALID_INPUT;
         }
         // 새 계정인지 중복인지는 밖으로 알리지 않는다.
-        registration.register(new NewPasswordAccount(
+        registration.registerCommon(new NewCommonAccount(
                 SecureTokenGenerator.uuidV4(), email, email, passwordHash.hash(rawPassword)));
         verification.requestWithinCallerFloor(email);
         return SignupResult.ACCEPTED;

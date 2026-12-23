@@ -8,6 +8,7 @@ import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountS
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore.ConfirmResult;
 import com.ranikunlabs.platform.identity.application.port.devai.GoogleAccountPort;
+import com.ranikunlabs.platform.identity.application.port.devai.TermsConsent;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -112,6 +113,8 @@ class LegacyEmailLockGuardLocalTest {
         UUID candidate = UUID.randomUUID();
 
         assertThat(google(client, true, candidate)).isInstanceOf(GoogleAccountPort.EmailInUse.class);
+        // 확인 화면이 떠 있는 동안 표식이 생긴 경우와 같다. 확인 단계도 스스로 거부한다.
+        assertThat(confirmGoogle(client, candidate)).isInstanceOf(GoogleAccountPort.EmailInUse.class);
 
         assertThat(lock()).isEqualTo(lock);
         assertNothingCreatedFor(candidate);
@@ -123,9 +126,35 @@ class LegacyEmailLockGuardLocalTest {
         assertThat(google(client, false, UUID.randomUUID())).isInstanceOf(GoogleAccountPort.EmailInUse.class);
     }
 
+    /** 표식을 인수 제한보다 먼저 본다. 원래 계정이 정지·회수됐어도 답은 이미 쓰는 이메일과 같다. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aMarkedLockAnswersEmailInUseEvenWhenItsAccountCouldNotBeTakenOver(boolean markedBeforeTheRead) {
+        putInactiveAccount();
+        client.updateItem(b -> b.tableName(STATUS).key(Map.of("accountId", s(owner.toString())))
+                .updateExpression("SET accountStatus = :s, devAiAccess = :d")
+                .expressionAttributeValues(Map.of(":s", s("SUSPENDED"), ":d", s("REVOKED"))));
+        putLock(markedBeforeTheRead, NOW - 1);
+        UUID candidate = UUID.randomUUID();
+        AtomicBoolean marked = new AtomicBoolean(markedBeforeTheRead);
+        DynamoDbClient dynamo = beforeTransact(() -> {
+            if (marked.compareAndSet(false, true)) {
+                putLock(true, NOW - 1);
+            }
+        });
+
+        assertThat(google(dynamo, true, candidate)).isInstanceOf(GoogleAccountPort.EmailInUse.class);
+        assertThat(confirmGoogle(dynamo, candidate)).isInstanceOf(GoogleAccountPort.EmailInUse.class);
+
+        assertThat(marked).isTrue();
+        assertThat(lock().get("accountId").s()).isEqualTo(owner.toString());
+        assertNothingCreatedFor(candidate);
+    }
+
     @Test
     void googleWriteConditionHoldsWhenTheMarkerAppearsAfterTheRead() {
         putLock(false, NOW - 1);
+        putInactiveAccount();
         UUID candidate = UUID.randomUUID();
         AtomicBoolean marked = new AtomicBoolean();
         // 가입이 잠금을 읽은 뒤, 쓰기 직전에 같은 소유자의 잠금에 표식이 생긴 상황이다.
@@ -248,6 +277,7 @@ class LegacyEmailLockGuardLocalTest {
     @ValueSource(longs = {NOW - 1, NOW + 1_000})
     void googleSignupStillTakesAnUnmarkedPendingLock(long pendingExpiresAt) {
         putLock(false, pendingExpiresAt);
+        putInactiveAccount();
         UUID candidate = UUID.randomUUID();
         assertThat(google(client, true, candidate)).isEqualTo(new GoogleAccountPort.Created(candidate));
         assertThat(lock().get("accountId").s()).isEqualTo(candidate.toString());
@@ -267,12 +297,22 @@ class LegacyEmailLockGuardLocalTest {
 
     private AccountRegistrationPort.RegistrationResult register(UUID candidate) {
         return new DynamoAccountRegistrationAdapter(client, IDENTITY, STATUS, CLOCK, Duration.ofHours(24), 0, KEYER)
-                .register(new NewPasswordAccount(candidate, email, "login-" + candidate, "$2a$10$hash"));
+                .register(new NewPasswordAccount(candidate, email, "login-" + candidate, "$2a$10$hash",
+                        new TermsConsent("1.0", "1.0", TermsConsent.EMAIL, true, NOW)));
     }
 
-    private GoogleAccountPort.Resolution google(DynamoDbClient dynamo, boolean signupEnabled, UUID candidate) {
-        return new DynamoGoogleAccountAdapter(dynamo, IDENTITY, STATUS, CLOCK, KEYER, 0, signupEnabled)
-                .resolve("sub-" + candidate, email, candidate, NOW, true);
+    /** 첫 판정이 가입 가능이면 확인까지 마친다. 확인 단계만 볼 때는 {@link #confirmGoogle}을 쓴다. */
+    private Object google(DynamoDbClient dynamo, boolean signupEnabled, UUID candidate) {
+        GoogleAccountPort.Resolution first = googleAdapter(dynamo, signupEnabled).resolve("sub-" + candidate, email, true);
+        return first instanceof GoogleAccountPort.SignupEligible ? confirmGoogle(dynamo, candidate) : first;
+    }
+
+    private GoogleAccountPort.Confirmation confirmGoogle(DynamoDbClient dynamo, UUID candidate) {
+        return GoogleSignups.confirm(client, IDENTITY, STATUS, googleAdapter(dynamo, true), "sub-" + candidate, email, candidate, NOW);
+    }
+
+    private static DynamoGoogleAccountAdapter googleAdapter(DynamoDbClient dynamo, boolean signupEnabled) {
+        return new DynamoGoogleAccountAdapter(dynamo, IDENTITY, STATUS, CLOCK, KEYER, 0, signupEnabled);
     }
 
     private String putLogin() {

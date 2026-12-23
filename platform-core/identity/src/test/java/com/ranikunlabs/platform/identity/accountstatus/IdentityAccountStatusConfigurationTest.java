@@ -73,16 +73,17 @@ class IdentityAccountStatusConfigurationTest {
     }
 
     @Test
-    void nullClockSkewDefaultsToTenAndRangeIsZeroToThirtyInclusive() {
+    void nullClockSkewDefaultsToTenAndRangeIsTenToThirtyInclusive() {
         assertThat(new IdentityAccountStatusProperties(true, "ap-northeast-2", "a", "b", null, null).clockSkewSeconds())
                 .isEqualTo(IdentityAccountStatusProperties.DEFAULT_CLOCK_SKEW_SECONDS)
                 .isEqualTo(10L);
-        new IdentityAccountStatusProperties(true, "ap-northeast-2", "a", "b", 0L, null).requireCompleteWhenEnabled();
-        new IdentityAccountStatusProperties(true, "ap-northeast-2", "a", "b", 30L, null).requireCompleteWhenEnabled();
-
-        assertThatThrownBy(() -> new IdentityAccountStatusProperties(
-                true, "ap-northeast-2", "a", "b", 31L, null).requireCompleteWhenEnabled())
-                .isInstanceOf(IllegalStateException.class);
+        for (long outside : new long[] {-1, 0, 9, 31}) {
+            assertThatThrownBy(() -> new IdentityAccountStatusProperties(true, "r", "a", "h", outside, null).requireCompleteWhenEnabled())
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("clock-skew-seconds");
+        }
+        for (long inside : new long[] {10, 30}) {
+            new IdentityAccountStatusProperties(true, "r", "a", "h", inside, null).requireCompleteWhenEnabled();
+        }
     }
 
     @EnableConfigurationProperties(IdentityAccountStatusProperties.class)

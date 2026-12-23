@@ -60,6 +60,8 @@ class DevAiCorsConfiguration {
             "/api/v1/auth/login",
             "/api/v1/auth/dev-ai/consent/token",
             "/api/v1/auth/dev-ai/consent/confirm",
+            "/api/v1/auth/dev-ai/consent/email-code/request",
+            "/api/v1/auth/dev-ai/consent/email-code/confirm",
             "/api/v1/auth/dev-ai/disconnect/handoff",
         )
         val LOOPBACK_HOSTS = setOf("localhost", "127.0.0.1", "[::1]")

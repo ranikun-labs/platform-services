@@ -7,6 +7,7 @@ import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPor
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore.ConfirmResult;
 import com.ranikunlabs.platform.identity.application.port.devai.GoogleAccountPort;
+import com.ranikunlabs.platform.identity.application.port.devai.TermsConsent;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -102,7 +103,8 @@ class DynamoEmailLockPreservationLocalTest {
         UUID candidate = UUID.randomUUID();
 
         assertThat(new DynamoAccountRegistrationAdapter(client, IDENTITY, STATUS, CLOCK, Duration.ofHours(24), 0, KEYER)
-                .register(new NewPasswordAccount(candidate, email, "login-" + candidate, "$2a$10$hash")))
+                .register(new NewPasswordAccount(candidate, email, "login-" + candidate, "$2a$10$hash",
+                        new TermsConsent("1.0", "1.0", TermsConsent.EMAIL, true, NOW))))
                 .isInstanceOf(AccountRegistrationPort.DuplicateEmail.class);
 
         assertThat(lock()).isEqualTo(lock);
@@ -114,8 +116,9 @@ class DynamoEmailLockPreservationLocalTest {
         Map<String, AttributeValue> lock = putLock(Map.of("verifiedAt", n(NOW - 10), "pendingExpiresAt", n(NOW - 1)));
         UUID candidate = UUID.randomUUID();
 
-        assertThat(new DynamoGoogleAccountAdapter(client, IDENTITY, STATUS, CLOCK, KEYER, 0, true)
-                .resolve("sub-" + candidate, email, candidate, NOW, true))
+        DynamoGoogleAccountAdapter google = new DynamoGoogleAccountAdapter(client, IDENTITY, STATUS, CLOCK, KEYER, 0, true);
+        assertThat(google.resolve("sub-" + candidate, email, true)).isInstanceOf(GoogleAccountPort.EmailInUse.class);
+        assertThat(GoogleSignups.confirm(client, IDENTITY, STATUS, google, "sub-" + candidate, email, candidate, NOW))
                 .isInstanceOf(GoogleAccountPort.EmailInUse.class);
 
         assertThat(lock()).isEqualTo(lock);
@@ -126,6 +129,7 @@ class DynamoEmailLockPreservationLocalTest {
     @Test
     void googleSignupDoesNotOverwriteALockVerifiedAfterItWasRead() {
         putLock(Map.of("pendingExpiresAt", n(NOW - 1)));
+        put(STATUS, Map.of("accountId", s(owner.toString()), "accountStatus", s("INACTIVE"), "version", n(1)));
         UUID candidate = UUID.randomUUID();
         AtomicReference<Map<String, AttributeValue>> verified = new AtomicReference<>();
         DynamoDbClient verifyBeforeWrite = beforeTransact(() -> {
@@ -134,8 +138,9 @@ class DynamoEmailLockPreservationLocalTest {
             }
         });
 
-        assertThat(new DynamoGoogleAccountAdapter(verifyBeforeWrite, IDENTITY, STATUS, CLOCK, KEYER, 0, true)
-                .resolve("sub-" + candidate, email, candidate, NOW, true))
+        DynamoGoogleAccountAdapter google = new DynamoGoogleAccountAdapter(verifyBeforeWrite, IDENTITY, STATUS, CLOCK, KEYER, 0, true);
+        assertThat(google.resolve("sub-" + candidate, email, true)).isInstanceOf(GoogleAccountPort.SignupEligible.class);
+        assertThat(GoogleSignups.confirm(client, IDENTITY, STATUS, google, "sub-" + candidate, email, candidate, NOW))
                 .isInstanceOf(GoogleAccountPort.EmailInUse.class);
 
         assertThat(verified.get()).isNotNull();

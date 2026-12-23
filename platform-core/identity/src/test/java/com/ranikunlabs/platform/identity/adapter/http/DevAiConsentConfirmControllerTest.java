@@ -46,6 +46,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -77,8 +78,12 @@ class DevAiConsentConfirmControllerTest {
     MockMvc mvc;
     final UUID account = UUID.randomUUID();
 
+    /** 시계 검사 시험이 요청 처리 중에 벽시계를 옮길 때만 쓴다. */
+    private static final java.util.concurrent.atomic.AtomicLong WALL_SECONDS = new java.util.concurrent.atomic.AtomicLong(NOW);
+
     @BeforeEach
     void setUp() {
+        WALL_SECONDS.set(NOW);
         reset(tokenProvider, mirror, store, tokens);
         when(tokenProvider.validateAccessToken(TOKEN)).thenReturn(true);
         when(tokenProvider.getAccountIdFromToken(TOKEN)).thenReturn(account);
@@ -86,7 +91,8 @@ class DevAiConsentConfirmControllerTest {
         when(store.putIfAbsent(any())).thenReturn(true);
         when(tokens.consume(any())).thenReturn(ConsentConfirmTokenPort.Outcome.CONSUMED);
         mvc = MockMvcBuilders.webAppContextSetup(context)
-                .addFilter(new DelegatingFilterProxy("springSecurityFilterChain", context)).build();
+                .addFilters(new DelegatingFilterProxy("springSecurityFilterChain", context),
+                        RecentLoginTestFilter.with(1_800_000_000L, "interaction-uid-0001")).build();
     }
 
     private MockHttpServletRequestBuilder confirm(String body) {
@@ -197,6 +203,31 @@ class DevAiConsentConfirmControllerTest {
         verify(tokens).consume(any());
     }
 
+    /** 계약 G2 (2-a)·(3-a): 시계 이상은 소비 전과 후 모두 500 GENERAL_FAILURE이고 핸드오프를 쓰지 않는다. */
+    @Test
+    void anUnreliableClockIsGeneralFailureBeforeAndAfterTheTokenIsConsumed() throws Exception {
+        when(mirror.read(account)).thenAnswer(read -> {
+            WALL_SECONDS.set(NOW - 1);
+            return Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null, "GRANTED"));
+        });
+        mvc.perform(authenticated(BODY)).andExpect(status().isInternalServerError())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().json("{\"error\":\"GENERAL_FAILURE\"}", true));
+        verifyNoInteractions(tokens, store);
+
+        WALL_SECONDS.set(NOW);
+        reset(mirror);
+        when(mirror.read(account)).thenReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null, "GRANTED")));
+        when(tokens.consume(any())).thenAnswer(consume -> {
+            WALL_SECONDS.set(NOW - 1);
+            return ConsentConfirmTokenPort.Outcome.CONSUMED;
+        });
+        mvc.perform(authenticated(BODY)).andExpect(status().isInternalServerError())
+                .andExpect(content().json("{\"error\":\"GENERAL_FAILURE\"}", true));
+        verify(tokens).consume(any());
+        verifyNoInteractions(store);
+    }
+
     @Test
     void inactiveOrNotGrantedAccountIsForbiddenAndStorageFailureIsUnavailable() throws Exception {
         when(mirror.read(account)).thenReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 1, null, null, "REVOKED")));
@@ -212,6 +243,17 @@ class DevAiConsentConfirmControllerTest {
         return NOW;
     }
 
+    /** 제품 Bearer에는 서버가 기록한 로그인 증거가 없다. 화면을 거치지 않은 직접 호출도 같은 기준으로 거부한다. */
+    @Test
+    void aBearerWithoutServerRecordedLoginNeedsARecentLogin() throws Exception {
+        MockMvc plain = MockMvcBuilders.webAppContextSetup(context)
+                .addFilter(new DelegatingFilterProxy("springSecurityFilterChain", context)).build();
+        plain.perform(authenticated(BODY)).andExpect(status().isForbidden())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().json("{\"error\":\"RECENT_LOGIN_REQUIRED\"}", true));
+        verifyNoInteractions(tokens, store);
+    }
+
     @Configuration(proxyBeanMethods = false)
     @EnableWebMvc
     @Import(IdentityHttpConfiguration.class)
@@ -223,7 +265,13 @@ class DevAiConsentConfirmControllerTest {
         @Bean AccountStatusMirrorPort mirror() { return mock(AccountStatusMirrorPort.class); }
         @Bean IdentityHandoffStorePort store() { return mock(IdentityHandoffStorePort.class); }
         @Bean ConsentConfirmTokenPort consentConfirmTokenPort() { return mock(ConsentConfirmTokenPort.class); }
-        @Bean Clock clock() { return Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC); }
+        @Bean Clock clock() {
+            return new Clock() {
+                @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
+                @Override public Clock withZone(java.time.ZoneId zone) { return this; }
+                @Override public Instant instant() { return Instant.ofEpochSecond(WALL_SECONDS.get()); }
+            };
+        }
         @Bean tools.jackson.databind.ObjectMapper objectMapper() { return JsonMapper.builder().build(); }
 
         @Bean

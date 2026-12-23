@@ -7,7 +7,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *
  * <p>Everything is disabled by default. When {@code enabled} is true, the table names and the region are required,
  * and startup fails if any is missing. {@code clockSkewSeconds} (O-2) defaults to {@link #DEFAULT_CLOCK_SKEW_SECONDS}
- * when unset, and startup fails when it is outside 0..{@link #MAX_CLOCK_SKEW_SECONDS} (fail-closed). Real table
+ * when unset, and startup fails when it is outside {@link #MIN_CLOCK_SKEW_SECONDS}..{@link #MAX_CLOCK_SKEW_SECONDS} (fail-closed). Real table
  * names and ARNs are injected at runtime only. They are never hard-coded.
  */
 @ConfigurationProperties(prefix = "platform.identity.account-status")
@@ -22,8 +22,11 @@ public record IdentityAccountStatusProperties(
 
     /** O-2 default: 10 seconds (contract platform-v2-auth-contract.md §5.5, decided 2026-12-10, DEC-170 effective 2026-12-18). */
     public static final long DEFAULT_CLOCK_SKEW_SECONDS = 10;
-    /** O-2 upper bound: 30 seconds (same §5.5 block). Larger or negative values stop startup. */
+    /** O-2 upper bound: 30 seconds (same §5.5 block). Larger values stop startup. */
     public static final long MAX_CLOCK_SKEW_SECONDS = 30;
+
+    /** O-2. The margin added to every revocation time is never shorter than this. Shorter values stop startup. */
+    public static final long MIN_CLOCK_SKEW_SECONDS = 10;
 
     public IdentityAccountStatusProperties {
         if (clockSkewSeconds == null) {
@@ -39,9 +42,9 @@ public record IdentityAccountStatusProperties(
         requireText(region, "platform.identity.account-status.region");
         requireText(accountStatusTable, "platform.identity.account-status.account-status-table");
         requireText(handoffTable, "platform.identity.account-status.handoff-table");
-        if (clockSkewSeconds < 0 || clockSkewSeconds > MAX_CLOCK_SKEW_SECONDS) {
-            throw new IllegalStateException("platform.identity.account-status.clock-skew-seconds must be between 0 and "
-                    + MAX_CLOCK_SKEW_SECONDS + " (O-2)");
+        if (clockSkewSeconds < MIN_CLOCK_SKEW_SECONDS || clockSkewSeconds > MAX_CLOCK_SKEW_SECONDS) {
+            throw new IllegalStateException("platform.identity.account-status.clock-skew-seconds must be between "
+                    + MIN_CLOCK_SKEW_SECONDS + " and " + MAX_CLOCK_SKEW_SECONDS + " (O-2)");
         }
     }
 

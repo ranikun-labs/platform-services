@@ -12,6 +12,7 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoPasswordCredenti
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoTokenSessionAdapter;
 import com.ranikunlabs.platform.identity.adapter.productclient.FixedProductClientReader;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
+import com.ranikunlabs.platform.identity.application.port.CommonAccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.AccountStatusPort;
 import com.ranikunlabs.platform.identity.application.port.CredentialCheckpointPort;
 import com.ranikunlabs.platform.identity.application.port.CredentialPort;
@@ -175,6 +176,20 @@ public class IdentityDynamoStoreConfiguration {
         AccountRegistrationPort accountRegistrationPort(
                 IdentityDynamoStoreReadiness readiness, DynamoDbClient dynamo,
                 IdentityAccountStatusProperties properties, EmailIndexKeyer keyer, Environment environment) {
+            return registrationAdapter(dynamo, properties, keyer, environment);
+        }
+
+        /** 제품 동의 없는 공통 계정 생성(부록 R.5). 메서드 참조라 {@link AccountRegistrationPort} Bean은 하나로 유지된다. */
+        @Bean
+        CommonAccountRegistrationPort commonAccountRegistrationPort(
+                IdentityDynamoStoreReadiness readiness, DynamoDbClient dynamo,
+                IdentityAccountStatusProperties properties, EmailIndexKeyer keyer, Environment environment) {
+            return registrationAdapter(dynamo, properties, keyer, environment)::registerCommon;
+        }
+
+        private static DynamoAccountRegistrationAdapter registrationAdapter(
+                DynamoDbClient dynamo, IdentityAccountStatusProperties properties, EmailIndexKeyer keyer,
+                Environment environment) {
             properties.requireCompleteWhenEnabled();
             return new DynamoAccountRegistrationAdapter(
                     dynamo,

@@ -1,21 +1,23 @@
 # Dev AI 계정 삭제 운영자 Runbook (RPL-626)
 
-이용자가 삭제를 요청했을 때 Dev AI 가입 정보를 지우고 0건을 확인하는 절차다.
+이용자가 탈퇴·삭제를 요청했을 때, 또는 이메일 인증을 마치지 않은 가입이 7일을 넘겼을 때 정보를 지우고 0건을 확인하는 절차다.
 
-상태: 도구와 DynamoDB Local 시험만 있다. **실제 데이터 실행과 권한 부여는 승인되지 않았다.** 둘은 각각 Owner 승인을 따로 받고, 실행은 건별로 승인받는다.
+상태: 도구와 DynamoDB Local 시험만 있다. **실제 계정 삭제, 권한 부여, 자동 실행은 승인되지 않았다.** 각각 Owner 승인을 따로 받는다.
 도구: `scripts/dev_ai_account_erasure.py` (Python 3.11 이상, `boto3==1.40.0`)
-기준: 인증 계약 부록 N(제안, 발효 전)의 기록 종류별 표. 발효 전에는 계정 상태 행을 지우지 않는다.
+기준: 인증 계약 부록 N. 기간 중 7일과 40일은 잠정값이다. 탈퇴한 계정의 마지막 기록은 탈퇴 91일 뒤부터 지우고 100일을 넘기지 않는다(상한은 Owner 승인 2026-12-23).
+100일은 계정 번호와 상태 등 최소 보안 기록(`finish_rows`)의 상한이다. 가입 정보의 보관 기간이 아니다. 가입 정보, 로그인 묶음, 감사 행은 그보다 먼저 `execute`에서 지운다.
 
 ## 1. 기록별 처리
 
-| 구분 | 기록 | 처리 |
-|---|---|---|
-| 지금 삭제 (`rows`) | 이메일·아이디·Google 잠금(이 계정이 주인일 때만), 프로필, 비밀번호 해시, 인증 코드, 로그인 실패 횟수, 외부 계정 역참조. 미인증 계정은 종결된 회수·부여 표식도 포함 | 한 트랜잭션으로 삭제 |
-| 상태 행 단계로 미룸 (`deferred`) | 계정 상태 행, 이력, 로그인 묶음, 종결된 회수·부여 표식, 연결 해제 기록, 이 계정의 로그인 시작 기록 | 건수만 보고. 계약이 발효되고 정해진 기간이 지난 뒤 처리한다. 이 도구에는 그 단계가 없다 |
-| 보존 (`retained`) | 외부 AI 연결의 동의·허가·이력·토큰·폐기 표식·세션, 로그인 유지 토큰, 이메일별 횟수 | 지우지 않고 건수만 보고. `ttl`로 만료된다. 폐기 재시도 표식은 기존 예약 실행이 끝낸다 |
+| 출력 | 기록 | 탈퇴한 계정 | 인증 전 계정 |
+|---|---|---|---|
+| `rows` | 이메일·아이디·Google 잠금(이 계정이 주인일 때만), 프로필, 비밀번호 해시, 인증 코드, 로그인 실패 횟수, 외부 계정 역참조, 연령 확인·약관 동의 기록(버전별 전부) | `execute`에서 한 트랜잭션으로 삭제 | `history_rows`와 상태 행까지 한 트랜잭션으로 삭제 |
+| `history_rows` | 로그인 묶음, 종결된 회수·부여 표식, 감사 행 | 가입 정보 0건을 확인한 뒤 같은 `execute`에서 삭제. 묶음이 먼저다 | 위에 포함. 로그인 묶음이 있으면 거부 |
+| `finish_rows` | 연결 해제 요청 기록, 로그인 연결 기록, 계정 상태 행 | 91일 뒤 `finish`에서 삭제. 상태 행이 마지막이다 | 연결 기록이 있으면 거부 |
+| `retained` | 외부 AI 연결의 동의·허가·이력·토큰·폐기 표식·세션, 로그인 유지 토큰, 이메일별 횟수, 재설정 코드·연결 확인 등 단기 기록 | 지우지 않는다. `ttl`로 만료된다. 폐기 재시도 표식은 기존 예약 실행이 끝낸다 | 이메일별 횟수만 남는다 |
 
-- 이메일별 횟수는 이메일 잠금으로만 이을 수 있다. 그래서 `inventory`와 `plan`에서만 세고, 삭제 뒤 `verify`에는 나오지 않는다.
-- `status_row_stage_blockers`는 상태 행 단계를 시작할 수 없는 이유다. `contract_not_in_force`를 뺀 나머지가 모두 0이어야 한다.
+- 이메일별 횟수는 이메일 잠금으로만 이을 수 있어 삭제 뒤 `verify`에는 나오지 않는다.
+- 약관 동의 기록의 키는 `ACCT#<accountId>` 아래 `CONSENT_TERMS#<버전>`이다(도구의 `TERMS_CONSENT_PREFIX`). **이 기록의 저장보다 이 도구를 먼저 준비한다.** 저장하는 쪽의 이름이 바뀌면 도구도 함께 바꾼다.
 - 백업, 로그, 메일 발송 서비스의 수신 거부 목록은 이 도구의 범위가 아니다.
 
 ## 2. 실행 전 확인
@@ -25,96 +27,152 @@
    - Aurora에 원천 기록이 있는 계정
    - Core·Finance·Carelog 등 다른 제품의 이용 정보가 있는 계정
    - 가입 처리가 진행 중인 계정
-3. **요청 전에 이미 정지되거나 회수된 이용자의 요청은 Owner에게 확인받는다.**
-4. 계정 상태를 확인한다.
-
-| 계정 | 조건 | 아니면 |
-|---|---|---|
-| 인증된 계정 | `accountStatus`가 `SUSPENDED`이고 자격이 회수됨 | 거부. 정지 수단이 준비되기 전에는 처리하지 않는다 |
-| 인증 전 계정 | `accountStatus`가 `INACTIVE`이고 자격 값·회수 시각·연결 기록이 없음. `revoke`를 실행하지 않는다 | 거부. 별도 검토로 넘긴다 |
-
-5. `set +o history`로 셸 이력을 끈다. 계정 번호는 명령행에 적지 않고 물어볼 때 입력한다(표준 입력).
+3. 취소는 탈퇴 처리(`withdraw`) 전에만 받는다. 그 뒤에는 되돌릴 수 없다.
+4. `set +o history`로 셸 이력을 끈다. 계정 번호는 명령행에 적지 않고 물어볼 때 입력한다(표준 입력). 운영자 CLI의 `--account-id`는 예외다.
 
 공통 인자(값은 이 문서에 적지 않는다): `--region`, `--identity-table`, `--account-status-table`, `--handoff-table`, `--oauth-table`, `--aws-account-id`.
 SSM 고정 경로 `/dev/platform/devai-grant/`의 값과 다르면 거부한다. 연결 테이블 이름은 코드에 고정돼 있다.
 
+아래 예에서 `<기록>`은 `--ticket <접수 번호> --ledger <대장> --approval <승인 Jira 키[:코멘트 번호]>`다.
+
 ## 3. 삭제 대장
 
-백업을 복원하면 지운 계정이 다시 나타난다. 대장은 그때 다시 지울 계정을 찾는 유일한 기록이다.
+백업을 복원하면 지운 계정이 다시 나타난다. 대장은 그때 다시 지울 계정을 찾는 기록이다.
 
 - 계정 테이블과 복원 대상 밖, 접근이 제한된 위치에 한 파일만 둔다. 처음 한 번 `install -m 600 /dev/null <대장>`으로 만든다. 도구는 만들지 않는다.
 - 파일이 없거나, 쓸 수 없거나, 형식이 틀리거나, 권한이 `0600`이 아니면 실행을 거부한다.
-- 남기는 것: 접수 번호, 계정 번호, 대상 종류, 기준 시각(계획을 만든 시각), 단계와 시각, 결과 코드, 건수, 실행 역할, 승인 근거, 도구 버전.
+- 남기는 것: 접수 번호, 계정 번호, 대상 종류, `withdrawnAt`, 단계와 시각, 결과 코드, 건수, 실행 역할, 승인 근거, 도구 버전.
 - 남기지 않는 것: 이메일, 로그인 아이디, 그 해시, 토큰, 요청 원문.
-- 계정 번호가 들어 있으므로 채팅·Jira·저장소에 붙이지 않는다. 보관 위치와 기간은 Owner가 정한다.
-- 미룬 기록을 모두 지우고 백업 보존 기간이 지날 때까지 계정 번호를 지우지 않는다. 미인증 계정의 상태 행과 감사 행도 계약 발효 전이라 남긴다.
-- 복원 뒤에는 서비스를 열기 전에 대장의 계정마다 §2부터 다시 한다.
-- 복원 절차가 회수 시각을 올린 미인증 계정은 `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`로 멈춘다. 지우지 않고 별도로 검토한다. 계약 발효 뒤에는 그 값이 대장에 적힌 복원의 값과 같을 때만 허용하는 예외를 구현할 예정이다. 지금은 없다.
+- 계정 번호가 들어 있으므로 채팅·Jira·저장소에 붙이지 않는다. 보관 위치는 Owner가 정한다.
+- 계정 번호는 마지막 삭제 뒤 40일까지 둔다. 백업 보존 35일보다 짧게 두지 않는다. 복원해서 다시 지웠으면 그날부터 다시 센다.
+- 한 계정에 진행 중인 접수는 하나다. `completed`가 남아야 끝난 접수다.
 
-## 4. 순서
+**복원 뒤.** 서비스를 열기 전에 대장의 계정마다 다시 지운다.
+
+- 탈퇴 처리 전 시점으로 복원됐으면 `withdraw`부터 다시 한다. 이때 `withdrawnAt`은 새 시각이 된다. 계약은 대장의 처음 값을 쓰도록 하지만, 그 값을 다시 넣는 수단은 아직 없다. 상태 행이 더 오래 남을 뿐 차단은 유지된다.
+- 복원 절차가 회수 시각을 올린 인증 전 계정은 `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`로 멈춘다. 대장의 복원 값과 비교하는 예외는 아직 없으므로 사람이 확인한다.
+
+## 4. 탈퇴한 계정
 
 ```bash
 T=scripts/dev_ai_account_erasure.py
-python3 $T inventory <공통 인자>                                              # 읽기만
-python3 $T plan      <공통 인자> --ticket <접수 번호> --plan <새 파일>         # 읽기만. plan_hash와 confirm을 출력
-python3 $T execute   <공통 인자> --ticket <접수 번호> --plan <파일> --plan-hash <값> \
-                     --ledger <대장> --approval <승인 Jira 키[:코멘트 번호]> \
-                     --confirm "ERASE <접수 번호> <건수>" --execute
-python3 $T verify    <공통 인자> --ticket <접수 번호> --plan <파일> --plan-hash <값> \
-                     --ledger <대장> --approval <승인 Jira 키[:코멘트 번호]>
+python3 $T inventory <공통 인자>                                   # 읽기만
+python3 $T start     <공통 인자> <기록>                            # 대장에 접수(W1)
+<dev-ai-grant-cli 실행 파일> withdraw ...                          # 탈퇴 처리(W2). dev-ai-access-operator.md §3-2
+python3 $T plan      <공통 인자> --ticket <접수 번호> --plan <새 파일>   # 읽기만. plan_hash와 confirm을 출력
+python3 $T execute   <공통 인자> <기록> --plan <파일> --plan-hash <값> \
+                     --confirm "ERASE <접수 번호> <건수>" --execute     # W3부터 W5-1까지
+python3 $T verify    <공통 인자> <기록> --plan <파일> --plan-hash <값>   # 다시 확인할 때
+
+# 91일이 지난 뒤
+python3 $T finish    <공통 인자> <기록>                            # 미리보기
+python3 $T finish    <공통 인자> <기록> --confirm "FINISH <접수 번호> <건수>" --execute   # W6, W7
 ```
 
 - `other_accounts_with_same_email`이 0이 아니면 같은 이메일로 가입한 다른 계정이 있다. 이 계정을 지우기 **전에** 확인해 계정마다 따로 처리한다.
-- 계획은 30분 뒤 만료된다. `execute`는 끝에 `verify`를 자동으로 한 번 실행한다.
-- `verify`의 `remaining`이 0(종료 코드 0)이면 가입 정보 삭제가 끝난 것이다. `retained`와 `deferred`는 남아 있다. **모든 정보를 지웠다고 통지하지 않고** 남은 정보와 기간을 함께 알린다.
+- 계획은 30분 뒤 만료된다. `execute`는 끝에 확인을 한 번 한다. `remaining`이 0이면 가입 정보와 이력 삭제가 끝난 것이다. **모든 정보를 지웠다고 통지하지 않고** 남은 정보와 기간을 함께 알린다.
 - 완료 뒤 계획 파일을 지운다.
+- 계정마다 탈퇴 91일째에 알림을 걸고, 그날부터 9일 안에 `finish`를 실행한다.
+- `finish`는 `finish_blockers`가 모두 0일 때만 실행된다. 91일이 지나면 상한을 기다리지 않고 실행한다.
+- 91일은 동의 재사용 8시간, 로그인 유지 토큰의 절대 수명 90일, 10초를 더해 날 단위로 올린 값이다.
+- 백업에는 각 삭제 뒤 최대 35일 동안 남는다. 이 기간은 상한 100일에 더하지 않고 따로 안내한다.
 
-## 5. 멈췄을 때
+| `finish_blockers` | 조치 |
+|---|---|
+| `days_until_allowed` | 남은 날수다. 기다린다 |
+| `earlier_stage_rows` | 가입 정보나 이력이 새로 생겼다. `plan`과 `execute`를 다시 한다 |
+| `open_markers` | 끝나지 않은 회수 표식이다. `withdraw`를 다시 실행해 닫는다. 부여 표식이면 사람이 확인한다 |
+| `revoke_retry` | 폐기 재시도가 끝나지 않았다. 기존 예약 실행을 기다리고, 줄지 않으면 개발 세션에 알린다 |
+| `live_tokens` | 만료되지 않은 토큰이 있다. 만료를 기다린다 |
+| `unknown_rows` | 모르는 종류의 기록이다. 개발 세션에 알린다 |
+
+`past_upper_bound`가 `true`면 100일을 넘긴 것이다. 끝나지 않은 폐기 재시도(`revoke_retry`) 때문이어도 Owner에게 알린다. 상한을 넘겨도 `finish_blockers`를 건너뛰지 않는다.
+
+100일을 넘긴 계정은 다음과 같이 한다.
+
+- Owner에게 막힌 이유를 알린다. `finish_blockers`의 이름과 건수만 적고 계정 번호는 적지 않는다.
+- 매주 `finish` 미리보기로 다시 확인한다.
+- `finish_blockers`가 모두 0이 되는 날 바로 `finish`를 실행한다. 상한을 넘었다는 이유로 막히지 않는다.
+- 그동안 탈퇴 상태와 접근 차단은 유지한다.
+
+## 5. 인증을 마치지 않은 가입
+
+### 5-1. 7일이 지난 가입 정리 (`cleanup-unverified`)
+
+```bash
+python3 $T cleanup-unverified <공통 인자>                          # 미리보기. 대상 수와 건너뛴 이유, confirm을 출력
+python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERIFIED <건수> <값>" --execute
+```
+
+- 대상은 가입한 지 7일이 지났고, 가입 대기 기한과 인증 코드의 유효 시간도 지났고, 자격·회수·연결 기록이 전혀 없는 계정이다. 하나라도 어긋나거나 읽지 못하면 건너뛰고 `skipped`에 이유별 건수를 남긴다.
+- 확인 문자열은 그때의 계정 묶음에만 맞는다. 대상이 바뀌면 거부하므로 미리보기부터 다시 한다.
+- `--min-days`로 기준을 늘릴 수 있다. 7일보다 줄이려면 계약과 코드의 기준값을 함께 바꾼다.
+- 한 번에 50개까지 지운다. `over_limit`이 0이 아니면 종료 코드 8로 끝난다. 갑자기 늘었으면 이유를 먼저 확인한다.
+- 그 사이 인증을 마친 계정은 지워지지 않고 `changed`로 센다.
+- 도중에 멈췄으면 같은 접수 번호로 미리보기와 실행을 다시 한다. 지난 실행에서 끝을 확인하지 못한 계정도 함께 확인한다.
+
+### 5-2. 한 계정만 (본인이 요청한 경우)
+
+§4의 `plan`과 `execute`만 쓴다. `start`, `withdraw`, `revoke`, `finish`는 쓰지 않는다. 본인이 메일함 소유를 확인하고 요청했으면 `plan`에 `--mailbox-owner-confirmed`를 붙여 7일을 기다리지 않는다.
+
+### 5-3. 자동 실행 (만들지 않음)
+
+추천은 **EventBridge Scheduler가 하루 한 번 전용 Lambda를 부르고, 그 Lambda가 이 도구의 `cleanup-unverified`를 실행하는 방식**이다.
+
+| 방식 | 판단 |
+|---|---|
+| Scheduler + 전용 Lambda | **추천.** 삭제 권한을 서비스 역할과 분리할 수 있고, 같은 조건 코드를 그대로 쓴다 |
+| 기존 Identity Lambda 안의 예약 작업 | 쓰지 않는다. 서비스 역할에 삭제 권한이 생겨 계약에 어긋난다 |
+| DynamoDB `ttl` | 쓰지 않는다. 계약이 금지하고 여러 행을 한 번에 지울 수 없다 |
+| GitHub Actions 예약 | 쓰지 않는다. 저장소 CI에 전체 읽기와 삭제 권한을 주게 된다 |
+
+필요한 변경(모두 별도 승인): Lambda 1개와 전용 역할(§7의 정리용 권한), 하루 1회 일정(기본 꺼짐), 실패·상한 초과 알림, 파일이 아닌 대장 저장소, 확인 문자열 없이 실행하는 진입점. 켜기 전에 미리보기만 며칠 돌려 대상 수를 확인한다. 그 전에는 §5-1을 사람이 실행한다.
+
+## 6. 멈췄을 때
 
 | 종료 코드 | 뜻 | 조치 |
 |---|---|---|
-| 1 | 저장소 오류 또는 결과를 모름 | 같은 `execute`를 다시 실행한다. 이미 지워졌으면 확인만 한다 |
+| 1 | 저장소 오류 또는 결과를 모름 | 같은 명령을 다시 실행한다. 이미 지워졌으면 확인만 한다 |
 | 2 | 입력 오류 | 인자를 고친다 |
 | 3 | 거부. `stopped`에 이유 | 아래 표를 본다 |
 | 4 | 지울 행이 없음 | 계정 번호를 확인한다 |
 | 7 | 계획 뒤 행·주인·계정 상태가 바뀜 | 새 파일 이름으로 `plan`부터 다시 한다 |
-| 8 | 확인에서 행이 남음 | `plan`부터 다시 한다. 완료로 통지하지 않는다 |
+| 8 | 행이 남았거나 상한을 넘음 | `plan` 또는 미리보기부터 다시 한다. 완료로 통지하지 않는다 |
 
 | `stopped` | 조치 |
 |---|---|
-| `ACCOUNT_NOT_SUSPENDED`, `ACCOUNT_NOT_REVOKED` | 계정이 아직 차단되지 않았다. 차단을 확인하기 전에는 진행하지 않는다 |
-| `ACCESS_CHANGE_NOT_FINISHED` | 회수·부여가 끝나지 않았다. [`dev-ai-access-operator.md`](dev-ai-access-operator.md) §3으로 종결한다 |
+| `ACCOUNT_NOT_WITHDRAWN`, `WITHDRAWAL_NOT_COMPLETE` | 탈퇴 처리가 끝나지 않았다. `withdraw`를 확인하기 전에는 진행하지 않는다 |
+| `STATUS_ROW_MISSING` | 상태 행이 없다. 탈퇴한 계정이면 `finish` 전에 없어질 수 없으므로 완료로 보지 않고 Owner에게 알린다 |
+| `REQUEST_NOT_STARTED` | 대장에 접수가 없다. `start`부터 한다 |
+| `ACCESS_CHANGE_NOT_FINISHED` | 회수·부여가 끝나지 않았다. 탈퇴한 계정이면 `withdraw`를 다시 실행해 종결한다 |
+| `SIGNUP_STILL_OPEN`, `SIGNUP_TIME_UNKNOWN` | 아직 기다려야 하거나 가입 시각을 읽을 수 없다. 뒤쪽은 사람이 확인한다 |
 | `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`, `UNVERIFIED_HAS_CONNECTION_RECORDS` | 인증 전 계정의 조건과 맞지 않는다. 지우지 않고 사람이 확인한다 |
 | `UNKNOWN_ROWS_FOUND` | 이 계정 번호가 든 모르는 종류의 기록이다. 지우지 않고 개발 세션에 알린다 |
 | `TOO_MANY_ROWS` | 한 트랜잭션에 담을 수 없다. 나누지 않고 사람이 확인한다 |
+| `FINISH_BLOCKED` | §4의 표를 본다 |
 | `LEDGER_UNREADABLE` | 대장의 형식이 맞지 않는다. 줄을 지우거나 고치지 말고 사본을 보존한 뒤 Owner에게 알린다 |
 | `OTHER_REQUEST_IN_PROGRESS` | 같은 계정의 끝나지 않은 접수가 있다. 그 접수 번호로 이어서 한다 |
 
 같은 접수에서 3회 실패하면 멈추고 Owner에게 알린다. 차단은 풀지 않는다.
 
-## 6. 만료된 연결 시작 기록 정리 (`cleanup`)
-
-로그인을 끝내지 않아 계정과 이어지지 않은 만료된 시작 기록(`LoginInteraction#`)을 정리한다. 만료 뒤 1시간이 지난 것만 지운다.
-
-```bash
-python3 $T cleanup <공통 인자>                       # 건수만 확인
-python3 $T cleanup <공통 인자> --ticket <접수 번호> --ledger <대장> --approval <승인> --confirm "CLEANUP <건수>" --execute
-```
+**만료된 연결 시작 기록(`cleanup`).** 계정과 이어지지 않은 `LoginInteraction#` 중 만료 뒤 1시간이 지난 것만 지운다. 인자 없이 실행하면 건수만 보인다. 지울 때는 `<기록> --confirm "CLEANUP <건수>" --execute`를 붙인다.
 
 ## 7. 최소 권한 (적용하지 않음)
 
-| 동작 | 대상 | 조건 |
-|---|---|---|
-| `dynamodb:Scan` | identity, identity-handoff, oauth-state 테이블(색인 제외) | 없음 |
-| `dynamodb:DeleteItem` | identity 테이블 | `dynamodb:LeadingKeys`를 `ACCT#*`, `EMAIL#*`, `LOGIN#*`, `EXT#google#*`, `REVOKE_PENDING#*`, `GRANT_PENDING#*`로 제한 |
-| `dynamodb:DeleteItem` | oauth-state 테이블 | `dynamodb:LeadingKeys`를 `LoginInteraction#*`로 제한. `DisconnectOp#*`은 상태 행 단계를 열 때만 더한다. 그 밖의 접두사는 주지 않는다 |
-| `dynamodb:GetItem`, `dynamodb:ConditionCheckItem` | account-status 테이블 | 없음 |
-| `ssm:GetParameter` | `/dev/platform/devai-grant/`의 `aws-account-id`, `region`, `identity-table`, `account-status-table`, `handoff-table` | 없음 |
+| 동작 | 대상 | 조건 | 쓰는 명령 |
+|---|---|---|---|
+| `dynamodb:Scan` | identity, identity-handoff, oauth-state(색인 제외) | 없음 | 전부 |
+| `dynamodb:Scan` | account-status | 없음 | `cleanup-unverified`만 |
+| `dynamodb:GetItem`, `dynamodb:ConditionCheckItem` | account-status | 없음 | 전부. 읽기만 할 때는 `GetItem`만 |
+| `dynamodb:DeleteItem` | identity | `dynamodb:LeadingKeys`를 `ACCT#*`, `EMAIL#*`, `LOGIN#*`, `EXT#google#*`, `REVOKE_PENDING#*`, `GRANT_PENDING#*`로 제한 | `execute`, `cleanup-unverified`, `finish` |
+| `dynamodb:DeleteItem` | account-status | 없음(키가 계정 번호라 접두사로 좁힐 수 없다. 도구가 상태·`version`·기간을 조건으로 건다) | 인증 전 계정의 `execute`, `cleanup-unverified`, `finish` |
+| `dynamodb:DeleteItem` | oauth-state | `dynamodb:LeadingKeys`를 `DisconnectOp#*`, `LoginInteraction#*`로 제한 | `finish`. `cleanup`은 `LoginInteraction#*`만 |
+| `ssm:GetParameter` | `/dev/platform/devai-grant/`의 `aws-account-id`, `region`, `identity-table`, `account-status-table`, `handoff-table` | 없음 | 전부 |
 
 - `LeadingKeys` 조건은 `ForAllValues:StringLike`와 `Null`(`false`)을 함께 써서 키가 없는 요청이 통과하지 않게 한다.
 - `Scan`은 모든 이용자의 행을 읽을 수 있다. 상시 역할에 붙이지 않고 승인된 실행 동안만 준다.
-- 확인만 할 때는 `DeleteItem`과 `ConditionCheckItem`이 필요 없다.
-- account-status에는 `DeleteItem`·`UpdateItem`·`PutItem`을 주지 않는다.
+- 어느 테이블에도 `PutItem`·`UpdateItem`을 주지 않는다. 탈퇴 처리는 운영자 CLI의 역할로 한다.
+- 자동 정리용 역할에는 oauth-state의 `DeleteItem`을 주지 않는다.
 
 ## 8. 시험
 
@@ -123,4 +181,4 @@ docker run --rm -d -p 127.0.0.1:8000:8000 amazon/dynamodb-local:2.5.2
 DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:8000 python3 scripts/test-dev-ai-account-erasure.py
 ```
 
-서비스 코드가 identity 테이블에 새 종류의 행을 쓰면 이 시험이 실패한다. 연결 서버(oh-my-ai)의 키가 바뀌면 도구를 함께 검토한다.
+dev 대상 PR에서도 실행된다(`Test Dev AI account erasure tool`). 서비스 코드가 identity 테이블에 새 종류의 행을 쓰면 이 시험이 실패한다. 연결 서버(oh-my-ai)의 키가 바뀌면 도구를 함께 검토한다.
