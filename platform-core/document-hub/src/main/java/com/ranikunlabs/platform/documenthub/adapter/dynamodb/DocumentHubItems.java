@@ -27,8 +27,8 @@ import java.util.UUID;
  */
 final class DocumentHubItems {
 
-    static final String PK = "PK";
-    static final String SK = "SK";
+    static final String PK = "pk";
+    static final String SK = "sk";
     static final String CATEGORY_PREFIX = "CAT#";
     static final String DOCUMENT_PREFIX = "DOC#";
 
