@@ -122,6 +122,25 @@ class DynamoAccountStatusRoundTripTest {
     }
 
     @Test
+    void revokedCopyKeepsItsRevocationTimesThroughTheRoundTrip() {
+        UUID id = UUID.randomUUID();
+        long revokedAt = 1_700_000_000L;
+        long mcpRevokedAt = 1_700_000_500L;
+        AccountStatusMirror revoked = new AccountStatusMirror(AccountStatus.SUSPENDED, 4L, revokedAt, mcpRevokedAt);
+        assertThat(mirror.createIfAbsent(id, revoked)).isTrue();
+        assertThat(mirror.read(id)).contains(revoked);
+
+        // Dev AI 복사본을 REVOKED로 바꿔도 회수 시각 두 개는 그대로 남아야 한다.
+        assertThat(mirror.replaceDevAiIfUnchanged(id, revoked, "REVOKED", 5L, null)).isTrue();
+
+        AccountStatusMirror back = mirror.read(id).orElseThrow();
+        assertThat(back).isEqualTo(new AccountStatusMirror(AccountStatus.SUSPENDED, 5L, revokedAt, mcpRevokedAt, "REVOKED"));
+        assertThat(back.revokedAfter()).isEqualTo(revokedAt);
+        assertThat(back.mcpRevokedAfter()).isEqualTo(mcpRevokedAt);
+        assertThat(back.devAiGranted()).isFalse();
+    }
+
+    @Test
     void statusReplaceRoundTripsAndAStaleExpectedValueWritesNothing() {
         UUID id = UUID.randomUUID();
         AccountStatusMirror created = new AccountStatusMirror(AccountStatus.ACTIVE, 1L, 100L, 200L);
