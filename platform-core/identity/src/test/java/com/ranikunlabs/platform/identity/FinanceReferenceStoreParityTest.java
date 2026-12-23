@@ -13,6 +13,7 @@ import com.ranikunlabs.platform.identity.application.FinanceVerifiedSignupServic
 import com.ranikunlabs.platform.identity.application.FinanceVerifiedSignupService.SignupResult;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
 import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
+import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.FinanceEntitlementGrantPort;
 import com.ranikunlabs.platform.identity.application.port.FinanceRevocationHistoryPort;
 import jakarta.persistence.EntityManagerFactory;
@@ -425,6 +426,8 @@ class FinanceReferenceStoreParityTest {
 
     // ---- 가입, 이메일 인증, 자격 부여 ----------------------------------------------------
 
+    private static final String OPERATOR = "arn:aws:sts::123456789012:assumed-role/ops/tester";
+    private static final String REASON = "synthetic beta approval";
     private static final String[] SIGNUP = {
             "platform.identity.finance-reference.verified-signup.enabled=true",
             "platform.identity.dev-ai-auth.code-ttl-seconds=600",
@@ -477,7 +480,7 @@ class FinanceReferenceStoreParityTest {
             assertThat(signup.signup("  New@Example.test ", PASSWORD)).isEqualTo(SignupResult.ACCEPTED);
             assertThat(onlyStatus().get("accountStatus").s()).isEqualTo("INACTIVE");
             assertThat(login(mvc, body(email, PASSWORD)).status()).isEqualTo(401);
-            assertThat(grants.grant(onlyAccount())).isEqualTo(FinanceEntitlementGrantPort.Result.ACCOUNT_NOT_ACTIVE);
+            assertThat(grants.grant(onlyAccount(), OPERATOR, REASON)).isEqualTo(FinanceEntitlementGrantPort.Result.ACCOUNT_NOT_ACTIVE);
 
             String code = mailbox.peek(email).orElseThrow();
             String wrong = code.equals("000000") ? "000001" : "000000";
@@ -489,14 +492,14 @@ class FinanceReferenceStoreParityTest {
             assertThat(identityItems("ENT#FINANCE_HARNESS")).as("인증만으로 자격을 주지 않는다").isEmpty();
             assertThat(login(mvc, body(email, PASSWORD)).status()).isEqualTo(401);
 
-            assertThat(grants.grant(onlyAccount())).isEqualTo(FinanceEntitlementGrantPort.Result.GRANTED);
+            assertThat(grants.grant(onlyAccount(), OPERATOR, REASON)).isEqualTo(FinanceEntitlementGrantPort.Result.GRANTED);
             Map<String, AttributeValue> item = identityItems("ENT#FINANCE_HARNESS").get(0);
             assertThat(item.get("state").s()).isEqualTo("GRANTED");
             assertThat(item.get("source").s()).isEqualTo("operator");
             assertThat(item).doesNotContainKey("revokedAt");
             assertThat(login(mvc, body(email, PASSWORD)).status()).isEqualTo(200);
 
-            assertThat(grants.grant(onlyAccount())).isEqualTo(FinanceEntitlementGrantPort.Result.ALREADY_GRANTED);
+            assertThat(grants.grant(onlyAccount(), OPERATOR, REASON)).isEqualTo(FinanceEntitlementGrantPort.Result.ALREADY_GRANTED);
             assertThat(identityItems("ENT#FINANCE_HARNESS")).containsExactly(item);
             assertThat(onlyStatus()).doesNotContainKey("devAiAccess");
         });
@@ -553,7 +556,7 @@ class FinanceReferenceStoreParityTest {
         signup((mvc, signup, grants, mailbox) -> {
             Account account = account("grant@example.test", "ACTIVE", false);
             seedDynamo(account);
-            var results = concurrently(8, () -> grants.grant(account.id()));
+            var results = concurrently(8, () -> grants.grant(account.id(), OPERATOR, REASON));
             assertThat(results).filteredOn(FinanceEntitlementGrantPort.Result.GRANTED::equals).hasSize(1);
             assertThat(results).containsOnly(FinanceEntitlementGrantPort.Result.GRANTED,
                     FinanceEntitlementGrantPort.Result.ALREADY_GRANTED);
@@ -561,7 +564,7 @@ class FinanceReferenceStoreParityTest {
             for (String state : List.of("REVOKED", "LATER")) {
                 putEntitlement(account.id(), AttributeValue.fromS(state));
                 var before = dump();
-                assertThat(grants.grant(account.id())).isEqualTo(FinanceEntitlementGrantPort.Result.REFUSED);
+                assertThat(grants.grant(account.id(), OPERATOR, REASON)).isEqualTo(FinanceEntitlementGrantPort.Result.REFUSED);
                 assertThat(dump()).containsExactlyInAnyOrderElementsOf(before);
             }
             assertThat(login(mvc, body(account.loginId(), PASSWORD)).status()).isEqualTo(401);
@@ -569,10 +572,83 @@ class FinanceReferenceStoreParityTest {
             for (String status : List.of("SUSPENDED", "WITHDRAWN", "INACTIVE")) {
                 Account stopped = account(status.toLowerCase() + "@example.test", status, false);
                 seedDynamo(stopped);
-                assertThat(grants.grant(stopped.id())).isEqualTo(FinanceEntitlementGrantPort.Result.ACCOUNT_NOT_ACTIVE);
+                assertThat(grants.grant(stopped.id(), OPERATOR, REASON)).isEqualTo(FinanceEntitlementGrantPort.Result.ACCOUNT_NOT_ACTIVE);
             }
-            assertThat(grants.grant(UUID.randomUUID())).isEqualTo(FinanceEntitlementGrantPort.Result.ACCOUNT_NOT_ACTIVE);
+            assertThat(grants.grant(UUID.randomUUID(), OPERATOR, REASON)).isEqualTo(FinanceEntitlementGrantPort.Result.ACCOUNT_NOT_ACTIVE);
         });
+    }
+
+    @Test
+    void 부여하면_실행_주체와_사유가_감사에_남는다() {
+        signup((mvc, signup, grants, mailbox) -> {
+            Account account = account("audit@example.test", "ACTIVE", false);
+            seedDynamo(account);
+
+            assertThat(grants.grant(account.id(), OPERATOR, "  " + REASON + " ")).isEqualTo(FinanceEntitlementGrantPort.Result.GRANTED);
+
+            assertThat(client.scan(b -> b.tableName(IDENTITY).consistentRead(true)).items())
+                    .filteredOn(item -> item.get("sk").s().startsWith("AUDIT#")).singleElement().satisfies(audit -> {
+                        assertThat(audit.get("action").s()).isEqualTo("FINANCE_ENTITLEMENT_GRANT");
+                        assertThat(audit).containsKeys("actor", "reason");
+                        assertThat(audit.get("actor").s()).isEqualTo(OPERATOR);
+                        assertThat(audit.get("reason").s()).isEqualTo(REASON);
+                        assertThat(audit.toString()).doesNotContain(account.loginId());
+                    });
+        });
+    }
+
+    @Test
+    void 실행_주체나_사유가_없거나_이메일이_들어_있으면_부여하지_않는다() {
+        signup((mvc, signup, grants, mailbox) -> {
+            Account account = account("refused@example.test", "ACTIVE", false);
+            seedDynamo(account);
+            var before = dump();
+            for (String[] in : new String[][] {{null, REASON}, {"", REASON}, {"tester", REASON},
+                    {"arn:aws:sts::123456789012:assumed-role/ops/tester@example.test", REASON},
+                    {OPERATOR, null}, {OPERATOR, "  "}, {OPERATOR, "for user@example.test"}, {OPERATOR, "a\nb"},
+                    {OPERATOR, "x".repeat(201)}}) {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> grants.grant(account.id(), in[0], in[1]))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            assertThat(dump()).containsExactlyInAnyOrderElementsOf(before);
+        });
+    }
+
+    /** 새 이메일과 이미 있는 이메일은 저장 시간이 다르다. 가입 전체가 하나의 최소 응답 시간을 쓰므로 걸린 시간은 같다. */
+    @Test
+    void 가입에_걸린_시간은_이메일이_이미_있는지와_상관없이_같다() {
+        createTables();
+        DevVerificationMailbox mailbox = new DevVerificationMailbox();
+        run(runner(dynamoProperties()).withPropertyValues(SIGNUP)
+                .withBean(DevVerificationMailbox.class, () -> mailbox)
+                .withBean(org.springframework.beans.factory.config.BeanPostProcessor.class, () -> new RegistrationDelay())
+                .withBean(LazySecretKeyProvider.SecretFetcher.class,
+                        () -> new InMemorySecretFetcher().put("test-email-key-secret", new byte[32])), (mvc, context) -> {
+            var signup = context.getBean(FinanceVerifiedSignupService.class);
+            for (String email : List.of("timed@example.test", "timed@example.test", "other@example.test", "no-at-sign")) {
+                TIMING.slept.clear();
+                long start = TIMING.nanoTime();
+                signup.signup(email, PASSWORD);
+                assertThat((TIMING.nanoTime() - start) / 1_000_000).isEqualTo(1500);
+                assertThat(TIMING.slept).hasSize(1);
+            }
+            assertThat(mailbox.sentCount("timed@example.test")).isEqualTo(1);
+        });
+    }
+
+    /** 계정을 새로 만들면 40ms, 이미 있으면 400ms가 걸린 것으로 만든다. */
+    private static final class RegistrationDelay implements org.springframework.beans.factory.config.BeanPostProcessor {
+        @Override
+        public Object postProcessAfterInitialization(Object bean, String name) {
+            if (!(bean instanceof AccountRegistrationPort real)) {
+                return bean;
+            }
+            return (AccountRegistrationPort) account -> {
+                var result = real.register(account);
+                TIMING.advanceMillis(result instanceof AccountRegistrationPort.Registered ? 40 : 400);
+                return result;
+            };
+        }
     }
 
     @Test
@@ -594,7 +670,7 @@ class FinanceReferenceStoreParityTest {
             seedDynamo(account);
             var before = dump();
 
-            assertThat(grants.grant(account.id())).isEqualTo(expected);
+            assertThat(grants.grant(account.id(), OPERATOR, REASON)).isEqualTo(expected);
 
             assertThat(dump()).containsExactlyInAnyOrderElementsOf(before);
             assertThat(login(mvc, body(account.loginId(), PASSWORD)).status()).isEqualTo(401);
@@ -739,6 +815,11 @@ class FinanceReferenceStoreParityTest {
     /** 최소 응답 시간을 실제로 기다리지 않고 기록만 한다. */
     private static final class RecordedTiming implements ResponseTimeFloor.Timing {
         private long now;
+
+        synchronized void advanceMillis(long millis) {
+            now += millis * 1_000_000;
+        }
+
         private final List<Long> slept = new ArrayList<>();
 
         @Override

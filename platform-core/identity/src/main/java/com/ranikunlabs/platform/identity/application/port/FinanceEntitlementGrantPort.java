@@ -20,5 +20,12 @@ public interface FinanceEntitlementGrantPort {
         ACCOUNT_NOT_ACTIVE
     }
 
-    Result grant(UUID accountId);
+    /**
+     * 부여하면 같은 트랜잭션에서 실행 주체와 사유를 감사에 남긴다. 이메일은 받지 않는다.
+     *
+     * @param operator 확인된 실행 주체의 ARN
+     * @param reason   부여 사유(1~200자)
+     * @throws IllegalArgumentException 실행 주체나 사유가 없거나 형식이 맞지 않을 때. 아무것도 읽거나 쓰지 않는다.
+     */
+    Result grant(UUID accountId, String operator, String reason);
 }

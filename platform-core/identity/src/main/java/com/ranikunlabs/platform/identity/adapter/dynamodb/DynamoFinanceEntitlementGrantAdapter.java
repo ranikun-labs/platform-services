@@ -1,5 +1,7 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService;
+import com.ranikunlabs.platform.identity.application.accountstatus.DevAiAccessService;
 import com.ranikunlabs.platform.identity.application.port.FinanceEntitlementGrantPort;
 import com.ranikunlabs.platform.identity.application.port.FinanceRevocationHistoryPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
@@ -19,7 +21,7 @@ import java.util.UUID;
 /**
  * {@link FinanceEntitlementGrantPort}의 DynamoDB 구현(RPL-564).
  *
- * <p>한 Transact의 항목 순서(고정): [0] 계정이 ACTIVE인지 확인 [1] 자격 항목이 없을 때만 GRANTED로 생성 [2] 감사.
+ * <p>한 Transact의 항목 순서(고정): [0] 계정이 ACTIVE인지 확인 [1] 자격 항목이 없을 때만 GRANTED로 생성 [2] 감사(실행 주체와 사유 포함).
  * 자격 항목이 하나라도 있으면 상태와 상관없이 쓰지 않는다. 항목이 없어도 회수된 적이 없음을 확인했을 때만 쓴다(부록 M.4).
  */
 public class DynamoFinanceEntitlementGrantAdapter implements FinanceEntitlementGrantPort {
@@ -50,7 +52,12 @@ public class DynamoFinanceEntitlementGrantAdapter implements FinanceEntitlementG
     }
 
     @Override
-    public Result grant(UUID accountId) {
+    public Result grant(UUID accountId, String operator, String reason) {
+        // 운영자 회수와 같은 규칙으로 먼저 검사한다. 세션 이름에 이메일이 든 ARN도 감사에 남기지 않는다.
+        if (!DevAiAccessService.isValidOperator(operator) || operator.indexOf('@') >= 0) {
+            throw new IllegalArgumentException("operator must be a verified principal ARN without an email address");
+        }
+        String checkedReason = AccountStatusCommandService.checkReason(reason);
         FinanceRevocationHistoryPort.Result revocation = history.check(accountId);
         if (revocation == FinanceRevocationHistoryPort.Result.REVOKED) {
             return Result.REFUSED;
@@ -68,7 +75,8 @@ public class DynamoFinanceEntitlementGrantAdapter implements FinanceEntitlementG
                                 "state", s("GRANTED"), "grantedAt", n(now), "source", s(GRANT_SOURCE)),
                         "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()),
                 DynamoTransactions.put(identityTable, Map.of(
-                                "pk", s(account), "sk", s(DynamoAuditKeys.sk(now)), "action", s(AUDIT_ACTION), "at", n(now)),
+                                "pk", s(account), "sk", s(DynamoAuditKeys.sk(now)), "action", s(AUDIT_ACTION), "at", n(now),
+                                "actor", s(operator), "reason", s(checkedReason)),
                         "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
         return switch (transactions.executeWithRetry(items, SecureTokenGenerator.uuidV4().toString())) {
             case DynamoTransactions.Committed ignored -> Result.GRANTED;
