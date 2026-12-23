@@ -70,6 +70,10 @@ class DevAiAddressLimitTest {
                 + "\",\"ageConfirmed\":true,\"termsAgreed\":true,\"termsVersion\":\"1.0\"}";
     }
 
+    private static String codeRequest(int n) {
+        return "{\"loginId\":\"user" + n + ".dev\"}";
+    }
+
     private static void assertLimited(MockHttpServletResponse response) throws Exception {
         assertThat(response.getStatus()).isEqualTo(429);
         assertThat(response.getContentAsString()).isEqualTo("{\"error\":\"RATE_LIMITED\"}");
@@ -89,6 +93,40 @@ class DevAiAddressLimitTest {
 
             env.clock.now = env.clock.now.plusSeconds(600);
             assertThat(send(mvc, DevAiAuthController.SIGNUP, ADDRESS, signup(32)).getStatus()).isEqualTo(201);
+        });
+    }
+
+    @Test
+    void thirtyPeopleOnOneAddressEachGetTheirCode() {
+        with((services, mvc) -> {
+            for (int i = 1; i <= 30; i++) {
+                assertThat(send(mvc, DevAiAuthController.SIGNUP, ADDRESS, signup(i)).getStatus()).as("signup " + i).isEqualTo(201);
+            }
+            var mailbox = DevMailboxes.of(services);
+            for (int i = 1; i <= 30; i++) {
+                assertThat(send(mvc, DevAiAuthController.VERIFY_REQUEST, ADDRESS, codeRequest(i)).getStatus()).as("request " + i).isEqualTo(202);
+                assertThat(mailbox.sentCount("user" + i + "@example.com")).as("mail " + i).isEqualTo(1);
+            }
+        });
+    }
+
+    @Test
+    void codeRequestsWorkAgainInTheNextTenMinutes() {
+        with((services, mvc) -> {
+            send(mvc, DevAiAuthController.SIGNUP, ADDRESS, signup(1));
+            for (int i = 1; i <= 30; i++) {
+                assertThat(send(mvc, DevAiAuthController.VERIFY_REQUEST, ADDRESS, codeRequest(2)).getStatus()).as("request " + i).isEqualTo(202);
+            }
+            env.clock.now = env.clock.now.plusSeconds(599);
+            var limited = send(mvc, DevAiAuthController.VERIFY_REQUEST, ADDRESS, codeRequest(1));
+            assertLimited(limited);
+            assertThat(limited.getHeader("Retry-After")).isEqualTo("1");
+            assertThat(DevMailboxes.of(services).sentCount("user1@example.com")).isZero();
+
+            // 안내한 시간이 지나면 같은 주소에서 바로 된다.
+            env.clock.now = env.clock.now.plusSeconds(1);
+            assertThat(send(mvc, DevAiAuthController.VERIFY_REQUEST, ADDRESS, codeRequest(1)).getStatus()).isEqualTo(202);
+            assertThat(DevMailboxes.of(services).sentCount("user1@example.com")).isEqualTo(1);
         });
     }
 

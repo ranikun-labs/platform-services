@@ -689,6 +689,44 @@ class DevAiConnectCodeFlowTest {
                 });
     }
 
+    // ---- 주소별 제한 -----------------------------------------------------------------
+
+    private MockHttpServletResponse sendFrom(String remote, String path, String access, String json) throws Exception {
+        return mvc.perform(post(path).header("Origin", ORIGIN).header("Authorization", "Bearer " + access)
+                .contentType(MediaType.APPLICATION_JSON).content(json).with(request -> {
+                    request.setRemoteAddr(remote);
+                    return request;
+                })).andReturn().getResponse();
+    }
+
+    /** 두 경로는 한도가 같지만 따로 센다. 한도에 닿기 전의 답은 연결 확인 자체의 답이다. */
+    @Test
+    void 연결_확인_두_경로는_주소마다_60초에_30번까지_받고_창이_지나면_다시_받는다() {
+        with(() -> {
+            String access = google("uid-A");
+            pass(60 - now() % 60);
+            String code = "{\"clientId\":\"client-42\",\"interactionUid\":\"uid-A\",\"code\":\"000000\"}";
+            for (String path : List.of(REQUEST, CONFIRM)) {
+                String body = path.equals(REQUEST) ? json("client-42", "uid-A") : code;
+                for (int i = 1; i <= 30; i++) {
+                    var answer = sendFrom("203.0.113.7", path, access, body);
+                    assertThat(answer.getStatus()).as(path + " " + i).isIn(200, 403, 429);
+                    assertThat(answer.getContentAsString()).as(path + " " + i).doesNotContain("RATE_LIMITED");
+                }
+                pass(20);
+                var limited = sendFrom("203.0.113.7", path, access, body);
+                assertThat(limited.getStatus()).isEqualTo(429);
+                assertThat(limited.getContentAsString()).isEqualTo("{\"error\":\"RATE_LIMITED\"}");
+                assertThat(limited.getHeader("Retry-After")).isEqualTo("40");
+                assertThat(limited.getHeader("Access-Control-Expose-Headers")).isEqualTo("Retry-After");
+                assertThat(sendFrom("198.51.100.9", path, access, body).getContentAsString()).doesNotContain("RATE_LIMITED");
+                pass(40);
+                assertThat(sendFrom("203.0.113.7", path, access, body).getContentAsString()).doesNotContain("RATE_LIMITED");
+                pass(60);
+            }
+        });
+    }
+
     // ---- 장애 ---------------------------------------------------------------------------
 
     private String failing;

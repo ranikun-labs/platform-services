@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity.adapter.http;
 
+import com.ranikunlabs.platform.identity.DevAiAuthProperties;
 import com.ranikunlabs.platform.identity.adapter.devai.DevAiAccessTokenVerifier;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
@@ -17,6 +18,7 @@ import org.springframework.mock.web.MockHttpServletResponse;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Date;
 import java.util.Optional;
@@ -75,6 +77,24 @@ class DevAiConsentBearerFilterTest {
         assertThat(run(new DevAiConsentBearerFilter(verifier, mirror, mock(RevokePendingPort.class)), bearer).getStatus())
                 .isEqualTo(consent);
         assertThat(run(DevAiConsentBearerFilter.activeAccountOnly(verifier, null, mirror), bearer).getStatus()).isEqualTo(disconnect);
+    }
+
+    /** 만료 뒤 허용 오차(기본 10초)까지는 정상 이용자를 거부하지 않고, 넘으면 거부한다. */
+    @ParameterizedTest
+    @CsvSource({"0,200", "9999,200", "10000,200", "10001,401", "11000,401"})
+    void anExpiredTokenIsAcceptedUpToTheClockTolerance(long millisAfterExpiry, int expected) throws Exception {
+        UUID account = UUID.randomUUID();
+        Instant expiry = Instant.ofEpochSecond(1_800_000_000L);
+        byte[] key = new byte[48];
+        AccountStatusMirrorPort mirror = mock(AccountStatusMirrorPort.class);
+        when(mirror.read(account)).thenReturn(Optional.of(new AccountStatusMirror(AccountStatus.ACTIVE, 5, null, null, "GRANTED")));
+        var verifier = new DevAiAccessTokenVerifier(() -> key, "iss", "aud",
+                Clock.fixed(expiry.plusMillis(millisAfterExpiry), ZoneOffset.UTC), DevAiAuthProperties.DEFAULT_TOKEN_CLOCK_SKEW_SECONDS);
+        String bearer = "Bearer " + token(account, key).issuedAt(Date.from(expiry.minusSeconds(600)))
+                .expiration(Date.from(expiry)).compact();
+
+        assertThat(run(new DevAiConsentBearerFilter(verifier, mirror, mock(RevokePendingPort.class)), bearer).getStatus())
+                .isEqualTo(expected);
     }
 
     @Test
