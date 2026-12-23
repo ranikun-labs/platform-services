@@ -8,6 +8,9 @@ import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRefreshTokenAdapterTest.MutableClock;
 import com.ranikunlabs.platform.identity.adapter.http.DevAiAuthHttpConfiguration;
 import com.ranikunlabs.platform.identity.adapter.http.DevAiConsentHttpConfiguration;
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService;
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorStatusCommand;
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService.OperatorStatusResult;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginSuccess;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.RefreshSuccess;
@@ -245,6 +248,59 @@ class DevAiConsentDynamoFlowTest {
             env.clock.now = env.clock.now.plusSeconds(1800 + 31);
             assertThat(issue(mvc, token).getResponse().getStatus()).isEqualTo(401);
         });
+    }
+
+    /**
+     * 운영자 명령으로 정지하거나 탈퇴 처리한 계정(부록 N-T1의 Core 쪽): 로그인, refresh, 새 연결의 동의 토큰 발급과 확정이 모두 거부된다.
+     * MCP 호출은 연결 서버가 같은 상태 행으로 판정하므로, 여기서는 그 판정이 읽는 값(상태, 자격, mcpRevokedAfter)을 확인한다.
+     */
+    @Test
+    void operatorSuspendAndWithdrawCloseLoginRefreshAndNewConnections() {
+        Env env = new Env();
+        env.with((services, mvc, account, token, loginId) -> {
+            var operator = new AccountStatusCommandService(
+                    new DynamoAccountStatusStoreAdapter(env.db, STATUS, IDENTITY, env.clock), env.clock, 30);
+            String arn = "arn:aws:sts::123456789012:assumed-role/ops/session-1";
+            Map<String, AttributeValue> key = Map.of("accountId", s(account.toString()));
+            String refresh = ((LoginSuccess) services.session().login(loginId, "correct-horse")).refreshToken();
+            String consent = JSON.readTree(issue(mvc, token).getResponse().getContentAsString()).get("consentToken").asString();
+
+            assertThat(operator.changeStatusByOperator(account, OperatorStatusCommand.SUSPEND, arn, "사유", null))
+                    .isEqualTo(OperatorStatusResult.CHANGED);
+            assertClosed(services, mvc, loginId, refresh, token, consent);
+            assertThat(env.db.item(STATUS, key).get("accountStatus").s()).isEqualTo("SUSPENDED");
+            assertThat(Long.parseLong(env.db.item(STATUS, key).get("mcpRevokedAfter").n()))
+                    .isGreaterThanOrEqualTo(env.clock.now.getEpochSecond());
+
+            // 정지를 풀면 다시 로그인할 수 있다. 정지 전 로그인은 되살아나지 않는다.
+            assertThat(operator.changeStatusByOperator(account, OperatorStatusCommand.UNSUSPEND, arn, "사유", null))
+                    .isEqualTo(OperatorStatusResult.CHANGED);
+            env.clock.now = env.clock.now.plusSeconds(31);
+            assertThat(services.session().refresh(refresh)).isNotInstanceOf(RefreshSuccess.class);
+            LoginSuccess again = (LoginSuccess) services.session().login(loginId, "correct-horse");
+            String freshConsent = JSON.readTree(issue(mvc, again.access().value()).getResponse().getContentAsString())
+                    .get("consentToken").asString();
+
+            long version = Long.parseLong(env.db.item(STATUS, key).get("version").n());
+            assertThat(operator.changeStatusByOperator(account, OperatorStatusCommand.WITHDRAW, arn, "사유", version))
+                    .isEqualTo(OperatorStatusResult.CHANGED);
+            assertClosed(services, mvc, loginId, again.refreshToken(), again.access().value(), freshConsent);
+            assertThat(operator.changeStatusByOperator(account, OperatorStatusCommand.UNSUSPEND, arn, "사유", null))
+                    .isEqualTo(OperatorStatusResult.NOT_ALLOWED);
+            var row = env.db.item(STATUS, key);
+            assertThat(row.get("accountStatus").s()).isEqualTo("WITHDRAWN");
+            assertThat(row.get("devAiAccess").s()).isEqualTo("REVOKED");
+            assertThat(row.get("withdrawnAt").n()).isEqualTo(Long.toString(env.clock.now.getEpochSecond()));
+            assertThat(env.db.items(HANDOFF)).isEmpty();
+        });
+    }
+
+    private static void assertClosed(DevAiAuthServices services, MockMvc mvc, String loginId, String refresh, String bearer,
+                                     String consent) throws Exception {
+        assertThat(services.session().login(loginId, "correct-horse")).isNotInstanceOf(LoginSuccess.class);
+        assertThat(services.session().refresh(refresh)).isNotInstanceOf(RefreshSuccess.class);
+        assertThat(issue(mvc, bearer).getResponse().getStatus()).isEqualTo(403);
+        assertThat(confirm(mvc, bearer, consent).getResponse().getStatus()).isEqualTo(403);
     }
 
     @Test

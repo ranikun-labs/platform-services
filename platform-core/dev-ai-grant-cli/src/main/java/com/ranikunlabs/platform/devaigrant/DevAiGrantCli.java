@@ -51,6 +51,15 @@ public final class DevAiGrantCli {
                         parameters,
                         System.out,
                         System.err).run(args, env);
+            } else if (args != null && args.length > 0 && DevAiStatusCommand.handles(args[0])) {
+                // Operator suspend, unsuspend, withdraw (RPL-626). Confirm mode by default, like revoke.
+                exitCode = new DevAiStatusCommand(
+                        new StsCallerIdentityAdapter(sts),
+                        new SpringRevokeExecutor(),
+                        new Slf4jDevAiAuditAdapter(),
+                        parameters,
+                        System.out,
+                        System.err).run(args, env);
             } else {
                 DevAiGrantCommand command = new DevAiGrantCommand(
                         new StsCallerIdentityAdapter(sts),
