@@ -13,7 +13,10 @@
 | 지금 삭제 (`rows`) | 이메일·아이디·Google 잠금(이 계정이 주인일 때만), 프로필, 비밀번호 해시, 인증 코드, 로그인 실패 횟수, 외부 계정 역참조. 미인증 계정은 종결된 회수·부여 표식도 포함 | 한 트랜잭션으로 삭제 |
 | 상태 행 단계로 미룸 (`deferred`) | 계정 상태 행, 이력, 로그인 묶음, 종결된 회수·부여 표식, 연결 해제 기록, 이 계정의 로그인 시작 기록 | 건수만 보고. 계약이 발효되고 정해진 기간이 지난 뒤 처리한다. 이 도구에는 그 단계가 없다 |
 | 보존 (`retained`) | 외부 AI 연결의 동의·허가·이력·토큰·폐기 표식·세션, 로그인 유지 토큰, 이메일별 횟수 | 지우지 않고 건수만 보고. `ttl`로 만료된다. 폐기 재시도 표식은 기존 예약 실행이 끝낸다 |
+| 정해지지 않음 (`undecided`) | 일반 로그인 세션(`GSESS#`)과 그 토큰 기록(`GSESS_TOKEN#`), Finance 이용 자격(`ENT#FINANCE_HARNESS`, 회수된 것 포함) | 하나라도 있으면 아무것도 지우지 않고 `PRODUCT_RECORDS_FOUND`로 멈춘다 |
 
+- `undecided`는 삭제할 때의 처리를 계약이 정하지 않은 기록이다. 다른 제품의 이용 정보가 있는 계정은 이 절차의 대상이 아니다.
+  이용 자격은 회수 사실을 남겨야 하는지와 회수 목록의 보관 위치(O-28)를 먼저 정해야 한다.
 - 이메일별 횟수는 이메일 잠금으로만 이을 수 있다. 그래서 `inventory`와 `plan`에서만 세고, 삭제 뒤 `verify`에는 나오지 않는다.
 - `status_row_stage_blockers`는 상태 행 단계를 시작할 수 없는 이유다. `contract_not_in_force`를 뺀 나머지가 모두 0이어야 한다.
 - 백업, 로그, 메일 발송 서비스의 수신 거부 목록은 이 도구의 범위가 아니다.
@@ -86,6 +89,7 @@ python3 $T verify    <공통 인자> --ticket <접수 번호> --plan <파일> --
 | `ACCESS_CHANGE_NOT_FINISHED` | 회수·부여가 끝나지 않았다. [`dev-ai-access-operator.md`](dev-ai-access-operator.md) §3으로 종결한다 |
 | `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`, `UNVERIFIED_HAS_CONNECTION_RECORDS` | 인증 전 계정의 조건과 맞지 않는다. 지우지 않고 사람이 확인한다 |
 | `UNKNOWN_ROWS_FOUND` | 이 계정 번호가 든 모르는 종류의 기록이다. 지우지 않고 개발 세션에 알린다 |
+| `PRODUCT_RECORDS_FOUND` | 다른 제품의 이용 기록이 있다. `inventory`의 `undecided`로 종류를 확인하고 Owner에게 알린다. 손으로 지우고 다시 실행하지 않는다 |
 | `TOO_MANY_ROWS` | 한 트랜잭션에 담을 수 없다. 나누지 않고 사람이 확인한다 |
 | `LEDGER_UNREADABLE` | 대장의 형식이 맞지 않는다. 줄을 지우거나 고치지 말고 사본을 보존한 뒤 Owner에게 알린다 |
 | `OTHER_REQUEST_IN_PROGRESS` | 같은 계정의 끝나지 않은 접수가 있다. 그 접수 번호로 이어서 한다 |

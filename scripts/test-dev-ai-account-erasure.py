@@ -555,6 +555,52 @@ class ErasureTest(unittest.TestCase):
             self.drop(table, row)
         self.make_plan(me)
 
+    def product_rows(self, person):
+        """서비스 코드가 쓰는 모양 그대로의 다른 제품 이용 기록. (종류, 행)"""
+        session = {"accountId": person.id, "schemaVersion": 1, "ttl": NOW + 999}
+        acct = {"pk": "ACCT#" + person.id, "sk": "ENT#FINANCE_HARNESS", "grantedAt": NOW, "source": "operator"}
+        return [("general_session", {**session, "pk": "GSESS#" + person.id, "sk": "SESSION", "tokenHash": sha("g")}),
+                ("general_session", {**session, "pk": "GSESS#" + person.id, "sk": "SESSION", "revokedAt": NOW}),
+                ("general_session_token", {**session, "pk": "GSESS_TOKEN#" + sha("g" + person.id), "sk": "TOKEN"}),
+                ("finance_entitlement", {**acct, "state": "GRANTED"}),
+                ("finance_entitlement", {**acct, "state": "REVOKED", "revokedAt": NOW})]
+
+    def test_product_records_stop_until_the_contract_decides(self):
+        """삭제할 때의 처리가 정해지지 않은 기록이다. 지우지도, 남긴 채 진행하지도 않고 종류를 알리며 멈춘다."""
+        seen = set()
+        for verified in (True, False):
+            me = self.add(Person("me", verified=verified))
+            for kind, row in self.product_rows(me):
+                with self.subTest(kind=kind, verified=verified):
+                    self.put("identity", row)
+                    code, lines = self.run_tool(me, *BASE)
+                    self.assertEqual((code, lines[0]["undecided"], lines[0]["unknown_rows"]), (tool.OK, {kind: 1}, 0), lines)
+                    self.refuses(me, tool.REFUSED, "PRODUCT_RECORDS_FOUND", self.plan_args())
+                    self.drop("identity", row)
+                    seen.add(kind)
+            # 다른 계정의 기록은 이 계정의 삭제를 막지 않는다.
+            for _, row in self.product_rows(self.other):
+                self.put("identity", row)
+            self.make_plan(me)
+            self.plan_file.unlink()
+        self.assertEqual(seen, set(tool.UNDECIDED), "멈추는 종류마다 시험이 있어야 한다")
+        self.assertTrue(all(tool.UNDECIDED.values()), "멈추는 이유를 적어야 한다")
+        self.assertFalse(set(tool.UNDECIDED) & (tool.ERASED | tool.DEFERRED))
+
+    def test_product_record_written_after_plan_or_erase_is_not_missed(self):
+        me = self.add(Person("me"))
+        plan = self.make_plan(me)
+        kind, row = self.product_rows(me)[-1]
+        self.put("identity", row)
+        before = self.dump()
+        code, lines = self.run_tool(me, *self.execute_args(plan))
+        self.assertEqual((code, lines[-1]["stopped"], self.dump()), (tool.REFUSED, "PRODUCT_RECORDS_FOUND", before))
+        self.drop("identity", row)
+        self.assertEqual(self.run_tool(me, *self.execute_args(plan))[0], tool.OK)
+        self.put("identity", row)
+        code, lines = self.verify(me, plan)
+        self.assertEqual((code, lines[-1]["remaining"], lines[-1]["undecided"]), (tool.LEFTOVER, 1, {kind: 1}), lines)
+
     def test_unverified_account_with_any_access_or_connection_needs_review(self):
         me = self.add(Person("me", verified=False))
         for extra in ({"devAiAccess": "REVOKED"}, {"revokedAfter": 1}, {"mcpRevokedAfter": 1}):
@@ -663,12 +709,18 @@ class ErasureTest(unittest.TestCase):
         source = "\n".join(p.read_text(encoding="utf-8") for p in (
             ROOT / "platform-core/identity/src/main/java/com/ranikunlabs/platform/identity/adapter/dynamodb").glob("*.java"))
         self.assertEqual(set(re.findall(r'"([A-Za-z_-]+#(?:google#)?)', source)), {
-            "ACCT#", "EMAIL#", "LOGIN#", "EXT#google#", "RT#", "RFAM#", "AUDIT#", "REVOKE_PENDING#", "GRANT_PENDING#",
+            "ACCT#", "EMAIL#", "LOGIN#", "EXT#google#", "RT#", "RFAM#", "AUDIT#", "REVOKE_PENDING#",
             "CRED#",
+            # 삭제할 때의 처리가 정해지지 않았다. 이 도구는 종류를 알리고 멈춘다(tool.UNDECIDED).
+            "GSESS#", "GSESS_TOKEN#", "ENT#",
             # 계정 번호가 없고 ttl로 만료되는 행. 이 도구는 지우지 않는다.
             "RL#", "CONSENT#", "OAUTHSTATE#", "LOGINFAIL-ANON#"})
         self.assertEqual(set(re.findall(r'_SK = "([A-Z]+)"', source)),
-                         {"PROFILE", "REVOKE", "LOGINFAIL", "CODESENDS", "EMAILCODE", "CODEATTEMPTS", "TOKEN"})
+                         {"PROFILE", "REVOKE", "LOGINFAIL", "CODESENDS", "EMAILCODE", "CODEATTEMPTS", "TOKEN", "SESSION"})
+        # 서비스는 부여 표식을 더 쓰지 않는다(RPL-561). 예전에 쓴 행이 남아 있을 수 있어 도구는 계속 처리한다.
+        self.assertIn("GRANT_PENDING#", tool.MARKERS)
+        # ENT# 아래에 다른 제품의 자격이 생기면 여기서 드러난다.
+        self.assertEqual(set(re.findall(r'"(ENT#[A-Za-z_-]*)"', source)), {tool.FINANCE_ENTITLEMENT_SK})
 
 
 if __name__ == "__main__":

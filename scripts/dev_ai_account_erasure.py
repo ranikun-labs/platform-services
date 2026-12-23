@@ -8,6 +8,7 @@ execute와 cleanup은 --execute와 확인 문자열이 모두 맞을 때만 지�
 - 인증된 계정은 정지(SUSPENDED)되고 회수된 뒤에만, 미인증 계정은 INACTIVE이고 자격·회수 값이 없을 때만 지운다.
 - 외부 AI 연결 기록과 토큰은 지우지 않고 건수만 알린다(retained). ttl로 만료된다.
 - 상태 행·이력처럼 상태 행 단계에서 지울 기록은 건수만 알린다(deferred). 계약 발효 전이라 그 단계는 이 도구에 없다.
+- 다른 제품의 이용 기록(일반 로그인 세션, Finance 이용 자격)이 있으면 지우지 않고 멈춘다(undecided).
 - 계정 번호는 표준 입력으로만 받는다. 화면에는 건수만 남긴다. 계정 번호는 복원 뒤 재삭제용 대장에만 적는다.
 - 계정 번호로 바로 찾을 색인이 없어 테이블을 강한 일관성 Scan으로 끝까지 읽는다.
   한계: 한 테이블을 메모리에 올린다. 수십만 행이 되면 accountId 색인을 추가한다.
@@ -62,6 +63,14 @@ OAUTH_KINDS = TOKEN_KINDS | {
     "DisconnectInteraction", "DisconnectOp", "LoginInteraction"}
 ERASED = frozenset({"profile", "password", "login_failures", "email_code", "google_link", *LOCKS.values()})
 DEFERRED = frozenset({"login_family", "audit", "access_marker", "oauth_DisconnectOp", "oauth_LoginInteraction"})
+# 알고 있지만 삭제할 때의 처리를 계약이 정하지 않은 기록과 그 이유. 하나라도 있으면 아무것도 지우지 않고 멈춘다.
+# 다른 제품의 이용 정보가 있는 계정은 이 절차의 대상이 아니다(부록 N 적용 범위). 정해지면 여기서 빼고 처리를 구현한다.
+UNDECIDED = {
+    "general_session": "일반 로그인 세션을 삭제 절차에서 어떻게 다룰지 정해지지 않았다",
+    "general_session_token": "일반 로그인 세션을 찾는 토큰 기록을 삭제 절차에서 어떻게 다룰지 정해지지 않았다",
+    "finance_entitlement": "회수 사실을 남겨야 하는지와 회수 목록의 보관 위치(O-28)가 정해지지 않았다",
+}
+FINANCE_ENTITLEMENT_SK = "ENT#FINANCE_HARNESS"  # 다른 ENT#는 모르는 종류로 두어 멈춘다.
 
 
 class Stop(Exception):
@@ -169,7 +178,7 @@ class Inventory:
     def __init__(self, unverified):
         self.unverified = unverified
         self.rows, self.seen = [], []  # rows에는 identity 테이블에서 지울 (종류, 행)만 담는다.
-        self.retained, self.deferred = Counter(), Counter()
+        self.retained, self.deferred, self.undecided = Counter(), Counter(), Counter()
         self.foreign = self.unknown = self.same_email = self.open_markers = self.live_tokens = 0
         self.lock_verified = False
 
@@ -179,6 +188,8 @@ class Inventory:
             self.rows.append((kind, item))
         elif kind in DEFERRED:
             self.deferred[kind] += 1
+        elif kind in UNDECIDED:
+            self.undecided[kind] += 1
         else:
             self.retained[kind] += 1
 
@@ -188,6 +199,12 @@ class Inventory:
 
 def identity_kind(pk, sk, owner, account):
     """이 계정의 행이면 종류, 아니면 None."""
+    if pk == "ACCT#" + account and sk == FINANCE_ENTITLEMENT_SK:
+        return "finance_entitlement"
+    if (pk, sk) == ("GSESS#" + account, "SESSION"):
+        return "general_session"
+    if owner == account and pk.startswith("GSESS_TOKEN#") and sk == "TOKEN":
+        return "general_session_token"
     if pk == "ACCT#" + account:
         return ACCOUNT_ROWS.get(sk) or next((k for p, k in ACCOUNT_ROW_PREFIXES.items() if sk.startswith(p)), None)
     if any((pk, sk) == (prefix + account, marker_sk) for prefix, marker_sk in MARKERS.items()):
@@ -289,6 +306,8 @@ def require_eligible(status, found):
         raise Stop("STATUS_ROW_MISSING", REFUSED)
     if found.unknown:
         raise Stop("UNKNOWN_ROWS_FOUND", REFUSED)
+    if found.undecided:
+        raise Stop("PRODUCT_RECORDS_FOUND", REFUSED)
     if status["state"] == UNVERIFIED:
         if status["access_history"] or found.lock_verified:
             raise Stop("UNVERIFIED_ACCOUNT_NEEDS_REVIEW", REFUSED)
@@ -504,6 +523,7 @@ def summary(found, status):
     return {"rows": found.counts(), "total": len(found.rows), "retained": dict(sorted((+found.retained).items())),
             "retained_total": sum(found.retained.values()),
             "deferred": {**dict(sorted(found.deferred.items())), "account_status": int(status is not None)},
+            "undecided": dict(sorted(found.undecided.items())),
             "status_row_stage_blockers": blockers, "account_status": status["state"] if status else None,
             "revoked": bool(status and status["revoked"]), "unknown_rows": found.unknown,
             "other_account_mentions": found.foreign, "other_accounts_with_same_email": found.same_email}
@@ -562,7 +582,7 @@ def run_execute(args, target, account):
 def report_verify(target, account, ledger):
     status = read_status(target, account)
     found = take_inventory(target, account, status)
-    remaining = len(found.rows) + found.unknown
+    remaining = len(found.rows) + found.unknown + sum(found.undecided.values())
     ledger.write("verified_zero" if remaining == 0 else "verify_found_rows", {
         "remaining": remaining, "retained": sum(found.retained.values()),
         "deferred": sum(found.deferred.values()) + (status is not None)}, "OK" if remaining == 0 else "ROWS_REMAIN")
