@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
+import com.ranikunlabs.platform.identity.application.devai.DevAiConnectCodeService;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenIssuePort;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenPort;
@@ -113,26 +114,26 @@ public class DynamoConsentConfirmTokenAdapter implements ConsentConfirmTokenPort
                 storedFingerprint.s().getBytes(StandardCharsets.UTF_8), expected.getBytes(StandardCharsets.UTF_8));
         if (!bound) {
             // A mismatched presentation burns the token (same as the Redis GETDEL behaviour), best effort.
-            burn(key, now);
+            // Google 로그인의 확정은 실패하면 아무것도 바꾸지 않는다(부록 M.7.3).
+            if (!claim.login().isGoogle()) {
+                burn(key, now);
+            }
             return Outcome.INVALID;
         }
         return consumeWithLogin(key, now, expected, claim);
     }
 
-    /** [0] 토큰 소비, [1] 로그인 사용 기록. 둘 다 어긋나면 앞선 항목(토큰)으로 답한다. */
+    /** [0] 토큰 소비, [1] 비밀번호 로그인은 로그인 사용 기록, Google 로그인은 연결 확인 검사. 둘 다 어긋나면 앞선 항목(토큰)으로 답한다. */
     private Outcome consumeWithLogin(Map<String, AttributeValue> key, long now, String fingerprint, Claim claim) {
-        String interactionHash = sha256Hex(claim.interactionUid());
         List<TransactWriteItem> items = List.of(
                 DynamoTransactions.update(identityTable, key, "SET #c = :now",
                         "attribute_exists(#pk) AND attribute_not_exists(#c) AND #exp > :now AND #fp = :fp",
                         Map.of("#pk", "pk", "#c", "consumedAt", "#exp", "expiresAt", "#fp", "fingerprint"),
                         Map.of(":now", n(now), ":fp", s(fingerprint))),
-                DynamoTransactions.put(identityTable,
-                        Map.of("pk", s("ACCT#" + claim.accountId()), "sk", s(LOGIN_USE_PREFIX + claim.login().authenticatedAt()),
-                                "interactionHash", s(interactionHash),
-                                "ttl", n(claim.login().authenticatedAt() + LoginEvidence.WINDOW_SECONDS + CLEANUP_GRACE_SECONDS)),
-                        "attribute_not_exists(#pk) OR #ih = :ih",
-                        Map.of("#pk", "pk", "#ih", "interactionHash"), Map.of(":ih", s(interactionHash))));
+                claim.login().isGoogle()
+                        ? DynamoConnectCodeStore.requireConfirmed(identityTable, claim.accountId(), claim.clientId(), claim.interactionUid(),
+                                claim.login().ref(), now)
+                        : loginUse(claim));
         DynamoTransactions.Outcome outcome;
         try {
             outcome = transactions.executeWithRetry(items, SecureTokenGenerator.uuidV4().toString());
@@ -142,9 +143,37 @@ public class DynamoConsentConfirmTokenAdapter implements ConsentConfirmTokenPort
         return switch (outcome) {
             case DynamoTransactions.Committed ignored -> Outcome.CONSUMED;
             case DynamoTransactions.ConditionFailed failed when failed.index() == 0 -> Outcome.INVALID;
-            case DynamoTransactions.ConditionFailed ignored -> Outcome.LOGIN_ALREADY_USED;
+            case DynamoTransactions.ConditionFailed ignored ->
+                    claim.login().isGoogle() ? Outcome.CONNECT_NOT_CONFIRMED : Outcome.LOGIN_ALREADY_USED;
             case DynamoTransactions.Conflict ignored -> throw unavailable(null);
         };
+    }
+
+    /** 인증 한 번은 연결 요청 하나에만 쓴다(부록 M.3). 같은 연결 요청은 다시 확정할 수 있다. */
+    private TransactWriteItem loginUse(Claim claim) {
+        String interactionHash = sha256Hex(claim.interactionUid());
+        long authenticatedAt = claim.login().authenticatedAt();
+        return DynamoTransactions.put(identityTable,
+                Map.of("pk", s("ACCT#" + claim.accountId()), "sk", s(LOGIN_USE_PREFIX + authenticatedAt),
+                        "interactionHash", s(interactionHash),
+                        "ttl", n(authenticatedAt + LoginEvidence.WINDOW_SECONDS + CLEANUP_GRACE_SECONDS)),
+                "attribute_not_exists(#pk) OR #ih = :ih",
+                Map.of("#pk", "pk", "#ih", "interactionHash"), Map.of(":ih", s(interactionHash)));
+    }
+
+    @Override
+    public boolean connectConfirmed(UUID accountId, String clientId, String interactionUid, String loginRef) {
+        Map<String, AttributeValue> row;
+        try {
+            row = dynamo.getItem(GetItemRequest.builder().tableName(identityTable)
+                    .key(DynamoConnectCodeStore.rowKey(accountId, interactionUid)).consistentRead(true).build()).item();
+        } catch (SdkException failure) {
+            throw unavailable(failure);
+        }
+        // 확정 트랜잭션의 조건(DynamoConnectCodeStore.requireConfirmed)과 같은 판정이다.
+        return row != null && s(clientId).equals(row.get("clientId")) && s(loginRef).equals(row.get("loginRef"))
+                && row.containsKey("verifiedAt") && Long.parseLong(row.get("verifiedAt").n())
+                        >= clock.instant().getEpochSecond() - DevAiConnectCodeService.VERIFIED_SECONDS;
     }
 
     private void burn(Map<String, AttributeValue> key, long now) {
