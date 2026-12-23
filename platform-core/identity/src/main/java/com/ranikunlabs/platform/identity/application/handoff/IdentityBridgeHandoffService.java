@@ -26,6 +26,7 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
 /**
@@ -62,6 +63,7 @@ public class IdentityBridgeHandoffService {
     private final ConsentConfirmTokenPort consentTokens;
     private final ConsentConfirmTokenIssuePort consentIssuer;
     private final Clock clock;
+    private final ConsentClock consentClock;
     private final long clockSkewSeconds;
     private final SecureRandom random;
     private final boolean disconnectEnabled;
@@ -124,6 +126,22 @@ public class IdentityBridgeHandoffService {
             SecureRandom random,
             boolean disconnectEnabled
     ) {
+        this(accountStatus, handoffStore, consentTokens, consentIssuer, clock, System::nanoTime,
+                clockSkewSeconds, random, disconnectEnabled);
+    }
+
+    /** @param monotonicNanos 동의 확정의 시계 검사에 쓰는 monotonic 시계. 운영은 {@link System#nanoTime()}이다. */
+    IdentityBridgeHandoffService(
+            AccountStatusMirrorPort accountStatus,
+            IdentityHandoffStorePort handoffStore,
+            ConsentConfirmTokenPort consentTokens,
+            ConsentConfirmTokenIssuePort consentIssuer,
+            Clock clock,
+            LongSupplier monotonicNanos,
+            long clockSkewSeconds,
+            SecureRandom random,
+            boolean disconnectEnabled
+    ) {
         if (clockSkewSeconds < 0) {
             throw new IllegalArgumentException("clockSkewSeconds must not be negative");
         }
@@ -132,6 +150,7 @@ public class IdentityBridgeHandoffService {
         this.consentTokens = Objects.requireNonNull(consentTokens);
         this.consentIssuer = Objects.requireNonNull(consentIssuer);
         this.clock = Objects.requireNonNull(clock);
+        this.consentClock = new ConsentClock(clock, monotonicNanos);
         this.clockSkewSeconds = clockSkewSeconds;
         this.random = Objects.requireNonNull(random);
         this.disconnectEnabled = disconnectEnabled;
@@ -140,8 +159,8 @@ public class IdentityBridgeHandoffService {
     /**
      * Confirms consent and creates the one-time login bridge handoff (contract §10.2 G1, G2, G4).
      *
-     * <p>Order: format checks, mirror read (ACTIVE and Dev AI GRANTED), recent login (M.3), consent token consume, then one
-     * conditional PutItem. {@code consentedAt} is this Core's own server clock; the client never supplies it.
+     * <p>Order: format checks, mirror read (ACTIVE and Dev AI GRANTED), recent login (M.3), clock check, consent token consume,
+     * clock check again, then one conditional PutItem. {@code consentedAt} is this Core's own server clock; the client never supplies it.
      * {@code consentedAt} is the consent marker, so no separate consent flag is written. The raw nonce is
      * returned once and never stored or logged.
      *
@@ -179,6 +198,7 @@ public class IdentityBridgeHandoffService {
         }
         requireCanonicalScope(scope);
         requireBearerSha256(bearerSha256);
+        ConsentClock.Span time = consentClock.begin();
         Optional<AccountStatusMirror> stored = accountStatus.read(accountId);
         if (stored.isEmpty() || stored.get().status() != AccountStatus.ACTIVE) {
             throw new HandoffFailureException(Reason.ACCOUNT_NOT_ACTIVE);
@@ -188,7 +208,9 @@ public class IdentityBridgeHandoffService {
             throw new HandoffFailureException(Reason.DEV_AI_NOT_GRANTED);
         }
         // 동의 토큰을 소비하기 전에 본다. 여기서 거부하면 토큰도 핸드오프도 그대로다.
-        requireLoginFor(login, interactionUid);
+        requireLoginFor(login, interactionUid, time.startSeconds());
+        // 시계 검사 1차(G2 (2-a)). 실패하면 토큰을 소비하지 않는다.
+        time.check();
         switch (consentTokens.consume(new ConsentConfirmTokenPort.Claim(consentToken, accountId, clientId, interactionUid, bearerSha256, scope, login))) {
             case CONSUMED -> { }
             case EXPIRED -> throw new HandoffFailureException(Reason.CONSENT_TOKEN_EXPIRED);
@@ -198,9 +220,11 @@ public class IdentityBridgeHandoffService {
             case INVALID -> throw new HandoffFailureException(Reason.CONSENT_TOKEN_INVALID);
         }
 
+        // 시계 검사 2차(G2 (3-a)). 토큰은 이미 소비되었으므로 실패하면 새 토큰이 필요하다.
+        // One server clock reading t, the one that passed this check, serves as consentedAt, createdAt, and the start
+        // of the 60-second lifetime.
+        long t = time.check();
         String nonce = newNonce();
-        // One server clock reading t serves as consentedAt, createdAt, and the start of the 60-second lifetime.
-        long t = clock.instant().getEpochSecond();
         long expiresAt = t + HANDOFF_LIFETIME_SECONDS;
         HandoffRecord record = HandoffRecord.loginBridge(
                 sha256Hex(nonce),
@@ -257,7 +281,7 @@ public class IdentityBridgeHandoffService {
         if (!stored.get().devAiGranted()) {
             throw new HandoffFailureException(Reason.DEV_AI_NOT_GRANTED);
         }
-        requireLoginFor(login, interactionUid);
+        requireLoginFor(login, interactionUid, clock.instant().getEpochSecond());
         if (login.isGoogle() && !consentIssuer.connectConfirmed(accountId, clientId, interactionUid, login.ref())) {
             throw connectConfirmationRequired();
         }
@@ -328,9 +352,9 @@ public class IdentityBridgeHandoffService {
      * Google 로그인은 이어서 연결 확인(부록 M.7)을 본다. 로그인 방법이 없거나 모르는 값이면 거부한다.
      * 로그에는 식별자 없는 고정 코드만 남긴다.
      */
-    private void requireLoginFor(LoginEvidence login, String interactionUid) {
+    private void requireLoginFor(LoginEvidence login, String interactionUid, long nowSeconds) {
         if (login == null || !login.boundTo(interactionUid)
-                || !(login.recentPassword(clock.instant().getEpochSecond()) || login.isGoogle() && login.ref() != null)) {
+                || !(login.recentPassword(nowSeconds) || login.isGoogle() && login.ref() != null)) {
             throw recentLoginRequired();
         }
     }

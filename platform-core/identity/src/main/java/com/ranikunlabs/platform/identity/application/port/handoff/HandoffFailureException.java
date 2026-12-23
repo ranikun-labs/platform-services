@@ -27,7 +27,9 @@ public class HandoffFailureException extends RuntimeException {
         /** The scope is empty or not in the G5 canonical form (contract G5: refused, never repaired). */
         INVALID_SCOPE,
         /** The handoff could not be stored after the consent token was consumed (RPL-447 F5). Not retryable by a 503. */
-        HANDOFF_STORE_FAILED
+        HANDOFF_STORE_FAILED,
+        /** 서버 시계의 역행·불연속·판독 오류를 감지했다(계약 G2 (2-a)·(3-a)). 핸드오프를 쓰지 않는다. */
+        CLOCK_UNRELIABLE
     }
 
     private final Reason reason;

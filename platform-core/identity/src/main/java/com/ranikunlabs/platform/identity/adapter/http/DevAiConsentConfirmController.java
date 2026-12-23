@@ -104,7 +104,8 @@ final class DevAiConsentConfirmController {
             case CONSENT_TOKEN_INVALID -> error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
             case CONSENT_TOKEN_EXPIRED -> error(HttpStatus.GONE, "EXPIRED");
             // After the token is consumed, a failure is a server error. A 503 would invite a retry that gets 403 (RPL-447 F5).
-            case NONCE_COLLISION, HANDOFF_STORE_FAILED -> error(HttpStatus.INTERNAL_SERVER_ERROR, "GENERAL_FAILURE");
+            // 시계 검사는 소비 전과 후가 같은 코드다(G2 오류 표).
+            case NONCE_COLLISION, HANDOFF_STORE_FAILED, CLOCK_UNRELIABLE -> error(HttpStatus.INTERNAL_SERVER_ERROR, "GENERAL_FAILURE");
             case INVALID_CLIENT, INVALID_BINDING, INVALID_INTERACTION, INVALID_SCOPE, INVALID_DISCONNECT_KEY, DISCONNECT_DISABLED ->
                     error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
         };
