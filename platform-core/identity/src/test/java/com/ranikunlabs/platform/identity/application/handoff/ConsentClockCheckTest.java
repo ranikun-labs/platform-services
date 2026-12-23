@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.application.handoff;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.ranikunlabs.platform.identity.IdentityAccountStatusProperties;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
 import com.ranikunlabs.platform.identity.application.port.handoff.ConsentConfirmTokenIssuePort;
@@ -126,16 +127,63 @@ class ConsentClockCheckTest {
     @Test
     void 두_시계가_함께_흐르면_두번째_검사를_통과한_시각으로_기록한다() {
         beforeConsume = () -> elapse(Duration.ofSeconds(1));
-        duringConsume = () -> elapse(Duration.ofSeconds(20));
+        duringConsume = () -> elapse(Duration.ofSeconds(4));
 
         confirm();
 
         assertThat(written).singleElement().satisfies(record -> {
-            assertThat(record.consentedAt()).isEqualTo(NOW + 21);
-            assertThat(record.createdAt()).isEqualTo(NOW + 21);
-            assertThat(record.expiresAt()).isEqualTo(NOW + 81);
+            assertThat(record.consentedAt()).isEqualTo(NOW + 5);
+            assertThat(record.createdAt()).isEqualTo(NOW + 5);
+            assertThat(record.expiresAt()).isEqualTo(NOW + 65);
         });
         assertThat(events.list).isEmpty();
+    }
+
+    /** 계약 §5.5: 상태를 읽기 시작한 때부터 시각을 기록할 때까지 5초 이하다. */
+    @Test
+    void 상태를_읽기_시작한_뒤_5초까지_통과하고_넘으면_기록하지_않는다() {
+        duringConsume = () -> elapse(Duration.ofSeconds(5));
+        confirm();
+        assertThat(written).singleElement().satisfies(record -> assertThat(record.consentedAt()).isEqualTo(NOW + 5));
+
+        for (Duration late : List.of(Duration.ofMillis(5_001), Duration.ofSeconds(20))) {
+            written.clear();
+            events.list.clear();
+            duringConsume = () -> elapse(late);
+            refusedForClock("status_read_too_old");
+        }
+
+        duringConsume = () -> { };
+        confirm();
+        assertThat(written).as("다시 시도하면 새 기준점으로 통과한다").hasSize(1);
+    }
+
+    @Test
+    void 소비_전에_5초를_넘으면_토큰을_소비하지_않는다() {
+        beforeConsume = () -> elapse(Duration.ofMillis(5_001));
+        refusedForClock("status_read_too_old");
+        assertThat(consumed).isZero();
+    }
+
+    @Test
+    void 기록한_동의_시각은_회수_시각을_넘지_않는다() {
+        for (int seconds = 0; seconds <= 30; seconds++) {
+            written.clear();
+            events.list.clear();
+            Duration processing = Duration.ofSeconds(seconds);
+            long[] revokedAfter = new long[1];
+            duringConsume = () -> {
+                revokedAfter[0] = Math.floorDiv(wallMillis, 1000L) + IdentityAccountStatusProperties.MIN_CLOCK_SKEW_SECONDS;
+                elapse(processing);
+            };
+            if (seconds > 5) {
+                refusedForClock("status_read_too_old");
+            } else {
+                confirm();
+                assertThat(written).singleElement()
+                        .satisfies(record -> assertThat(record.consentedAt()).isLessThanOrEqualTo(revokedAfter[0]));
+            }
+        }
     }
 
     @Test
