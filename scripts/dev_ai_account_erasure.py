@@ -7,8 +7,9 @@
 
 - 지우는 명령은 --execute와 확인 문자열이 모두 맞을 때만 지운다. 그 밖에는 미리보기다.
 - 외부 AI 연결 기록과 토큰은 지우지 않고 건수만 알린다(retained). ttl로 만료된다.
+- 문서 허브 표가 있으면 --document-hub-table이 꼭 필요하다. 표가 없는 환경에서는 "NOT_CHECKED"로 남긴다(지웠다는 뜻이 아니다).
 - 계정 번호는 표준 입력으로만 받는다. 화면에는 건수만 남긴다. 계정 번호는 복원 뒤 재삭제용 대장에만 적는다.
-- 계정 번호로 바로 찾을 색인이 없어 테이블을 강한 일관성 Scan으로 끝까지 읽는다.
+- 계정 번호로 바로 찾을 색인이 없어 문서 허브를 뺀 테이블을 강한 일관성 Scan으로 끝까지 읽는다.
   한계: 한 테이블을 메모리에 올린다. 수십만 행이 되면 accountId 색인을 추가한다.
 """
 import argparse
@@ -31,14 +32,16 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-TOOL_VERSION = "3"  # 대장에 남는다. 지우는 대상이나 조건을 바꾸면 올린다.
+TOOL_VERSION = "4"  # 대장에 남는다. 지우는 대상이나 조건을 바꾸면 올린다.
 REGION = "ap-northeast-2"
 # 기존 부여·회수 CLI(TrustedDevTarget)와 같은 고정 경로다. 값은 Terraform이 소유하고 이 도구는 읽기만 한다.
 SSM_PREFIX = "/dev/platform/devai-grant/"
 OAUTH_TABLE = "dev-platform-oauth-state"
+DOCUMENT_HUB_TABLE = "dev-platform-document-hub"
 # --local-endpoint(시험)에서만 허용하는 이름. 실제 이름과 겹치지 않는다.
 LOCAL_TABLES = {"identity": "local-identity", "status": "local-account-status",
                 "handoff": "local-identity-handoff", "oauth": "local-oauth-state"}
+LOCAL_DOCUMENT_HUB = "local-document-hub"
 PLAN_SECONDS = 30 * 60
 MAX_ROWS = 99  # 트랜잭션 한도 100개에서 계정 상태 확인 1개를 뺀다. 실제 계정은 10행 안팎이다.
 CONFLICT_ATTEMPTS = 3
@@ -86,6 +89,13 @@ FINAL = frozenset({"oauth_DisconnectOp", "oauth_LoginInteraction"})
 ACTIVE_ONLY = frozenset({"handoff", "login_token", "login_family", *SHORT_LIVED_ACCOUNT_ROWS.values(),
                          *SHORT_LIVED_PARTITIONS.values()})
 
+# 문서 허브 표의 종류와 정렬 키 모양(DocumentHubItems와 같다). 둘이 맞지 않거나 여기 없는 행을 만나면 지우지 않고 멈춘다.
+HUB_ROWS = {"USAGE": r"USAGE", "CAT": r"CAT#.+", "CATNAME": r"CATNAME#.+", "DOC": r"DOC#.+", "BODY": r"BODY#.+",
+            "IDEM": r"IDEM#(category|document)\.create#.+", "MCP_FP": r"IDEM#mcp-fp#.+", "RL": r"(MINUTE|DAY)#[0-9]+"}
+HUB_REQUEST_KINDS = ("READ", "WEB_WRITE", "AI_CREATE")
+HUB_SCHEMA_VERSION = 1
+HUB_ERASE_ROUNDS = 3  # 지우는 사이 늦은 요청이 횟수 기록을 다시 만들 수 있다. 이만큼 되풀이해도 남으면 멈춘다.
+
 
 class Stop(Exception):
     """고정 코드와 종료 코드만 담는다. 식별자나 오류 원문을 넣지 않는다."""
@@ -105,6 +115,23 @@ class Target:
         return digest_of([REGION, self.aws_account, self.tables])
 
 
+def require_hub_table(client, given, name):
+    """표가 있는데 이름을 빼먹으면 거부한다. 있는지 확인하지 못하면 없다고 보지 않는다."""
+    if given not in (None, name):
+        raise Stop("TABLE_NOT_ALLOWED", REFUSED)
+    try:
+        client.describe_table(TableName=name)
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") != "ResourceNotFoundException":
+            raise Stop("DOCUMENT_HUB_STATE_UNKNOWN", REFUSED) from None
+        if given:
+            raise Stop("DOCUMENT_HUB_TABLE_MISSING", REFUSED) from None
+        return {}
+    if not given:
+        raise Stop("DOCUMENT_HUB_TABLE_REQUIRED", REFUSED)
+    return {"hub": name}
+
+
 def connect(args):
     given = {"identity": args.identity_table, "status": args.account_status_table,
              "handoff": args.handoff_table, "oauth": args.oauth_table}
@@ -121,6 +148,7 @@ def connect(args):
         # 고정된 가짜 자격 증명만 쓴다. 이 경로로는 실제 AWS에 닿을 수 없다.
         client = boto3.client("dynamodb", endpoint_url=args.local_endpoint, aws_access_key_id="local",
                               aws_secret_access_key="local", **options)
+        given |= require_hub_table(client, args.document_hub_table, LOCAL_DOCUMENT_HUB)
         return Target(client, given, "local", "local")
     if any(name.startswith("AWS_ENDPOINT_URL") for name in os.environ):
         raise Stop("ENDPOINT_OVERRIDE_NOT_ALLOWED", REFUSED)
@@ -147,7 +175,9 @@ def connect(args):
     role = re.search(r":assumed-role/([^/]+)/", caller["Arn"])
     if not role:
         raise Stop("CALLER_NOT_A_ROLE", REFUSED)
-    return Target(boto3.client("dynamodb", **options), given, args.aws_account_id, role[1])
+    client = boto3.client("dynamodb", **options)
+    given |= require_hub_table(client, args.document_hub_table, DOCUMENT_HUB_TABLE)
+    return Target(client, given, args.aws_account_id, role[1])
 
 
 # ---------- 행 읽기와 분류 ----------
@@ -203,6 +233,7 @@ class Inventory:
         self.lock_verified = False
         self.signed_up_at = None
         self.waiting_until = 0  # 가입 대기 기한과 인증 코드 만료 중 늦은 쪽(N.3 U3)
+        self.hub = None  # 문서 허브 표를 확인하지 않았으면 None
 
     def add(self, kind, item):
         if kind in SIGNUP or (self.unverified and kind in HISTORY):
@@ -318,6 +349,54 @@ def read_connections(handoffs, oauth, account, found):
             found.add("oauth_" + kind, item)
 
 
+class DocumentHub:
+    """문서 허브의 이 계정 파티션 넷을 읽은 결과. rows에는 사용량 항목을 넣지 않는다."""
+
+    def __init__(self):
+        self.rows, self.usage, self.usage_status, self.unknown = [], None, None, 0
+        self.remaining = Counter()
+
+    def everything(self):
+        """사용량이 마지막이다. 먼저 지우면 새 계정처럼 열린 상태로 보인다."""
+        return self.rows + ([("USAGE", self.usage)] if self.usage else [])
+
+    def unfinished(self):
+        """탈퇴한 계정에서 아직 할 일. 닫는 일도 하나로 센다."""
+        return len(self.rows) + self.unknown + (self.usage_status != "CLOSED")
+
+    def report(self):
+        return {"rows": counts(self.rows), "usage_status": self.usage_status, "unknown_rows": self.unknown}
+
+
+def read_document_hub(target, account):
+    """계정 번호와 정확히 같은 파티션만 끝까지 읽는다. 제목과 본문은 읽지 않는다."""
+    found = DocumentHub()
+    partitions = {"ACCOUNT": "ACCT#" + account, **{kind: f"RL#{account}#{kind}" for kind in HUB_REQUEST_KINDS}}
+    for partition, pk in partitions.items():
+        arguments = {"TableName": target.tables["hub"], "ConsistentRead": True, "KeyConditionExpression": "#p = :p",
+                     "ProjectionExpression": "#p, #k, #t, #v, #s", "ExpressionAttributeValues": {":p": {"S": pk}},
+                     "ExpressionAttributeNames": {"#p": "pk", "#k": "sk", "#t": "type", "#v": "schemaVersion", "#s": "status"}}
+        found.remaining[partition] = 0
+        while True:
+            page = target.client.query(**arguments)
+            for item in page.get("Items", []):
+                kind = text(item, "type")
+                known = (text(item, "pk") == pk and kind in HUB_ROWS and re.fullmatch(HUB_ROWS[kind], text(item, "sk"))
+                         and (kind == "RL") == (partition != "ACCOUNT") and epoch(item, "schemaVersion") == HUB_SCHEMA_VERSION)
+                if known and kind == "USAGE" and text(item, "status") in ("OPEN", "CLOSED"):
+                    found.usage, found.usage_status = item, text(item, "status")
+                    continue
+                found.remaining[partition] += 1
+                if known and kind != "USAGE":
+                    found.rows.append((kind, item))
+                else:
+                    found.unknown += 1
+            if not page.get("LastEvaluatedKey"):
+                break
+            arguments["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    return found
+
+
 ACCESS_ATTRIBUTES = ("devAiAccess", "revokedAfter", "mcpRevokedAfter")
 
 
@@ -326,6 +405,8 @@ def take_inventory(target, account, status, read=scan):
     found = Inventory(bool(status) and status["state"] == UNVERIFIED)
     read_connections(read(target, "handoff"), read(target, "oauth"), account, found)
     read_identity(list(read(target, "identity")), account, found)
+    if "hub" in target.tables:
+        found.hub = read_document_hub(target, account)
     return found
 
 
@@ -356,7 +437,8 @@ def require_unverified(status, found, min_days, mailbox_confirmed):
     """부록 N.3 U1-U3, U5, U6. 하나라도 어긋나거나 읽지 못하면 지우지 않는다."""
     if status["access_history"] or found.lock_verified:
         raise Stop("UNVERIFIED_ACCOUNT_NEEDS_REVIEW", REFUSED)
-    if any(kind.startswith("oauth_") or kind in ACTIVE_ONLY for kind in found.kinds()):
+    if any(kind.startswith("oauth_") or kind in ACTIVE_ONLY for kind in found.kinds()) \
+            or found.hub and (found.hub.everything() or found.hub.unknown):
         raise Stop("UNVERIFIED_HAS_CONNECTION_RECORDS", REFUSED)
     if mailbox_confirmed:
         return
@@ -412,6 +494,8 @@ def build_plan(target, account, args, now):
     found = take_inventory(target, account, status)
     require_eligible(status, found, args.mailbox_owner_confirmed)
     total = len(found.signup) + len(found.history) + found.unverified  # 미인증 계정은 상태 행도 함께 지운다.
+    if found.hub and not found.unverified:
+        total += found.hub.unfinished()
     if not total:
         raise Stop("NOTHING_TO_ERASE", NOTHING)
     salt = secrets.token_hex(16)
@@ -549,6 +633,68 @@ def erase_history(target, account, status):
         erase_later(target, account, status, [row for row in found.history if row[0] in kinds])
 
 
+def close_document_hub(target, account, status):
+    """문서 허브 1단계. 사용량을 CLOSED로 바꾸거나 만든다. 이때부터 문서 허브의 모든 저장 거래가 실패한다."""
+    # 개수와 용량은 0으로 둔다. 문서를 지우는 동안 이 값을 읽는 곳이 없고, 뒤에 남길 이유도 없다.
+    transact(target, status_guard(target, account, status), [{"Update": {
+        "TableName": target.tables["hub"], "Key": {"pk": {"S": "ACCT#" + account}, "sk": {"S": "USAGE"}},
+        "UpdateExpression": "SET #t = :usage, #v = :schema, #s = :closed, #b = :zero, #d = :zero, #c = :zero REMOVE #l",
+        "ConditionExpression": "attribute_not_exists(#p) OR #t = :usage",
+        "ExpressionAttributeNames": {"#p": "pk", "#t": "type", "#v": "schemaVersion", "#s": "status", "#b": "usedBytes",
+                                     "#d": "documentCount", "#c": "categoryCount", "#l": "limitBytes"},
+        "ExpressionAttributeValues": {":usage": {"S": "USAGE"}, ":closed": {"S": "CLOSED"}, ":zero": {"N": "0"},
+                                      ":schema": {"N": str(HUB_SCHEMA_VERSION)}}}}])
+
+
+def closed_mark_delete(target, account):
+    return {"Delete": {
+        "TableName": target.tables["hub"], "Key": {"pk": {"S": "ACCT#" + account}, "sk": {"S": "USAGE"}},
+        "ConditionExpression": "#t = :usage AND #s = :closed", "ExpressionAttributeNames": {"#t": "type", "#s": "status"},
+        "ExpressionAttributeValues": {":usage": {"S": "USAGE"}, ":closed": {"S": "CLOSED"}}}}
+
+
+def delete_hub_row(target, kind, item):
+    """행 하나를 지운다. 읽은 종류 그대로일 때만 지우고, 이미 없으면 False다. 배치를 쓰지 않아 일부만 처리되는 경우가 없다."""
+    try:
+        target.client.delete_item(
+            TableName=target.tables["hub"], Key={"pk": item["pk"], "sk": item["sk"]}, ConditionExpression="#t = :t",
+            ExpressionAttributeNames={"#t": "type"}, ExpressionAttributeValues={":t": {"S": kind}},
+            ReturnValuesOnConditionCheckFailure="ALL_OLD")
+        return True
+    except target.client.exceptions.ConditionalCheckFailedException as refused:
+        if refused.response.get("Item"):
+            raise Stop("ROW_CHANGED_DURING_ERASE", CHANGED) from None
+        return False
+
+
+def erase_document_hub(target, account, ledger, step, account_gone=False):
+    """문서 허브 2-4단계. 사용량을 뺀 모든 행을 지우고, 다시 읽어 0건일 때만 끝난 것으로 적는다.
+
+    account_gone이면 상태 행이 이미 없는 계정이라 사용량 행까지 지운다. 실제로 지운 건수만 센다.
+    """
+    ledger.write(step + "_started", {})
+    deleted = Counter()
+    try:
+        for attempt in range(HUB_ERASE_ROUNDS + 1):
+            found = read_document_hub(target, account)
+            if found.unknown:
+                raise Stop("DOCUMENT_HUB_UNKNOWN_ROWS", REFUSED)
+            if not account_gone and found.usage_status != "CLOSED":
+                raise Stop("DOCUMENT_HUB_NOT_CLOSED", CHANGED)
+            rows = found.everything() if account_gone else found.rows
+            if not rows:
+                break
+            if attempt == HUB_ERASE_ROUNDS:
+                raise Stop("DOCUMENT_HUB_ROWS_REMAIN", LEFTOVER)
+            for kind, item in rows:
+                deleted[kind] += delete_hub_row(target, kind, item)
+    except Exception as error:
+        ledger.write(step + "_interrupted", dict(+deleted), error.code if isinstance(error, Stop) else "RESULT_UNKNOWN")
+        return dict(+deleted), error
+    ledger.write(step + "_finished", {**+deleted, "remaining": dict(found.remaining)})
+    return dict(+deleted), None
+
+
 # ---------- 대장 ----------
 
 def utc(seconds):
@@ -639,7 +785,8 @@ def open_ledger(args, target):
             raise Stop("LEDGER_IN_USE", REFUSED) from None
         yield Ledger(stream, {
             "ticket": args.ticket, "approval": args.approval, "tool_version": TOOL_VERSION, "executor": target.executor,
-            "accountId": None, "target": "expired_login_starts", "withdrawn_at": None})
+            "accountId": None, "target": "expired_login_starts", "withdrawn_at": None,
+            "document_hub": "CHECKED" if "hub" in target.tables else "NOT_CHECKED"})
 
 
 @contextmanager
@@ -666,7 +813,11 @@ def summary(found, status):
                 "earlier_stage_rows": len(found.signup) + len(found.history), "open_markers": found.open_markers,
                 "revoke_retry": found.retained["oauth_RevokeRetry"], "live_tokens": found.live_tokens,
                 "unknown_rows": found.unknown}
-    return {"rows": counts(found.signup), "history_rows": counts(found.history), "finish_rows": counts(found.final),
+    if found.hub:
+        # 횟수 기록은 finish가 마지막으로 한 번 더 지우므로 막지 않는다.
+        blockers["document_hub_rows"] = found.hub.unfinished() - counts(found.hub.rows).get("RL", 0)
+    return {"document_hub": found.hub.report() if found.hub else "NOT_CHECKED",
+            "rows": counts(found.signup), "history_rows": counts(found.history), "finish_rows": counts(found.final),
             "retained": dict(sorted((+found.retained).items())), "finish_blockers": blockers,
             "past_upper_bound": withdrawn is not None and now > withdrawn + CEILING_SECONDS,
             "account_status": status["state"] if status else None,
@@ -750,13 +901,24 @@ def run_execute(args, target, account):
         ledger.write("mail_suppression", {}, MAIL_SUPPRESSION[args.mail_suppression])
         if args.mail_suppression == "failed":
             raise Stop("MAIL_SUPPRESSION_NOT_CLEARED", REFUSED)
+        hub, hub_error = "NOT_CHECKED", None
+        if found.hub:
+            hub = {}
+            if not found.unverified:
+                with recorded(ledger, "document_hub_close", {}):
+                    close_document_hub(target, account, status)
+                hub, hub_error = erase_document_hub(target, account, ledger, "document_hub_erase")
         with recorded(ledger, "erase", {**counts(found.signup), "account_status": int(found.unverified)}):
             erase_signup(target, account, status, found)
+        if hub_error:
+            # 가입 정보는 문서 허브를 기다리지 않는다(부록 N.10). 이력 삭제(W5-1)부터는 문서 허브가 끝난 뒤에 한다.
+            say(step="execute", erased=counts(found.signup), history={}, account_status_row=0, document_hub=hub)
+            raise hub_error
         if not found.unverified:
             with recorded(ledger, "history_erase", counts(found.history)):
                 erase_history(target, account, status)
         say(step="execute", erased=counts(found.signup), history=counts(found.history),
-            account_status_row=int(found.unverified))
+            account_status_row=int(found.unverified), document_hub=hub)
         return report_verify(target, account, ledger)
 
 
@@ -767,13 +929,20 @@ def report_verify(target, account, ledger, settle=False):
         # 탈퇴한 계정의 상태 행은 finish만 지운다. 그 전에 없어졌으면 정상이 아니므로 완료로 적지 않는다.
         raise Stop("STATUS_ROW_MISSING", REFUSED)
     found = take_inventory(target, account, status)
-    if settle and status is None and (found.signup or found.history):
+    late_hub = found.hub.everything() if found.hub else []
+    if settle and status is None and (found.signup or found.history or late_hub):
         # 삭제와 겹친 요청이 주인 없는 행을 남긴 경우(N.4). 상태 행이 없음을 조건으로 이어서 지운다.
         erase_later(target, account, None, found.signup + found.history)
+        if late_hub:
+            _, hub_error = erase_document_hub(target, account, ledger, "finish_document_hub", account_gone=True)
+            if hub_error:
+                raise hub_error
         found = take_inventory(target, account, status)
     # 탈퇴한 계정의 상태 행과 finish 대상은 아직 남아 있는 것이 맞다. 상태 행이 없으면 finish 대상도 없어야 한다.
     remaining = len(found.signup) + len(found.history) + found.unknown
     remaining += len(found.final) if status is None else status["state"] != WITHDRAWN
+    if found.hub:
+        remaining += len(found.hub.everything()) + found.hub.unknown if status is None else found.hub.unfinished()
     done = "completed" if status is None else "signup_and_history_zero"
     ledger.write(done if remaining == 0 else "finish_verify_found_rows" if finishing else "verify_found_rows",
                  {"remaining": remaining, "retained": sum(found.retained.values()), "finish_rows": len(found.final)},
@@ -798,9 +967,22 @@ def require_finishable(found, status):
         raise Stop("FINISH_BLOCKED", REFUSED)
 
 
+def restored_hub(target, account):
+    """상태 행까지 지운 계정의 문서 허브 행만 되살아난 경우(허브 표만 복원)에 그 행 수. 다른 기록이 있으면 0이다."""
+    if "hub" not in target.tables:
+        return 0
+    found = take_inventory(target, account, None)
+    return 0 if found.signup or found.history or found.final or found.unknown else len(found.hub.everything())
+
+
 def run_finish(args, target, account):
     status = read_status(target, account)
     if not args.execute:
+        restored = restored_hub(target, account) if status is None else 0
+        if restored:
+            say(step="finish", deleted=0, confirm=f"FINISH {args.ticket} {restored}",
+                **summary(take_inventory(target, account, None), None))
+            return OK
         require_closed(status)
         found = take_inventory(target, account, status)
         say(step="finish", deleted=0, confirm=f"FINISH {args.ticket} {len(found.final) + 1}", **summary(found, status))
@@ -811,7 +993,14 @@ def run_finish(args, target, account):
         ledger = book.about(account, "withdrawn_account", status["withdrawn_at"] if status else None)
         step = ledger.open_step()
         if not step:
-            raise Stop("REQUEST_NOT_STARTED", REFUSED)
+            # 이미 끝난 계정이라도 허브 표만 복원했으면 문서가 되살아난다. 대장에 완료 기록이 있을 때만 다시 지운다.
+            completed = book.last_steps().get(account, (None, None, None))[1:] == ("completed", "withdrawn_account")
+            restored = restored_hub(target, account) if status is None and completed else 0
+            if not restored:
+                raise Stop("REQUEST_NOT_STARTED", REFUSED)
+            if args.confirm != f"FINISH {args.ticket} {restored}":
+                raise Stop("CONFIRMATION_MISMATCH", REFUSED)
+            return report_verify(target, account, ledger, settle=True)
         if status is None and step.startswith("finish_"):
             return report_verify(target, account, ledger, settle=True)  # 지난 실행이 상태 행까지 지웠다.
         require_closed(status)
@@ -820,13 +1009,21 @@ def run_finish(args, target, account):
         require_finishable(found, status)
         if args.confirm != f"FINISH {args.ticket} {len(found.final) + 1}":
             raise Stop("CONFIRMATION_MISMATCH", REFUSED)
-        with recorded(ledger, "finish", {**counts(found.final), "account_status": 1}):
+        closed_mark = [closed_mark_delete(target, account)] if found.hub else []
+        with recorded(ledger, "finish", {**counts(found.final), "account_status": 1,
+                                         **({"document_hub_closed_mark": 1} if found.hub else {})}):
             erase_later(target, account, status, found.final)
+            if found.hub:
+                # 여기까지 왔으면 91일이 지나 모든 Access가 만료됐다. 늦게 생긴 횟수 기록을 한 번 더 지운다.
+                _, hub_error = erase_document_hub(target, account, ledger, "finish_document_hub")
+                if hub_error:
+                    raise hub_error
             again = take_inventory(target, account, status)
             require_finishable(again, status)
             if again.final:
                 raise Stop("FINISH_ROWS_REMAIN", LEFTOVER)
-            transact(target, status_guard(target, account, status, delete=True), [])
+            # CLOSED는 상태 행과 한 거래로 지운다. 91일 조건이 함께 걸려 더 일찍 지울 수 없고, 한쪽만 남지도 않는다.
+            transact(target, status_guard(target, account, status, delete=True), closed_mark)
         say(step="finish", deleted=len(found.final) + 1)
         return report_verify(target, account, ledger)
 
@@ -970,6 +1167,7 @@ def parser():
     common.add_argument("--region", required=True)
     for name in ("identity", "account-status", "handoff", "oauth"):
         common.add_argument(f"--{name}-table", required=True)
+    common.add_argument("--document-hub-table", help="문서 허브 표가 있는 환경에서는 필수다. 빼먹으면 거부한다")
     common.add_argument("--aws-account-id", help="호출자의 AWS 계정과 같아야 한다")
     common.add_argument("--local-endpoint", help="시험 전용. 이 컴퓨터의 DynamoDB Local 주소만 받는다")
     root = QuietParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
