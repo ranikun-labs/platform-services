@@ -114,6 +114,14 @@ public class DevAiEmailVerificationService {
         }
     }
 
+    /**
+     * 최소 응답 시간을 적용하지 않은 {@link #request}. 앞 단계와 묶어 하나의 최소 응답 시간을 직접 적용하는 호출자만 쓴다.
+     * 두 번 적용하면 앞 단계에 걸린 시간이 응답 시간에 그대로 더해진다.
+     */
+    public RequestResult requestWithinCallerFloor(String loginId) {
+        return requestBody(loginId);
+    }
+
     private RequestResult requestBody(String loginId) {
         Optional<String> normalized = loginIds.apply(loginId);
         if (normalized.isEmpty()) {

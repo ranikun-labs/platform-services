@@ -58,19 +58,19 @@ class FinanceVerifiedSignupConfiguration {
                 required(environment, "resend-cooldown-seconds"),
                 environment.getProperty(DEV_AI + "attempt-lockout-seconds", Long.class,
                         DevAiAuthProperties.DEFAULT_ATTEMPT_LOCKOUT_SECONDS));
+        var floor = new ResponseTimeFloor(
+                FinanceReferenceStoreConfiguration.failureMinResponseMillis(environment),
+                timing.getIfAvailable(ResponseTimeFloor.Timing::system));
         var verification = new DevAiEmailVerificationService(
                 new DynamoDevAiAccountDirectory(dynamo, identity, hmac),
                 new DynamoAccountStatusStoreAdapter(dynamo, status, identity, clock),
                 new DynamoEmailVerificationAdapter(dynamo, identity, status, clock, hmac, false),
                 new DynamoEmailSendQuota(dynamo, identity, hmac, clock,
                         environment.getProperty(DEV_AI + "email-send-daily-limit", Integer.class, EmailSendQuota.DEFAULT_LIMIT)),
-                hmac, sender, clock, settings,
-                new ResponseTimeFloor(
-                        FinanceReferenceStoreConfiguration.failureMinResponseMillis(environment),
-                        timing.getIfAvailable(ResponseTimeFloor.Timing::system)),
+                hmac, sender, clock, settings, floor,
                 FinanceVerifiedSignupService::loginId);
         return new FinanceVerifiedSignupService(
-                registration, new BcryptPasswordHashAdapter(passwordEncoder), credentials, verification);
+                registration, new BcryptPasswordHashAdapter(passwordEncoder), credentials, verification, floor);
     }
 
     /** 회수 이력을 확인하는 구현이 없으면 확인하지 못한 것으로 보고 모든 부여를 거부한다. */

@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.application;
 import com.ranikunlabs.platform.identity.application.FinanceReferenceSignupService.InvalidFinanceSignupException;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
+import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.NewPasswordAccount;
 import com.ranikunlabs.platform.identity.application.port.AuthenticatedIdentity;
@@ -35,14 +36,20 @@ public final class FinanceVerifiedSignupService {
     private final PasswordHashPort passwordHash;
     private final CredentialPort credentials;
     private final DevAiEmailVerificationService verification;
+    private final ResponseTimeFloor signupFloor;
 
-    /** @param verification {@link #loginId}로 로그인 ID를 정규화하고 Dev AI 자격을 주지 않도록 조립한 인증 서비스 */
+    /**
+     * @param verification {@link #loginId}로 로그인 ID를 정규화하고 Dev AI 자격을 주지 않도록 조립한 인증 서비스
+     * @param signupFloor  가입 전체에 한 번 적용할 최소 응답 시간
+     */
     public FinanceVerifiedSignupService(AccountRegistrationPort registration, PasswordHashPort passwordHash,
-                                        CredentialPort credentials, DevAiEmailVerificationService verification) {
+                                        CredentialPort credentials, DevAiEmailVerificationService verification,
+                                        ResponseTimeFloor signupFloor) {
         this.registration = Objects.requireNonNull(registration);
         this.passwordHash = Objects.requireNonNull(passwordHash);
         this.credentials = Objects.requireNonNull(credentials);
         this.verification = Objects.requireNonNull(verification);
+        this.signupFloor = Objects.requireNonNull(signupFloor);
     }
 
     /** 정규화한 이메일. 가입 규칙에 맞지 않으면 빈 값이다. */
@@ -56,9 +63,18 @@ public final class FinanceVerifiedSignupService {
 
     /**
      * 계정을 만들고 인증 코드를 보낸다. 이미 있는 이메일이어도 결과와 처리 순서가 같다. 응답을 잃어 다시 보내도 계정은 하나이고,
-     * 코드 재발송은 기존 간격·하루 상한을 따른다.
+     * 코드 재발송은 기존 간격·하루 상한을 따른다. 계정 생성부터 발송까지 하나의 최소 응답 시간을 쓴다.
      */
     public SignupResult signup(String rawEmail, String rawPassword) {
+        long start = signupFloor.begin();
+        try {
+            return signupBody(rawEmail, rawPassword);
+        } finally {
+            signupFloor.finish(start);
+        }
+    }
+
+    private SignupResult signupBody(String rawEmail, String rawPassword) {
         String email;
         try {
             email = FinanceReferenceSignupService.normalizeEmail(rawEmail);
@@ -69,7 +85,7 @@ public final class FinanceVerifiedSignupService {
         // 새 계정인지 중복인지는 밖으로 알리지 않는다.
         registration.register(new NewPasswordAccount(
                 SecureTokenGenerator.uuidV4(), email, email, passwordHash.hash(rawPassword)));
-        verification.request(email);
+        verification.requestWithinCallerFloor(email);
         return SignupResult.ACCEPTED;
     }
 
