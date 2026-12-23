@@ -49,6 +49,8 @@ DAY = 86400
 FLOOR_SECONDS, CEILING_SECONDS = 91 * DAY, 100 * DAY
 UNVERIFIED_DAYS = 7  # 부록 N.3.1의 잠정값. 실행할 때는 --min-days로 늘릴 수만 있다.
 MAX_ACCOUNTS_PER_RUN = 50
+# 메일 발송 서비스의 수신 거부 목록 확인 결과(runbook §4-1). 가입 정보를 지운 뒤에는 주소를 알 수 없어 먼저 확인한다.
+MAIL_SUPPRESSION = {"not-listed": "NOT_LISTED", "deleted": "DELETED", "failed": "FAILED"}
 
 UUID_RE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 TICKET_RE = re.compile(r"DSR-[0-9]{8}-[0-9]{4}")
@@ -576,6 +578,24 @@ class Ledger:
         except OSError:
             raise Stop("LEDGER_NOT_WRITABLE", REFUSED) from None
 
+    def first_withdrawn_at(self):
+        """이 계정의 줄 가운데 비어 있지 않은 첫 탈퇴 시각. 없으면 None. 기간은 이 값으로 센다(N.5의 4)."""
+        try:
+            self.stream.seek(0)
+            for line in self.stream:
+                entry = json.loads(line)
+                if entry["accountId"] == self.base["accountId"] and entry.get("withdrawn_at") is not None:
+                    return entry["withdrawn_at"]
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Stop("LEDGER_UNREADABLE", REFUSED) from None
+        return None
+
+    def require_same_withdrawal(self):
+        """상태 행의 탈퇴 시각이 대장의 처음 값과 다르면 멈춘다. 값은 출력하지 않는다."""
+        first = self.first_withdrawn_at()
+        if first is not None and first != self.base["withdrawn_at"]:
+            raise Stop("WITHDRAWN_AT_MISMATCH", REFUSED)
+
     def last_steps(self):
         """계정마다 마지막 (접수 번호, 단계, 대상 종류)."""
         last = {}
@@ -660,7 +680,10 @@ def run_inventory(args, target, account):
 
 
 def run_start(args, target, account):
-    """W1. 탈퇴 처리(W2)를 하기 전에 대장에 접수를 남긴다. 같은 계정의 진행 중 접수가 있으면 거부한다."""
+    """W1. 탈퇴 처리(W2)를 하기 전에 대장에 접수를 남긴다. 같은 계정의 진행 중 접수가 있으면 거부한다.
+
+    탈퇴 처리 뒤에 다시 실행하면 탈퇴 시각을 한 번만 남긴다.
+    """
     with open_ledger(args, target) as book:
         status = read_status(target, account)
         if status is None:
@@ -671,7 +694,10 @@ def run_start(args, target, account):
         already = ledger.open_step()
         if not already:
             ledger.write("request_started", {})
-        say(step="start", already_started=bool(already), account_status=status["state"], version=status["version"])
+        elif status["withdrawn_at"] is not None and ledger.first_withdrawn_at() is None:
+            ledger.write("withdrawal_recorded", {})
+        say(step="start", already_started=bool(already), withdrawal_time_recorded=ledger.first_withdrawn_at() is not None,
+            account_status=status["state"], version=status["version"])
     return OK
 
 
@@ -709,17 +735,21 @@ def run_execute(args, target, account):
         step = ledger.open_step()
         if status is None and plan["accountStatus"] != UNVERIFIED:
             raise Stop("STATUS_ROW_MISSING", REFUSED)
-        if status is None and step:  # 미인증 계정: 지난 실행이 상태 행까지 지웠지만 끝을 확인하지 못했다.
+        if status is None and step and step != "mail_suppression":  # 미인증 계정: 지난 실행이 상태 행까지 지웠지만 끝을 확인하지 못했다.
             return report_verify(target, account, ledger, settle=True)
         if plan["expiresAt"] <= time.time():
             raise Stop("PLAN_EXPIRED", REFUSED)
         found = take_inventory(target, account, status)
         require_eligible(status, found, plan["mailboxOwnerConfirmed"])
+        ledger.require_same_withdrawal()
         if (status["version"], status["state"]) != (plan["statusVersion"], plan["accountStatus"]):
             raise Stop("ACCOUNT_STATUS_CHANGED", CHANGED)
         if not found.unverified and not step:
             raise Stop("REQUEST_NOT_STARTED", REFUSED)
         require_unchanged(plan, hasher, found)
+        ledger.write("mail_suppression", {}, MAIL_SUPPRESSION[args.mail_suppression])
+        if args.mail_suppression == "failed":
+            raise Stop("MAIL_SUPPRESSION_NOT_CLEARED", REFUSED)
         with recorded(ledger, "erase", {**counts(found.signup), "account_status": int(found.unverified)}):
             erase_signup(target, account, status, found)
         if not found.unverified:
@@ -785,6 +815,7 @@ def run_finish(args, target, account):
         if status is None and step.startswith("finish_"):
             return report_verify(target, account, ledger, settle=True)  # 지난 실행이 상태 행까지 지웠다.
         require_closed(status)
+        ledger.require_same_withdrawal()
         found = take_inventory(target, account, status)
         require_finishable(found, status)
         if args.confirm != f"FINISH {args.ticket} {len(found.final) + 1}":
@@ -957,6 +988,9 @@ def parser():
                                  help="미인증 계정의 본인이 메일함 소유를 확인하고 요청했을 때만 쓴다")
         if name in ("execute", "verify"):
             command.add_argument("--plan-hash")
+        if name == "execute":
+            command.add_argument("--mail-suppression", required=True, choices=MAIL_SUPPRESSION,
+                                 help="수신 거부 목록 확인 결과. 주소는 넣지 않는다")
         if name not in ("inventory", "plan"):
             command.add_argument("--ledger")
             command.add_argument("--approval", type=approval)

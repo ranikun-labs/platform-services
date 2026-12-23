@@ -263,7 +263,37 @@ public class AccountStatusCommandService {
      */
     public OperatorStatusResult changeStatusByOperator(
             UUID accountId, OperatorStatusCommand command, String operator, String reason, Long expectedVersion) {
+        return changeStatusByOperator(accountId, command, operator, reason, expectedVersion, null);
+    }
+
+    /**
+     * 백업을 탈퇴 전 시점으로 복원한 계정에 탈퇴를 다시 적용할 때 쓰는 값(계약 부록 N.5의 4). 삭제 대장에서 옮긴다.
+     *
+     * @param ticket      삭제 접수 번호({@code DSR-YYYYMMDD-NNNN})
+     * @param withdrawnAt 대장에 적힌 처음 탈퇴 시각
+     */
+    public record RestoredWithdrawal(String ticket, Instant withdrawnAt) {
+
+        private static final java.util.regex.Pattern TICKET = java.util.regex.Pattern.compile("DSR-[0-9]{8}-[0-9]{4}");
+
+        public RestoredWithdrawal {
+            Objects.requireNonNull(withdrawnAt);
+            if (ticket == null || !TICKET.matcher(ticket).matches()) {
+                throw new IllegalArgumentException("ticket must be DSR-YYYYMMDD-NNNN");
+            }
+        }
+    }
+
+    /**
+     * @param restored 복원된 계정에 처음 탈퇴 시각을 다시 적용할 때만 준다. WITHDRAW에서만 받고, 과거 시각이어야 한다. 두 마커는
+     *                 평소처럼 지금 시각으로 올린다. 감사 기록의 시각도 지금이고 동작 이름과 사유에 복원 재적용임을 남긴다
+     */
+    public OperatorStatusResult changeStatusByOperator(UUID accountId, OperatorStatusCommand command, String operator,
+                                                       String reason, Long expectedVersion, RestoredWithdrawal restored) {
         Objects.requireNonNull(accountId);
+        if (restored != null && (command != OperatorStatusCommand.WITHDRAW || !restored.withdrawnAt().isBefore(clock.instant()))) {
+            throw new IllegalArgumentException("a restored withdrawal needs WITHDRAW and a past time");
+        }
         if (!DevAiAccessService.isValidOperator(operator)) {
             throw new IllegalArgumentException("operator must be a verified principal ARN");
         }
@@ -291,7 +321,10 @@ public class AccountStatusCommandService {
             Instant now = clock.instant();
             WriteResult result = store.changeStatusByOperator(accountId, stored, command.next,
                     now.getEpochSecond() + clockSkewSeconds,
-                    new Audit("DEV_AI_" + command.name(), now, operator, checkedReason));
+                    (restored == null ? now : restored.withdrawnAt()).getEpochSecond(),
+                    restored == null ? new Audit("DEV_AI_" + command.name(), now, operator, checkedReason)
+                            : new Audit("DEV_AI_WITHDRAW_RESTORED", now, operator,
+                                    "복원 재적용 " + restored.ticket() + ": " + checkedReason));
             if (result == WriteResult.COMMITTED) {
                 if (command == OperatorStatusCommand.WITHDRAW) {
                     closeAfterOperatorRevoke(accountId, stored.version() + 1);

@@ -125,7 +125,7 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
 
     @Override
     public WriteResult changeStatusByOperator(
-            UUID accountId, AccountStatusMirror expected, AccountStatus next, long marker, Audit audit) {
+            UUID accountId, AccountStatusMirror expected, AccountStatus next, long marker, long withdrawnAt, Audit audit) {
         Map<String, String> names = new HashMap<>(Map.of(
                 "#s", STATUS, "#v", VERSION, "#ra", REVOKED_AFTER, "#mra", MCP_REVOKED_AFTER, "#u", UPDATED_AT,
                 "#um", UPDATED_AT_MICROS));
@@ -148,7 +148,7 @@ public class DynamoAccountStatusStoreAdapter implements AccountStatusStorePort {
             names.put("#d", DEV_AI_ACCESS);
             names.put("#w", WITHDRAWN_AT);
             values.put(":revoked", s("REVOKED"));
-            values.put(":withdrawnAt", n(audit.at().getEpochSecond()));
+            values.put(":withdrawnAt", n(withdrawnAt));
         }
         List<TransactWriteItem> items = List.of(
                 DynamoTransactions.update(accountStatusTable, Map.of(ACCOUNT_ID, s(accountId.toString())),
