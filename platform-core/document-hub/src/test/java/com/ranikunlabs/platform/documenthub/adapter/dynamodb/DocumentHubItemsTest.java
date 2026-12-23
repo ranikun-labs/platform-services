@@ -169,6 +169,11 @@ class DocumentHubItemsTest {
         Map<String, AttributeValue> usage = new HashMap<>(DocumentHubItems.usage(ACCOUNT, USAGE_ROW));
         usage.put("status", s("open"));
         assertThatThrownBy(() -> DocumentHubItems.toUsage(usage)).isInstanceOf(CorruptItemException.class);
+
+        Map<String, AttributeValue> zeroLimit = new HashMap<>(DocumentHubItems.usage(ACCOUNT, USAGE_ROW));
+        zeroLimit.put("limitBytes", n(0));
+        assertThatThrownBy(() -> DocumentHubItems.toUsage(zeroLimit))
+                .isInstanceOf(CorruptItemException.class).hasMessage("USAGE.limitBytes");
     }
 
     @Test
