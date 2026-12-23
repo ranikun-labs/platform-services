@@ -147,6 +147,11 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
                                 accountId, opening.audit().action(), opening.audit().entry(), "SUCCESS", now),
                         NOT_EXISTS_PK, NAMES_PK, Map.of()));
             }
+            // [마지막] 비밀번호 로그인: 확인할 때 읽은 자격증명 버전 그대로여야 한다(부록 P.5).
+            int credentialIndex = opening.credentialVersion() == null ? -1 : items.size();
+            if (credentialIndex >= 0) {
+                items.add(credentialVersionCheck(accountId, opening.credentialVersion()));
+            }
 
             String requestToken = SecureTokenGenerator.uuidV4().toString();
             DynamoTransactions.Outcome outcome = null;
@@ -159,6 +164,8 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
             }
             return switch (outcome) {
                 case DynamoTransactions.Committed ignored -> new OpenResult.Opened(familyId, absolute);
+                case DynamoTransactions.ConditionFailed failed when failed.index() == credentialIndex ->
+                        new OpenResult.AccountDenied();
                 case DynamoTransactions.ConditionFailed failed -> switch (failed.index()) {
                     case 2 -> new OpenResult.AccountDenied();
                     case 3 -> new OpenResult.EntitlementDenied();
@@ -394,6 +401,14 @@ public class DynamoRefreshTokenAdapter implements RefreshFamilyPort {
                 Map.of("#s", "accountStatus", "#d", "devAiAccess",
                         "#rv", "revokedAfter", "#mrv", "mcpRevokedAfter"),
                 Map.of(":active", s("ACTIVE"), ":granted", s("GRANTED"), ":fc", n(familyCreatedAt)));
+    }
+
+    private TransactWriteItem credentialVersionCheck(UUID accountId, long version) {
+        return DynamoTransactions.check(identityTable,
+                Map.of(PK, s(ACCOUNT_PREFIX + accountId), SK, s(DynamoCredentialAdapter.CREDENTIAL_SK)),
+                "attribute_exists(#pk) AND " + DynamoCredentialAdapter.versionCondition(version),
+                Map.of("#pk", PK, "#cv", DynamoCredentialAdapter.VERSION),
+                Map.of(":cv", n(version)));
     }
 
     /** 미완료 회수 표식이 없어야 한다(종결된 표식은 허용). */
