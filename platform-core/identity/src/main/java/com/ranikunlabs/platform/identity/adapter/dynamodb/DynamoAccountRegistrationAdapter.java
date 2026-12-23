@@ -21,8 +21,8 @@ import java.util.Objects;
  * {@link AccountRegistrationPort}의 DynamoDB 구현(YOU-CORE 항목 2).
  *
  * <p>항목 순서는 고정이다. [0] EMAIL# 잠금, [1] LOGIN# 잠금, [2] PROFILE, [3] CRED#PASSWORD,
- * [4] account-status(INACTIVE, version 1), [5] 감사. 취소 인덱스 0은 이메일 중복, 1은 로그인 ID 중복이다.
- * 2~5는 무작위 키 충돌이므로 409가 아니라 장애(503)로 끝낸다.
+ * [4] account-status(INACTIVE, version 1), [5] 감사, [6] 약관 동의 기록. 취소 인덱스 0은 이메일 중복, 1은 로그인 ID 중복이다.
+ * 2~6은 무작위 키 충돌이므로 409가 아니라 장애(503)로 끝낸다.
  *
  * <p>인증 전 잠금은 {@code pendingExpiresAt}이 지난 뒤에만 인수할 수 있다. 인증된 잠금
  * ({@code verifiedAt} 존재)은 시간이 지나도 인수하지 않는다. 이메일 소유의 판정 원천은 EMAIL# 항목의
@@ -125,7 +125,9 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
                                 "pk", s(accountKey), "sk", s(auditSk),
                                 "action", s("REGISTER"),
                                 "at", n(now)),
-                        "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
+                        "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()),
+                // [6] 연령 확인과 약관 동의(부록 O.6)
+                DynamoTermsConsent.put(identityTable, accountId, account.consent()));
 
         // 같은 요청을 재시도할 때 같은 토큰을 쓴다. DynamoDB가 중복 생성을 막는다.
         String token = SecureTokenGenerator.uuidV4().toString();

@@ -75,8 +75,19 @@ public class DevAiAuthController {
         if (!signupEnabled) {
             return signupClosed();
         }
-        Map<String, String> in = strict(body, Set.of("loginId", "email", "password"));
-        return switch (signup.signup(in.get("loginId"), in.get("email"), in.get("password"))) {
+        if (body == null) {
+            throw new InvalidBodyException();
+        }
+        // 확인 필드는 불리언이 섞여 있어 따로 읽는다. 나머지 필드 규칙(정확히 세 개, 모두 문자열)은 그대로다.
+        DevAiAgreementBody agreement = DevAiAgreementBody.from(body);
+        java.util.HashMap<String, Object> rest = new java.util.HashMap<>(body);
+        rest.keySet().removeAll(DevAiAgreementBody.FIELDS);
+        Map<String, String> in = strict(rest, Set.of("loginId", "email", "password"));
+        return switch (signup.signup(in.get("loginId"), in.get("email"), in.get("password"), new DevAiSignupService.Agreement(
+                agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion()))) {
+            case DevAiSignupService.ConsentRequired ignored -> error(HttpStatus.BAD_REQUEST, "SIGNUP_CONSENT_REQUIRED");
+            case DevAiSignupService.TermsChanged ignored -> error(HttpStatus.CONFLICT, "TERMS_CHANGED");
+            case DevAiSignupService.Unavailable ignored -> signupClosed();
             case DevAiSignupService.Created ignored -> response(HttpStatus.CREATED, Map.of("status", "verification_required"));
             case DevAiSignupService.InvalidInput ignored -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
             // 이메일·로그인 ID가 이미 있어도 새 가입과 같은 응답이다(계정 존재를 드러내지 않는다). 겹침은 이메일 안내로만 전달한다.

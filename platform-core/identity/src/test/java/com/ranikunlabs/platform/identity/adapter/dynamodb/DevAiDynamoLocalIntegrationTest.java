@@ -154,6 +154,8 @@ class DevAiDynamoLocalIntegrationTest {
                         "platform.identity.dev-ai-auth.email-key-id=k1",
                         "platform.identity.dev-ai-auth.allowed-origins[0]=https://fe.example.test",
                         "platform.identity.dev-ai-auth.sender=dev",
+                            "platform.identity.dev-ai-auth.terms=1.0|2020-01-01|reagree",
+                            "platform.identity.dev-ai-auth.privacy-notice-version=1.0",
                         "platform.identity.dev-ai-auth.pending-window-seconds=86400",
                         "platform.identity.dev-ai-auth.code-ttl-seconds=600",
                         "platform.identity.dev-ai-auth.max-attempts=3",
@@ -181,7 +183,7 @@ class DevAiDynamoLocalIntegrationTest {
         withServices((services, clock) -> {
             String loginId = unique("real");
             String email = loginId + "@example.com";
-            assertThat(services.signup().signup(loginId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED)).isInstanceOf(DevAiSignupService.Created.class);
             assertThat(services.verification().request(loginId)).isEqualTo(RequestResult.ACCEPTED);
             String code = DevMailboxes.of(services).peek(email).orElseThrow();
             // 5개 항목 Transact(코드 소비, ACTIVE+GRANTED, verifiedAt, 감사, 회수 표식 확인)가 실제 엔진에서 한 번에 통과한다(RPL-446).
@@ -208,7 +210,7 @@ class DevAiDynamoLocalIntegrationTest {
                 for (int round = 0; round < 10; round++) {
                     String loginId = unique("revrace");
                     String email = loginId + "@example.com";
-                    services.signup().signup(loginId, email, "correct-horse");
+                    services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
                     services.verification().request(loginId);
                     String code = DevMailboxes.of(services).peek(email).orElseThrow();
                     UUID account = accountOf(loginId);
@@ -304,7 +306,7 @@ class DevAiDynamoLocalIntegrationTest {
         withServices((services, clock) -> {
             String loginId = unique("race");
             String email = loginId + "@example.com";
-            services.signup().signup(loginId, email, "correct-horse");
+            services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
             services.verification().request(loginId);
             String right = DevMailboxes.of(services).peek(email).orElseThrow();
             String wrong = right.equals("000000") ? "000001" : "000000";
@@ -333,7 +335,7 @@ class DevAiDynamoLocalIntegrationTest {
         withServices((services, clock) -> {
             String loginId = unique("reissue");
             String email = loginId + "@example.com";
-            services.signup().signup(loginId, email, "correct-horse");
+            services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
             services.verification().request(loginId);
             String first = DevMailboxes.of(services).peek(email).orElseThrow();
             String wrong = first.equals("000000") ? "000001" : "000000";
@@ -352,11 +354,11 @@ class DevAiDynamoLocalIntegrationTest {
             String oldId = unique("old");
             String newId = unique("new");
             String email = "shared-" + UUID.randomUUID().toString().substring(0, 8) + "@example.com";
-            assertThat(services.signup().signup(oldId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(services.signup().signup(oldId, email, "correct-horse", DevMailboxes.AGREED)).isInstanceOf(DevAiSignupService.Created.class);
             services.verification().request(oldId);
             String oldCode = DevMailboxes.of(services).peek(email).orElseThrow();
             clock.now = clock.now.plusSeconds(86_400 + 5);
-            assertThat(services.signup().signup(newId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(services.signup().signup(newId, email, "correct-horse", DevMailboxes.AGREED)).isInstanceOf(DevAiSignupService.Created.class);
             // 잠금을 빼앗긴 옛 계정의 confirm은 실제 엔진에서도 Transact 조건(EMAIL# 소유자) 때문에 거부된다.
             assertThat(services.verification().confirm(oldId, oldCode)).isEqualTo(ConfirmOutcome.REJECTED);
             UUID oldAccount = accountOf(oldId);
@@ -369,7 +371,7 @@ class DevAiDynamoLocalIntegrationTest {
         withServices((services, clock) -> {
             String loginId = unique("burst");
             String email = loginId + "@example.com";
-            services.signup().signup(loginId, email, "correct-horse");
+            services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
             services.verification().request(loginId);
             assertThat(DevMailboxes.of(services).sentCount(email)).isEqualTo(1);
             clock.now = clock.now.plusSeconds(5);

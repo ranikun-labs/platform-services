@@ -38,7 +38,7 @@ class DevAiOpenBetaEntitlementTest {
 
     /** 가입하고 코드까지 받은 상태(인증 전). 코드를 돌려준다. */
     private String signupAndRequest(DevAiAuthServices services) {
-        services.signup().signup(LOGIN, EMAIL, PASSWORD);
+        services.signup().signup(LOGIN, EMAIL, PASSWORD, DevMailboxes.AGREED);
         services.verification().request(LOGIN);
         return DevMailboxes.of(services).peek(EMAIL).orElseThrow();
     }

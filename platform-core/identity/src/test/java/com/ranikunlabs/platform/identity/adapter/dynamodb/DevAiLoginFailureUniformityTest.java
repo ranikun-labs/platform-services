@@ -145,8 +145,8 @@ class DevAiLoginFailureUniformityTest {
     /** 실패 군별 로그인 ID와 비밀번호. */
     private Map<String, String[]> failureGroups(DevAiAuthServices services) {
         env.signupAndVerify(services, "wrong.dev", "wrong@example.com");
-        services.signup().signup("pending.dev", "pending@example.com", PASSWORD);
-        services.signup().signup("repeat.dev", "wrong@example.com", PASSWORD);
+        services.signup().signup("pending.dev", "pending@example.com", PASSWORD, DevMailboxes.AGREED);
+        services.signup().signup("repeat.dev", "wrong@example.com", PASSWORD, DevMailboxes.AGREED);
         for (String id : List.of("revoked", "suspended", "closing")) {
             env.signupAndVerify(services, id + ".dev", id + "@example.com");
         }
@@ -200,14 +200,17 @@ class DevAiLoginFailureUniformityTest {
         });
     }
 
+    private static final String AGREED = ",\"ageConfirmed\":true,\"termsAgreed\":true,\"termsVersion\":\"1.0\"";
+
     @Test
     void signupResponsesAreUniform() {
         with((services, mvc) -> {
             env.signupAndVerify(services, "owner.dev", "owner@example.com");
             Seen created = seen(send(mvc, DevAiAuthController.SIGNUP,
-                    "{\"loginId\":\"fresh.dev\",\"email\":\"fresh@example.com\",\"password\":\"" + PASSWORD + "\"}"));
+                    "{\"loginId\":\"fresh.dev\",\"email\":\"fresh@example.com\",\"password\":\"" + PASSWORD + "\"" + AGREED + "}"));
             Seen notCreated = seen(send(mvc, DevAiAuthController.SIGNUP,
-                    "{\"loginId\":\"other.dev\",\"email\":\"owner@example.com\",\"password\":\"" + PASSWORD + "\"}"));
+                    "{\"loginId\":\"other.dev\",\"email\":\"owner@example.com\",\"password\":\"" + PASSWORD + "\"" + AGREED + "}"));
+            assertThat(created.status()).isEqualTo(201);
             assertThat(notCreated).isEqualTo(created);
         });
     }
@@ -258,13 +261,13 @@ class DevAiLoginFailureUniformityTest {
     @Test
     void loginWorksRightAfterVerificationAndTheLimitStillEndsOnTime() {
         with((services, mvc) -> {
-            services.signup().signup("new.dev", "new@example.com", PASSWORD);
+            services.signup().signup("new.dev", "new@example.com", PASSWORD, DevMailboxes.AGREED);
             assertCommonFailure(login(mvc, "new.dev", PASSWORD));
             verify(services, "new.dev", "new@example.com");
             assertThat(login(mvc, "new.dev", PASSWORD).status()).isEqualTo(200);
 
             // 인증 전에 제한 횟수를 다 쓴 계정은 인증 뒤에도 제한 시간이 끝나야 로그인된다.
-            services.signup().signup("late.dev", "late@example.com", PASSWORD);
+            services.signup().signup("late.dev", "late@example.com", PASSWORD, DevMailboxes.AGREED);
             for (int i = 0; i < 10; i++) {
                 assertCommonFailure(login(mvc, "late.dev", PASSWORD));
             }
