@@ -14,6 +14,7 @@ import com.ranikunlabs.platform.identity.application.FinanceVerifiedSignupServic
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
 import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
 import com.ranikunlabs.platform.identity.application.port.FinanceEntitlementGrantPort;
+import com.ranikunlabs.platform.identity.application.port.FinanceRevocationHistoryPort;
 import jakarta.persistence.EntityManagerFactory;
 import jakarta.servlet.Filter;
 import org.junit.jupiter.api.AfterAll;
@@ -436,10 +437,18 @@ class FinanceReferenceStoreParityTest {
     }
 
     private static void signup(SignupBody body) {
+        signup(account -> FinanceRevocationHistoryPort.Result.CONFIRMED_NOT_REVOKED, body);
+    }
+
+    /** @param history 회수 이력 확인. null이면 구현이 없는 구성이다. */
+    private static void signup(FinanceRevocationHistoryPort history, SignupBody body) {
         createTables();
         DevVerificationMailbox mailbox = new DevVerificationMailbox();
-        run(runner(dynamoProperties()).withPropertyValues(SIGNUP)
-                .withBean(DevVerificationMailbox.class, () -> mailbox)
+        var configured = runner(dynamoProperties()).withPropertyValues(SIGNUP);
+        if (history != null) {
+            configured = configured.withBean(FinanceRevocationHistoryPort.class, () -> history);
+        }
+        run(configured.withBean(DevVerificationMailbox.class, () -> mailbox)
                 .withBean(LazySecretKeyProvider.SecretFetcher.class,
                         () -> new InMemorySecretFetcher().put("test-email-key-secret", new byte[32])),
                 (mvc, context) -> body.run(mvc, context.getBean(FinanceVerifiedSignupService.class),
@@ -563,6 +572,50 @@ class FinanceReferenceStoreParityTest {
                 assertThat(grants.grant(stopped.id())).isEqualTo(FinanceEntitlementGrantPort.Result.ACCOUNT_NOT_ACTIVE);
             }
             assertThat(grants.grant(UUID.randomUUID())).isEqualTo(FinanceEntitlementGrantPort.Result.ACCOUNT_NOT_ACTIVE);
+        });
+    }
+
+    @Test
+    void 회수된_적이_있으면_자격_항목이_없어도_부여하지_않는다() {
+        assertNothingGranted(account -> FinanceRevocationHistoryPort.Result.REVOKED, FinanceEntitlementGrantPort.Result.REFUSED);
+    }
+
+    @Test
+    void 회수_이력을_확인하지_못하면_자격_항목이_없어도_부여하지_않는다() {
+        assertNothingGranted(account -> FinanceRevocationHistoryPort.Result.UNCONFIRMED,
+                FinanceEntitlementGrantPort.Result.HISTORY_UNCONFIRMED);
+        assertNothingGranted(account -> null, FinanceEntitlementGrantPort.Result.HISTORY_UNCONFIRMED);
+        assertNothingGranted(null, FinanceEntitlementGrantPort.Result.HISTORY_UNCONFIRMED);
+    }
+
+    private static void assertNothingGranted(FinanceRevocationHistoryPort history, FinanceEntitlementGrantPort.Result expected) {
+        signup(history, (mvc, signup, grants, mailbox) -> {
+            Account account = account("history@example.test", "ACTIVE", false);
+            seedDynamo(account);
+            var before = dump();
+
+            assertThat(grants.grant(account.id())).isEqualTo(expected);
+
+            assertThat(dump()).containsExactlyInAnyOrderElementsOf(before);
+            assertThat(login(mvc, body(account.loginId(), PASSWORD)).status()).isEqualTo(401);
+        });
+    }
+
+    /** 계약 부록 L: 로그인 ID 잠금은 그대로 둔다. 바꾸는 방법은 O-29에서 정하며 가입 경로를 열기 전에 끝내야 한다. */
+    @Test
+    void 인증_전_잠금이_만료돼도_로그인_ID_잠금과_기존_가입은_그대로다() {
+        signup((mvc, signup, grants, mailbox) -> {
+            String email = "late@example.test";
+            signup.signup(email, PASSWORD);
+            Map<String, AttributeValue> lock = new HashMap<>(identityItems("OWNER").stream()
+                    .filter(item -> item.get("pk").s().startsWith("EMAIL#")).findFirst().orElseThrow());
+            lock.put("pendingExpiresAt", AttributeValue.fromN("1"));
+            client.putItem(b -> b.tableName(IDENTITY).item(lock));
+            var before = dump();
+
+            assertThat(signup.signup(email, "Another-Pass789")).isEqualTo(SignupResult.ACCEPTED);
+
+            assertThat(dump()).containsExactlyInAnyOrderElementsOf(before);
         });
     }
 
