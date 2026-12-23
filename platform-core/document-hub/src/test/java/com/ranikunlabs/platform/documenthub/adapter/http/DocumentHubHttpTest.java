@@ -10,10 +10,13 @@ import com.ranikunlabs.platform.documenthub.application.SearchService;
 import com.ranikunlabs.platform.documenthub.application.UsageService;
 import com.ranikunlabs.platform.documenthub.application.port.DocumentHubStore;
 import com.ranikunlabs.platform.documenthub.application.port.InMemoryDocumentHubStore;
+import com.ranikunlabs.platform.documenthub.application.port.RequestLimitExceededException;
+import com.ranikunlabs.platform.documenthub.application.port.RequestLimiter;
 import com.ranikunlabs.platform.documenthub.domain.AccountId;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubException;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubLimits;
+import com.ranikunlabs.platform.documenthub.domain.RequestKind;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -43,7 +46,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -61,6 +67,12 @@ class DocumentHubHttpTest {
     private static final UUID UNAVAILABLE = UUID.randomUUID();
     /** 이 계정의 저장소 호출은 예상하지 못한 오류를 낸다. 메시지에 사용자 글이 섞여 있다. */
     private static final UUID BROKEN = UUID.randomUUID();
+    /** 요청 횟수 한도를 넘은 계정과, 횟수를 세지 못하는 계정. */
+    private static final UUID LIMITED = UUID.randomUUID();
+    private static final UUID UNCOUNTED = UUID.randomUUID();
+    private static final Map<UUID, List<RequestKind>> COUNTED = new ConcurrentHashMap<>();
+    /** 저장소까지 간 계정. */
+    private static final Set<UUID> STORED = ConcurrentHashMap.newKeySet();
     private static final String SECRET = "비밀제목-zxq";
 
     private static final InMemoryDocumentHubStore MEMORY = new InMemoryDocumentHubStore();
@@ -414,6 +426,42 @@ class DocumentHubHttpTest {
         assertError(send(BROKEN, "GET", USAGE, null), 503, "TEMPORARILY_UNAVAILABLE");
     }
 
+    /** 본문 형식도 틀린 요청이다. 입력을 읽기 전에 끝나야 400이 아니라 429와 503이 나온다. */
+    @Test
+    void limitedAndUncountedRequestsStopBeforeAnyWork() throws Exception {
+        String id = "/" + UUID.randomUUID();
+        Map<String, List<String>> routes = Map.of(
+                "GET", List.of(CATEGORIES, DOCUMENTS, DOCUMENTS + id, DOCUMENTS + id + "/download", USAGE),
+                "POST", List.of(CATEGORIES, DOCUMENTS),
+                "PATCH", List.of(CATEGORIES + id, DOCUMENTS + id),
+                "DELETE", List.of(CATEGORIES + id, DOCUMENTS + id));
+        for (var route : routes.entrySet()) {
+            for (String path : route.getValue()) {
+                var limited = exchange(request(LIMITED, path + "?x=1").method(route.getKey(),
+                        HttpRequest.BodyPublishers.noBody()));
+                assertError(limited, 429, "RATE_LIMITED");
+                assertThat(limited.headers().firstValue("Retry-After")).hasValue("37");
+                var uncounted = exchange(request(UNCOUNTED, path + "?x=1").method(route.getKey(),
+                        HttpRequest.BodyPublishers.noBody()));
+                assertError(uncounted, 503, "TEMPORARILY_UNAVAILABLE");
+                assertThat(uncounted.headers().firstValue("Retry-After")).isEmpty();
+
+                RequestKind kind = route.getKey().equals("GET") ? RequestKind.READ : RequestKind.WEB_WRITE;
+                assertThat(COUNTED.remove(LIMITED)).as(route.getKey() + " " + path).containsExactly(kind);
+            }
+        }
+        assertThat(STORED).doesNotContain(LIMITED, UNCOUNTED);
+    }
+
+    @Test
+    void requestsWithoutAnAccountAreNotCounted() throws Exception {
+        int before = COUNTED.size();
+        exchange(HttpRequest.newBuilder(uri(verifying, USAGE)).header("Authorization", "not-granted"));
+        exchange(HttpRequest.newBuilder(uri(verifying, USAGE)).header("Authorization", "null-account"));
+        exchange(HttpRequest.newBuilder(uri(denying, USAGE)).header("Authorization", "Bearer " + me));
+        assertThat(COUNTED).hasSize(before).doesNotContainKey(me);
+    }
+
     @Test
     void userTextNeverReachesErrorsOrLogs() throws Exception {
         var appender = new ListAppender<ILoggingEvent>();
@@ -573,8 +621,8 @@ class DocumentHubHttpTest {
 
         @Bean
         DocumentHubController controller() {
-            return new DocumentHubController(VerifyingServer::verify, categories(), documents(),
-                    new SearchService(STORE), new UsageService(STORE, LIMITS));
+            return new DocumentHubController(VerifyingServer::verify, LIMITER, categories(),
+                    documents(), new SearchService(STORE), new UsageService(STORE, LIMITS));
         }
 
         private static AccountId verify(String authorization) {
@@ -596,15 +644,26 @@ class DocumentHubHttpTest {
 
         @Bean
         DocumentHubController controller() {
-            return new DocumentHubController(categories(), documents(), new SearchService(STORE),
+            return new DocumentHubController(LIMITER, categories(), documents(), new SearchService(STORE),
                     new UsageService(STORE, LIMITS));
         }
     }
+
+    private static final RequestLimiter LIMITER = (account, kind) -> {
+        COUNTED.computeIfAbsent(account.value(), ignored -> new CopyOnWriteArrayList<>()).add(kind);
+        if (account.value().equals(LIMITED)) {
+            throw new RequestLimitExceededException(37);
+        }
+        if (account.value().equals(UNCOUNTED)) {
+            throw new DocumentHubException(DocumentHubErrorCode.TEMPORARILY_UNAVAILABLE);
+        }
+    };
 
     private static final DocumentHubStore STORE = (DocumentHubStore) Proxy.newProxyInstance(
             DocumentHubStore.class.getClassLoader(), new Class<?>[] {DocumentHubStore.class},
             (proxy, method, arguments) -> {
                 if (arguments[0] instanceof AccountId account) {
+                    STORED.add(account.value());
                     if (account.value().equals(UNAVAILABLE)) {
                         throw new DocumentHubException(DocumentHubErrorCode.TEMPORARILY_UNAVAILABLE);
                     }

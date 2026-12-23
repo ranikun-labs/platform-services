@@ -10,12 +10,15 @@ import com.ranikunlabs.platform.documenthub.application.CategoryService;
 import com.ranikunlabs.platform.documenthub.application.DocumentService;
 import com.ranikunlabs.platform.documenthub.application.SearchService;
 import com.ranikunlabs.platform.documenthub.application.UsageService;
+import com.ranikunlabs.platform.documenthub.application.port.RequestLimitExceededException;
+import com.ranikunlabs.platform.documenthub.application.port.RequestLimiter;
 import com.ranikunlabs.platform.documenthub.domain.AccountId;
 import com.ranikunlabs.platform.documenthub.domain.CategoryId;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubException;
 import com.ranikunlabs.platform.documenthub.domain.DocumentId;
 import com.ranikunlabs.platform.documenthub.domain.DocumentSource;
+import com.ranikunlabs.platform.documenthub.domain.RequestKind;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,20 +61,22 @@ public class DocumentHubController {
     private static final MediaType MARKDOWN = new MediaType("text", "markdown", StandardCharsets.UTF_8);
 
     private final CurrentAccount currentAccount;
+    private final RequestLimiter limiter;
     private final CategoryService categories;
     private final DocumentService documents;
     private final SearchService search;
     private final UsageService usage;
 
     /** 계정 확인을 정하지 않으면 모든 요청을 거부한다. */
-    public DocumentHubController(CategoryService categories, DocumentService documents, SearchService search,
-                                 UsageService usage) {
-        this(CurrentAccount.DENY_ALL, categories, documents, search, usage);
+    public DocumentHubController(RequestLimiter limiter, CategoryService categories, DocumentService documents,
+                                 SearchService search, UsageService usage) {
+        this(CurrentAccount.DENY_ALL, limiter, categories, documents, search, usage);
     }
 
-    public DocumentHubController(CurrentAccount currentAccount, CategoryService categories, DocumentService documents,
-                                 SearchService search, UsageService usage) {
+    public DocumentHubController(CurrentAccount currentAccount, RequestLimiter limiter, CategoryService categories,
+                                 DocumentService documents, SearchService search, UsageService usage) {
         this.currentAccount = Objects.requireNonNull(currentAccount, "currentAccount");
+        this.limiter = Objects.requireNonNull(limiter, "limiter");
         this.categories = Objects.requireNonNull(categories, "categories");
         this.documents = Objects.requireNonNull(documents, "documents");
         this.search = Objects.requireNonNull(search, "search");
@@ -80,14 +85,14 @@ public class DocumentHubController {
 
     @GetMapping(BASE + "/categories")
     ResponseEntity<Object> listCategories(HttpServletRequest request) {
-        AccountId account = authenticate(request);
+        AccountId account = admit(request, RequestKind.READ);
         RequestInput.query(request, Set.of());
         return json(HttpStatus.OK, CategoryListResponse.from(categories.list(account)));
     }
 
     @PostMapping(BASE + "/categories")
     ResponseEntity<Object> createCategory(HttpServletRequest request) {
-        AccountId account = authenticate(request);
+        AccountId account = admit(request, RequestKind.WEB_WRITE);
         var body = RequestInput.body(request, Set.of("name"), Set.of(), RequestInput.invalid());
         var created = categories.create(account, body.text("name"),
                 RequestInput.singleHeader(request, IDEMPOTENCY_KEY));
@@ -96,7 +101,7 @@ public class DocumentHubController {
 
     @PatchMapping(CATEGORY)
     ResponseEntity<Object> renameCategory(HttpServletRequest request, @PathVariable("categoryId") String rawId) {
-        AccountId account = authenticate(request);
+        AccountId account = admit(request, RequestKind.WEB_WRITE);
         CategoryId id = categoryId(rawId);
         var body = RequestInput.body(request, Set.of("name", "expectedVersion"), Set.of(), RequestInput.invalid());
         return json(HttpStatus.OK, CategoryResponse.from(
@@ -105,7 +110,7 @@ public class DocumentHubController {
 
     @DeleteMapping(CATEGORY)
     ResponseEntity<Object> deleteCategory(HttpServletRequest request, @PathVariable("categoryId") String rawId) {
-        AccountId account = authenticate(request);
+        AccountId account = admit(request, RequestKind.WEB_WRITE);
         CategoryId id = categoryId(rawId);
         var query = RequestInput.query(request, Set.of("expectedVersion"));
         categories.delete(account, id, query.requiredInteger("expectedVersion"));
@@ -114,7 +119,7 @@ public class DocumentHubController {
 
     @GetMapping(BASE + "/documents")
     ResponseEntity<Object> listDocuments(HttpServletRequest request) {
-        AccountId account = authenticate(request);
+        AccountId account = admit(request, RequestKind.READ);
         var query = RequestInput.query(request, Set.of("categoryId", "q", "limit", "cursor"));
         return json(HttpStatus.OK, DocumentListResponse.from(search.search(account, new SearchService.Query(
                 query.categoryId("categoryId"), query.text("q"), query.integer("limit"), query.text("cursor")))));
@@ -122,7 +127,7 @@ public class DocumentHubController {
 
     @PostMapping(BASE + "/documents")
     ResponseEntity<Object> createDocument(HttpServletRequest request) {
-        AccountId account = authenticate(request);
+        AccountId account = admit(request, RequestKind.WEB_WRITE);
         var body = RequestInput.body(request, Set.of("title", "categoryId", "content"), Set.of(), tooLarge());
         var created = documents.create(account, new DocumentService.NewDocument(body.text("title"),
                         body.categoryId("categoryId"), body.text("content"), DocumentSource.WEB),
@@ -132,7 +137,7 @@ public class DocumentHubController {
 
     @GetMapping(DOCUMENT)
     ResponseEntity<Object> getDocument(HttpServletRequest request, @PathVariable("documentId") String rawId) {
-        AccountId account = authenticate(request);
+        AccountId account = admit(request, RequestKind.READ);
         DocumentId id = documentId(rawId);
         RequestInput.query(request, Set.of());
         return json(HttpStatus.OK, DocumentResponse.from(documents.get(account, id)));
@@ -141,7 +146,7 @@ public class DocumentHubController {
     /** 카테고리를 보내면 이동이다. */
     @PatchMapping(DOCUMENT)
     ResponseEntity<Object> updateDocument(HttpServletRequest request, @PathVariable("documentId") String rawId) {
-        AccountId account = authenticate(request);
+        AccountId account = admit(request, RequestKind.WEB_WRITE);
         DocumentId id = documentId(rawId);
         var body = RequestInput.body(request, Set.of("expectedVersion"), Set.of("title", "categoryId", "content"),
                 tooLarge());
@@ -156,7 +161,7 @@ public class DocumentHubController {
 
     @DeleteMapping(DOCUMENT)
     ResponseEntity<Object> deleteDocument(HttpServletRequest request, @PathVariable("documentId") String rawId) {
-        AccountId account = authenticate(request);
+        AccountId account = admit(request, RequestKind.WEB_WRITE);
         DocumentId id = documentId(rawId);
         var query = RequestInput.query(request, Set.of("expectedVersion"));
         documents.delete(account, id, query.requiredInteger("expectedVersion"));
@@ -165,7 +170,7 @@ public class DocumentHubController {
 
     @GetMapping(DOCUMENT + "/download")
     ResponseEntity<Object> downloadDocument(HttpServletRequest request, @PathVariable("documentId") String rawId) {
-        AccountId account = authenticate(request);
+        AccountId account = admit(request, RequestKind.READ);
         DocumentId id = documentId(rawId);
         RequestInput.query(request, Set.of());
         var found = documents.get(account, id);
@@ -177,7 +182,7 @@ public class DocumentHubController {
 
     @GetMapping(BASE + "/usage")
     ResponseEntity<Object> getUsage(HttpServletRequest request) {
-        AccountId account = authenticate(request);
+        AccountId account = admit(request, RequestKind.READ);
         RequestInput.query(request, Set.of());
         return json(HttpStatus.OK, UsageResponse.from(usage.get(account)));
     }
@@ -188,6 +193,13 @@ public class DocumentHubController {
             case UNAUTHENTICATED -> HttpStatus.UNAUTHORIZED;
             case DEV_AI_NOT_GRANTED -> HttpStatus.FORBIDDEN;
         }, exception.reason().name());
+    }
+
+    @ExceptionHandler(RequestLimitExceededException.class)
+    ResponseEntity<Object> limited(RequestLimitExceededException exception) {
+        return headers(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, Long.toString(exception.retryAfterSeconds()))
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("error", "RATE_LIMITED"));
     }
 
     @ExceptionHandler(DocumentHubException.class)
@@ -209,6 +221,13 @@ public class DocumentHubController {
         log.error("Document hub request failed unexpectedly: type={}, at={}", exception.getClass().getName(),
                 stack.length == 0 ? "unknown" : stack[0]);
         return error(HttpStatus.SERVICE_UNAVAILABLE, DocumentHubErrorCode.TEMPORARILY_UNAVAILABLE.name());
+    }
+
+    /** 계정이 정해진 뒤, 입력을 읽기 전에 센다. 형식이 틀린 요청도 한 번이다. */
+    private AccountId admit(HttpServletRequest request, RequestKind kind) {
+        AccountId account = authenticate(request);
+        limiter.acquire(account, kind);
+        return account;
     }
 
     private AccountId authenticate(HttpServletRequest request) {
