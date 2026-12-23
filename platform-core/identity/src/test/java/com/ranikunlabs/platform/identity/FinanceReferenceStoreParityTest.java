@@ -1,0 +1,509 @@
+package com.ranikunlabs.platform.identity;
+
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.amazonaws.services.dynamodbv2.local.main.ServerRunner;
+import com.amazonaws.services.dynamodbv2.local.server.DynamoDBProxyServer;
+import com.ranikunlabs.platform.identity.adapter.devai.InMemorySecretFetcher;
+import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
+import com.ranikunlabs.platform.identity.adapter.http.FinanceReferenceAuthController;
+import jakarta.persistence.EntityManagerFactory;
+import jakarta.servlet.Filter;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.context.WebApplicationContext;
+import org.testcontainers.containers.PostgreSQLContainer;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.BillingMode;
+import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
+import software.amazon.awssdk.services.dynamodb.model.KeyType;
+import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
+
+import javax.sql.DataSource;
+import java.net.ServerSocket;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.stream.Collectors;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+
+/**
+ * Finance 로그인이 PostgreSQL 모드와 DynamoDB 모드에서 같은 판정과 응답을 내는지 실제 구성과 필터 체인으로 비교한다(RPL-564).
+ * PostgreSQL은 Testcontainers, DynamoDB는 DynamoDB Local이다. 합성 데이터만 쓰고 실제 AWS에는 연결하지 않는다.
+ */
+class FinanceReferenceStoreParityTest {
+
+    private static final String IDENTITY = "identity";
+    private static final String STATUS = "account-status";
+    private static final String PASSWORD = "Synthetic-Pass123";
+    private static final String HASH = new BCryptPasswordEncoder(4).encode(PASSWORD);
+    private static final String UNAUTHORIZED = "Invalid credentials.";
+
+    private static final String[] FINANCE = {
+            "spring.profiles.active=finance-reference",
+            "PLATFORM_ENVIRONMENT=dev",
+            "platform.identity.finance-reference.enabled=true",
+            "platform.identity.finance-reference.dev-dual-auth.enabled=true",
+            "platform.identity.finance-reference.jwt.signing-key=Finance-Reference-Test-Only-Public-Dummy-Key-2026",
+            "platform.identity.finance-reference.jwt.issuer=urn:ranikunlabs:identity:finance:reference",
+            "platform.identity.finance-reference.jwt.audience=finance-journal-reference",
+            "platform.identity.finance-reference.jwt.access-token-ttl-seconds=300"};
+    private static final String NO_RELATIONAL_AUTOCONFIG = "spring.autoconfigure.exclude="
+            + "org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration,"
+            + "org.springframework.boot.jdbc.autoconfigure.DataSourceInitializationAutoConfiguration,"
+            + "org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerAutoConfiguration,"
+            + "org.springframework.boot.jdbc.autoconfigure.JdbcTemplateAutoConfiguration,"
+            + "org.springframework.boot.jdbc.autoconfigure.JdbcClientAutoConfiguration,"
+            + "org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration,"
+            + "org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration";
+
+    private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
+    private static final Map<String, String> SAVED_PROPERTIES = new HashMap<>();
+    private static DynamoDBProxyServer server;
+    private static DynamoDbClient client;
+    private static String endpoint;
+
+    @EnableAutoConfiguration
+    @Configuration(proxyBeanMethods = false)
+    @Import(IdentityModuleConfiguration.class)
+    static class Application {
+    }
+
+    /** 밖에서 보이는 응답. 매번 달라지는 토큰과 만료 시각만 가린다. */
+    record Seen(int status, String body, Map<String, List<Object>> headers) {
+    }
+
+    /** @param status 계정 상태  @param enrolled Finance 이용 자격이 있는지 */
+    record Account(UUID id, String loginId, String status, boolean enrolled) {
+    }
+
+    private interface Body {
+        void run(MockMvc mvc, WebApplicationContext context) throws Exception;
+    }
+
+    @BeforeAll
+    static void start() throws Exception {
+        POSTGRES.start();
+        try (Connection connection = connect(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE SCHEMA identity AUTHORIZATION CURRENT_USER");
+        }
+        int port;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            port = socket.getLocalPort();
+        }
+        endpoint = "http://localhost:" + port;
+        server = ServerRunner.createServerFromCommandLineArgs(new String[] {"-inMemory", "-port", Integer.toString(port)});
+        server.start();
+        client = DynamoDbClient.builder().endpointOverride(URI.create(endpoint)).region(Region.US_EAST_1)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("local", "local"))).build();
+        // 구성이 만드는 실제 클라이언트가 DynamoDB Local의 같은 데이터를 보도록 합성 자격 증명을 준다.
+        for (String name : List.of("aws.accessKeyId", "aws.secretAccessKey")) {
+            SAVED_PROPERTIES.put(name, System.getProperty(name));
+            System.setProperty(name, "local");
+        }
+    }
+
+    @AfterAll
+    static void stop() throws Exception {
+        SAVED_PROPERTIES.forEach((name, value) -> {
+            if (value == null) {
+                System.clearProperty(name);
+            } else {
+                System.setProperty(name, value);
+            }
+        });
+        client.close();
+        server.stop();
+        POSTGRES.stop();
+    }
+
+    @Test
+    void 같은_입력이면_두_저장소가_같은_응답을_낸다() {
+        List<Account> accounts = List.of(
+                account("active@example.test", "ACTIVE", true),
+                account("not-enrolled@example.test", "ACTIVE", false),
+                account("inactive@example.test", "INACTIVE", true),
+                account("suspended@example.test", "SUSPENDED", true),
+                account("withdrawn@example.test", "WITHDRAWN", true));
+        Map<String, String> requests = new LinkedHashMap<>();
+        accounts.forEach(a -> requests.put(a.loginId(), body(a.loginId(), PASSWORD)));
+        requests.put("대소문자와 공백", body("  Active@Example.TEST ", PASSWORD));
+        requests.put("틀린 비밀번호", body("active@example.test", "Wrong-Pass456"));
+        requests.put("없는 계정", body("nobody@example.test", PASSWORD));
+        requests.put("72바이트를 넘는 비밀번호", body("active@example.test", "x".repeat(73)));
+        requests.put("추가 필드", "{\"userId\":\"a@b.test\",\"password\":\"x\",\"extra\":1}");
+        requests.put("깨진 본문", "{");
+
+        Map<String, Seen> relational = new LinkedHashMap<>();
+        jpa((mvc, context) -> {
+            assertThat(context.getBeansOfType(DataSource.class)).hasSize(1);
+            seedPostgres(accounts);
+            for (var request : requests.entrySet()) {
+                relational.put(request.getKey(), login(mvc, request.getValue()));
+            }
+        });
+        Map<String, Seen> dynamo = new LinkedHashMap<>();
+        dynamo((mvc, context) -> {
+            accounts.forEach(FinanceReferenceStoreParityTest::seedDynamo);
+            for (var request : requests.entrySet()) {
+                dynamo.put(request.getKey(), login(mvc, request.getValue()));
+            }
+        });
+
+        assertThat(dynamo).isEqualTo(relational);
+        assertThat(dynamo).extractingByKeys("active@example.test", "대소문자와 공백").allSatisfy(ok -> {
+            assertThat(ok.status()).isEqualTo(200);
+            assertThat(ok.body()).contains("\"sub\":\"" + accounts.get(0).id() + "\"");
+        });
+        // 거부는 이유와 상관없이 완전히 같은 응답이다.
+        assertThat(Set.of(dynamo.get("not-enrolled@example.test"))).containsExactly(dynamo.get("없는 계정"));
+        assertThat(List.of("inactive@example.test", "suspended@example.test", "withdrawn@example.test", "틀린 비밀번호", "없는 계정"))
+                .allSatisfy(name -> assertThat(dynamo.get(name)).as(name).isEqualTo(dynamo.get("not-enrolled@example.test")));
+        assertThat(dynamo.get("없는 계정").status()).isEqualTo(401);
+        assertThat(dynamo.get("없는 계정").body()).contains(UNAUTHORIZED);
+        assertThat(dynamo.get("깨진 본문").status()).isEqualTo(400);
+    }
+
+    @Test
+    void DynamoDB_모드는_데이터베이스_없이_뜨고_관계형_Bean이_없다() {
+        dynamo((mvc, context) -> {
+            assertThat(context.getBeansOfType(DataSource.class)).isEmpty();
+            assertThat(context.getBeansOfType(EntityManagerFactory.class)).isEmpty();
+            assertThat(context.getBeansOfType(org.flywaydb.core.Flyway.class)).isEmpty();
+            assertThat(context.getBeansOfType(FinanceReferenceAuthController.class)).hasSize(1);
+        });
+    }
+
+    @Test
+    void 자격이_정확히_부여_상태가_아니면_거부한다() {
+        dynamo((mvc, context) -> {
+            Account account = account("ent@example.test", "ACTIVE", true);
+            seedDynamo(account);
+            assertThat(login(mvc, body(account.loginId(), PASSWORD)).status()).isEqualTo(200);
+
+            for (AttributeValue state : Arrays.asList(AttributeValue.fromS("REVOKED"), AttributeValue.fromS("granted"),
+                    AttributeValue.fromS("LATER"), AttributeValue.fromBool(true), null)) {
+                putEntitlement(account.id(), state);
+                assertThat(login(mvc, body(account.loginId(), PASSWORD)).status()).as("state=%s", state).isEqualTo(401);
+            }
+            putEntitlement(account.id(), AttributeValue.fromS("GRANTED"));
+            client.deleteItem(b -> b.tableName(STATUS).key(Map.of("accountId", s(account.id()))));
+            assertThat(login(mvc, body(account.loginId(), PASSWORD)).status()).as("상태 행 없음").isEqualTo(401);
+        });
+    }
+
+    @Test
+    void 설정으로_고른_계정도_자격이_없으면_거부한다() {
+        Account selected = account("selected@example.test", "ACTIVE", false);
+        dynamo((mvc, context) -> {
+            seedDynamo(selected);
+            assertThat(login(mvc, body(selected.loginId(), PASSWORD)).status()).isEqualTo(401);
+        }, "platform.identity.finance-reference.selected-account-ids=" + selected.id());
+    }
+
+    @Test
+    void 상태나_자격을_읽지_못하면_503이고_통과시키지_않는다() {
+        dynamo((mvc, context) -> {
+            Account account = account("outage@example.test", "ACTIVE", true);
+            seedDynamo(account);
+            client.updateItem(b -> b.tableName(STATUS).key(Map.of("accountId", s(account.id())))
+                    .updateExpression("SET accountStatus = :s").expressionAttributeValues(Map.of(":s", AttributeValue.fromS("BANNED"))));
+            assertUnavailable(login(mvc, body(account.loginId(), PASSWORD)));
+
+            client.deleteTable(b -> b.tableName(STATUS));
+            assertUnavailable(login(mvc, body(account.loginId(), PASSWORD)));
+
+            client.deleteTable(b -> b.tableName(IDENTITY));
+            assertUnavailable(login(mvc, body(account.loginId(), PASSWORD)));
+        });
+    }
+
+    @Test
+    void 키를_읽지_못하면_503이다() {
+        createTables();
+        runner(dynamoProperties()).withBean(LazySecretKeyProvider.SecretFetcher.class, InMemorySecretFetcher::new)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertUnavailable(login(mvc((WebApplicationContext) context.getSourceApplicationContext()),
+                            body("a@example.test", PASSWORD)));
+                });
+    }
+
+    /** 응답을 잃어 같은 로그인을 다시 보내도 결과가 같고, 로그인은 상태·자격·잠금을 바꾸지 않는다. */
+    @Test
+    void 로그인을_다시_보내도_되고_로그인_실패_횟수_말고는_쓰지_않는다() {
+        dynamo((mvc, context) -> {
+            Account account = account("retry@example.test", "ACTIVE", true);
+            seedDynamo(account);
+            Map<String, AttributeValue> lock = Map.of("pk", AttributeValue.fromS("EMAIL#synthetic#index"), "sk", AttributeValue.fromS("OWNER"),
+                    "accountId", s(account.id()), "legacyUnverified", AttributeValue.fromBool(true));
+            client.putItem(b -> b.tableName(IDENTITY).item(lock));
+            List<Map<String, AttributeValue>> before = dump();
+
+            Seen first = login(mvc, body(account.loginId(), PASSWORD));
+            Seen second = login(mvc, body(account.loginId(), PASSWORD));
+
+            assertThat(first.status()).isEqualTo(200);
+            assertThat(second).isEqualTo(first);
+            assertThat(dump()).containsExactlyInAnyOrderElementsOf(before);
+            assertThat(client.getItem(b -> b.tableName(STATUS).key(Map.of("accountId", s(account.id())))).item())
+                    .doesNotContainKeys("devAiAccess");
+        });
+    }
+
+    @Test
+    void 실패_기록은_한_줄이고_로그에_식별자와_비밀값이_없다() {
+        dynamo((mvc, context) -> {
+            Account account = account("private@example.test", "ACTIVE", true);
+            seedDynamo(account);
+            Logger root = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+            ListAppender<ILoggingEvent> logs = new ListAppender<>();
+            logs.start();
+            root.addAppender(logs);
+            try {
+                String token = raw(mvc, body(account.loginId(), PASSWORD)).getContentAsString()
+                        .replaceAll("(?s).*\"accessToken\":\"([^\"]+)\".*", "$1");
+                raw(mvc, body(account.loginId(), "Wrong-Pass456"));
+                List<String> lines = new ArrayList<>(logs.list).stream().map(ILoggingEvent::getFormattedMessage).toList();
+                assertThat(lines).filteredOn("Identity login failed"::equals).hasSize(1);
+                assertThat(String.join("\n", lines)).doesNotContain(account.loginId(), account.id().toString(), PASSWORD, "Wrong-Pass456", token);
+            } finally {
+                root.detachAppender(logs);
+            }
+        });
+    }
+
+    @Test
+    void 아직_지원하지_않는_조합은_기동을_거부한다() {
+        Map<String, String> refused = Map.of(
+                "platform.identity.finance-reference.signup.enabled=true", "platform.identity.finance-reference.enabled",
+                "platform.identity.general-path.enabled=false", "platform.identity.finance-reference.enabled",
+                "platform.identity.auth.enabled=true", "platform.identity.auth.enabled",
+                "platform.identity.carelog-registration.enabled=true", "platform.identity.carelog-registration.enabled",
+                "platform.identity.shared-signup.enabled=true", "platform.identity.shared-signup.enabled");
+        refused.forEach((property, named) -> {
+            Map<String, Object> environment = Arrays.stream(dynamoProperties()).map(p -> p.split("=", 2))
+                    .collect(Collectors.toMap(p -> p[0], p -> p[1], (a, b) -> b));
+            environment.put(property.split("=")[0], property.split("=")[1]);
+            var mock = new org.springframework.mock.env.MockEnvironment();
+            environment.forEach((name, value) -> mock.setProperty(name, (String) value));
+            assertThat(org.assertj.core.api.Assertions.catchThrowable(() -> new IdentityDynamoStoreConfiguration()
+                    .identityDynamoStoreReadiness(accountStatusProperties(), mock))).as(property)
+                    .hasMessageContaining("cannot be combined with relational-only compositions").hasMessageContaining(named);
+        });
+        runner(dynamoProperties()).withPropertyValues("platform.identity.finance-reference.signup.enabled=true")
+                .run(context -> assertThat(context).hasFailed());
+        runner(dynamoProperties()).withPropertyValues("platform.identity.general-path.enabled=false")
+                .run(context -> assertThat(context).hasFailed());
+        runner(dynamoProperties()).withPropertyValues("PLATFORM_ENVIRONMENT=production")
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    // ---- 도우미 ----------------------------------------------------------------------
+
+    private static void jpa(Body body) {
+        run(runner(
+                "platform.identity.datasource.url=" + POSTGRES.getJdbcUrl(),
+                "platform.identity.datasource.username=" + POSTGRES.getUsername(),
+                "platform.identity.datasource.password=" + POSTGRES.getPassword(),
+                "platform.identity.redis-host=127.0.0.1",
+                "platform.identity.redis-port=6379",
+                "platform.identity.redis-key-prefix=test:finance-parity:"), body);
+    }
+
+    private static void dynamo(Body body, String... extra) {
+        createTables();
+        run(runner(dynamoProperties()).withPropertyValues(extra)
+                .withBean(LazySecretKeyProvider.SecretFetcher.class,
+                        () -> new InMemorySecretFetcher().put("test-email-key-secret", new byte[32])), body);
+    }
+
+    private static String[] dynamoProperties() {
+        List<String> all = new ArrayList<>(List.of(FINANCE));
+        all.addAll(List.of(
+                NO_RELATIONAL_AUTOCONFIG,
+                "platform.identity.store=dynamodb",
+                "platform.identity.general-path.enabled=true",
+                "platform.identity.account-status.enabled=true",
+                "platform.identity.account-status.region=us-east-1",
+                "platform.identity.account-status.account-status-table=" + STATUS,
+                "platform.identity.account-status.handoff-table=handoff",
+                "platform.identity.account-status.clock-skew-seconds=10",
+                "platform.identity.account-status.endpoint-override=" + endpoint,
+                "platform.identity.dev-ai-auth.identity-table=" + IDENTITY,
+                "platform.identity.dev-ai-auth.email-key-secret-id=test-email-key-secret",
+                "platform.identity.dev-ai-auth.email-key-id=k1",
+                "platform.identity.dev-ai-auth.pending-window-seconds=600"));
+        return all.toArray(String[]::new);
+    }
+
+    private static IdentityAccountStatusProperties accountStatusProperties() {
+        return new IdentityAccountStatusProperties(true, "us-east-1", STATUS, "handoff", 10L, endpoint);
+    }
+
+    private static WebApplicationContextRunner runner(String... properties) {
+        return new WebApplicationContextRunner().withUserConfiguration(Application.class)
+                .withBean(tools.jackson.databind.ObjectMapper.class, () -> tools.jackson.databind.json.JsonMapper.builder().build())
+                .withPropertyValues(FINANCE).withPropertyValues(properties);
+    }
+
+    private static void run(WebApplicationContextRunner runner, Body body) {
+        runner.run(context -> {
+            assertThat(context).hasNotFailed();
+            WebApplicationContext web = (WebApplicationContext) context.getSourceApplicationContext();
+            body.run(mvc(web), web);
+        });
+    }
+
+    private static MockMvc mvc(WebApplicationContext context) {
+        return MockMvcBuilders.webAppContextSetup(context)
+                .addFilters(context.getBean("springSecurityFilterChain", Filter.class)).build();
+    }
+
+    private static String body(String loginId, String password) {
+        return "{\"userId\":\"" + loginId + "\",\"password\":\"" + password + "\"}";
+    }
+
+    private static MockHttpServletResponse raw(MockMvc mvc, String json) throws Exception {
+        return mvc.perform(post(FinanceReferenceAuthController.PATH).servletPath(FinanceReferenceAuthController.PATH)
+                .contentType(MediaType.APPLICATION_JSON).content(json)).andReturn().getResponse();
+    }
+
+    private static Seen login(MockMvc mvc, String json) throws Exception {
+        MockHttpServletResponse response = raw(mvc, json);
+        Map<String, List<Object>> headers = new TreeMap<>();
+        response.getHeaderNames().forEach(name -> headers.put(name, List.copyOf(response.getHeaderValues(name))));
+        headers.remove("Content-Length");
+        String body = response.getContentAsString();
+        if (response.getStatus() == 200) {
+            String token = body.replaceAll("(?s).*\"accessToken\":\"([^\"]+)\".*", "$1");
+            String claims = new String(Base64.getUrlDecoder().decode(token.split("\\.")[1]), StandardCharsets.UTF_8)
+                    .replaceAll("\"(iat|exp)\":\\d+", "\"$1\":0");
+            body = body.replace(token, claims).replaceAll("\\d{4}-\\d\\d-\\d\\dT[0-9:.]+Z?", "TIME");
+        }
+        return new Seen(response.getStatus(), body.replaceAll("\\d{4}-\\d\\d-\\d\\dT[0-9:.]+Z?", "TIME"), headers);
+    }
+
+    private static void assertUnavailable(Seen seen) {
+        assertThat(seen.status()).isEqualTo(503);
+        assertThat(seen.body()).contains("identity_verification_unavailable");
+    }
+
+    private static Account account(String loginId, String status, boolean enrolled) {
+        return new Account(UUID.randomUUID(), loginId, status, enrolled);
+    }
+
+    private static Connection connect() throws SQLException {
+        return DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    private static void seedPostgres(List<Account> accounts) throws SQLException {
+        try (Connection connection = connect()) {
+            for (Account a : accounts) {
+                update(connection, "INSERT INTO identity.platform_accounts (id, status, primary_email, created_at, updated_at) "
+                        + "VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)", a.id(), a.status(), a.loginId());
+                update(connection, "INSERT INTO identity.password_credentials (account_id, login_id, password_hash, created_at, updated_at) "
+                        + "VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)", a.id(), a.loginId(), HASH);
+                if (a.enrolled()) {
+                    update(connection, "INSERT INTO identity.external_identities (account_id, provider, provider_subject, created_at, updated_at) "
+                            + "VALUES (?, 'finance-reference', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+                            a.id(), a.id().toString());
+                }
+            }
+        }
+    }
+
+    private static void update(Connection connection, String sql, Object... values) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            for (int i = 0; i < values.length; i++) {
+                statement.setObject(i + 1, values[i]);
+            }
+            statement.executeUpdate();
+        }
+    }
+
+    private static void seedDynamo(Account a) {
+        client.putItem(b -> b.tableName(IDENTITY).item(Map.of("pk", AttributeValue.fromS("LOGIN#" + a.loginId()),
+                "sk", AttributeValue.fromS("OWNER"), "accountId", s(a.id()))));
+        client.putItem(b -> b.tableName(IDENTITY).item(Map.of("pk", AttributeValue.fromS("ACCT#" + a.id()),
+                "sk", AttributeValue.fromS("CRED#PASSWORD"), "loginId", AttributeValue.fromS(a.loginId()),
+                "passwordHash", AttributeValue.fromS(HASH), "credentialRevision", AttributeValue.fromN("1"))));
+        client.putItem(b -> b.tableName(STATUS).item(Map.of("accountId", s(a.id()),
+                "accountStatus", AttributeValue.fromS(a.status()), "version", AttributeValue.fromN("1"))));
+        if (a.enrolled()) {
+            putEntitlement(a.id(), AttributeValue.fromS("GRANTED"));
+        }
+    }
+
+    private static void putEntitlement(UUID id, AttributeValue state) {
+        Map<String, AttributeValue> item = new HashMap<>(Map.of("pk", AttributeValue.fromS("ACCT#" + id),
+                "sk", AttributeValue.fromS("ENT#FINANCE_HARNESS"), "grantedAt", AttributeValue.fromN("1700000000"),
+                "source", AttributeValue.fromS("finance-reference")));
+        if (state != null) {
+            item.put("state", state);
+        }
+        client.putItem(b -> b.tableName(IDENTITY).item(item));
+    }
+
+    /** 로그인 실패 횟수 행을 뺀 두 테이블의 모든 항목. */
+    private static List<Map<String, AttributeValue>> dump() {
+        List<Map<String, AttributeValue>> items = new ArrayList<>(client.scan(b -> b.tableName(IDENTITY).consistentRead(true)).items());
+        items.removeIf(item -> "LOGINFAIL".equals(item.get("sk").s()));
+        items.addAll(client.scan(b -> b.tableName(STATUS).consistentRead(true)).items());
+        return items;
+    }
+
+    private static AttributeValue s(UUID id) {
+        return AttributeValue.fromS(id.toString());
+    }
+
+    private static void createTables() {
+        client.listTables().tableNames().forEach(name -> client.deleteTable(b -> b.tableName(name)));
+        client.createTable(b -> b.tableName(IDENTITY).billingMode(BillingMode.PAY_PER_REQUEST)
+                .attributeDefinitions(attribute("pk"), attribute("sk"))
+                .keySchema(key("pk", KeyType.HASH), key("sk", KeyType.RANGE)));
+        client.createTable(b -> b.tableName(STATUS).billingMode(BillingMode.PAY_PER_REQUEST)
+                .attributeDefinitions(attribute("accountId")).keySchema(key("accountId", KeyType.HASH)));
+    }
+
+    private static AttributeDefinition attribute(String name) {
+        return AttributeDefinition.builder().attributeName(name).attributeType(ScalarAttributeType.S).build();
+    }
+
+    private static KeySchemaElement key(String name, KeyType type) {
+        return KeySchemaElement.builder().attributeName(name).keyType(type).build();
+    }
+}

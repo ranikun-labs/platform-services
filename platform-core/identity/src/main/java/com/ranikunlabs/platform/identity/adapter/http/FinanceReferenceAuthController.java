@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.identity.adapter.http;
 
 import com.ranikunlabs.platform.identity.application.FinanceReferenceAccessService;
 import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.IssuedFinanceReferenceAccessToken;
 import com.ranikunlabs.platform.identity.adapter.http.dto.request.FinanceReferenceLoginRequest;
 import com.ranikunlabs.platform.identity.adapter.http.dto.response.ApiResponse;
@@ -59,7 +60,7 @@ public final class FinanceReferenceAuthController {
                     .body(ApiResponse.ok(body).getBody());
         } catch (InvalidCredentialsException exception) {
             return error(HttpStatus.UNAUTHORIZED, "Invalid credentials.");
-        } catch (DataAccessException exception) {
+        } catch (DataAccessException | AccountStatusStoreException exception) {
             return error(HttpStatus.SERVICE_UNAVAILABLE, "identity_verification_unavailable");
         }
     }
