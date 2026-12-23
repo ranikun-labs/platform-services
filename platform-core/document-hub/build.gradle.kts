@@ -19,7 +19,9 @@ dependencyManagement {
 dependencies {
     // adapter.http 전용. 앱이 이미 쓰는 묶음이라 배포본에 새 라이브러리가 들어가지 않는다.
     implementation("org.springframework.boot:spring-boot-starter-web")
-    // 문서 허브 표의 읽기 어댑터(RPL-633). SDK 타입은 adapter.dynamodb 밖으로 나가지 않는다. 버전은 identity와 같다.
+    // 조건부 거래와 취소 사유 판정은 공통 모듈을 그대로 쓴다.
+    implementation(project(":foundation-dynamo"))
+    // 문서 허브 표의 어댑터(RPL-633). SDK 타입은 adapter.dynamodb 밖으로 나가지 않는다. 버전은 identity와 같다.
     implementation(platform("software.amazon.awssdk:bom:2.60.3"))
     implementation("software.amazon.awssdk:dynamodb")
     implementation("org.slf4j:slf4j-api")
