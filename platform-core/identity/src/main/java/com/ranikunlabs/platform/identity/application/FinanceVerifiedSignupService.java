@@ -1,0 +1,100 @@
+package com.ranikunlabs.platform.identity.application;
+
+import com.ranikunlabs.platform.identity.application.FinanceReferenceSignupService.InvalidFinanceSignupException;
+import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
+import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService.ConfirmOutcome;
+import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
+import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.NewPasswordAccount;
+import com.ranikunlabs.platform.identity.application.port.AuthenticatedIdentity;
+import com.ranikunlabs.platform.identity.application.port.CredentialPort;
+import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.devai.PasswordHashPort;
+import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+
+/**
+ * DynamoDB 저장소의 Finance 가입(RPL-564). 가입하면 INACTIVE이고, 이메일 인증을 마쳐야 ACTIVE가 된다.
+ * 로그인 ID는 정규화한 이메일이다. 입력 규칙은 기존 {@link FinanceReferenceSignupService}와 같다.
+ *
+ * <p>가입도 인증도 Finance 이용 자격이나 Dev AI 자격을 주지 않는다. 자격 부여는 FinanceEntitlementGrantPort의 별도 동작이다.
+ * 아직 HTTP에 연결하지 않았다. 인증 요청·확인 경로는 계약에 없다.
+ */
+public final class FinanceVerifiedSignupService {
+
+    public enum SignupResult { ACCEPTED, INVALID_INPUT }
+
+    private static final Logger LOG = LoggerFactory.getLogger(FinanceVerifiedSignupService.class);
+
+    private final AccountRegistrationPort registration;
+    private final PasswordHashPort passwordHash;
+    private final CredentialPort credentials;
+    private final DevAiEmailVerificationService verification;
+
+    /** @param verification {@link #loginId}로 로그인 ID를 정규화하고 Dev AI 자격을 주지 않도록 조립한 인증 서비스 */
+    public FinanceVerifiedSignupService(AccountRegistrationPort registration, PasswordHashPort passwordHash,
+                                        CredentialPort credentials, DevAiEmailVerificationService verification) {
+        this.registration = Objects.requireNonNull(registration);
+        this.passwordHash = Objects.requireNonNull(passwordHash);
+        this.credentials = Objects.requireNonNull(credentials);
+        this.verification = Objects.requireNonNull(verification);
+    }
+
+    /** 정규화한 이메일. 가입 규칙에 맞지 않으면 빈 값이다. */
+    public static Optional<String> loginId(String rawEmail) {
+        try {
+            return Optional.of(FinanceReferenceSignupService.normalizeEmail(rawEmail));
+        } catch (InvalidFinanceSignupException invalid) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * 계정을 만들고 인증 코드를 보낸다. 이미 있는 이메일이어도 결과와 처리 순서가 같다. 응답을 잃어 다시 보내도 계정은 하나이고,
+     * 코드 재발송은 기존 간격·하루 상한을 따른다.
+     */
+    public SignupResult signup(String rawEmail, String rawPassword) {
+        String email;
+        try {
+            email = FinanceReferenceSignupService.normalizeEmail(rawEmail);
+            FinanceReferenceSignupService.requirePasswordPolicy(email, rawPassword);
+        } catch (InvalidFinanceSignupException invalid) {
+            return SignupResult.INVALID_INPUT;
+        }
+        // 새 계정인지 중복인지는 밖으로 알리지 않는다.
+        registration.register(new NewPasswordAccount(
+                SecureTokenGenerator.uuidV4(), email, email, passwordHash.hash(rawPassword)));
+        verification.request(email);
+        return SignupResult.ACCEPTED;
+    }
+
+    /** 코드와 함께 가입할 때 정한 비밀번호도 맞아야 활성화한다. 비밀번호를 정한 사람과 메일을 받은 사람이 같은지 확인하기 위해서다. */
+    public ConfirmOutcome confirm(String rawEmail, String rawPassword, String code) {
+        Optional<String> email = loginId(rawEmail);
+        if (email.isEmpty() || rawPassword == null) {
+            return ConfirmOutcome.INVALID_INPUT;
+        }
+        AuthenticatedIdentity identity;
+        try {
+            identity = credentials.verify(email.get(), rawPassword);
+        } catch (InvalidCredentialsException invalid) {
+            // 없는 계정으로 같은 확인 절차를 거친다. 응답과 최소 응답 시간이 같고 실제 계정의 코드 시도 횟수는 쓰지 않는다.
+            return verification.confirm(UUID.randomUUID() + "@absent.invalid", code);
+        }
+        ConfirmOutcome outcome = verification.confirm(email.get(), code);
+        if (outcome == ConfirmOutcome.CONFIRMED) {
+            try {
+                credentials.loginCompleted(identity);
+            } catch (AccountStatusStoreException notCleared) {
+                // 계정은 이미 활성화됐다. 남은 횟수는 제한을 더 엄격하게 할 뿐이다.
+                LOG.warn("login attempt counter reset failed");
+            }
+        }
+        return outcome;
+    }
+}
