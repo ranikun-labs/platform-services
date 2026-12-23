@@ -56,12 +56,14 @@ APPROVAL_RE = re.compile(r"[A-Z]{2,10}-[0-9]{1,6}(:[0-9]{1,10})?")
 OK, FAILED, USAGE, REFUSED, NOTHING, CHANGED, LEFTOVER = 0, 1, 2, 3, 4, 7, 8
 WITHDRAWN, UNVERIFIED = "WITHDRAWN", "INACTIVE"
 
-# 연령 확인과 약관 동의 기록(버전마다 한 행). 가입 동의 구현과 맞출 제안 이름이다. 정해진 이름이 다르면 여기만 바꾼다.
+# 연령 확인과 약관 동의 기록(버전마다 한 행). 가입 동의 구현(RPL-557)과 같은 이름이다.
 # 동의 확인 토큰은 다른 파티션(pk가 CONSENT#...)이고 이것은 ACCT#<accountId> 아래의 sk라 겹치지 않는다.
 TERMS_CONSENT_PREFIX = "CONSENT_TERMS#"
-# 부록 M·O·P의 단기 기록. 구현 전이라 이름은 제안값이다. ttl로만 정리되므로 지우지 않으며, ttl이 없으면 모르는 종류로 본다.
-SHORT_LIVED_ACCOUNT_ROWS = {"RESETCODE": "reset_code", "CONNECTCHECK#": "connect_check", "LOGINUSE#": "login_use"}
-SHORT_LIVED_PARTITIONS = {"GOOGLESIGNUP#": "terms_pending"}
+# 부록 M·O·P의 단기 기록. ttl로만 정리되므로 지우지 않으며, ttl이 없으면 모르는 종류로 본다.
+# PWRESETCODE(RPL-631)와 GSIGNUP#(RPL-557)은 구현 브랜치의 이름이고, 부록 M의 두 이름은 구현 전 제안값이다.
+SHORT_LIVED_ACCOUNT_ROWS = {"PWRESETCODE": "reset_code", "CONNECTCHECK#": "connect_check", "LOGINUSE#": "login_use"}
+EMAIL_COUNTERS = ("CODESENDS", "CODEATTEMPTS", "PWRESETATTEMPTS", "PWRESETSENDS", "PWRESETGAP")
+SHORT_LIVED_PARTITIONS = {"GSIGNUP#": "terms_pending"}
 
 # 인증 계약 부록 N.2의 기록 종류별 표와 맞춘다. 이 계정 번호가 든 행이 여기 없는 종류면 지우지 않고 멈춘다.
 ACCOUNT_ROWS = {"PROFILE": "profile", "CRED#PASSWORD": "password", "LOGINFAIL": "login_failures", "EMAILCODE": "email_code"}
@@ -272,7 +274,7 @@ def read_identity(rows, account, found):
                 found.unknown += 1
     for item in found.seen:
         pk, sk = text(item, "pk"), text(item, "sk")
-        if pk in owned_email_keys and sk in ("CODESENDS", "CODEATTEMPTS"):
+        if pk in owned_email_keys and sk in EMAIL_COUNTERS:
             found.add("email_counter", item)
         if my_email and sk == "PROFILE" and pk != mine and text(item, "primaryEmail") == my_email:
             found.same_email += 1
