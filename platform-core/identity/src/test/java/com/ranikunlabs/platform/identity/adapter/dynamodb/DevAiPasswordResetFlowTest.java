@@ -1069,6 +1069,7 @@ class DevAiPasswordResetFlowTest {
             assertThat(app.mailbox.sentTo(user.email)).isEmpty();
             var allowed = app.request(user.email);
             assertThat(allowed.getHeader("Access-Control-Allow-Origin")).isEqualTo(ORIGIN);
+            assertThat(allowed.getHeader("Access-Control-Expose-Headers")).isEqualTo("Retry-After");
             assertThat(allowed.getHeader("Access-Control-Allow-Credentials")).isNull();
         });
     }

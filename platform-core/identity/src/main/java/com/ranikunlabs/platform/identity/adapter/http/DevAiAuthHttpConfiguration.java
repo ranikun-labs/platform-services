@@ -153,6 +153,8 @@ public class DevAiAuthHttpConfiguration {
         cors.setAllowedOrigins(allowedOrigins.stream().filter(o -> !o.contains("*")).toList());
         cors.setAllowedMethods(java.util.List.of(method, "OPTIONS"));
         cors.setAllowedHeaders(java.util.List.of("Content-Type", "Authorization"));
+        // 화면이 429 응답에서 다시 시도할 수 있는 시간을 읽는다.
+        cors.setExposedHeaders(java.util.List.of("Retry-After"));
         cors.setAllowCredentials(credentials);
         cors.setMaxAge(600L);
         for (String path : paths) {

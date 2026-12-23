@@ -386,6 +386,7 @@ class DevAiConsentDynamoFlowTest {
             var actual = issue(mvc, token).getResponse();
             assertThat(actual.getStatus()).isEqualTo(200);
             assertThat(actual.getHeader("Access-Control-Allow-Origin")).isEqualTo(ORIGIN);
+            assertThat(actual.getHeader("Access-Control-Expose-Headers")).isEqualTo("Retry-After");
             assertThat(actual.getHeader("Access-Control-Allow-Credentials")).isNull();
         });
     }
