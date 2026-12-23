@@ -533,9 +533,9 @@ class DevAiDynamoLocalIntegrationTest {
                         com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Kind.REAGREEMENT,
                         null, null, account, null, null, null, null, now, now + 600));
                 var consent = new com.ranikunlabs.platform.identity.application.port.devai.TermsConsent(version, "1.0", "google", false, now);
-                assertThat(pendings.confirmReagreement(hash, account, now, consent, now))
+                assertThat(pendings.confirmReagreement(hash, account, now, consent, "web", now))
                         .isEqualTo(com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Reagreement.DONE);
-                assertThat(pendings.confirmReagreement(hash, account, now, consent, now))
+                assertThat(pendings.confirmReagreement(hash, account, now, consent, "web", now))
                         .isEqualTo(com.ranikunlabs.platform.identity.application.port.devai.GoogleSignupPendingPort.Reagreement.EXPIRED);
             }
             var families = new DynamoRefreshTokenAdapter(iam.client(), IDENTITY, STATUS, clock, 5);
