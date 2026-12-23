@@ -95,6 +95,10 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
         return new DevAiConsentBearerFilter(verifier, disconnectOnly, accountStatus);
     }
 
+    private static boolean issuedAfter(DevAiAccessTokenVerifier.Verified token, Long marker) {
+        return marker == null || token.issuedAt() > marker;
+    }
+
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         // CORS preflight는 CorsFilter가 먼저 끝낸다. 여기서는 본 요청만 본다.
@@ -133,6 +137,12 @@ final class DevAiConsentBearerFilter extends OncePerRequestFilter {
                     : active && stored.get().devAiGranted() && !revokePending.isOpen(token.accountId());
             if (!eligible) {
                 reject(response, HttpServletResponse.SC_FORBIDDEN, "DEV_AI_NOT_GRANTED");
+                return;
+            }
+            // 계약 부록 P.6: 발급 시각이 폐기 시각 이하이면 거부한다. 연결 해제는 자격이 회수된 이용자도 쓰므로 revokedAfter만 본다.
+            if (!issuedAfter(token, stored.get().revokedAfter())
+                    || (revokePending != null && !issuedAfter(token, stored.get().mcpRevokedAfter()))) {
+                reject(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHENTICATED");
                 return;
             }
         } catch (AccountStatusStoreException unavailable) {
