@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
 import com.ranikunlabs.platform.identity.application.port.FinanceReferenceEnrollmentPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException.Reason;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
@@ -40,7 +41,7 @@ public class DynamoFinanceEnrollmentAdapter implements FinanceReferenceEnrollmen
                     .build()).item().get("state");
             return state != null && "GRANTED".equals(state.s());
         } catch (SdkException failure) {
-            throw new AccountStatusStoreException("finance entitlement read failed", failure);
+            throw new AccountStatusStoreException(Reason.IDENTITY_TABLE, "finance entitlement read failed", failure);
         }
     }
 }

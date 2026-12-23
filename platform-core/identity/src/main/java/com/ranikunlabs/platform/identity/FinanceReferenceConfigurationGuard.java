@@ -101,6 +101,14 @@ public final class FinanceReferenceConfigurationGuard {
         return devDualAuthActive(environment);
     }
 
+    /** The DynamoDB store composition always needs the explicit DEV marker, not only with signup or dual-auth. */
+    static void requireDevEnvironment(Environment environment) {
+        if (!devEnvironment(environment)) {
+            throw new IllegalStateException(
+                    "Finance identity reference on the DynamoDB store requires the configured dev deployment environment.");
+        }
+    }
+
     private static boolean devEnvironment(Environment environment) {
         String configured = environment.getProperty("PLATFORM_ENVIRONMENT");
         String alternate = environment.getProperty("platform.environment");

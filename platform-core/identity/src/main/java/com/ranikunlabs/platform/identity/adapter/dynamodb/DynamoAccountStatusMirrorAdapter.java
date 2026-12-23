@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.adapter.dynamodb;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException.Reason;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
@@ -56,7 +57,7 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
                     .consistentRead(true)
                     .build()).item();
         } catch (SdkException failure) {
-            throw new AccountStatusStoreException("account-status read failed", failure);
+            throw new AccountStatusStoreException(Reason.STATUS_TABLE, "account-status read failed", failure);
         }
         if (item == null || item.isEmpty()) {
             return Optional.empty();
@@ -70,7 +71,7 @@ public class DynamoAccountStatusMirrorAdapter implements AccountStatusMirrorPort
                     optionalString(item, DEV_AI_ACCESS)));
         } catch (RuntimeException malformed) {
             // Unknown status or missing attribute: unusable data is treated as a storage failure (fail-closed).
-            throw new AccountStatusStoreException("account-status item is malformed", malformed);
+            throw new AccountStatusStoreException(Reason.MALFORMED_ITEM, "account-status item is malformed", malformed);
         }
     }
 

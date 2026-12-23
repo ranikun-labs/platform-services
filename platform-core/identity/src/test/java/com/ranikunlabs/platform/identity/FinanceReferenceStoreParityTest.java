@@ -8,6 +8,7 @@ import com.amazonaws.services.dynamodbv2.local.server.DynamoDBProxyServer;
 import com.ranikunlabs.platform.identity.adapter.devai.InMemorySecretFetcher;
 import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
 import com.ranikunlabs.platform.identity.adapter.http.FinanceReferenceAuthController;
+import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
 import jakarta.persistence.EntityManagerFactory;
 import jakarta.servlet.Filter;
 import org.junit.jupiter.api.AfterAll;
@@ -307,6 +308,90 @@ class FinanceReferenceStoreParityTest {
     }
 
     @Test
+    void 자격이_없거나_정지된_계정의_시도도_실패_횟수로_남는다() {
+        dynamo((mvc, context) -> {
+            Account notEnrolled = account("no-ent@example.test", "ACTIVE", false);
+            Account suspended = account("stopped@example.test", "SUSPENDED", true);
+            Account ok = account("fine@example.test", "ACTIVE", true);
+            for (Account account : List.of(notEnrolled, suspended, ok)) {
+                seedDynamo(account);
+                login(mvc, body(account.loginId(), PASSWORD));
+                login(mvc, body(account.loginId(), PASSWORD));
+            }
+            assertThat(failures(notEnrolled)).isEqualTo(2);
+            assertThat(failures(suspended)).isEqualTo(2);
+            assertThat(failures(ok)).as("성공하면 되돌린다").isZero();
+        });
+    }
+
+    @Test
+    void 거부는_이유와_상관없이_같은_최소_시간_뒤에_한_줄만_기록하고_돌려준다() {
+        dynamo((mvc, context) -> {
+            Account ok = account("floor@example.test", "ACTIVE", true);
+            Account notEnrolled = account("floor-no-ent@example.test", "ACTIVE", false);
+            Account suspended = account("floor-stopped@example.test", "SUSPENDED", true);
+            List.of(ok, notEnrolled, suspended).forEach(FinanceReferenceStoreParityTest::seedDynamo);
+            TIMING.slept.clear();
+            assertThat(login(mvc, body(ok.loginId(), PASSWORD)).status()).isEqualTo(200);
+            assertThat(TIMING.slept).as("성공은 기다리지 않는다").isEmpty();
+            List<String> lines = logsOf(() -> {
+                for (String request : List.of(body(ok.loginId(), "Wrong-Pass456"), body("nobody@example.test", PASSWORD),
+                        body(notEnrolled.loginId(), PASSWORD), body(suspended.loginId(), PASSWORD))) {
+                    assertThat(login(mvc, request).status()).isEqualTo(401);
+                }
+            });
+            assertThat(TIMING.slept).containsExactly(1500L, 1500L, 1500L, 1500L);
+            assertThat(lines).filteredOn("Identity login failed"::equals).hasSize(4);
+        });
+    }
+
+    /** 비밀번호가 틀려도 상태와 자격을 조회하므로, 그 저장소가 죽었을 때 응답이 비밀번호 정오에 따라 갈리지 않는다. */
+    @Test
+    void 저장소_장애의_응답은_비밀번호가_맞는지_드러내지_않는다() {
+        dynamo((mvc, context) -> {
+            Account account = account("oracle@example.test", "ACTIVE", true);
+            seedDynamo(account);
+            client.deleteTable(b -> b.tableName(STATUS));
+            Seen right = login(mvc, body(account.loginId(), PASSWORD));
+            assertUnavailable(right);
+            assertThat(login(mvc, body(account.loginId(), "Wrong-Pass456"))).isEqualTo(right);
+            assertThat(login(mvc, body("nobody@example.test", PASSWORD))).isEqualTo(right);
+        });
+    }
+
+    @Test
+    void 서비스를_쓸_수_없을_때_고정된_원인_코드_한_줄만_남긴다() {
+        dynamo((mvc, context) -> {
+            Account account = account("reason@example.test", "ACTIVE", true);
+            seedDynamo(account);
+            putStatus(account.id(), "BANNED");
+            assertReason(mvc, account, "MALFORMED_ITEM");
+            client.deleteTable(b -> b.tableName(STATUS));
+            assertReason(mvc, account, "STATUS_TABLE");
+            client.deleteTable(b -> b.tableName(IDENTITY));
+            assertReason(mvc, account, "IDENTITY_TABLE");
+        });
+        createTables();
+        run(runner(dynamoProperties()).withBean(LazySecretKeyProvider.SecretFetcher.class, InMemorySecretFetcher::new),
+                (mvc, context) -> assertReason(mvc, account("reason@example.test", "ACTIVE", true), "KEY"));
+    }
+
+    @Test
+    void DynamoDB_모드는_명시적인_DEV_표식이_없으면_기동하지_않는다() {
+        String selected = "platform.identity.finance-reference.selected-account-ids=" + UUID.randomUUID();
+        String[] unmarked = Arrays.stream(dynamoProperties())
+                .filter(p -> !p.startsWith("PLATFORM_ENVIRONMENT=") && !p.contains("dev-dual-auth")).toArray(String[]::new);
+        bare(unmarked).withPropertyValues(selected).run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("requires the configured dev deployment environment");
+        });
+        bare(unmarked).withPropertyValues(selected, "PLATFORM_ENVIRONMENT=staging")
+                .run(context -> assertThat(context).hasFailed());
+        bare(unmarked).withPropertyValues(selected, "PLATFORM_ENVIRONMENT=dev")
+                .run(context -> assertThat(context).hasNotFailed());
+    }
+
+    @Test
     void 아직_지원하지_않는_조합은_기동을_거부한다() {
         Map<String, String> refused = Map.of(
                 "platform.identity.finance-reference.signup.enabled=true", "platform.identity.finance-reference.enabled",
@@ -330,6 +415,41 @@ class FinanceReferenceStoreParityTest {
                 .run(context -> assertThat(context).hasFailed());
         runner(dynamoProperties()).withPropertyValues("PLATFORM_ENVIRONMENT=production")
                 .run(context -> assertThat(context).hasFailed());
+    }
+
+    private static void assertReason(MockMvc mvc, Account account, String reason) throws Exception {
+        List<String> lines = logsOf(() -> assertUnavailable(login(mvc, body(account.loginId(), PASSWORD))));
+        assertThat(lines).filteredOn(line -> line.startsWith("Finance login unavailable"))
+                .containsExactly("Finance login unavailable (reason=" + reason + ")");
+        assertThat(String.join("\n", lines)).doesNotContain(account.loginId(), account.id().toString(), PASSWORD);
+    }
+
+    private interface Action {
+        void run() throws Exception;
+    }
+
+    private static List<String> logsOf(Action action) throws Exception {
+        Logger root = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        root.addAppender(logs);
+        try {
+            action.run();
+            return new ArrayList<>(logs.list).stream().map(ILoggingEvent::getFormattedMessage).toList();
+        } finally {
+            root.detachAppender(logs);
+        }
+    }
+
+    private static long failures(Account account) {
+        return Long.parseLong(client.getItem(b -> b.tableName(IDENTITY).consistentRead(true)
+                .key(Map.of("pk", AttributeValue.fromS("ACCT#" + account.id()), "sk", AttributeValue.fromS("LOGINFAIL"))))
+                .item().get("failCount").n());
+    }
+
+    private static void putStatus(UUID id, String status) {
+        client.updateItem(b -> b.tableName(STATUS).key(Map.of("accountId", s(id)))
+                .updateExpression("SET accountStatus = :s").expressionAttributeValues(Map.of(":s", AttributeValue.fromS(status))));
     }
 
     // ---- 도우미 ----------------------------------------------------------------------
@@ -374,10 +494,34 @@ class FinanceReferenceStoreParityTest {
         return new IdentityAccountStatusProperties(true, "us-east-1", STATUS, "handoff", 10L, endpoint);
     }
 
+    /** 최소 응답 시간을 실제로 기다리지 않고 기록만 한다. */
+    private static final class RecordedTiming implements ResponseTimeFloor.Timing {
+        private long now;
+        private final List<Long> slept = new ArrayList<>();
+
+        @Override
+        public synchronized long nanoTime() {
+            return now;
+        }
+
+        @Override
+        public synchronized void sleepNanos(long nanos) {
+            slept.add(nanos / 1_000_000);
+            now += nanos;
+        }
+    }
+
+    private static final RecordedTiming TIMING = new RecordedTiming();
+
     private static WebApplicationContextRunner runner(String... properties) {
+        return bare(FINANCE).withPropertyValues(properties);
+    }
+
+    private static WebApplicationContextRunner bare(String... properties) {
         return new WebApplicationContextRunner().withUserConfiguration(Application.class)
+                .withBean(ResponseTimeFloor.Timing.class, () -> TIMING)
                 .withBean(tools.jackson.databind.ObjectMapper.class, () -> tools.jackson.databind.json.JsonMapper.builder().build())
-                .withPropertyValues(FINANCE).withPropertyValues(properties);
+                .withPropertyValues(properties);
     }
 
     private static void run(WebApplicationContextRunner runner, Body body) {
