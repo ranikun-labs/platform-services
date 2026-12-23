@@ -70,7 +70,8 @@ class AuthServiceImplTest {
         service = new AuthServiceImpl(
                 credentialPort, claimsPort, sessionPort, tokenProvider, blacklistPort,
                 accountStatusPort, CLOCK,
-                new com.ranikunlabs.platform.identity.application.AuthTokenIssuanceService(tokenProvider, sessionPort));
+                new com.ranikunlabs.platform.identity.application.AuthTokenIssuanceService(tokenProvider, sessionPort),
+                Optional.empty());
     }
 
     @Test

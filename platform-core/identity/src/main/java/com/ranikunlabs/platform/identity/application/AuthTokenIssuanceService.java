@@ -2,11 +2,13 @@ package com.ranikunlabs.platform.identity.application;
 
 import com.ranikunlabs.platform.identity.application.port.AuthTokenBundle;
 import com.ranikunlabs.platform.identity.application.port.CRMIdentityClaims;
+import com.ranikunlabs.platform.identity.application.port.CredentialCheckpoint;
 import com.ranikunlabs.platform.identity.application.port.RefreshSession;
 import com.ranikunlabs.platform.identity.application.port.TokenProviderPort;
 import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.OffsetDateTime;
 import java.util.UUID;
 
 /** Issues JWT pairs and coordinates their Identity-owned refresh-session storage. */
@@ -23,6 +25,11 @@ public class AuthTokenIssuanceService {
 
     /** Issues a login pair and replaces all existing sessions for the account. */
     public AuthTokenBundle issue(UUID accountId, CRMIdentityClaims claims) {
+        return issue(accountId, claims, null);
+    }
+
+    /** @param checkpoint credential read before the password check, or null when the login has none to compare */
+    AuthTokenBundle issue(UUID accountId, CRMIdentityClaims claims, CredentialCheckpoint checkpoint) {
         CRMIdentityClaimsPolicy.requireEligible(claims);
         String accessToken = tokenProvider.generateAccessToken(
                 accountId,
@@ -32,11 +39,12 @@ public class AuthTokenIssuanceService {
         );
         String refreshToken = tokenProvider.generateRefreshToken(accountId);
 
-        tokenSessionPort.replaceForAccount(
-                accountId,
-                refreshToken,
-                tokenProvider.getRefreshTokenExpiryDate()
-        );
+        OffsetDateTime expiresAt = tokenProvider.getRefreshTokenExpiryDate();
+        if (checkpoint == null) {
+            tokenSessionPort.replaceForAccount(accountId, refreshToken, expiresAt);
+        } else {
+            tokenSessionPort.replaceForPasswordLogin(accountId, refreshToken, expiresAt, checkpoint);
+        }
 
         return new AuthTokenBundle(accessToken, refreshToken);
     }
