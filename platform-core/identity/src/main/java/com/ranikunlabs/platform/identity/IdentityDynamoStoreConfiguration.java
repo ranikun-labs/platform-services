@@ -9,6 +9,7 @@ import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusPor
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoPasswordCredentialUpdateAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoTokenSessionAdapter;
+import com.ranikunlabs.platform.identity.adapter.productclient.FixedProductClientReader;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.AccountStatusPort;
 import com.ranikunlabs.platform.identity.application.port.CredentialPort;
@@ -17,6 +18,7 @@ import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
+import com.ranikunlabs.platform.identity.application.port.productclient.ProductClientReader;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -228,6 +230,12 @@ public class IdentityDynamoStoreConfiguration {
                     properties.accountStatusTable(),
                     passwordEncoder,
                     CONFLICT_RETRY_DELAY_MILLIS);
+        }
+
+        /** Product clients are fixed configuration, so no table is read (RPL-559). */
+        @Bean
+        ProductClientReader productClientReader(IdentityDynamoStoreReadiness readiness) {
+            return new FixedProductClientReader();
         }
     }
 

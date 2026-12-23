@@ -8,6 +8,7 @@ import com.ranikunlabs.platform.identity.application.port.AccountStatusPort;
 import com.ranikunlabs.platform.identity.application.port.CredentialPort;
 import com.ranikunlabs.platform.identity.application.port.PasswordCredentialUpdatePort;
 import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
+import com.ranikunlabs.platform.identity.application.port.productclient.ProductClientReader;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoTokenSessionAdapter;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -59,6 +60,7 @@ class IdentityDynamoGeneralPathStartupTest {
             assertThat(context).doesNotHaveBean(CredentialPort.class);
             assertThat(context).doesNotHaveBean(TokenSessionPort.class);
             assertThat(context).doesNotHaveBean(PasswordCredentialUpdatePort.class);
+            assertThat(context).doesNotHaveBean(ProductClientReader.class);
         });
     }
 
@@ -71,6 +73,7 @@ class IdentityDynamoGeneralPathStartupTest {
             assertThat(context).hasSingleBean(CredentialPort.class);
             assertThat(context).hasSingleBean(TokenSessionPort.class);
             assertThat(context).hasSingleBean(PasswordCredentialUpdatePort.class);
+            assertThat(context).hasSingleBean(ProductClientReader.class);
             assertThat(context.getBean(TokenSessionPort.class)).isInstanceOf(DynamoTokenSessionAdapter.class);
             assertThat(context.getBean(AccountStatusPort.class)).isInstanceOf(DynamoAccountStatusPortAdapter.class);
             assertThat(context.getBean(AccountRegistrationPort.class)).isInstanceOf(DynamoAccountRegistrationAdapter.class);
