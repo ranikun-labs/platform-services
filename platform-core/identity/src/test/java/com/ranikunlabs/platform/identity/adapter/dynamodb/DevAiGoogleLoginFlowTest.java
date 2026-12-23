@@ -33,6 +33,7 @@ import java.util.concurrent.Future;
 import static com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.EMAIL_SECRET;
 import static com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.IDENTITY;
 import static com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.STATUS;
+import static com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.n;
 import static com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.s;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -228,6 +229,33 @@ class DevAiGoogleLoginFlowTest {
             DevAiAuthFlowTest.assertLoginDenied(services, earlier, LOGIN);
             assertThat(emailLock().get("accountId").s()).isEqualTo(owner.toString());
             assertThat(login(services, SUB, null, true)).isInstanceOf(Succeeded.class);
+        });
+    }
+
+    /** 운영자가 정지·회수했거나 상태를 알 수 없는 가입의 이메일 잠금은 인수하지 않는다(부록 L 인수 제한, M-T24). */
+    @ParameterizedTest
+    @ValueSource(strings = {"SUSPENDED", "ACTIVE", "ACCESS_REVOKED", "REVOKE_PENDING", "NO_STATUS_ROW"})
+    void aPendingLockWhoseOwnerWasBlockedIsNotTakenOver(String condition) {
+        env.with(services -> {
+            pendingSignup(services);
+            UUID earlier = env.accountOf(LOGIN);
+            var key = Map.of("accountId", s(earlier.toString()));
+            switch (condition) {
+                case "ACCESS_REVOKED" -> env.db.setAttribute(STATUS, key, "devAiAccess", s("REVOKED"));
+                case "REVOKE_PENDING" -> env.db.putRaw(IDENTITY,
+                        Map.of("pk", s("REVOKE_PENDING#" + earlier), "sk", s("REVOKE"), "createdAt", n(1)));
+                case "NO_STATUS_ROW" -> env.db.remove(STATUS, key);
+                default -> env.db.setAttribute(STATUS, key, "accountStatus", s(condition));
+            }
+            var lock = emailLock();
+            int statusRows = env.db.itemCount(STATUS);
+
+            assertThat(error(login(services, SUB, null, true))).isEqualTo("general_error");
+
+            assertThat(linkedAccount(SUB)).isNull();
+            assertThat(emailLock()).isEqualTo(lock);
+            assertThat(env.db.itemCount(STATUS)).isEqualTo(statusRows);
+            assertThat(audits(earlier, "DEV_AI_GOOGLE_PENDING_TAKEOVER")).isEmpty();
         });
     }
 
