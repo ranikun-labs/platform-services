@@ -1,12 +1,15 @@
 package com.ranikunlabs.platform.identity.adapter.dynamodb;
 
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration.DevAiAuthServices;
+import com.ranikunlabs.platform.identity.DevAiPasswordResetConfiguration;
 import com.ranikunlabs.platform.identity.adapter.devai.DevConnectCodeMailbox;
+import com.ranikunlabs.platform.identity.adapter.devai.DevPasswordResetMailbox;
 import com.ranikunlabs.platform.identity.adapter.devai.HmacConnectCodeHasher;
 import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
 import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
 import com.ranikunlabs.platform.identity.adapter.http.DevAiConsentHttpConfiguration;
 import com.ranikunlabs.platform.identity.adapter.http.DevAiGoogleSignupController;
+import com.ranikunlabs.platform.identity.adapter.http.DevAiPasswordResetHttpConfiguration;
 import com.ranikunlabs.platform.identity.application.devai.DevAiConnectCodeService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiConnectCodeService.Refused;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginSuccess;
@@ -255,7 +258,11 @@ class DevAiConnectCodeFlowTest {
     }
 
     private String forged(Map<String, Object> claims) {
-        return Jwts.builder().issuer("urn:test:issuer").audience().single("test-audience").subject(account().toString())
+        return forged(account(), claims);
+    }
+
+    private String forged(UUID account, Map<String, Object> claims) {
+        return Jwts.builder().issuer("urn:test:issuer").audience().single("test-audience").subject(account.toString())
                 .id(UUID.randomUUID().toString()).issuedAt(Date.from(env.clock.now)).expiration(Date.from(env.clock.now.plusSeconds(1800)))
                 .claims(claims).signWith(Keys.hmacShaKeyFor(env.signingKey), Jwts.SIG.HS256).compact();
     }
@@ -776,6 +783,53 @@ class DevAiConnectCodeFlowTest {
             set("CONNECTCHECK#", "codeHash", s(keyer().hash(account(), lastCode())));
             assertThat(confirm(access, lastCode())).isEqualTo(INVALID);
         });
+    }
+
+    /** 비밀번호 재설정 코드와 연결 확인 코드는 저장된 해시를 서로 바꿔 넣어도 통하지 않는다(부록 M.7.3·P.4). */
+    @Test
+    void aPasswordResetCodeAndAConnectCodeNeverServeEachOther() {
+        env.runner(ON).withPropertyValues("platform.identity.dev-ai-auth.password-reset.enabled=true",
+                "platform.identity.dev-ai-auth.password-reset.daily-mail-limit=100")
+                .withUserConfiguration(DevAiConsentHttpConfiguration.class, DevAiPasswordResetConfiguration.class,
+                        DevAiPasswordResetHttpConfiguration.class).run(context -> {
+                    assertThat(context).hasNotFailed();
+                    mvc = DevAiDisconnectDynamoFlowTest.mvc(context);
+                    services = DevMailboxes.services(context);
+                    mailbox = context.getBean(DevConnectCodeMailbox.class);
+                    String email = "mail@example.com";
+                    services.signup().signup("mail.user", email, "correct-horse", DevMailboxes.AGREED);
+                    services.verification().request("mail.user");
+                    services.verification().confirm("mail.user", DevMailboxes.of(services).peek(email).orElseThrow());
+                    UUID account = UUID.fromString(env.db.item(IDENTITY, Map.of("pk", s("LOGIN#mail.user"), "sk", s("OWNER"))).get("accountId").s());
+                    String access = forged(account, Map.of("login_method", "google", "login_interaction", "uid-A", "login_ref", "r",
+                            "login_completed_at", now()));
+
+                    assertThat(request(access)).startsWith("200 ");
+                    String connectCode = mailbox.sentTo(email).getFirst().code();
+                    assertThat(send(BASE + "password-reset/request", null, ORIGIN, "{\"email\":\"" + email + "\"}")).startsWith("202 ");
+                    String resetCode = context.getBean(DevPasswordResetMailbox.class).sentTo(email).getFirst().code();
+                    AttributeValue connectHash = rows("CONNECTCHECK#").getFirst().get("codeHash");
+                    AttributeValue resetHash = rows("PWRESETCODE").getFirst().get("codeHash");
+
+                    set("CONNECTCHECK#", "codeHash", resetHash);
+                    assertThat(confirm(access, resetCode)).isEqualTo(INVALID);
+                    set("PWRESETCODE", "codeHash", connectHash);
+                    assertThat(reset(email, connectCode)).isEqualTo(INVALID);
+
+                    set("CONNECTCHECK#", "codeHash", connectHash);
+                    set("PWRESETCODE", "codeHash", resetHash);
+                    assertThat(confirm(access, connectCode)).isEqualTo(VERIFIED);
+                    assertThat(reset(email, resetCode)).startsWith("200 ");
+                    assertThat(rows("CONNECTATTEMPTS").getFirst().get("attemptCount").n()).as("시도 횟수도 따로 센다").isEqualTo("2");
+                    assertThat(rows("PWRESETATTEMPTS").getFirst().get("attemptCount").n()).isEqualTo("2");
+                    // 재설정하면 그 전에 받은 연결 확인도 쓸 수 없다. 이전 로그인이 폐기되기 때문이다.
+                    assertThat(token(access, "client-42", "uid-A")).isEqualTo("401 {\"error\":\"UNAUTHENTICATED\"}");
+                });
+    }
+
+    private String reset(String email, String code) throws Exception {
+        return send(BASE + "password-reset/confirm", null, ORIGIN,
+                "{\"email\":\"" + email + "\",\"code\":\"" + code + "\",\"newPassword\":\"new-battery-staple\"}");
     }
 
     /** 받는 주소는 이 계정이 소유한 확인된 이메일뿐이다. */
