@@ -209,6 +209,38 @@ class DynamoOperatorStatusLocalTest {
         }
     }
 
+    /** 시계 오차 허용값이 0이고 처리 중에 초가 바뀌어도 탈퇴 시각이 폐기 시각보다 늦지 않다(부록 N.2 W3). */
+    @Test
+    void withdrawnAtIsNeverLaterThanTheMarkersWhenTheSecondChanges() {
+        UUID account = devAiAccount("ACTIVE", "GRANTED", 1);
+        var seconds = new java.util.concurrent.atomic.AtomicLong(NOW);
+        Clock ticking = new Clock() {
+            @Override
+            public Instant instant() {
+                return Instant.ofEpochSecond(seconds.getAndIncrement());
+            }
+
+            @Override
+            public java.time.ZoneId getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(java.time.ZoneId zone) {
+                return this;
+            }
+        };
+        var noSkew = new AccountStatusCommandService(
+                new DynamoAccountStatusStoreAdapter(client, STATUS, IDENTITY, ticking), ticking, 0);
+
+        assertThat(noSkew.changeStatusByOperator(account, OperatorStatusCommand.WITHDRAW, OPERATOR, REASON, 1L))
+                .isEqualTo(OperatorStatusResult.CHANGED);
+
+        String withdrawnAt = row(account).get("withdrawnAt").n();
+        assertThat(row(account).get("revokedAfter").n()).isEqualTo(withdrawnAt);
+        assertThat(row(account).get("mcpRevokedAfter").n()).isEqualTo(withdrawnAt);
+    }
+
     @Test
     void withdrawClosesAnOpenRevokeMarkAndARerunClosesALateOne() {
         UUID account = devAiAccount("ACTIVE", "GRANTED", 1);
