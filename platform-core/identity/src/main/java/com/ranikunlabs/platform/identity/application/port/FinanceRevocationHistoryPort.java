@@ -3,7 +3,7 @@ package com.ranikunlabs.platform.identity.application.port;
 import java.util.UUID;
 
 /**
- * Finance 이용 자격이 회수된 적이 있는지 확인한다(인증 계약 부록 M.4). 자격 항목이 없다는 사실은 회수된 적이 없다는 증거가 아니다.
+ * Finance 이용 자격이 회수된 적이 있는지 확인한다(인증 계약 부록 R.4). 자격 항목이 없다는 사실은 회수된 적이 없다는 증거가 아니다.
  *
  * <p>회수 이력을 어디에 보관할지는 아직 정하지 않았다. 그래서 구현이 없고, 구현이 없으면 부여는 항상 거부된다.
  */
