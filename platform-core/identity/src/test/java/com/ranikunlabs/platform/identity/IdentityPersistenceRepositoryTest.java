@@ -47,6 +47,7 @@ import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
 import com.ranikunlabs.platform.identity.application.port.oauth.LinkedAccountStatus;
 import com.ranikunlabs.platform.identity.application.port.oauth.LinkedAccountView;
 import com.ranikunlabs.platform.identity.application.port.productclient.ProductClientLookupException;
+import com.ranikunlabs.platform.identity.contract.PasswordCredentialUpdateContract;
 import com.ranikunlabs.platform.identity.core.Product;
 import com.ranikunlabs.platform.identity.core.ProductClientChannel;
 import org.flywaydb.core.Flyway;
@@ -498,6 +499,49 @@ class IdentityPersistenceRepositoryTest {
     private CarelogRegistrationStore registrationStore() {
         return new CarelogRegistrationStore(platformAccountRepository, passwordCredentialRepository,
                 passwordEncoder, new JdbcTemplate(dataSource), applicationContext.getBean(PlatformTransactionManager.class));
+    }
+
+    /** DynamoDB 구현도 통과해야 하는 공통 시나리오를 PostgreSQL에서 돌린다(RPL-559). */
+    @Test
+    void passwordCredentialUpdateFollowsTheSharedStoreContract() throws Exception {
+        var transactions = new TransactionTemplate(applicationContext.getBean(PlatformTransactionManager.class));
+        PasswordCredentialUpdateContract.verify(new PasswordCredentialUpdateContract.Store() {
+            @Override
+            public UUID activeAccount(String password) {
+                String login = unique("contract-login");
+                UUID account = accountRegistration.registerPasswordAccount(login, login + "@example.test", password).accountId();
+                tokenSession.replaceForAccount(account, "contract-session-" + account, OffsetDateTime.now().plusDays(1));
+                return account;
+            }
+
+            @Override
+            public PasswordCredentialUpdatePort updater(PasswordEncoder encoder) {
+                var adapter = new PasswordCredentialUpdateJpaAdapter(passwordCredentialRepository, encoder);
+                return (account, password) -> transactions.execute(status -> adapter.updatePassword(account, password));
+            }
+
+            @Override
+            public boolean canLogIn(UUID account, String password) {
+                String login = passwordCredentialRepository.findById(account).orElseThrow().getLoginId();
+                try {
+                    return applicationContext.getBean(CredentialPort.class).authenticate(login, password)
+                            .accountId().equals(account);
+                } catch (InvalidCredentialsException refused) {
+                    return false;
+                }
+            }
+
+            @Override
+            public long revision(UUID account) {
+                return passwordCredentialRepository.findById(account).orElseThrow().getCredentialRevision();
+            }
+
+            @Override
+            public boolean sessionAlive(UUID account) {
+                return Boolean.TRUE.equals(transactions.execute(
+                        status -> tokenSession.findByToken("contract-session-" + account).isPresent()));
+            }
+        });
     }
 
     @Test

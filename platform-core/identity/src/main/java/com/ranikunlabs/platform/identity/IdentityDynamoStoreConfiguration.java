@@ -7,10 +7,12 @@ import com.ranikunlabs.platform.identity.adapter.devai.SecretsManagerSecretFetch
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountRegistrationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusPortAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoPasswordCredentialUpdateAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoTokenSessionAdapter;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.AccountStatusPort;
 import com.ranikunlabs.platform.identity.application.port.CredentialPort;
+import com.ranikunlabs.platform.identity.application.port.PasswordCredentialUpdatePort;
 import com.ranikunlabs.platform.identity.application.port.TokenSessionPort;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirrorPort;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
@@ -212,6 +214,20 @@ public class IdentityDynamoStoreConfiguration {
                     environment.getProperty("platform.identity.dev-ai-auth.login-lockout-seconds", Long.class,
                             DevAiAuthProperties.DEFAULT_LOGIN_LOCKOUT_SECONDS),
                     keys);
+        }
+
+        /** Password change by account ID (RPL-559): same port contract as the relational adapter. */
+        @Bean
+        PasswordCredentialUpdatePort passwordCredentialUpdatePort(
+                IdentityDynamoStoreReadiness readiness, DynamoDbClient dynamo, PasswordEncoder passwordEncoder,
+                IdentityAccountStatusProperties properties, Environment environment) {
+            properties.requireCompleteWhenEnabled();
+            return new DynamoPasswordCredentialUpdateAdapter(
+                    dynamo,
+                    requiredProperty(environment, IDENTITY_TABLE),
+                    properties.accountStatusTable(),
+                    passwordEncoder,
+                    CONFLICT_RETRY_DELAY_MILLIS);
         }
     }
 
