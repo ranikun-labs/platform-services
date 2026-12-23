@@ -52,6 +52,9 @@ class FinanceReferenceStoreConfiguration {
      * The Finance terms list, in the {@link TermsCatalog} format. Empty by default: startup succeeds, but this store then
      * refuses every Finance login. A malformed list stops startup. Do not fill it in any environment before the account
      * erasure tool in use stops on product consent records (appendix R.5).
+     *
+     * <p>Activation condition (RPL-559): keep the list empty until the account erasure tool recognizes consent rows that
+     * carry a product. An empty list stores no Finance consent.
      */
     static TermsCatalog financeTerms(Environment environment) {
         try {
