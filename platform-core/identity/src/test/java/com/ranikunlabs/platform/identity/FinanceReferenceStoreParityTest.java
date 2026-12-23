@@ -425,6 +425,99 @@ class FinanceReferenceStoreParityTest {
                 .run(context -> assertThat(context).hasFailed());
     }
 
+    // ---- Finance 최초 이용 동의(부록 R.5) -------------------------------------------------
+
+    @Test
+    void 약관이_없으면_로그인과_동의가_누구에게나_같은_503이고_시도를_쓰지_않는다() {
+        dynamo((mvc, context) -> {
+            Account account = account("closed@example.test", "ACTIVE", true);
+            seedDynamo(account);
+            Seen closed = login(mvc, body(account.loginId(), PASSWORD));
+            assertThat(closed.status()).isEqualTo(503);
+            assertThat(closed.body()).contains("finance_terms_unavailable");
+            for (String login : List.of(account.loginId(), "nobody@example.test")) {
+                assertThat(login(mvc, body(login, "Wrong-Pass456"))).isEqualTo(closed);
+                assertThat(consent(mvc, consentBody(login, PASSWORD, true, "1.0"))).isEqualTo(closed);
+            }
+            assertThat(identityItems("LOGINFAIL")).isEmpty();
+        }, "platform.identity.finance-reference.terms=", "platform.identity.finance-reference.privacy-notice-version=");
+        runner(dynamoProperties()).withPropertyValues("platform.identity.finance-reference.terms=1.0|not-a-date|reagree")
+                .run(context -> assertThat(context).as("형식이 틀린 목록").hasFailed());
+    }
+
+    @Test
+    void 동의가_없으면_403으로_버전을_알리고_동의하면_같은_요청에서_로그인된다() {
+        dynamo((mvc, context) -> {
+            Account account = account("first@example.test", "ACTIVE", true);
+            seedDynamo(account);
+            client.deleteItem(b -> b.tableName(IDENTITY).key(Map.of("pk", AttributeValue.fromS("ACCT#" + account.id()),
+                    "sk", AttributeValue.fromS("CONSENT_TERMS#FINANCE_HARNESS#1.0"))));
+            Seen required = login(mvc, body(account.loginId(), PASSWORD));
+            assertThat(required.status()).isEqualTo(403);
+            assertThat(required.body()).contains("finance_consent_required", "\"termsVersion\":\"1.0\"").doesNotContain("accessToken");
+            assertThat(required.headers().get("Cache-Control")).isEqualTo(List.of("no-store"));
+
+            Seen agreed = consent(mvc, consentBody(account.loginId(), PASSWORD, true, "1.0"));
+            assertThat(agreed.status()).isEqualTo(200);
+            assertThat(agreed).isEqualTo(login(mvc, body(account.loginId(), PASSWORD)));
+        });
+    }
+
+    @Test
+    void 동의_요청의_거절은_계정과_비밀번호를_드러내지_않는다() {
+        dynamo((mvc, context) -> {
+            Account ok = account("agree@example.test", "ACTIVE", true);
+            Account notEnrolled = account("agree-no-ent@example.test", "ACTIVE", false);
+            List.of(ok, notEnrolled).forEach(FinanceReferenceStoreParityTest::seedDynamo);
+            Set<Seen> unchecked = new java.util.HashSet<>();
+            Set<Seen> changed = new java.util.HashSet<>();
+            Set<Seen> rejected = new java.util.HashSet<>();
+            rejected.add(login(mvc, body("nobody@example.test", PASSWORD)));
+            for (String[] who : new String[][] {{ok.loginId(), PASSWORD}, {ok.loginId(), "Wrong-Pass456"},
+                    {notEnrolled.loginId(), PASSWORD}, {"nobody@example.test", PASSWORD}}) {
+                unchecked.add(consent(mvc, consentBody(who[0], who[1], false, "1.0")));
+                changed.add(consent(mvc, consentBody(who[0], who[1], true, "0.9")));
+            }
+            TIMING.slept.clear();
+            for (String request : List.of(consentBody(ok.loginId(), "Wrong-Pass456", true, "1.0"),
+                    consentBody(notEnrolled.loginId(), PASSWORD, true, "1.0"),
+                    consentBody("nobody@example.test", PASSWORD, true, "1.0"))) {
+                rejected.add(consent(mvc, request));
+            }
+            assertThat(TIMING.slept).as("로그인과 같은 최소 응답 시간").containsExactly(1500L, 1500L, 1500L);
+            assertThat(unchecked).singleElement().extracting(Seen::status).isEqualTo(400);
+            assertThat(changed).singleElement().extracting(Seen::status).isEqualTo(409);
+            assertThat(rejected).singleElement().extracting(Seen::status).isEqualTo(401);
+        });
+    }
+
+    @Test
+    void 동의_요청은_정해진_모양만_받고_PostgreSQL_저장소에는_경로가_없다() {
+        dynamo((mvc, context) -> {
+            for (String bad : List.of(body("a@example.test", PASSWORD), "{",
+                    "{\"userId\":\"a@b.test\",\"password\":\"x\",\"termsAgreed\":\"true\",\"termsVersion\":\"1.0\"}",
+                    "{\"userId\":\"a@b.test\",\"password\":\"x\",\"termsAgreed\":true,\"termsVersion\":null}",
+                    "{\"userId\":\"a@b.test\",\"password\":\"x\",\"termsAgreed\":true,\"termsVersion\":\"1.0\",\"age\":20}")) {
+                assertThat(consent(mvc, bad).status()).as(bad).isEqualTo(400);
+            }
+            assertThat(login(mvc, consentBody("a@b.test", "x", true, "1.0")).status()).as("로그인의 모양은 그대로").isEqualTo(400);
+        });
+        jpa((mvc, context) -> {
+            assertThat(context.getBeansOfType(
+                    com.ranikunlabs.platform.identity.adapter.http.FinanceReferenceConsentController.class)).isEmpty();
+            assertThat(consent(mvc, consentBody("a@example.test", PASSWORD, true, "1.0")).status()).isEqualTo(404);
+        });
+    }
+
+    private static String consentBody(String loginId, String password, boolean agreed, String version) {
+        return "{\"userId\":\"" + loginId + "\",\"password\":\"" + password + "\",\"termsAgreed\":" + agreed
+                + ",\"termsVersion\":\"" + version + "\"}";
+    }
+
+    private static Seen consent(MockMvc mvc, String json) throws Exception {
+        return seen(raw(mvc, com.ranikunlabs.platform.identity.adapter.http.FinanceReferenceConsentController.PATH, json));
+    }
+
     // ---- 가입, 이메일 인증, 자격 부여 ----------------------------------------------------
 
     private static final String OPERATOR = "arn:aws:sts::123456789012:assumed-role/ops/tester";
@@ -498,6 +591,10 @@ class FinanceReferenceStoreParityTest {
             assertThat(item.get("state").s()).isEqualTo("GRANTED");
             assertThat(item.get("source").s()).isEqualTo("operator");
             assertThat(item).doesNotContainKey("revokedAt");
+            assertThat(dump()).as("가입, 인증, 자격 부여는 어떤 제품의 동의도 남기지 않는다")
+                    .noneMatch(row -> row.containsKey("sk") && row.get("sk").s().startsWith("CONSENT_TERMS#"));
+            assertThat(login(mvc, body(email, PASSWORD)).status()).as("동의 전").isEqualTo(403);
+            putFinanceConsent(onlyAccount());
             assertThat(login(mvc, body(email, PASSWORD)).status()).isEqualTo(200);
 
             assertThat(grants.grant(onlyAccount(), OPERATOR, REASON)).isEqualTo(FinanceEntitlementGrantPort.Result.ALREADY_GRANTED);
@@ -848,6 +945,8 @@ class FinanceReferenceStoreParityTest {
         all.addAll(List.of(
                 NO_RELATIONAL_AUTOCONFIG,
                 "platform.identity.store=dynamodb",
+                "platform.identity.finance-reference.terms=1.0|2020-01-01|reagree",
+                "platform.identity.finance-reference.privacy-notice-version=1.0",
                 "platform.identity.general-path.enabled=true",
                 "platform.identity.account-status.enabled=true",
                 "platform.identity.account-status.region=us-east-1",
@@ -919,12 +1018,19 @@ class FinanceReferenceStoreParityTest {
     }
 
     private static MockHttpServletResponse raw(MockMvc mvc, String json) throws Exception {
-        return mvc.perform(post(FinanceReferenceAuthController.PATH).servletPath(FinanceReferenceAuthController.PATH)
+        return raw(mvc, FinanceReferenceAuthController.PATH, json);
+    }
+
+    private static MockHttpServletResponse raw(MockMvc mvc, String path, String json) throws Exception {
+        return mvc.perform(post(path).servletPath(path)
                 .contentType(MediaType.APPLICATION_JSON).content(json)).andReturn().getResponse();
     }
 
     private static Seen login(MockMvc mvc, String json) throws Exception {
-        MockHttpServletResponse response = raw(mvc, json);
+        return seen(raw(mvc, json));
+    }
+
+    private static Seen seen(MockHttpServletResponse response) throws Exception {
         Map<String, List<Object>> headers = new TreeMap<>();
         response.getHeaderNames().forEach(name -> headers.put(name, List.copyOf(response.getHeaderValues(name))));
         headers.remove("Content-Length");
@@ -984,9 +1090,16 @@ class FinanceReferenceStoreParityTest {
                 "passwordHash", AttributeValue.fromS(HASH), "credentialRevision", AttributeValue.fromN("1"))));
         client.putItem(b -> b.tableName(STATUS).item(Map.of("accountId", s(a.id()),
                 "accountStatus", AttributeValue.fromS(a.status()), "version", AttributeValue.fromN("1"))));
+        putFinanceConsent(a.id());
         if (a.enrolled()) {
             putEntitlement(a.id(), AttributeValue.fromS("GRANTED"));
         }
+    }
+
+    private static void putFinanceConsent(UUID id) {
+        client.putItem(b -> b.tableName(IDENTITY).item(Map.of("pk", AttributeValue.fromS("ACCT#" + id),
+                "sk", AttributeValue.fromS("CONSENT_TERMS#FINANCE_HARNESS#1.0"), "agreedAt", AttributeValue.fromN("1700000000"),
+                "privacyNoticeVersion", AttributeValue.fromS("1.0"), "channel", AttributeValue.fromS("email"))));
     }
 
     private static void putEntitlement(UUID id, AttributeValue state) {

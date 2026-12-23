@@ -27,6 +27,8 @@ public final class FinanceReferenceAccessService {
     private final FinanceReferenceAccessTokenPort tokenIssuer;
     /** Present only for a store that limits consecutive attempts. Null keeps the original login order. */
     private final ResponseTimeFloor failureFloor;
+    /** Present together with {@link #failureFloor}. The PostgreSQL store keeps no consent. */
+    private final FinanceTerms terms;
 
     /** Admits only the selected synthetic accounts (1–16). */
     public FinanceReferenceAccessService(
@@ -50,21 +52,23 @@ public final class FinanceReferenceAccessService {
             FinanceReferenceAccessTokenPort tokenIssuer,
             boolean zeroSelectedAllowed
     ) {
-        this(credentials, selectedAccountIds, enrollment, tokenIssuer, zeroSelectedAllowed, null);
+        this(credentials, selectedAccountIds, enrollment, tokenIssuer, zeroSelectedAllowed, null, null);
     }
 
     /**
-     * For a store that limits consecutive attempts (DynamoDB). Only {@code admission} decides who may enter, and every
+     * For a store that limits consecutive attempts (DynamoDB). A token needs {@code admission} and a valid Finance
+     * consent (appendix R.5). A missing consent is told only to an account that passes everything else. Every other
      * rejection looks the same: same lookups, one log line without a cause, same minimum response time.
      */
     public static FinanceReferenceAccessService withAttemptLimit(
             CredentialPort credentials,
             FinanceReferenceEnrollmentPort admission,
+            FinanceTerms terms,
             FinanceReferenceAccessTokenPort tokenIssuer,
             ResponseTimeFloor failureFloor
     ) {
         return new FinanceReferenceAccessService(credentials, Set.of(), admission, tokenIssuer, true,
-                Objects.requireNonNull(failureFloor, "failureFloor"));
+                Objects.requireNonNull(failureFloor, "failureFloor"), Objects.requireNonNull(terms, "terms"));
     }
 
     private FinanceReferenceAccessService(
@@ -73,9 +77,11 @@ public final class FinanceReferenceAccessService {
             FinanceReferenceEnrollmentPort enrollment,
             FinanceReferenceAccessTokenPort tokenIssuer,
             boolean zeroSelectedAllowed,
-            ResponseTimeFloor failureFloor
+            ResponseTimeFloor failureFloor,
+            FinanceTerms terms
     ) {
         this.failureFloor = failureFloor;
+        this.terms = terms;
         this.credentials = Objects.requireNonNull(credentials, "credentials");
         this.selectedAccountIds = Set.copyOf(selectedAccountIds);
         this.enrollment = Objects.requireNonNull(enrollment, "enrollment");
@@ -89,7 +95,9 @@ public final class FinanceReferenceAccessService {
     public IssuedFinanceReferenceAccessToken authenticate(String userId, String password)
             throws InvalidCredentialsException {
         if (failureFloor != null) {
-            return authenticateWithAttemptLimit(userId, password);
+            // Before any account lookup: with no terms in effect everyone gets the same answer and no attempt is used.
+            terms.requireCurrentVersion();
+            return authenticateWithAttemptLimit(userId, password, null);
         }
         AuthenticatedIdentity identity = credentials.authenticate(normalizeLoginId(userId), password);
         if (identity == null || identity.accountId() == null || !isAdmitted(identity.accountId())) {
@@ -98,12 +106,46 @@ public final class FinanceReferenceAccessService {
         return tokenIssuer.issue(identity.accountId().toString());
     }
 
-    private IssuedFinanceReferenceAccessToken authenticateWithAttemptLimit(String userId, String password)
-            throws InvalidCredentialsException {
+    /**
+     * Records the Finance consent and signs in with the same credentials (appendix R.5). Only for a store with consent
+     * records. The agreement and the shown version are checked before any account lookup, so those answers never depend
+     * on the account. Credential failures share the login limit, log line, and minimum response time.
+     */
+    public IssuedFinanceReferenceAccessToken agreeAndAuthenticate(
+            String userId, String password, boolean termsAgreed, String shownVersion) throws InvalidCredentialsException {
+        if (terms == null) {
+            throw new IllegalStateException("this store keeps no Finance consent");
+        }
+        String current = terms.requireCurrentVersion();
+        if (!termsAgreed) {
+            throw new FinanceConsentException(FinanceConsentException.Reason.AGREEMENT_MISSING, current);
+        }
+        terms.requireCurrent(shownVersion);
+        return authenticateWithAttemptLimit(userId, password, shownVersion);
+    }
+
+    /** @param agreedVersion the version to record before issuing, or null for a plain login */
+    private IssuedFinanceReferenceAccessToken authenticateWithAttemptLimit(
+            String userId, String password, String agreedVersion) throws InvalidCredentialsException {
         long start = failureFloor.begin();
         try {
-            AuthenticatedIdentity identity = verifyAndAdmit(normalizeLoginId(userId), password);
-            IssuedFinanceReferenceAccessToken token = tokenIssuer.issue(identity.accountId().toString());
+            AuthenticatedIdentity identity = verify(normalizeLoginId(userId), password);
+            UUID accountId = identity.accountId();
+            boolean consented = requireAdmitted(accountId);
+            if (agreedVersion != null) {
+                if (!terms.record(accountId, agreedVersion)) {
+                    throw new InvalidCredentialsException();
+                }
+                // Judge again right before issuing: the account, entitlement, or terms may have changed meanwhile.
+                consented = requireAdmitted(accountId);
+            }
+            if (!consented) {
+                // The password was right, so this is not a failed attempt. Other products share the same counter.
+                clearAttempts(identity);
+                throw new FinanceConsentException(
+                        FinanceConsentException.Reason.CONSENT_REQUIRED, terms.requireCurrentVersion());
+            }
+            IssuedFinanceReferenceAccessToken token = tokenIssuer.issue(accountId.toString());
             clearAttempts(identity);
             return token;
         } catch (InvalidCredentialsException rejected) {
@@ -116,19 +158,30 @@ public final class FinanceReferenceAccessService {
         }
     }
 
-    private AuthenticatedIdentity verifyAndAdmit(String loginId, String password) throws InvalidCredentialsException {
-        AuthenticatedIdentity identity;
+    private AuthenticatedIdentity verify(String loginId, String password) throws InvalidCredentialsException {
         try {
-            identity = credentials.verify(loginId, password);
+            return credentials.verify(loginId, password);
         } catch (InvalidCredentialsException invalid) {
             // Same lookups as an accepted password, so load and store outages do not reveal which check failed.
-            enrollment.isFinanceEnrolled(UUID.randomUUID());
+            UUID absent = UUID.randomUUID();
+            enrollment.isFinanceEnrolled(absent);
+            terms.hasValidConsent(absent);
             throw invalid;
         }
-        if (!isAdmitted(identity.accountId())) {
+    }
+
+    /**
+     * Always reads the admission and the consent, whatever the first one says.
+     *
+     * @return whether a valid Finance consent exists. A rejected account learns nothing about its consent
+     */
+    private boolean requireAdmitted(UUID accountId) throws InvalidCredentialsException {
+        boolean admitted = enrollment.isFinanceEnrolled(accountId);
+        boolean consented = terms.hasValidConsent(accountId);
+        if (!admitted) {
             throw new InvalidCredentialsException();
         }
-        return identity;
+        return consented;
     }
 
     private void clearAttempts(AuthenticatedIdentity identity) {
