@@ -3,7 +3,6 @@ package com.ranikunlabs.platform.documenthub.adapter.dynamodb;
 import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.BodyRow;
 import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.CategoryRow;
 import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.DocumentRow;
-import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.UsageRow;
 import com.ranikunlabs.platform.documenthub.domain.AccountId;
 import com.ranikunlabs.platform.documenthub.domain.Category;
 import com.ranikunlabs.platform.documenthub.domain.CategoryId;
@@ -176,7 +175,7 @@ class DocumentHubItemReaderIntegrationTest {
         putCategory("업무");
         Document document = document("제목", 1);
         putPair(document, 1, "본문", 1);
-        put(DocumentHubItems.usage(account, new UsageRow(new StorageUsage(9, 1, 1, false), OptionalLong.empty())));
+        put(DocumentHubItems.usage(account, new StorageUsage(9, 1, 1, false)));
         AccountId stranger = new AccountId(UUID.randomUUID());
 
         assertThat(reader().findCategories(stranger)).isEmpty();
@@ -302,8 +301,8 @@ class DocumentHubItemReaderIntegrationTest {
 
     @Test
     void usageIsReadWithStrongConsistencyAndCorruptionIsNotAnEmptyAccount() {
-        StorageUsage usage = new StorageUsage(1234, 5, 2, true);
-        put(DocumentHubItems.usage(account, new UsageRow(usage, OptionalLong.of(99))));
+        StorageUsage usage = new StorageUsage(1234, 5, 2, true, OptionalLong.of(99));
+        put(DocumentHubItems.usage(account, usage));
 
         assertThat(reader().findUsage(account)).isEqualTo(usage);
         assertThat(requests).singleElement().isInstanceOfSatisfying(GetItemRequest.class,

@@ -6,7 +6,6 @@ import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.Co
 import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.DocumentRow;
 import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.IdempotencyRow;
 import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.Operation;
-import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.UsageRow;
 import com.ranikunlabs.platform.documenthub.domain.AccountId;
 import com.ranikunlabs.platform.documenthub.domain.Category;
 import com.ranikunlabs.platform.documenthub.domain.CategoryId;
@@ -48,17 +47,16 @@ class DocumentHubItemsTest {
             new Category(CATEGORY_ID, DisplayText.categoryName("Work"), 3, 2, CREATED, UPDATED), WORK_HASH);
     private static final DocumentRow DOCUMENT_ROW = new DocumentRow(new Document(DOCUMENT_ID,
             DisplayText.documentTitle("My  Title"), CATEGORY_ID, 20, 5, DocumentSource.MCP, CREATED, UPDATED), 4);
-    private static final UsageRow USAGE_ROW =
-            new UsageRow(new StorageUsage(20, 1, 2, false), OptionalLong.empty());
+    private static final StorageUsage USAGE = new StorageUsage(20, 1, 2, false);
 
     @Test
     void usage() {
-        Map<String, AttributeValue> item = DocumentHubItems.usage(ACCOUNT, USAGE_ROW);
+        Map<String, AttributeValue> item = DocumentHubItems.usage(ACCOUNT, USAGE);
         assertThat(item).isEqualTo(Map.of("pk", s(PK), "sk", s("USAGE"), "type", s("USAGE"), "schemaVersion", n(1),
                 "usedBytes", n(20), "documentCount", n(1), "categoryCount", n(2), "status", s("OPEN")));
-        assertThat(DocumentHubItems.toUsage(item)).isEqualTo(USAGE_ROW);
+        assertThat(DocumentHubItems.toUsage(item)).isEqualTo(USAGE);
 
-        UsageRow closedWithOwnLimit = new UsageRow(new StorageUsage(0, 0, 0, true), OptionalLong.of(99));
+        StorageUsage closedWithOwnLimit = new StorageUsage(0, 0, 0, true, OptionalLong.of(99));
         Map<String, AttributeValue> closed = DocumentHubItems.usage(ACCOUNT, closedWithOwnLimit);
         assertThat(closed).containsEntry("status", s("CLOSED")).containsEntry("limitBytes", n(99));
         assertThat(DocumentHubItems.toUsage(closed)).isEqualTo(closedWithOwnLimit);
@@ -139,7 +137,7 @@ class DocumentHubItemsTest {
 
     @Test
     void everyMissingOrMistypedAttributeIsCorruptAndItsValueIsNotRevealed() {
-        rejectsDamage(DocumentHubItems.usage(ACCOUNT, new UsageRow(USAGE_ROW.usage(), OptionalLong.of(5))),
+        rejectsDamage(DocumentHubItems.usage(ACCOUNT, new StorageUsage(20, 1, 2, false, OptionalLong.of(5))),
                 DocumentHubItems::toUsage, Set.of("limitBytes"));
         rejectsDamage(DocumentHubItems.category(ACCOUNT, CATEGORY_ROW), DocumentHubItems::toCategory, Set.of());
         rejectsDamage(DocumentHubItems.categoryName(ACCOUNT, "h", CATEGORY_ID),
@@ -166,11 +164,11 @@ class DocumentHubItemsTest {
             assertThatThrownBy(() -> DocumentHubItems.toDocument(item)).as(damage.toString())
                     .isInstanceOf(CorruptItemException.class).hasMessage("DOC." + damage.getKey());
         }
-        Map<String, AttributeValue> usage = new HashMap<>(DocumentHubItems.usage(ACCOUNT, USAGE_ROW));
+        Map<String, AttributeValue> usage = new HashMap<>(DocumentHubItems.usage(ACCOUNT, USAGE));
         usage.put("status", s("open"));
         assertThatThrownBy(() -> DocumentHubItems.toUsage(usage)).isInstanceOf(CorruptItemException.class);
 
-        Map<String, AttributeValue> zeroLimit = new HashMap<>(DocumentHubItems.usage(ACCOUNT, USAGE_ROW));
+        Map<String, AttributeValue> zeroLimit = new HashMap<>(DocumentHubItems.usage(ACCOUNT, USAGE));
         zeroLimit.put("limitBytes", n(0));
         assertThatThrownBy(() -> DocumentHubItems.toUsage(zeroLimit))
                 .isInstanceOf(CorruptItemException.class).hasMessage("USAGE.limitBytes");

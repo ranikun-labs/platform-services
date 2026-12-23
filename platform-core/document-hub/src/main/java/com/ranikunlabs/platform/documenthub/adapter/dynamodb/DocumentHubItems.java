@@ -80,10 +80,6 @@ final class DocumentHubItems {
         }
     }
 
-    /** @param limitBytes 이 계정에만 따로 정한 한도. 없으면 서버 설정값을 쓴다. */
-    record UsageRow(StorageUsage usage, OptionalLong limitBytes) {
-    }
-
     /** @param nameHash 지금 잡고 있는 이름 항목의 해시. 이름에서 다시 계산하지 않는다. */
     record CategoryRow(Category category, String nameHash) {
     }
@@ -149,13 +145,13 @@ final class DocumentHubItems {
 
     // ---- 도메인 → 항목 ----
 
-    static Map<String, AttributeValue> usage(AccountId accountId, UsageRow row) {
+    static Map<String, AttributeValue> usage(AccountId accountId, StorageUsage usage) {
         Map<String, AttributeValue> item = item(usageKey(accountId), Type.USAGE);
-        item.put(USED_BYTES, n(row.usage().usedBytes()));
-        item.put(DOCUMENT_COUNT, n(row.usage().documentCount()));
-        item.put(CATEGORY_COUNT, n(row.usage().categoryCount()));
-        item.put(STATUS, s(row.usage().closed() ? STATUS_CLOSED : STATUS_OPEN));
-        row.limitBytes().ifPresent(limit -> item.put(LIMIT_BYTES, n(limit)));
+        item.put(USED_BYTES, n(usage.usedBytes()));
+        item.put(DOCUMENT_COUNT, n(usage.documentCount()));
+        item.put(CATEGORY_COUNT, n(usage.categoryCount()));
+        item.put(STATUS, s(usage.closed() ? STATUS_CLOSED : STATUS_OPEN));
+        usage.ownLimitBytes().ifPresent(limit -> item.put(LIMIT_BYTES, n(limit)));
         return item;
     }
 
@@ -216,17 +212,16 @@ final class DocumentHubItems {
 
     // ---- 항목 → 도메인 ----
 
-    static UsageRow toUsage(Map<String, AttributeValue> item) {
+    static StorageUsage toUsage(Map<String, AttributeValue> item) {
         ItemAttributes attributes = attributes(item, Type.USAGE);
         String status = attributes.text(STATUS);
         if (!status.equals(STATUS_OPEN) && !status.equals(STATUS_CLOSED)) {
             throw attributes.corrupt(STATUS);
         }
-        StorageUsage usage = new StorageUsage(attributes.number(USED_BYTES, 0),
+        return new StorageUsage(attributes.number(USED_BYTES, 0),
                 attributes.integer(DOCUMENT_COUNT, 0), attributes.integer(CATEGORY_COUNT, 0),
-                status.equals(STATUS_CLOSED));
-        return new UsageRow(usage, item.containsKey(LIMIT_BYTES)
-                ? OptionalLong.of(attributes.number(LIMIT_BYTES, 1)) : OptionalLong.empty());
+                status.equals(STATUS_CLOSED), item.containsKey(LIMIT_BYTES)
+                        ? OptionalLong.of(attributes.number(LIMIT_BYTES, 1)) : OptionalLong.empty());
     }
 
     static CategoryRow toCategory(Map<String, AttributeValue> item) {
@@ -313,15 +308,15 @@ final class DocumentHubItems {
         item.put(TTL, n(Math.ceilDiv(expiresAt.toEpochMilli(), 1000L)));
     }
 
-    private static AttributeValue s(String value) {
+    static AttributeValue s(String value) {
         return AttributeValue.fromS(value);
     }
 
-    private static AttributeValue n(long value) {
+    static AttributeValue n(long value) {
         return AttributeValue.fromN(Long.toString(value));
     }
 
-    private static AttributeValue millis(Instant instant) {
+    static AttributeValue millis(Instant instant) {
         if (!instant.equals(instant.truncatedTo(ChronoUnit.MILLIS))) {
             throw new IllegalArgumentException("Stored times must have millisecond precision");
         }

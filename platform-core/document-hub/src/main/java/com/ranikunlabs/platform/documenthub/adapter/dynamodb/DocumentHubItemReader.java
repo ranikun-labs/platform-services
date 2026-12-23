@@ -1,9 +1,14 @@
 package com.ranikunlabs.platform.documenthub.adapter.dynamodb;
 
 import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.BodyRow;
+import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.CategoryRow;
+import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.ContentFingerprintRow;
 import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.DocumentRow;
+import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.IdempotencyRow;
+import com.ranikunlabs.platform.documenthub.adapter.dynamodb.DocumentHubItems.Operation;
 import com.ranikunlabs.platform.documenthub.domain.AccountId;
 import com.ranikunlabs.platform.documenthub.domain.Category;
+import com.ranikunlabs.platform.documenthub.domain.CategoryId;
 import com.ranikunlabs.platform.documenthub.domain.Document;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubException;
@@ -32,7 +37,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
- * 문서 허브 표의 읽기. 저장 포트의 읽기 네 가지와 같은 뜻이지만 포트를 구현하지는 않는다. 포트는 쓰기까지 갖춘 저장소가 구현한다.
+ * 문서 허브 표의 읽기. 저장 포트의 읽기 네 가지와, 쓰기 전에 판정할 항목을 하나씩 읽는 메서드가 있다.
  *
  * <p>모두 강한 일관 읽기이고 계정 하나의 파티션만 읽는다. 끝까지 읽지 못했거나 항목이 손상됐으면 일부만 돌려주지 않고
  * {@code TEMPORARILY_UNAVAILABLE}을 낸다. 로그에는 고정 코드와 속성 이름만 남긴다.
@@ -71,10 +76,37 @@ final class DocumentHubItemReader {
     }
 
     StorageUsage findUsage(AccountId accountId) {
+        return findStoredUsage(accountId).orElse(StorageUsage.EMPTY);
+    }
+
+    /** 저장한 적이 없는 계정이면 비어 있다. */
+    Optional<StorageUsage> findStoredUsage(AccountId accountId) {
+        return get(DocumentHubItems.usageKey(accountId), DocumentHubItems::toUsage);
+    }
+
+    Optional<CategoryRow> findCategoryRow(AccountId accountId, CategoryId categoryId) {
+        return get(DocumentHubItems.categoryKey(accountId, categoryId), DocumentHubItems::toCategory);
+    }
+
+    /** 본문이 없는 깨진 문서도 돌려준다. 삭제할 수 있어야 하기 때문이다. */
+    Optional<DocumentRow> findDocumentRow(AccountId accountId, DocumentId documentId) {
+        return get(DocumentHubItems.documentKey(accountId, documentId), DocumentHubItems::toDocument);
+    }
+
+    Optional<IdempotencyRow> findIdempotency(AccountId accountId, Operation operation, String keyHash) {
+        return get(DocumentHubItems.idempotencyKey(accountId, operation, keyHash), DocumentHubItems::toIdempotency);
+    }
+
+    Optional<ContentFingerprintRow> findContentFingerprint(AccountId accountId, String fingerprint) {
+        return get(DocumentHubItems.contentFingerprintKey(accountId, fingerprint),
+                DocumentHubItems::toContentFingerprint);
+    }
+
+    private <T> Optional<T> get(Map<String, AttributeValue> key, Function<Map<String, AttributeValue>, T> mapper) {
         return guarded(() -> {
             GetItemResponse response = client.getItem(GetItemRequest.builder().tableName(tableName)
-                    .key(DocumentHubItems.usageKey(accountId)).consistentRead(true).build());
-            return response.hasItem() ? DocumentHubItems.toUsage(response.item()).usage() : StorageUsage.EMPTY;
+                    .key(key).consistentRead(true).build());
+            return response.hasItem() ? Optional.of(mapper.apply(response.item())) : Optional.empty();
         });
     }
 
