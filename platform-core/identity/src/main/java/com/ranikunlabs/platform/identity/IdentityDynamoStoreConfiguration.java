@@ -58,12 +58,19 @@ import java.util.List;
 @EnableConfigurationProperties(IdentityAccountStatusProperties.class)
 public class IdentityDynamoStoreConfiguration {
 
-    /** Compositions that need the relational store or Redis. None of them can run with store=dynamodb. */
+    /**
+     * Compositions that need the relational store or Redis. None of them can run with store=dynamodb, except Finance
+     * reference login when {@link #financeLoginSupported} holds (RPL-564).
+     */
     static final List<String> RELATIONAL_ONLY_FLAGS = List.of(
             "platform.identity.auth.enabled",
             "platform.identity.carelog-registration.enabled",
             "platform.identity.finance-reference.enabled",
             "platform.identity.shared-signup.enabled");
+
+    private static final String FINANCE_REFERENCE = "platform.identity.finance-reference.enabled";
+    private static final String FINANCE_REFERENCE_SIGNUP = "platform.identity.finance-reference.signup.enabled";
+    private static final String GENERAL_PATH = "platform.identity.general-path.enabled";
 
     static final String IDENTITY_TABLE = "platform.identity.dev-ai-auth.identity-table";
     static final String EMAIL_KEY_SECRET_ID = "platform.identity.dev-ai-auth.email-key-secret-id";
@@ -82,7 +89,8 @@ public class IdentityDynamoStoreConfiguration {
         properties.requireCompleteWhenEnabled();
         List<String> enabled = new ArrayList<>();
         for (String flag : RELATIONAL_ONLY_FLAGS) {
-            if (environment.getProperty(flag, Boolean.class, false)) {
+            if (environment.getProperty(flag, Boolean.class, false)
+                    && !(FINANCE_REFERENCE.equals(flag) && financeLoginSupported(environment))) {
                 enabled.add(flag);
             }
         }
@@ -92,6 +100,12 @@ public class IdentityDynamoStoreConfiguration {
                             + String.join(", ", enabled) + " must be false");
         }
         return new IdentityDynamoStoreReadiness();
+    }
+
+    /** Finance login needs the general-path ports. Finance signup has no DynamoDB implementation yet. */
+    private static boolean financeLoginSupported(Environment environment) {
+        return environment.getProperty(GENERAL_PATH, Boolean.class, false)
+                && !environment.getProperty(FINANCE_REFERENCE_SIGNUP, Boolean.class, false);
     }
 
     /** General-path override first, then the Dev AI value. Neither set fails startup; no default is invented. */
