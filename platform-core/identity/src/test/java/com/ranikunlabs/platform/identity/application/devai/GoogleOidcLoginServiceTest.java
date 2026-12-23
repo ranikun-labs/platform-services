@@ -98,7 +98,7 @@ class GoogleOidcLoginServiceTest {
         assertThat(stateRows).hasSize(1);
         assertThat(param(started.authorizationUrl(), "code_challenge_method")).isEqualTo("S256");
         assertThat(param(started.authorizationUrl(), "client_id")).isEqualTo(CLIENT);
-        assertThat(param(started.authorizationUrl(), "scope")).isEqualTo("openid email profile");
+        assertThat(param(started.authorizationUrl(), "scope")).isEqualTo("openid email");
         assertThat(param(started.authorizationUrl(), "prompt")).isEqualTo("select_account");
         assertThat(param(started.authorizationUrl(), "max_age")).isEqualTo("0");
     }

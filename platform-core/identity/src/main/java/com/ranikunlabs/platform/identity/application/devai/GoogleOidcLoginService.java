@@ -147,7 +147,7 @@ public class GoogleOidcLoginService {
                 "client_id", googleClientId,
                 "redirect_uri", redirectUri,
                 "response_type", "code",
-                "scope", "openid email profile",
+                "scope", "openid email",
                 "state", state,
                 "nonce", nonce,
                 "code_challenge", challenge,
