@@ -25,11 +25,14 @@ public class FinanceReferenceAuthConfiguration {
         http
                 .securityMatcher(request -> HttpMethod.POST.matches(request.getMethod())
                         && (FinanceReferenceAuthController.PATH.equals(request.getServletPath())
-                        || FinanceReferenceSignupController.PATH.equals(request.getServletPath())))
+                        || FinanceReferenceSignupController.PATH.equals(request.getServletPath())
+                        || FinanceReferenceConsentController.PATH.equals(request.getServletPath())))
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(authorize -> authorize.anyRequest().permitAll())
                 .addFilterBefore(new FinanceReferenceRequestBodyLimitFilter(objectMapper),
+                        UsernamePasswordAuthenticationFilter.class)
+                .addFilterBefore(FinanceReferenceRequestBodyLimitFilter.forConsent(objectMapper),
                         UsernamePasswordAuthenticationFilter.class)
                 .addFilterBefore(new FinanceReferenceRequestBodyLimitFilter(objectMapper,
                                 FinanceReferenceSignupController.PATH, "email", MAX_EMAIL_BYTES),

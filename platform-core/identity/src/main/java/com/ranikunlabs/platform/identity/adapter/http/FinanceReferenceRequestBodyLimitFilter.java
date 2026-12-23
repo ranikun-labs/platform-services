@@ -42,6 +42,7 @@ final class FinanceReferenceRequestBodyLimitFilter extends OncePerRequestFilter 
     private final String path;
     private final String identityField;
     private final int maxIdentityBytes;
+    private final boolean consentFields;
 
     FinanceReferenceRequestBodyLimitFilter(ObjectMapper objectMapper) {
         this(objectMapper, FinanceReferenceAuthController.PATH, "userId", MAX_USER_ID_BYTES);
@@ -54,6 +55,23 @@ final class FinanceReferenceRequestBodyLimitFilter extends OncePerRequestFilter 
             String identityField,
             int maxIdentityBytes
     ) {
+        this(objectMapper, path, identityField, maxIdentityBytes, false);
+    }
+
+    /** The consent route: the login fields plus a boolean {@code termsAgreed} and a string {@code termsVersion}. */
+    static FinanceReferenceRequestBodyLimitFilter forConsent(ObjectMapper objectMapper) {
+        return new FinanceReferenceRequestBodyLimitFilter(
+                objectMapper, FinanceReferenceConsentController.PATH, "userId", MAX_USER_ID_BYTES, true);
+    }
+
+    private FinanceReferenceRequestBodyLimitFilter(
+            ObjectMapper objectMapper,
+            String path,
+            String identityField,
+            int maxIdentityBytes,
+            boolean consentFields
+    ) {
+        this.consentFields = consentFields;
         this.objectMapper = objectMapper;
         this.path = path;
         this.identityField = identityField;
@@ -139,11 +157,20 @@ final class FinanceReferenceRequestBodyLimitFilter extends OncePerRequestFilter 
                         return false;
                     }
                     password = parser.getValueAsString();
+                } else if (consentFields && "termsAgreed".equals(field)) {
+                    JsonToken value = parser.nextToken();
+                    if (value != JsonToken.VALUE_TRUE && value != JsonToken.VALUE_FALSE) {
+                        return false;
+                    }
+                } else if (consentFields && "termsVersion".equals(field)) {
+                    if (parser.nextToken() != JsonToken.VALUE_STRING) {
+                        return false;
+                    }
                 } else {
                     return false;
                 }
             }
-            if (parser.nextToken() != null || fields.size() != 2
+            if (parser.nextToken() != null || fields.size() != (consentFields ? 4 : 2)
                     || userId == null || userId.isBlank()
                     || password == null || password.isBlank()) {
                 return false;
