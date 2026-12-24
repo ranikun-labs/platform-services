@@ -176,8 +176,8 @@ jobs:
   release-gateway:
     name: Release Gateway to DEV
     needs: [test-gateway, plan]
-    # Deploy unless the plan job decided "false". A missing or failed plan output deploys.
-    if: ${{ always() && needs.test-gateway.result == 'success' && needs.plan.result != 'failure' && needs.plan.outputs.gateway != 'false' }}
+    # Deploy unless the plan job output is 'false'. A failed, cancelled or missing plan has an empty output, which deploys.
+    if: ${{ always() && needs.test-gateway.result == 'success' && needs.plan.outputs.gateway != 'false' }}
     permissions:
       contents: read
       id-token: write
@@ -194,10 +194,27 @@ jobs:
       test_sha: ${{ needs.test-gateway.outputs.test_sha }}
       deploy_ref: dev
 
+  # The plan job's baseline is this job's success, not the release job's. The shared workflow reports success
+  # even when it skipped the deploy (deploy_mode skipped), so only a real deploy mode runs and succeeds here.
+  # Keep the name in sync with RECORD_GATEWAY_JOB_NAME in scripts/dev_release_plan.py (contract test checks it).
+  record-gateway:
+    name: Record Gateway DEV deploy
+    needs: [release-gateway]
+    if: ${{ needs.release-gateway.result == 'success' && (needs.release-gateway.outputs.deploy_mode == 'live' || needs.release-gateway.outputs.deploy_mode == 'dormant' || needs.release-gateway.outputs.deploy_mode == 'woken') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Record the deployed mode
+        env:
+          DEPLOY_MODE: ${{ needs.release-gateway.outputs.deploy_mode }}
+        run: echo "Gateway deployed to DEV (deploy_mode=$DEPLOY_MODE). 'woken' is not verified by the shared workflow."
+
   release-core:
     name: Release Core to DEV
     needs: [test-core, plan]
-    if: ${{ always() && needs.test-core.result == 'success' && needs.plan.result != 'failure' && needs.plan.outputs.core != 'false' }}
+    if: ${{ always() && needs.test-core.result == 'success' && needs.plan.outputs.core != 'false' }}
     permissions:
       contents: read
       id-token: write
