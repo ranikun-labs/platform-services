@@ -374,7 +374,7 @@ def read_document_hub(target, account):
     partitions = {"ACCOUNT": "ACCT#" + account, **{kind: f"RL#{account}#{kind}" for kind in HUB_REQUEST_KINDS}}
     for partition, pk in partitions.items():
         arguments = {"TableName": target.tables["hub"], "ConsistentRead": True, "KeyConditionExpression": "#p = :p",
-                     "ProjectionExpression": "#p, #k, #t, #v, #s", "ExpressionAttributeValues": {":p": {"S": pk}},
+                     "ProjectionExpression": "#p, #k, #t, #v, #s", "Select": "SPECIFIC_ATTRIBUTES", "ExpressionAttributeValues": {":p": {"S": pk}},
                      "ExpressionAttributeNames": {"#p": "pk", "#k": "sk", "#t": "type", "#v": "schemaVersion", "#s": "status"}}
         found.remaining[partition] = 0
         while True:
