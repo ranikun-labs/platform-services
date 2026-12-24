@@ -264,11 +264,13 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 | `dynamodb:DeleteItem` | account-status | 없음(키가 계정 번호라 접두사로 좁힐 수 없다. 도구가 상태·`version`·기간을 조건으로 건다) | 인증 전 계정의 `execute`, `cleanup-unverified`, `finish` |
 | `dynamodb:DeleteItem` | oauth-state | `dynamodb:LeadingKeys`를 `DisconnectOp#*`, `LoginInteraction#*`로 제한 | `finish`. `cleanup`은 `LoginInteraction#*`만 |
 | `dynamodb:DescribeTable` | 문서 허브 | 없음. 표가 없는 환경에서도 필요하다 | 전부 |
-| `dynamodb:Query` | 문서 허브 | `dynamodb:LeadingKeys`를 `ACCT#*`, `RL#*`로 제한 | `start`와 `cleanup`을 뺀 전부 |
-| `dynamodb:DeleteItem` | 문서 허브 | 위와 같다 | `execute`, `finish`, `cleanup-unverified` |
+| `dynamodb:Query` | 문서 허브 | `dynamodb:LeadingKeys`를 `ACCT#*`, `RL#*`로 제한, `dynamodb:Attributes`를 `pk`, `sk`, `type`, `schemaVersion`, `status`로 제한, `dynamodb:Select`를 `SPECIFIC_ATTRIBUTES`로 제한 | `start`와 `cleanup`을 뺀 전부 |
+| `dynamodb:DeleteItem` | 문서 허브 | `dynamodb:LeadingKeys`를 `ACCT#*`, `RL#*`로 제한 | `execute`, `finish`, `cleanup-unverified` |
 | `dynamodb:UpdateItem` | 문서 허브 | `dynamodb:LeadingKeys`를 `ACCT#*`로 제한. 사용량을 `CLOSED`로 바꿀 때만 쓴다 | `execute` |
 | `ses:GetSuppressedDestination`, `ses:DeleteSuppressedDestination` | 계정 수준 수신 거부 목록(명령 이름은 `sesv2`, 권한 이름은 `ses:`) | 승인된 실행 동안만. 리전 제한 | §4-1. 도구가 아니라 운영자가 쓴다 |
 | `ssm:GetParameter` | `/dev/platform/devai-grant/`의 `aws-account-id`, `region`, `identity-table`, `account-status-table`, `handoff-table` | 없음 | 전부 |
+
+도구가 읽는 항목을 바꾸면 역할의 항목 목록도 같이 바꾼다.
 
 - `LeadingKeys` 조건은 `ForAllValues:StringLike`와 `Null`(`false`)을 함께 써서 키가 없는 요청이 통과하지 않게 한다.
 - `Scan`은 모든 이용자의 행을 읽을 수 있다. 상시 역할에 붙이지 않고 승인된 실행 동안만 준다.

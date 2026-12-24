@@ -1431,6 +1431,22 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual((code, lines[-1]["stopped"]), (tool.CHANGED, "ROW_CHANGED_DURING_ERASE"))
         self.assertEqual(self.hub_rows(), before)
 
+    def test_hub_read_asks_for_listed_attributes_only(self):
+        """문서 허브 읽기는 도구가 쓰는 다섯 항목만 요청한다. 전체 항목을 가져오지 않는다."""
+        self.open_hub()
+        me = self.add(Person("me"))
+        self.hub_put(*hub_items(me.id))
+        target = tool.connect(argparse.Namespace(
+            region=tool.REGION, identity_table=T["identity"], account_status_table=T["status"], handoff_table=T["handoff"],
+            oauth_table=T["oauth"], document_hub_table=HUB, local_endpoint=ENDPOINT, aws_account_id=None))
+        with mock.patch.object(target.client, "query", wraps=target.client.query) as query:
+            found = tool.read_document_hub(target, me.id)
+        self.assertEqual(len(query.call_args_list), 4)
+        for call in query.call_args_list:
+            self.assertEqual(call.kwargs["Select"], "SPECIFIC_ATTRIBUTES")
+            self.assertEqual(call.kwargs["ProjectionExpression"], "#p, #k, #t, #v, #s")
+        self.assertEqual(found.unfinished(), len(found.rows) + found.unknown + (found.usage_status != "CLOSED"))
+
     def test_hub_erase_resumes_from_every_point(self):
         """몇 번째 호출에서 끊겨도, 응답만 잃어도, 같은 접수로 다시 돌리면 끝난다."""
         self.open_hub()
