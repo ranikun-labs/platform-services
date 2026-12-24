@@ -74,8 +74,10 @@ def commit(repo, path, message):
 
 def ancestry_cases():
     """Real git history: a Gateway change that is no longer on dev (force-pushed away), then a docs-only dev commit."""
-    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
-               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+    # CI runners have no git identity. Set one for every git call in this process (the helpers inherit os.environ).
+    os.environ.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                      GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+    env = None
     with tempfile.TemporaryDirectory() as tmp:
         repo = str(Path(tmp) / "repo")
         Path(repo).mkdir()
