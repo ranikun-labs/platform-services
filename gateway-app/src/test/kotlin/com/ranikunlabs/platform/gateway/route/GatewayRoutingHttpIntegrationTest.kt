@@ -7,6 +7,7 @@ import io.jsonwebtoken.Jwts
 import io.jsonwebtoken.security.Keys
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
@@ -41,8 +42,6 @@ import java.util.concurrent.atomic.AtomicReference
         "PLATFORM_GATEWAY_REDIS_HOST=127.0.0.1",
         "PLATFORM_GATEWAY_REDIS_PORT=1",
         "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
-        "PLATFORM_GATEWAY_AUTH_URI=http://127.0.0.1:39155",
-        "PLATFORM_GATEWAY_CARELOG_BE_URI=http://127.0.0.1:39156",
         "PLATFORM_GATEWAY_INTERNAL_SECRET=http-routing-test-secret",
         "PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET=platform-gateway-http-routing-test-secret-key"
     ]
@@ -363,31 +362,45 @@ class GatewayRoutingHttpIntegrationTest {
         val authHeaders = AtomicReference<Map<String, String>>(emptyMap())
         val carelogHeaders = AtomicReference<Map<String, String>>(emptyMap())
 
-        val authUpstream: DisposableServer = HttpServer.create()
-            .host("127.0.0.1")
-            .port(39155)
-            .handle { request, response ->
-                authInvocations.incrementAndGet()
-                authHeaders.set(captureHeaders(request))
-                response.status(200).sendString(Mono.just("AUTH"))
-            }
-            .bindNow()
+        // Port 0 for both upstreams (the OS picks free ports). The URIs are set as system properties in startUpstreams,
+        // before the context starts. Fixed ports in the Linux ephemeral range could already be taken by another socket.
+        lateinit var authUpstream: DisposableServer
+        lateinit var carelogUpstream: DisposableServer
 
-        val carelogUpstream: DisposableServer = HttpServer.create()
-            .host("127.0.0.1")
-            .port(39156)
-            .handle { request, response ->
-                carelogInvocations.incrementAndGet()
-                carelogHeaders.set(captureHeaders(request))
-                response.status(200).sendString(Mono.just("CARELOG"))
-            }
-            .bindNow()
+        @JvmStatic
+        @BeforeAll
+        fun startUpstreams() {
+            authUpstream = HttpServer.create()
+                .host("127.0.0.1")
+                .port(0)
+                .handle { request, response ->
+                    authInvocations.incrementAndGet()
+                    authHeaders.set(captureHeaders(request))
+                    response.status(200).sendString(Mono.just("AUTH"))
+                }
+                .bindNow()
+
+            carelogUpstream = HttpServer.create()
+                .host("127.0.0.1")
+                .port(0)
+                .handle { request, response ->
+                    carelogInvocations.incrementAndGet()
+                    carelogHeaders.set(captureHeaders(request))
+                    response.status(200).sendString(Mono.just("CARELOG"))
+                }
+                .bindNow()
+
+            System.setProperty("PLATFORM_GATEWAY_AUTH_URI", "http://127.0.0.1:${authUpstream.port()}")
+            System.setProperty("PLATFORM_GATEWAY_CARELOG_BE_URI", "http://127.0.0.1:${carelogUpstream.port()}")
+        }
 
         @JvmStatic
         @AfterAll
         fun stopUpstreams() {
             authUpstream.disposeNow()
             carelogUpstream.disposeNow()
+            System.clearProperty("PLATFORM_GATEWAY_AUTH_URI")
+            System.clearProperty("PLATFORM_GATEWAY_CARELOG_BE_URI")
         }
 
         private fun captureHeaders(request: reactor.netty.http.server.HttpServerRequest): Map<String, String> =
