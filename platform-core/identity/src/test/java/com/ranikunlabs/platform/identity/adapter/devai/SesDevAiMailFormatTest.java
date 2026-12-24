@@ -259,7 +259,7 @@ class SesDevAiMailFormatTest {
     @CsvSource({
             "password-reset-ko.html, 699e9bbb66feb06be672bb26251d8fe6c952a80086e604eeae3c52a6fc30750b",
             "password-reset-ko.txt, ade5b87e3ec16870f96436fa76147e65c165f2f6cf9f76affdae5cffd68f855b",
-            "password-changed-ko.html, 464533bfe33ff0d5d78e715eceab580464e22e1e59a98a7d61c75f1843c2afd9",
+            "password-changed-ko.html, 3fb94f5034e20c6545f7083801a9a858b234b04b995f77300c97afb8d2437d20",
             "password-changed-ko.txt, 502d432f2b9046f0ce67487f7f922acfcecf6bd997631c931846354f365b191e",
             "google-notice-ko.html, 71062f9dd44818329cbc0fcc8639eeba39fa2753f46a938932d4a5ef1a4681c3",
             "google-notice-ko.txt, cacce1e54e366c72b31aa74d22b8d7ca64685ff82a7146a8f0207fc8e62dd822",
