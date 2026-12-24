@@ -15,9 +15,11 @@ import java.net.ServerSocket
  * The carelog-be upstream is a port with nothing listening (connect refused). With the DEV marker enabled, the Gateway
  * must answer 503 with the carelog product marker, so the DEV Worker knows the product is down and may wake it.
  *
- * The refused ports are reserved by a bound socket that never calls listen(). A connect to it is refused, and no other
- * process or ephemeral client socket can take the port while it is held. Fixed ports (39158, 39163) were inside the Linux
- * ephemeral range and could be taken by another socket, which made the connect succeed (self-connect) or reach another listener.
+ * The refused port is picked by binding to port 0 and closing that socket before the context loads, so nothing listens on it
+ * when the Gateway connects. The port is not held during the test. Another process could take it in the gap before the connect.
+ * That risk is not observed in runs and is not excluded by construction (estimate, not measured). Fixed ports (39158, 39163)
+ * were inside the Linux ephemeral range and could be taken by another socket, which made the connect succeed (self-connect)
+ * or reach another listener.
  */
 @SpringBootTest(
     classes = [GatewayApplication::class],
