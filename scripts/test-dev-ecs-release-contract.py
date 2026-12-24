@@ -24,6 +24,10 @@ def check(condition, message):
         failures.append(message)
 
 
+def plan_script_step_present(job):
+    return any("scripts/dev_release_plan.py" in str(step.get("run", "")) for step in job.get("steps", []))
+
+
 def main():
     doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     # PyYAML parses the bare key `on` as boolean True.
@@ -34,7 +38,14 @@ def main():
     check(push.get("branches") == ["dev"], "push must be limited to branches: [dev]")
     check("paths" not in push and "paths-ignore" not in push,
           "push must not use path filters: every dev push releases both services")
-    check("plan" not in jobs, "the path-based plan job must not exist")
+    # RPL-651: a read-only plan job decides per service; release jobs are gated on its output.
+    plan = jobs.get("plan", {})
+    check(plan.get("permissions") == {"contents": "read", "actions": "read"},
+          "plan permissions must be contents read and actions read only")
+    check(set(plan.get("outputs", {})) == {"gateway", "core"}, "plan must expose gateway and core outputs")
+    check(plan_script_step_present(plan), "plan must run scripts/dev_release_plan.py")
+    check("plan" in jobs.get("release-gateway", {}).get("needs", []), "release-gateway must need plan")
+    check("plan" in jobs.get("release-core", {}).get("needs", []), "release-core must need plan")
 
     dispatch = triggers.get("workflow_dispatch", {})
     inputs = dispatch.get("inputs", {})

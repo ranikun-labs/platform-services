@@ -21,6 +21,33 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: Plan DEV release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Read-only: lists earlier release runs to find the last successful Gateway release on dev.
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      gateway: ${{ steps.decide.outputs.gateway }}
+      core: ${{ steps.decide.outputs.core }}
+    steps:
+      - name: Check out head SHA with history
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide which services to deploy (fail-safe)
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.sha }}
+        run: python3 scripts/dev_release_plan.py
+
   test-gateway:
     name: Test Gateway at release SHA
     if: github.event_name == 'push' || inputs.service == 'gateway'
@@ -148,8 +175,9 @@ jobs:
 
   release-gateway:
     name: Release Gateway to DEV
-    needs: [test-gateway]
-    if: ${{ always() && needs.test-gateway.result == 'success' }}
+    needs: [test-gateway, plan]
+    # Deploy unless the plan job decided "false". A missing or failed plan output deploys.
+    if: ${{ always() && needs.test-gateway.result == 'success' && needs.plan.result != 'failure' && needs.plan.outputs.gateway != 'false' }}
     permissions:
       contents: read
       id-token: write
@@ -168,8 +196,8 @@ jobs:
 
   release-core:
     name: Release Core to DEV
-    needs: [test-core]
-    if: ${{ always() && needs.test-core.result == 'success' }}
+    needs: [test-core, plan]
+    if: ${{ always() && needs.test-core.result == 'success' && needs.plan.result != 'failure' && needs.plan.outputs.core != 'false' }}
     permissions:
       contents: read
       id-token: write
