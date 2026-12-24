@@ -1,11 +1,12 @@
 package com.ranikunlabs.platform.documenthub.adapter.http;
 
-import com.ranikunlabs.platform.documenthub.adapter.http.DocumentHubResponses.CategoryListResponse;
-import com.ranikunlabs.platform.documenthub.adapter.http.DocumentHubResponses.CategoryResponse;
-import com.ranikunlabs.platform.documenthub.adapter.http.DocumentHubResponses.DocumentListResponse;
-import com.ranikunlabs.platform.documenthub.adapter.http.DocumentHubResponses.DocumentResponse;
-import com.ranikunlabs.platform.documenthub.adapter.http.DocumentHubResponses.DocumentSummaryResponse;
-import com.ranikunlabs.platform.documenthub.adapter.http.DocumentHubResponses.UsageResponse;
+import com.ranikunlabs.platform.documenthub.adapter.json.DocumentHubResponses.CategoryListResponse;
+import com.ranikunlabs.platform.documenthub.adapter.json.DocumentHubResponses.CategoryResponse;
+import com.ranikunlabs.platform.documenthub.adapter.json.DocumentHubResponses.DocumentListResponse;
+import com.ranikunlabs.platform.documenthub.adapter.json.DocumentHubResponses.DocumentResponse;
+import com.ranikunlabs.platform.documenthub.adapter.json.DocumentHubResponses.DocumentSummaryResponse;
+import com.ranikunlabs.platform.documenthub.adapter.json.DocumentHubResponses.UsageResponse;
+import com.ranikunlabs.platform.documenthub.adapter.json.JsonInput;
 import com.ranikunlabs.platform.documenthub.application.CategoryService;
 import com.ranikunlabs.platform.documenthub.application.DocumentService;
 import com.ranikunlabs.platform.documenthub.application.SearchService;
@@ -240,12 +241,12 @@ public class DocumentHubController {
 
     /** 형식이 틀린 번호도 없는 자원이다. */
     private static CategoryId categoryId(String raw) {
-        return new CategoryId(RequestInput.uuid(raw)
+        return new CategoryId(JsonInput.uuid(raw)
                 .orElseThrow(() -> new DocumentHubException(DocumentHubErrorCode.CATEGORY_NOT_FOUND)));
     }
 
     private static DocumentId documentId(String raw) {
-        return new DocumentId(RequestInput.uuid(raw)
+        return new DocumentId(JsonInput.uuid(raw)
                 .orElseThrow(() -> new DocumentHubException(DocumentHubErrorCode.DOCUMENT_NOT_FOUND)));
     }
 

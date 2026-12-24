@@ -27,7 +27,20 @@ class DocumentHubHttpArchitectureTest {
             .should().onlyDependOnClassesThat().resideInAnyPackage("java..", "jakarta.servlet..",
                     "org.springframework.http..", "org.springframework.web.bind.annotation..", "org.slf4j..",
                     "tools.jackson..", "com.fasterxml.jackson.annotation..", ROOT + ".domain..",
-                    ROOT + ".application..", ROOT + ".adapter.http..");
+                    ROOT + ".application..", ROOT + ".adapter.http..",
+                    ROOT + ".adapter.json..");
+
+    /** AI 진입도 서비스만 부른다. AWS와 웹 라이브러리는 쓰지 않는다. */
+    @ArchTest
+    static final ArchRule aiEntryUsesOnlyJsonAndTheServices = classes().that()
+            .resideInAnyPackage(ROOT + ".adapter.ai..", ROOT + ".adapter.json..")
+            .should().onlyDependOnClassesThat().resideInAnyPackage("java..", "org.slf4j..", "tools.jackson..",
+                    "com.fasterxml.jackson.annotation..", ROOT + ".domain..", ROOT + ".application..",
+                    ROOT + ".adapter.ai..", ROOT + ".adapter.json..");
+
+    @ArchTest
+    static final ArchRule aiEntryDoesNotUseTheStore = noClasses().that().resideInAPackage(ROOT + ".adapter.ai..")
+            .should().dependOnClassesThat().haveSimpleName("DocumentHubStore");
 
     /** 연결은 별도 작업에서 한다. 그때까지 이 모듈은 스스로 등록할 설정을 갖지 않는다. */
     @ArchTest
