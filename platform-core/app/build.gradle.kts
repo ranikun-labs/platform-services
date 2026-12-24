@@ -34,6 +34,7 @@ dependencies {
     implementation(project(":identity"))
     implementation(project(":shared-ai"))
     implementation(project(":shared-audit"))
+    implementation(project(":document-hub"))
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-validation")
     implementation("org.springframework.boot:spring-boot-starter-web")
@@ -97,4 +98,10 @@ val lambdaZip by tasks.registering(Zip::class) {
     into("lib") {
         from(configurations.named("lambdaRuntimeClasspath"))
     }
+}
+// LambdaZipMailTemplateTest opens the built zip.
+lambdaTestTask {
+    inputs.files(lambdaZip)
+    val zipPath = lambdaZip.flatMap { it.archiveFile }.map { it.asFile.path }
+    jvmArgumentProviders.add(CommandLineArgumentProvider { listOf("-Dplatform.lambda.zip=${zipPath.get()}") })
 }

@@ -14,6 +14,7 @@ import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
 import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
 import com.ranikunlabs.platform.identity.adapter.devai.SecretsManagerSecretFetcher;
 import com.ranikunlabs.platform.identity.adapter.devai.SesVerificationCodeSender;
+import com.ranikunlabs.platform.identity.adapter.devai.VerificationMailFormat;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountRegistrationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusStoreAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
@@ -136,7 +137,11 @@ public class DevAiAuthConfiguration {
         } else {
             // sender=ses: 클라이언트 Bean이 있으면 그것을(시험·특수 설정), 없으면 기본 SesV2Client를 쓴다.
             // 기본 클라이언트의 지역·자격증명은 실행 환경(Lambda)에서 SDK가 찾는다. 발송 때까지 값을 설정에 두지 않는다.
-            sender = new SesVerificationCodeSender(() -> sesProvider.getIfAvailable(SesV2Client::create), properties.sesFromAddress());
+            // 메일 모양은 이름 오타면 기본(글자)으로 남는다. 적용된 모양을 기동 로그 한 줄로 남긴다.
+            var mailFormat = VerificationMailFormat.of(properties.verificationMail());
+            LOG.info("dev-ai verification mail format applied: {}", mailFormat);
+            sender = new SesVerificationCodeSender(() -> sesProvider.getIfAvailable(SesV2Client::create),
+                    properties.sesFromAddress(), mailFormat);
         }
 
         var registration = new DynamoAccountRegistrationAdapter(dynamo, identity, statusTable, clock,
