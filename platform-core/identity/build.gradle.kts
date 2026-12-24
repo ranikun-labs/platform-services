@@ -36,6 +36,7 @@ dependencies {
     implementation("io.jsonwebtoken:jjwt-api:0.12.3")
     // DynamoDB mirror adapter for account status and identity handoff (RPL-447, RPL-449). SDK types stay
     // below the adapter boundary. Version comes from the BOM so that module versions stay aligned.
+    implementation(project(":foundation-dynamo"))
     implementation(platform("software.amazon.awssdk:bom:2.60.3"))
     implementation("software.amazon.awssdk:dynamodb")
     // Dev AI 인증 코드 메일 발송(sender=ses). SDK 타입은 adapter.devai 경계 안에만 둔다(RPL-446 D-5).
