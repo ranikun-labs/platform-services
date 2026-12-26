@@ -1,0 +1,187 @@
+package com.ranikunlabs.platform.identity.migration;
+
+import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ConversionResult;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.CredentialRow;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ExternalRow;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Issue;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.MigratedItem;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.VerificationReport;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TargetReader;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.UUID;
+
+/**
+ * 전환 직전 전체 재비교(RPL-601). 체크포인트를 읽지 않고 원천을 처음부터 끝까지 읽어, 원천이 만들 항목과 대상 현재 값을 맞춰 본다.
+ *
+ * <p>읽기 전용이다. 생성자가 받는 대상은 {@link TargetReader}뿐이므로 쓰기·삭제 호출이 타입 수준에서 불가능하다.
+ * 변환·검증은 {@link IdentityItemConverter}, {@link IdentityMigrationVerifier}를 그대로 쓴다.
+ *
+ * <p>보고는 종류별 개수만 담는다. 계정 UUID·이메일·해시·외부 subject·속성 값은 보고하지 않는다.
+ * 라벨은 테이블과 키 접두(예: {@code IDENTITY/ACCT#/PROFILE})만 쓴다.
+ *
+ * <p>한계: 대상에만 있는 계정(원천 목록에 없는 계정 UUID의 항목)은 대상 포트로 열거할 수 없어 세지 않는다
+ * ({@link RecheckReport#LIMIT_TARGET_ONLY_ACCOUNTS}). 원천 목록에 있는 계정에 붙은 대상만 본다.
+ * 원천 총수는 개수만 비교한다. 실행 시작과 끝의 총수 비교는 개수 변화만 잡는다.
+ */
+public final class IdentityFullRecheck {
+
+    private final IdentityItemConverter converter;
+    private final IdentityMigrationVerifier verifier;
+    private final Source source;
+    private final TargetReader target;
+
+    public IdentityFullRecheck(EmailIndexKeyer emailKeyer, Source source, TargetReader target) {
+        this.converter = new IdentityItemConverter(Objects.requireNonNull(emailKeyer, "emailKeyer"));
+        this.verifier = new IdentityMigrationVerifier(emailKeyer);
+        this.source = Objects.requireNonNull(source, "source");
+        this.target = Objects.requireNonNull(target, "target");
+    }
+
+    /** 원천을 처음부터 끝까지 읽어 재비교한다. 체크포인트를 읽지도 쓰지도 않는다. */
+    public RecheckReport run(int pageSize) {
+        if (pageSize <= 0) {
+            throw new IllegalArgumentException("pageSize must be positive");
+        }
+        Optional<SourceTotals> declaredStart = IdentityTransferRunner.guarded("원천 총수 읽기", source::declaredTotals);
+        Map<String, Long> findings = new TreeMap<>();
+        long accounts = 0L;
+        long credentials = 0L;
+        long externals = 0L;
+        String cursor = "";
+        while (true) {
+            String from = cursor;
+            Snapshot page = IdentityTransferRunner.guarded("원천 읽기", () -> source.readPage(from, pageSize));
+            IdentityTransferRunner.validatePage(page, pageSize);
+            if (page.accounts().isEmpty()) {
+                break;
+            }
+            for (AccountRow account : page.accounts()) {
+                String id = account.id().toString();
+                if (id.compareTo(cursor) <= 0) {
+                    throw new TransferException("원천 정렬 위반: 계정 순서가 커서보다 뒤가 아니다");
+                }
+                cursor = id;
+                accounts++;
+                List<CredentialRow> ownCredentials = IdentityTransferRunner.credentialsOf(page, account.id());
+                List<ExternalRow> ownExternals = IdentityTransferRunner.externalsOf(page, account.id());
+                credentials += ownCredentials.size();
+                externals += ownExternals.size();
+                compareAccount(account, ownCredentials, ownExternals, findings);
+            }
+        }
+        Optional<SourceTotals> declaredEnd = IdentityTransferRunner.guarded("원천 총수 읽기", source::declaredTotals);
+        return new RecheckReport(declaredStart, declaredEnd, accounts, credentials, externals, findings);
+    }
+
+    private void compareAccount(AccountRow account, List<CredentialRow> ownCredentials, List<ExternalRow> ownExternals,
+                                Map<String, Long> findings) {
+        UUID id = account.id();
+        Snapshot single = new Snapshot(List.of(account), ownCredentials, ownExternals);
+        ConversionResult conversion = converter.convert(single);
+        List<MigratedItem> planned = List.of();
+        boolean accepted = conversion.issues().isEmpty() && conversion.acceptedAccountIds().contains(id);
+        if (accepted) {
+            VerificationReport verification = verifier.verify(single, conversion);
+            if (verification.passed()) {
+                planned = conversion.items();
+            } else {
+                for (Issue issue : verification.violations()) {
+                    increment(findings, "VERIFY." + issue.code().name());
+                }
+            }
+        } else {
+            for (Issue issue : conversion.issues()) {
+                increment(findings, "REJECTED." + issue.code().name());
+            }
+        }
+
+        Set<String> plannedKeys = new HashSet<>();
+        for (MigratedItem item : planned) {
+            plannedKeys.add(keyOf(item));
+            Optional<MigratedItem> current = IdentityTransferRunner.guarded("대상 읽기",
+                    () -> target.get(item.table(), item.pk(), item.sk()));
+            if (current.isEmpty()) {
+                increment(findings, "MISSING." + labelOf(item));
+            } else if (!current.get().equals(item)) {
+                increment(findings, "DIFFERS." + labelOf(item));
+            }
+        }
+        List<MigratedItem> owned = IdentityTransferRunner.guarded("대상 조회", () -> target.queryAccountItems(id.toString()));
+        for (MigratedItem item : owned) {
+            if (!plannedKeys.contains(keyOf(item))) {
+                increment(findings, "TARGET_ONLY." + labelOf(item));
+            }
+        }
+    }
+
+    /** 종류 라벨: 테이블/pk 접두/sk 접두. 값(UUID·HMAC·subject·이메일)은 넣지 않는다. */
+    static String labelOf(MigratedItem item) {
+        String pk = item.pk() == null ? "" : item.pk();
+        String pkKind = pk.indexOf('#') < 0 ? "ID" : pk.substring(0, pk.indexOf('#') + 1);
+        String sk = item.sk() == null ? "-" : item.sk();
+        String skKind = sk.indexOf('#') < 0 ? sk : sk.substring(0, sk.indexOf('#') + 1);
+        return item.table().name() + "/" + pkKind + "/" + skKind;
+    }
+
+    private static String keyOf(MigratedItem item) {
+        return item.table() + "|" + item.pk() + "|" + item.sk();
+    }
+
+    private static void increment(Map<String, Long> findings, String label) {
+        findings.merge(label, 1L, Long::sum);
+    }
+
+    /**
+     * 재비교 보고서. {@code findings}는 "MISSING.&lt;라벨&gt;", "DIFFERS.&lt;라벨&gt;", "TARGET_ONLY.&lt;라벨&gt;",
+     * "REJECTED.&lt;코드&gt;", "VERIFY.&lt;코드&gt;"별 개수다. 값은 담지 않는다.
+     */
+    public record RecheckReport(Optional<SourceTotals> declaredStart, Optional<SourceTotals> declaredEnd,
+                                long accountsRead, long credentialsRead, long externalsRead,
+                                Map<String, Long> findings) {
+
+        public static final String LIMIT_TARGET_ONLY_ACCOUNTS =
+                "대상에만 있는 계정(원천 목록에 없는 계정)은 대상 포트로 열거할 수 없어 세지 않는다";
+
+        public RecheckReport {
+            Objects.requireNonNull(declaredStart, "declaredStart");
+            Objects.requireNonNull(declaredEnd, "declaredEnd");
+            findings = Map.copyOf(findings);
+        }
+
+        /**
+         * 일치 판정. 참이려면 총수를 알고, 시작과 끝의 총수가 같고, 읽은 개수가 총수와 같고, 발견 사항이 없어야 한다.
+         */
+        public boolean complete() {
+            if (declaredStart.isEmpty() || !declaredStart.equals(declaredEnd)) {
+                return false;
+            }
+            SourceTotals total = declaredStart.get();
+            return total.accounts() > 0L
+                    && accountsRead == total.accounts()
+                    && credentialsRead == total.credentials()
+                    && externalsRead == total.externals()
+                    && findings.isEmpty();
+        }
+
+        /** 발견 사항 종류 개수 목록(라벨 순). 값은 없다. */
+        public List<String> findingLines() {
+            List<String> lines = new ArrayList<>();
+            new TreeMap<>(findings).forEach((k, v) -> lines.add(k + "=" + v));
+            return lines;
+        }
+    }
+}

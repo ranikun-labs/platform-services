@@ -53,7 +53,7 @@ class IdentityTransferRunnerTest {
     private static final String ANN_LOGIN = "ann-login";
     private static final String ANN_SUBJECT = "synthetic-sub-1";
     private static final long ANN_CREATED_MICROS = 1_700_000_000_123_456L;
-    private static final EmailIndexKeyer KEYER = keyer();
+    static final EmailIndexKeyer KEYER = keyer();
 
     private static EmailIndexKeyer keyer() {
         EmailIndexKeyProvider provider = new EmailIndexKeyProvider() {
@@ -73,7 +73,7 @@ class IdentityTransferRunnerTest {
     }
 
     /** 계정 3개(ANN은 외부 계정 1개). 항목 수는 계정당 상태 1 + 식별 4, 외부 계정당 2 = 17개다. */
-    private static Snapshot sample() {
+    static Snapshot sample() {
         List<AccountRow> accounts = List.of(
                 new AccountRow(ANN, "ACTIVE", ANN_EMAIL, ANN_CREATED_MICROS, 1_700_000_100_000_000L, 0L, null),
                 new AccountRow(BOB, "INACTIVE", BOB_EMAIL, 1_700_000_200_999_999L, 1_700_000_200_000_000L, 1L, "GRANTED"),
@@ -101,7 +101,7 @@ class IdentityTransferRunnerTest {
         return new IdentityTransferRunner(KEYER, new MemorySource(source), target, checkpoint);
     }
 
-    private static Map<String, MigratedItem> cleanRunStore(Snapshot source) {
+    static Map<String, MigratedItem> cleanRunStore(Snapshot source) {
         MemoryTarget clean = new MemoryTarget();
         runner(source, clean, new MemoryCheckpoint()).run(Options.write(VERSION));
         return clean.store;
@@ -779,7 +779,7 @@ class IdentityTransferRunnerTest {
                 .orElseThrow().reasons();
     }
 
-    private static String key(MigratedItem item) {
+    static String key(MigratedItem item) {
         return item.table() + "|" + item.pk() + "|" + item.sk();
     }
 
