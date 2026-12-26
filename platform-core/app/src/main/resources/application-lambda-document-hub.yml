@@ -3,28 +3,12 @@
 # through the account check alias. Activate it alone. ExecutionUnitProfileGuard refuses it with lambda or the other units.
 # Values come from the environment at runtime. Nothing secret is committed here.
 #
-# spring.autoconfigure.exclude is a list, so this file replaces the common list in full. Keep the common JDBC, JPA,
-# and Flyway entries from execution-unit-common.yml, and add the Redis entries this unit does not use.
+# Auto-configuration exclusions are not set in this file. The common file (execution-unit-common.yml) is imported here and
+# its exclude list wins, so an exclude list written below is ignored. The Redis auto-configurations are excluded with
+# excludeName on DocumentHubExecutionUnitConfiguration, which is the form the startup test verified.
 spring:
   config:
     import: classpath:execution-unit-common.yml
-  autoconfigure:
-    exclude:
-      - org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration
-      - org.springframework.boot.jdbc.autoconfigure.DataSourceInitializationAutoConfiguration
-      - org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerAutoConfiguration
-      - org.springframework.boot.jdbc.autoconfigure.JdbcTemplateAutoConfiguration
-      - org.springframework.boot.jdbc.autoconfigure.JdbcClientAutoConfiguration
-      - org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration
-      - org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration
-      # Redis auto-configurations. The same names are repeated as excludeName on DocumentHubExecutionUnitConfiguration,
-      # which is the form the startup test verified (a Redis connection factory stayed registered with this list alone).
-      - org.springframework.boot.data.redis.autoconfigure.DataRedisAutoConfiguration
-      - org.springframework.boot.data.redis.autoconfigure.DataRedisReactiveAutoConfiguration
-      - org.springframework.boot.data.redis.autoconfigure.DataRedisRepositoriesAutoConfiguration
-      - org.springframework.boot.data.redis.autoconfigure.health.DataRedisHealthContributorAutoConfiguration
-      - org.springframework.boot.data.redis.autoconfigure.health.DataRedisReactiveHealthContributorAutoConfiguration
-      - org.springframework.boot.data.redis.autoconfigure.observation.LettuceObservationAutoConfiguration
 
 management:
   health:
