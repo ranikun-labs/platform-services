@@ -1447,6 +1447,73 @@ class ErasureTest(unittest.TestCase):
             self.assertEqual(call.kwargs["ProjectionExpression"], "#p, #k, #t, #v, #s")
         self.assertEqual(found.unfinished(), len(found.rows) + found.unknown + (found.usage_status != "CLOSED"))
 
+    def hub_target(self):
+        return tool.connect(argparse.Namespace(
+            region=tool.REGION, identity_table=T["identity"], account_status_table=T["status"], handoff_table=T["handoff"],
+            oauth_table=T["oauth"], document_hub_table=HUB, local_endpoint=ENDPOINT, aws_account_id=None))
+
+    def test_hub_delete_never_asks_for_old_values(self):
+        """지우기는 옛 값을 요청하지 않는다. 조건이 맞지 않아도 글 내용이 응답으로 돌아오지 않는다."""
+        self.open_hub()
+        me = self.add(Person("me"))
+        self.hub_put(*hub_items(me.id))
+        target = self.hub_target()
+        rows = tool.read_document_hub(target, me.id).rows
+        real = target.client.delete_item
+
+        def refuse_old_values(**arguments):
+            if "ReturnValuesOnConditionCheckFailure" in arguments:
+                raise AssertionError("옛 값 인자를 보냈다")
+            return real(**arguments)
+        with mock.patch.object(target.client, "delete_item", side_effect=refuse_old_values) as spy:
+            self.assertEqual([tool.delete_hub_row(target, kind, item) for kind, item in rows], [True] * len(rows))
+        self.assertEqual(spy.call_count, len(rows))
+
+    def test_hub_row_already_gone_before_delete_continues(self):
+        self.open_hub()
+        me = self.add(Person("me"))
+        self.hub_put(*hub_items(me.id))
+        target = self.hub_target()
+        kind, item = tool.read_document_hub(target, me.id).rows[0]
+        self.db.delete_item(TableName=HUB, Key={"pk": item["pk"], "sk": item["sk"]})
+        self.assertFalse(tool.delete_hub_row(target, kind, item))
+
+    def test_hub_row_changed_before_delete_stops_and_is_kept(self):
+        """같은 자리에 다른 종류의 행이 생겼으면 멈추고 지우지 않는다. 다시 읽을 때는 키와 종류만 본다."""
+        self.open_hub()
+        me = self.add(Person("me"))
+        self.hub_put(*hub_items(me.id, documents=1))
+        target = self.hub_target()
+        kind, item = next(row for row in tool.read_document_hub(target, me.id).rows if row[0] == "DOC")
+        self.hub_put({"pk": item["pk"]["S"], "sk": item["sk"]["S"], "type": "BODY", "schemaVersion": 1, "content": "바뀐 본문"})
+        with mock.patch.object(target.client, "get_item", side_effect=AssertionError("GetItem을 쓰지 않는다")), \
+                mock.patch.object(target.client, "query", wraps=target.client.query) as query, \
+                self.assertRaises(tool.Stop) as stopped:
+            tool.delete_hub_row(target, kind, item)
+        self.assertEqual((stopped.exception.code, stopped.exception.exit_code), ("ROW_CHANGED_DURING_ERASE", tool.CHANGED))
+        self.assertEqual(len(query.call_args_list), 1)
+        again = query.call_args_list[0].kwargs
+        self.assertEqual((again["Select"], again["ProjectionExpression"]), ("SPECIFIC_ATTRIBUTES", "#p, #k, #t, #v, #s"))
+        self.assertEqual(self.hub_rows(me.id)[item["pk"]["S"], item["sk"]["S"]]["type"], {"S": "BODY"})
+
+    def test_hub_change_during_erase_leaves_no_title_or_body_in_output_or_ledger(self):
+        self.open_hub()
+        me = self.add(Person("me"))
+        self.hub_put(*hub_items(me.id, documents=2))
+        real = tool.delete_hub_row
+
+        def changed_first(target, kind, item):
+            if kind == "DOC":
+                self.hub_put({"pk": item["pk"]["S"], "sk": item["sk"]["S"], "type": "BODY", "schemaVersion": 1,
+                              "content": "본문" * 2000})
+            return real(target, kind, item)
+        with mock.patch.object(tool, "delete_hub_row", changed_first):
+            code, lines = self.erase(me)
+        self.assertEqual((code, lines[-1]["stopped"]), (tool.CHANGED, "ROW_CHANGED_DURING_ERASE"), lines)
+        self.assertNotIn("본문" * 20, self.output)
+        self.assertNotIn("본문" * 20, self.ledger.read_text())
+        self.assertNotIn("제목", self.output + self.ledger.read_text())
+
     def test_hub_erase_resumes_from_every_point(self):
         """몇 번째 호출에서 끊겨도, 응답만 잃어도, 같은 접수로 다시 돌리면 끝난다."""
         self.open_hub()
