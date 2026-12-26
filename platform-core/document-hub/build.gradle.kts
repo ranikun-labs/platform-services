@@ -39,4 +39,7 @@ dependencies {
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
     systemProperty("platformCoreRoot", rootProject.projectDir.absolutePath)
+    // 구조 시험(DocumentHubArchitectureTest)은 앱 소스를 직접 읽는다. 앱 소스가 바뀌었는데 이 시험이 건너뛰어지지 않게 입력으로 선언한다.
+    inputs.dir(rootProject.file("app/src/main"))
+    inputs.dir(rootProject.file("app/src/lambda"))
 }

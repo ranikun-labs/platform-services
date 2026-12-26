@@ -17,6 +17,14 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 class DocumentHubStartupRefusalTest {
 
     private static final String SERVER_PORT = "--server.port=0";
+    private static final String RELATIONAL_EXCLUDE = "--spring.autoconfigure.exclude="
+            + "org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration,"
+            + "org.springframework.boot.jdbc.autoconfigure.DataSourceInitializationAutoConfiguration,"
+            + "org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerAutoConfiguration,"
+            + "org.springframework.boot.jdbc.autoconfigure.JdbcTemplateAutoConfiguration,"
+            + "org.springframework.boot.jdbc.autoconfigure.JdbcClientAutoConfiguration,"
+            + "org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration,"
+            + "org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration";
     private static final String TABLE = "--platform.document-hub.table=test-document-hub";
     private static final String ALIAS =
             "--platform.document-hub.identity-alias-arn=arn:aws:lambda:ap-northeast-2:123456789012:function:test-identity:document-hub";
@@ -27,12 +35,14 @@ class DocumentHubStartupRefusalTest {
     }
 
     /**
-     * 프로필 없이 뜨면 설정 빈의 생성자가 항상 실행되어 기동이 멈춘다. 다만 프로필 파일이 빠지면 자동 구성(데이터 원본 등)의
-     * 오류가 먼저 보일 수 있어, 이 시험은 기동 실패만 확인한다.
+     * 프로필 없이 뜨면 설정 빈의 생성자 검사가 멈춘다. 다른 자동 구성(관계형 저장소 등)의 오류가 먼저 나지 않도록
+     * 관계형 자동 구성을 명령행에서 제외한다. 생성자 검사를 지우면 이 시험은 실패해야 한다(임시 변이로 확인).
      */
     @Test
-    void refusesToStartWithoutItsOwnProfile() {
-        assertThatThrownBy(() -> plain().run(SERVER_PORT, TABLE, ALIAS));
+    void refusesToStartWithoutItsOwnProfileWithTheProfileMessage() {
+        assertThatThrownBy(() -> plain().run(SERVER_PORT, TABLE, ALIAS, RELATIONAL_EXCLUDE))
+                .satisfies(e -> assertThat(rootMessage(e)).contains("The document hub unit starts only with profile "
+                        + DocumentHubExecutionUnitConfiguration.PROFILE));
     }
 
     @Test

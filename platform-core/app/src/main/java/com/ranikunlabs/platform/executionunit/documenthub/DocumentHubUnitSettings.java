@@ -32,8 +32,8 @@ record DocumentHubUnitSettings(String table, String identityFunctionName, List<S
     /** 별칭까지 맞아야 한다. 별칭 없는 ARN이나 다른 별칭은 여기서 거부한다. */
     private static final Pattern IDENTITY_ALIAS_ARN = Pattern.compile(
             "arn:aws[a-z-]*:lambda:[a-z0-9-]+:[0-9]{12}:function:([A-Za-z0-9_-]{1,64}):" + IDENTITY_ALIAS);
+    /** 계약 §7: 정해진 웹 주소만. https의 호스트와 포트만 받는다. 와일드카드, 경로, 사용자 정보는 이 형식에 맞지 않는다. */
     private static final Pattern HTTPS_ORIGIN = Pattern.compile("https://[A-Za-z0-9.-]+(:[0-9]{1,5})?");
-    private static final Pattern LOCAL_ORIGIN = Pattern.compile("http://localhost(:[0-9]{1,5})?");
 
     static DocumentHubUnitSettings from(Environment environment) {
         String table = required(environment, TABLE_PROPERTY, TABLE_ENV);
@@ -50,8 +50,7 @@ record DocumentHubUnitSettings(String table, String identityFunctionName, List<S
 
     /** 허용 출처 하나가 정확한 주소인지 본다. 와일드카드와 경로는 형식에서 거부된다. */
     static boolean isExactOrigin(String origin) {
-        return origin != null && (HTTPS_ORIGIN.matcher(origin).matches() || LOCAL_ORIGIN.matcher(origin).matches())
-                && URI.create(origin).getHost() != null;
+        return origin != null && HTTPS_ORIGIN.matcher(origin).matches() && URI.create(origin).getHost() != null;
     }
 
     private static List<String> origins(Environment environment) {

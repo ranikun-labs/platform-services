@@ -11,6 +11,12 @@
 - 런타임: java21, API Gateway 프록시 이벤트(웹)와 MCP 서버의 직접 호출(AI)을 함께 받는다.
 - 문서 허브만 들어 있다. Identity, Shared AI, 앱 본체는 들어 있지 않다.
 
+## 배포 시 전제 (배포 전에 맞출 것)
+
+- 함수 제한 시간은 29초다. API Gateway 제한 안에서 문서 처리에 시간을 남기기 위한 값이다.
+- API Gateway 연결은 payload 형식 1.0 전용이다. 다른 형식은 계정 확인과 요청 해석이 맞지 않는다.
+- API Gateway에는 계약 경로만 하나씩 등록한다. 각 경로의 OPTIONS도 함께 등록한다. 모든 경로를 받는 설정은 쓰지 않는다.
+
 ## 프로필
 
 - Spring 프로필: `lambda-document-hub` (하나로만 뜬다)

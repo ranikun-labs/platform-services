@@ -51,17 +51,20 @@ class DocumentHubUnitSettingsTest {
     @Test
     void theOriginListIsExactAndEmptyMeansNoOrigin() {
         var settings = DocumentHubUnitSettings.from(env("test-document-hub", ALIAS_ARN,
-                " https://fe.example.test , https://app.example.test:8443 ,http://localhost:5173"));
+                " https://fe.example.test , https://app.example.test:8443 "));
 
         assertThat(settings.allowedOrigins()).containsExactly(
-                "https://fe.example.test", "https://app.example.test:8443", "http://localhost:5173");
+                "https://fe.example.test", "https://app.example.test:8443");
         assertThat(DocumentHubUnitSettings.from(env("test-document-hub", ALIAS_ARN, ",")).allowedOrigins())
                 .isEqualTo(List.of());
     }
 
+    /** 계약 §7: 정해진 웹 주소만. 개발용 localhost도 허용하지 않는다. */
     @ParameterizedTest
-    @ValueSource(strings = {"*", "https://*.example.test", "http://fe.example.test", "https://fe.example.test/path",
-            "https://fe.example.test/", "null", "https://"})
+    @ValueSource(strings = {"*", "https://*.example.test", "http://fe.example.test", "http://localhost:5173",
+            "https://fe.example.test/path", "https://fe.example.test/", "https://fe.example.test?x=1",
+            "https://user@fe.example.test", "https://user:pass@fe.example.test", "https://fe.example.test#frag",
+            "null", "https://"})
     void aWildcardOrNonExactOriginIsRefused(String origin) {
         assertThatThrownBy(() -> DocumentHubUnitSettings.from(env("test-document-hub", ALIAS_ARN, origin)))
                 .hasMessageContaining("PLATFORM_DOCUMENT_HUB_CORS_ALLOWED_ORIGINS");
