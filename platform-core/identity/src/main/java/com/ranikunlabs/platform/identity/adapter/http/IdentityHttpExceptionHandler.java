@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.adapter.http;
 import com.ranikunlabs.platform.identity.adapter.http.dto.response.ApiResponse;
 import com.ranikunlabs.platform.identity.application.port.CRMIdentityProjectionException;
 import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
+import com.ranikunlabs.platform.identity.application.port.LogoutIncompleteException;
 import com.ranikunlabs.platform.identity.application.port.TokenLifecycleException;
 import com.ranikunlabs.platform.identity.application.port.oauth.OAuthProviderException;
 import com.ranikunlabs.platform.identity.application.port.oauth.OAuthRequestException;
@@ -49,6 +50,12 @@ public class IdentityHttpExceptionHandler {
             case REFRESH_TOKEN_NOT_FOUND -> error(
                     HttpStatus.NOT_FOUND, "Refresh Token을 찾을 수 없습니다.");
         };
+    }
+
+    @ExceptionHandler(LogoutIncompleteException.class)
+    public ResponseEntity<ApiResponse<Object>> handleLogoutIncomplete(LogoutIncompleteException ignored) {
+        // 재시도 가능한 미완료다. 어느 저장소가 실패했는지는 응답에 싣지 않는다(단계는 서버 로그에만 남는다).
+        return error(HttpStatus.SERVICE_UNAVAILABLE, "로그아웃을 완료하지 못했습니다. 잠시 후 다시 시도해 주세요.");
     }
 
     @ExceptionHandler(OAuthRequestException.class)
