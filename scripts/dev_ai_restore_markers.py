@@ -88,6 +88,13 @@ def parse_restored_at(value):
     return int(moment.timestamp())
 
 
+NOTE = "생성 시각은 복원 완료 시각이 아니다. T는 표가 ACTIVE이고 트래픽이 닫힌 것을 확인한 뒤의 시각이어야 한다"
+
+
+def utc_text(seconds):
+    return datetime.datetime.fromtimestamp(seconds, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def check_restored_at(restored, now, confirmed_old, skew):
     # 미래 시각은 여유 시간 밖이면 거부한다. 경계값과 같은 값은 허용한다.
     if restored - now > skew:
@@ -106,11 +113,12 @@ def check_restored_table(client, name, source, account_id):
         raise Stop("RESTORED_TABLE_UNKNOWN", REFUSED)
     if table.get("TableStatus") != "ACTIVE":
         raise Stop("RESTORED_TABLE_NOT_ACTIVE", REFUSED)
-    if table.get("RestoreInProgress") is not False:
-        raise Stop("RESTORE_IN_PROGRESS_OR_UNKNOWN", REFUSED)
     summary = table.get("RestoreSummary")
     if not summary:
         raise Stop("RESTORED_TABLE_NOT_A_RESTORE", REFUSED)
+    # DescribeTable 응답에서 복원 진행 여부는 RestoreSummary 안에 있다(최상위 Table에는 없다).
+    if summary.get("RestoreInProgress") is not False:
+        raise Stop("RESTORE_IN_PROGRESS_OR_UNKNOWN", REFUSED)
     # 원본 표는 SSM이 지금 가리키는 서비스 표여야 한다. SSM을 새 표로 바꾼 뒤에는 이 검사가 실패하며, 그때는 이 도구를 쓰지 않는다.
     if summary.get("SourceTableArn") != f"arn:aws:dynamodb:{REGION}:{account_id}:table/{source}":
         raise Stop("RESTORE_SOURCE_MISMATCH", REFUSED)
@@ -295,8 +303,10 @@ def run(args, now):
     table, identity = args.restored_status_table, args.restored_identity_table
     expected = phrase(table, args.restored_at, len(pending), skew)
     if not args.execute:
+        created = ({"status_table_created_at": utc_text(target.created["status"]),
+                    "identity_table_created_at": utc_text(target.created["identity"])} if target.created else {})
         say(step="restore-markers", mode="preview", table=table, identity_table=identity, restored_at=args.restored_at,
-            skew_seconds=skew, written=0, confirm=expected, **counted(stats))
+            skew_seconds=skew, written=0, confirm=expected, note=NOTE, **created, **counted(stats))
         return OK
     if not args.ticket or not args.ledger or not args.approval:
         raise Stop("LEDGER_AND_APPROVAL_REQUIRED", USAGE)
@@ -337,7 +347,7 @@ def parser():
     root.add_argument("--region", required=True)
     root.add_argument("--restored-status-table", required=True, help="복원한 account-status 표 이름. 기본값이 없다. ARN은 안 된다")
     root.add_argument("--restored-identity-table", required=True, help="복원한 identity 표 이름. 상태 행이 없는 계정을 세는 데 쓴다")
-    root.add_argument("--restored-at", required=True, help="복원 완료 시각 T, UTC 형식(예: 2026-12-26T01:02:03Z)")
+    root.add_argument("--restored-at", required=True, help="T(UTC, 예: 2026-12-26T01:02:03Z). 복원 완료 시각이 아니라, 표가 ACTIVE이고 트래픽이 닫힌 뒤의 시각이다. 생성 시각이 아니다")
     root.add_argument("--skew-seconds", type=int, default=CLOCK_SKEW_SECONDS,
                       help="서버 폐기 마커 설정과 같은 값. 10~30만 받는다. 기본 10")
     root.add_argument("--aws-account-id")
