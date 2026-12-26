@@ -368,14 +368,19 @@ class DocumentHub:
         return {"rows": counts(self.rows), "usage_status": self.usage_status, "unknown_rows": self.unknown}
 
 
+# 문서 허브에서 읽는 다섯 항목. 읽기와 지우기 뒤 다시 읽기가 같은 묶음을 쓴다. 글 제목·본문은 여기 없다.
+HUB_PROJECTION = "#p, #k, #t, #v, #s"
+HUB_PROJECTION_NAMES = {"#p": "pk", "#k": "sk", "#t": "type", "#v": "schemaVersion", "#s": "status"}
+
+
 def read_document_hub(target, account):
     """계정 번호와 정확히 같은 파티션만 끝까지 읽는다. 제목과 본문은 읽지 않는다."""
     found = DocumentHub()
     partitions = {"ACCOUNT": "ACCT#" + account, **{kind: f"RL#{account}#{kind}" for kind in HUB_REQUEST_KINDS}}
     for partition, pk in partitions.items():
         arguments = {"TableName": target.tables["hub"], "ConsistentRead": True, "KeyConditionExpression": "#p = :p",
-                     "ProjectionExpression": "#p, #k, #t, #v, #s", "Select": "SPECIFIC_ATTRIBUTES", "ExpressionAttributeValues": {":p": {"S": pk}},
-                     "ExpressionAttributeNames": {"#p": "pk", "#k": "sk", "#t": "type", "#v": "schemaVersion", "#s": "status"}}
+                     "ProjectionExpression": HUB_PROJECTION, "Select": "SPECIFIC_ATTRIBUTES",
+                     "ExpressionAttributeValues": {":p": {"S": pk}}, "ExpressionAttributeNames": dict(HUB_PROJECTION_NAMES)}
         found.remaining[partition] = 0
         while True:
             page = target.client.query(**arguments)
@@ -654,15 +659,23 @@ def closed_mark_delete(target, account):
 
 
 def delete_hub_row(target, kind, item):
-    """행 하나를 지운다. 읽은 종류 그대로일 때만 지우고, 이미 없으면 False다. 배치를 쓰지 않아 일부만 처리되는 경우가 없다."""
+    """행 하나를 지운다. 읽은 종류 그대로일 때만 지우고, 이미 없으면 False다. 배치를 쓰지 않아 일부만 처리되는 경우가 없다.
+
+    조건이 맞지 않으면 옛 값을 요청하지 않는다. 같은 키를 문서 허브 읽기와 같은 다섯 항목으로 다시 읽어 종류를 보지 않고 있는지만 본다.
+    행이 있으면 바뀐 것이므로 멈춘다. 없으면 그 사이 지워진 것이므로 계속한다. 다시 읽는 사이 또 바뀌어도 지우지 않고 멈춘다.
+    """
     try:
         target.client.delete_item(
             TableName=target.tables["hub"], Key={"pk": item["pk"], "sk": item["sk"]}, ConditionExpression="#t = :t",
-            ExpressionAttributeNames={"#t": "type"}, ExpressionAttributeValues={":t": {"S": kind}},
-            ReturnValuesOnConditionCheckFailure="ALL_OLD")
+            ExpressionAttributeNames={"#t": "type"}, ExpressionAttributeValues={":t": {"S": kind}})
         return True
-    except target.client.exceptions.ConditionalCheckFailedException as refused:
-        if refused.response.get("Item"):
+    except target.client.exceptions.ConditionalCheckFailedException:
+        page = target.client.query(
+            TableName=target.tables["hub"], ConsistentRead=True, KeyConditionExpression="#p = :p AND #k = :k",
+            ProjectionExpression=HUB_PROJECTION, Select="SPECIFIC_ATTRIBUTES",
+            ExpressionAttributeNames=dict(HUB_PROJECTION_NAMES),
+            ExpressionAttributeValues={":p": item["pk"], ":k": item["sk"]})
+        if page.get("Items"):
             raise Stop("ROW_CHANGED_DURING_ERASE", CHANGED) from None
         return False
 
