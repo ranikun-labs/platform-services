@@ -230,6 +230,14 @@ public final class IdentityTransferRunner {
      */
     public RollbackReport rollback(List<MigratedItem> created, boolean apply) {
         Objects.requireNonNull(created, "created");
+        if (apply) {
+            // 첫 삭제 전에 체크포인트를 비운다. 되돌리기 중간에 끊겨도 다음 쓰기 실행은 처음부터 다시 비교한다.
+            // 비우기가 실패하면 아무것도 지우지 않고 중단한다.
+            guarded("체크포인트 초기화", () -> {
+                checkpoints.clear();
+                return null;
+            });
+        }
         Map<String, List<MigratedItem>> byAccount = new LinkedHashMap<>();
         for (MigratedItem item : created) {
             String accountId = accountOf(item);
@@ -263,12 +271,6 @@ public final class IdentityTransferRunner {
             }
             accountsTargeted++;
             itemsTargeted += expected.size();
-        }
-        if (apply) {
-            guarded("체크포인트 초기화", () -> {
-                checkpoints.clear();
-                return null;
-            });
         }
         return new RollbackReport(apply, accountsTargeted, itemsTargeted, changed, revocation, apply);
     }
