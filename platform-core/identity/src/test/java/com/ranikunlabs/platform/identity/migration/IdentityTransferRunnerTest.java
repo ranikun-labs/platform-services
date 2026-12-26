@@ -613,6 +613,68 @@ class IdentityTransferRunnerTest {
     }
 
     @Test
+    void t11_queryFailureMidRollbackThenWriteStartsFromBeginningAndRestoresDeletedAccount() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        RunResult first = runner(source, target, checkpoint).run(Options.write(VERSION));
+        target.failQueryAt = 2; // 되돌리기에서 첫 계정(ANN)은 지우고, 두 번째 계정(BOB) 조회에서 실패한다.
+
+        assertThatThrownBy(() -> runner(source, target, checkpoint).rollback(first.createdItems(), true))
+                .isInstanceOf(TransferException.class);
+        assertThat(target.store.keySet().stream().noneMatch(k -> k.contains(ANN.toString()))).isTrue();
+        assertThat(checkpoint.saved).isNull();
+
+        target.failQueryAt = -1;
+        RunResult again = runner(source, target, checkpoint).run(Options.write(VERSION));
+        assertThat(again.report().resumed()).isFalse();
+        assertThat(again.report().readFromStart()).isTrue();
+        assertThat(outcomeOf(again, ANN)).isEqualTo(Outcome.WRITTEN);
+        assertThat(outcomeOf(again, BOB)).isEqualTo(Outcome.ALREADY_LOADED);
+        assertThat(outcomeOf(again, CAROL)).isEqualTo(Outcome.ALREADY_LOADED);
+        assertThat(target.store).isEqualTo(cleanRunStore(source));
+    }
+
+    @Test
+    void t11_deleteFailureMidRollbackThenWriteStartsFromBeginningAndRestoresDeletedAccount() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        RunResult first = runner(source, target, checkpoint).run(Options.write(VERSION));
+        target.failDeleteAt = 2; // 두 번째 계정(BOB) 삭제에서 실패한다. 첫 계정(ANN)은 이미 지워졌다.
+
+        assertThatThrownBy(() -> runner(source, target, checkpoint).rollback(first.createdItems(), true))
+                .isInstanceOf(TransferException.class);
+        assertThat(target.store.keySet().stream().noneMatch(k -> k.contains(ANN.toString()))).isTrue();
+
+        target.failDeleteAt = -1;
+        RunResult again = runner(source, target, checkpoint).run(Options.write(VERSION));
+        assertThat(outcomeOf(again, ANN)).isEqualTo(Outcome.WRITTEN);
+        assertThat(outcomeOf(again, BOB)).isEqualTo(Outcome.ALREADY_LOADED);
+        assertThat(target.store).isEqualTo(cleanRunStore(source));
+    }
+
+    @Test
+    void t11_checkpointClearFailureStopsBeforeAnyDelete() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        RunResult first = runner(source, target, checkpoint).run(Options.write(VERSION));
+        Map<String, MigratedItem> before = new LinkedHashMap<>(target.store);
+        checkpoint.failClear = true;
+
+        RollbackReport check = runner(source, target, checkpoint).rollback(first.createdItems(), false);
+        assertThat(check.accountsTargeted()).isEqualTo(3);
+        assertThat(checkpoint.clearCalls).isZero();
+
+        assertThatThrownBy(() -> runner(source, target, checkpoint).rollback(first.createdItems(), true))
+                .isInstanceOf(TransferException.class)
+                .hasMessage("체크포인트 초기화 실패(IllegalStateException)");
+        assertThat(target.deleteCalls).isZero();
+        assertThat(target.store).isEqualTo(before);
+    }
+
+    @Test
     void rejectsRevocationWhenConverterOutputHasNoRevocationFields() {
         assertThat(IdentityTransferRunner.revocationComplete(List.of(
                 new MigratedItem(Table.ACCOUNT_STATUS, ANN.toString(), null, Map.of("devAiAccess", "REVOKED")))))
@@ -675,6 +737,11 @@ class IdentityTransferRunnerTest {
         int failAfterWriteAt = -1;
         boolean failGet;
         boolean failQuery;
+        /** n번째 조회(1부터)에서 실패한다. -1이면 실패하지 않는다. */
+        int failQueryAt = -1;
+        int queryCalls;
+        /** n번째 삭제 시도(1부터)에서 실패한다. -1이면 실패하지 않는다. */
+        int failDeleteAt = -1;
 
         static boolean owns(MigratedItem item, String accountId) {
             return Objects.equals(item.pk(), accountId)
@@ -712,16 +779,24 @@ class IdentityTransferRunnerTest {
 
         @Override
         public List<MigratedItem> queryAccountItems(String accountId) {
-            if (failQuery) {
+            queryCalls++;
+            if (failQuery || queryCalls == failQueryAt) {
                 throw new IllegalStateException("injected query failure");
             }
+            return owned(accountId);
+        }
+
+        private List<MigratedItem> owned(String accountId) {
             return store.values().stream().filter(i -> owns(i, accountId)).toList();
         }
 
         @Override
         public boolean deleteAccountGroupIfUnchanged(String accountId, List<MigratedItem> expected) {
             deleteCalls++;
-            List<MigratedItem> current = queryAccountItems(accountId);
+            if (deleteCalls == failDeleteAt) {
+                throw new IllegalStateException("injected delete failure");
+            }
+            List<MigratedItem> current = owned(accountId);
             if (current.stream().anyMatch(IdentityTransferRunner::isRevocationMarked)) {
                 return false;
             }
@@ -741,6 +816,8 @@ class IdentityTransferRunnerTest {
         int loadCalls;
         int failSaveAt = -1;
         boolean failLoad;
+        boolean failClear;
+        int clearCalls;
 
         @Override
         public Optional<Checkpoint> load() {
@@ -762,6 +839,10 @@ class IdentityTransferRunnerTest {
 
         @Override
         public void clear() {
+            clearCalls++;
+            if (failClear) {
+                throw new IllegalStateException("injected clear failure");
+            }
             saved = null;
         }
     }

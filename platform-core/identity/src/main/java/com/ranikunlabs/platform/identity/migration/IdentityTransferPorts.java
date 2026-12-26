@@ -41,7 +41,9 @@ public final class IdentityTransferPorts {
 
         /**
          * 계정 소속 항목 전부. 계약: 키 종류와 무관하게 이 계정 것으로 판정되는 모든 항목을 돌려준다.
-         * 상태 항목(pk가 계정 UUID), ACCT# 키 항목, accountId 속성을 가진 외부 계정 행, REVOKE_PENDING#&lt;계정 UUID&gt; 항목을 포함한다.
+         * 상태 항목(pk가 계정 UUID), ACCT# 키 항목(프로필·비밀번호 자격 증명·외부 계정 역참조),
+         * 이메일 잠금 항목(pk가 EMAIL#&lt;HMAC&gt;, accountId 속성), LOGIN#&lt;로그인 ID&gt; 항목(accountId 속성),
+         * accountId 속성을 가진 외부 계정 행(pk가 EXT#…), REVOKE_PENDING#&lt;계정 UUID&gt; 항목을 포함한다.
          * 외부 계정 행을 찾지 못하는 구현은 되돌리기를 적용하면 안 된다.
          */
         List<MigratedItem> queryAccountItems(String accountId);
