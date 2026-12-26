@@ -20,8 +20,9 @@ public final class ExecutionUnitProfileGuard implements EnvironmentPostProcessor
     public static final String LAMBDA = "lambda";
     public static final String SHARED_AI = "lambda-shared-ai";
     public static final String RECLAIM = "lambda-reclaim";
+    public static final String DOCUMENT_HUB = "lambda-document-hub";
 
-    private static final List<String> MUTUALLY_EXCLUSIVE = List.of(LAMBDA, SHARED_AI, RECLAIM);
+    private static final List<String> MUTUALLY_EXCLUSIVE = List.of(LAMBDA, SHARED_AI, RECLAIM, DOCUMENT_HUB);
 
     @Override
     public void postProcessEnvironment(ConfigurableEnvironment environment, SpringApplication application) {
