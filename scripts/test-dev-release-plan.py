@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Self-test for scripts/dev_release_plan.py (RPL-651).
+
+Pure decision cases, a fixture of the GitHub jobs API shape, and a temporary git repository for the ancestor check.
+Run from the repository root: python3 scripts/test-dev-release-plan.py
+"""
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import dev_release_plan  # noqa: E402
+from dev_release_plan import changed_files, decide, last_success_sha  # noqa: E402
+
+OLD = "a" * 40
+NEW = "b" * 40
+RECORD = "Record Gateway DEV deploy"
+RELEASE_PUBLISH = "Release Gateway to DEV / publish"
+RELEASE_DEPLOY = "Release Gateway to DEV / deploy"
+
+failures = []
+
+
+def expect(name, got, want):
+    if got[0] != want:
+        failures.append(f"{name}: expected deploy={want}, got {got}")
+
+
+def push(service, changed, baseline=OLD, head=NEW):
+    return decide(service, "push", baseline, head, changed)
+
+
+def job(name, conclusion):
+    return {"name": name, "conclusion": conclusion}
+
+
+def fake_api(runs, jobs_by_run):
+    """Return a gh_json stand-in that serves the runs list and each run's jobs list."""
+    def gh_json(path):
+        if "/actions/workflows/" in path:
+            return {"workflow_runs": runs}
+        run_id = int(path.split("/actions/runs/")[1].split("/")[0])
+        return {"jobs": jobs_by_run.get(run_id, [])}
+    return gh_json
+
+
+def baseline_for(runs, jobs_by_run):
+    original = dev_release_plan.gh_json
+    dev_release_plan.gh_json = fake_api(runs, jobs_by_run)
+    try:
+        return last_success_sha("ranikun-labs/platform-services")
+    finally:
+        dev_release_plan.gh_json = original
+
+
+def git(repo, *args, env=None):
+    result = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, check=False, env=env)
+    if result.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr}")
+    return result.stdout.strip()
+
+
+def commit(repo, path, message):
+    file = Path(repo) / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(message + "\n", encoding="utf-8")
+    git(repo, "add", path)
+    git(repo, "commit", "-q", "-m", message)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def ancestry_cases():
+    """Real git history: a Gateway change that is no longer on dev (force-pushed away), then a docs-only dev commit."""
+    # CI runners have no git identity. Set one for every git call in this process (the helpers inherit os.environ).
+    os.environ.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                      GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+    env = None
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = str(Path(tmp) / "repo")
+        Path(repo).mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "dev", repo], check=True, env=env)
+        root = commit(repo, "README.md", "root")
+        # Baseline X: a Gateway change on a branch that dev later drops.
+        git(repo, "checkout", "-q", "-b", "old", root)
+        dropped = commit(repo, "gateway-app/src/main/A.kt", "gateway change")
+        # Dev history without X: a docs-only commit on top of root.
+        git(repo, "checkout", "-q", "dev")
+        git(repo, "reset", "-q", "--hard", root)
+        head = commit(repo, "docs/runbook.md", "docs only")
+
+        # The old three-dot form sees only the docs change and would skip the Gateway deploy.
+        if changed_files(dropped, head, cwd=repo) is not None:
+            failures.append("baseline that is not an ancestor of head must give None (deploy)")
+        # A real ancestor baseline still gives the changed paths.
+        if changed_files(root, head, cwd=repo) != ["docs/runbook.md"]:
+            failures.append("ancestor baseline must list the two-dot changes")
+        if changed_files(None, head, cwd=repo) is not None:
+            failures.append("missing baseline must give None")
+
+
+def main():
+    # Fail-safe: anything uncertain deploys.
+    expect("first push has no baseline", push("gateway", ["docs/a.md"], baseline=None), True)
+    expect("diff failed", push("gateway", None), True)
+    expect("empty diff", push("gateway", []), True)
+    expect("baseline equals head", push("gateway", ["docs/a.md"], baseline=NEW), True)
+    expect("unknown head", decide("gateway", "push", OLD, "", ["docs/a.md"]), True)
+    expect("workflow_dispatch", decide("gateway", "workflow_dispatch", OLD, NEW, ["docs/a.md"]), True)
+    expect("unknown service", decide("other", "push", OLD, NEW, ["docs/a.md"]), True)
+
+    # Gateway skip only for known-unrelated paths.
+    expect("gateway: docs only skips", push("gateway", ["docs/runbooks/x.md"]), False)
+    expect("gateway: markdown at root skips", push("gateway", ["README.md"]), False)
+    expect("gateway: platform-core only skips", push("gateway", ["platform-core/identity/src/main/A.java"]), False)
+    expect("gateway: mixed docs and core skips", push("gateway", ["docs/a.md", "platform-core/x/B.kt"]), False)
+    expect("gateway: gateway-app deploys", push("gateway", ["gateway-app/src/main/kotlin/A.kt"]), True)
+    expect("gateway: workflow deploys", push("gateway", [".github/workflows/dev-ecs-release.yml"]), True)
+    expect("gateway: shared gradle deploys", push("gateway", ["gradle/libs.versions.toml"]), True)
+    expect("gateway: settings deploys", push("gateway", ["platform-core/settings.gradle.kts"]), True)
+    expect("gateway: unknown path deploys", push("gateway", ["tools/new/thing.txt"]), True)
+    expect("gateway: mixed gateway and docs deploys", push("gateway", ["docs/a.md", "gateway-app/A.kt"]), True)
+
+    # Core always deploys (a successful Core run does not prove the code was deployed).
+    expect("core: docs only still deploys", push("core", ["docs/a.md"]), True)
+    expect("core: test-only still deploys", push("core", ["platform-core/identity/src/test/A.java"]), True)
+
+    # Baseline: only the record job's success counts, and the GitHub API job names are matched exactly.
+    # Release job success with deploy_mode=skipped is not a deploy (the record job is then skipped).
+    skipped_release = [{"id": 2, "head_sha": OLD}]
+    skipped_jobs = {2: [job(RELEASE_PUBLISH, "success"), job(RELEASE_DEPLOY, "success"),
+                        job("Release Gateway to DEV", "success"), job(RECORD, "skipped")]}
+    if baseline_for(skipped_release, skipped_jobs) is not None:
+        failures.append("skipped deploy (record job skipped) must not be a baseline")
+
+    # Release job name alone (old rule) must not count, even if it is named exactly like the old job.
+    old_rule_jobs = {2: [job("Release Gateway to DEV", "success")]}
+    if baseline_for(skipped_release, old_rule_jobs) is not None:
+        failures.append("release job success without the record job must not be a baseline")
+
+    # The API prefixes reusable-workflow job names; a prefix match must not count either.
+    prefixed = {2: [job(RELEASE_DEPLOY, "success"), job(RECORD + " / x", "success")]}
+    if baseline_for(skipped_release, prefixed) is not None:
+        failures.append("prefix or near-name match must not be a baseline")
+
+    # A recorded deploy is the baseline. The newest matching run wins.
+    recorded = [{"id": 3, "head_sha": NEW}, {"id": 2, "head_sha": OLD}]
+    recorded_jobs = {3: [job(RECORD, "failure")], 2: [job(RECORD, "success")]}
+    if baseline_for(recorded, recorded_jobs) != OLD:
+        failures.append("a failed record job must be skipped; the older successful record is the baseline")
+
+    ancestry_cases()
+
+    if failures:
+        for message in failures:
+            print(f"FAIL: {message}", file=sys.stderr)
+        return 1
+    print("PASS: dev release plan decisions, baseline record, ancestor check")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

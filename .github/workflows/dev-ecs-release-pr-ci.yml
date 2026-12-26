@@ -7,6 +7,8 @@ on:
       - .github/workflows/dev-ecs-release.yml
       - .github/workflows/dev-ecs-release-pr-ci.yml
       - scripts/test-dev-ecs-release-contract.py
+      - scripts/dev_release_plan.py
+      - scripts/test-dev-release-plan.py
       - scripts/dev_ai_account_erasure.py
       - scripts/test-dev-ai-account-erasure.py
       - gateway-app/**
@@ -109,6 +111,10 @@ jobs:
           "$RUNNER_TEMP/contract-venv/bin/pip" install --quiet pyyaml==6.0.3
       - name: Check release caller workflow contract
         run: $RUNNER_TEMP/contract-venv/bin/python scripts/test-dev-ecs-release-contract.py
+      - name: Check DEV release plan decisions
+        run: python3 scripts/test-dev-release-plan.py
+      - name: Check DEV release status decisions
+        run: python3 scripts/test-dev-release-status.py
 
   # Added job only (RPL-626). It talks to DynamoDB Local in this job and has no AWS credentials.
   account-erasure-tool:

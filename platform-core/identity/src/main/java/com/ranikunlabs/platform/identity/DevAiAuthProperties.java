@@ -36,7 +36,7 @@ import java.util.Set;
  * @param terms              약관 목록 {@code 버전|시행일|reagree 또는 notice}를 {@code ;}로 이은 값({@link com.ranikunlabs.platform.identity.core.TermsCatalog}).
  *                           비어 있거나 시행 중인 버전이 없으면 이메일 가입은 503으로 닫힌다. 로그인에는 영향이 없다
  * @param privacyNoticeVersion 가입 화면이 보여 주는 개인정보 고지의 버전. terms와 함께 설정한다
- * @param verificationMail   가입 인증 메일의 모양(sender=ses): {@code text}(기본) | {@code html} | {@code html-image}. 비었거나 모르는 값이면 text다
+ * @param verificationMail   Dev AI 메일 전체의 모양(sender=ses, 그림은 가입 인증 메일에만 있다): {@code text}(기본) | {@code html} | {@code html-image}. 비었거나 모르는 값이면 text다
  */
 @ConfigurationProperties(prefix = "platform.identity.dev-ai-auth")
 public record DevAiAuthProperties(

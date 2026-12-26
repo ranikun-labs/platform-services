@@ -4,6 +4,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.ranikunlabs.platform.documenthub.adapter.json.JsonInput;
 import com.ranikunlabs.platform.documenthub.application.CategoryService;
 import com.ranikunlabs.platform.documenthub.application.DocumentService;
 import com.ranikunlabs.platform.documenthub.application.SearchService;
@@ -326,7 +327,7 @@ class DocumentHubHttpTest {
     @Test
     void oversizedRequestsAreRejectedBeforeParsing() throws Exception {
         // JSON이 아닌데도 크기 오류가 나면 해석하기 전에 거부한 것이다.
-        String oversized = "x".repeat(RequestInput.MAX_BODY_BYTES + 1);
+        String oversized = "x".repeat(JsonInput.MAX_BYTES + 1);
         assertError(raw("POST", DOCUMENTS, oversized), 413, "DOCUMENT_TOO_LARGE");
         assertError(raw("PATCH", DOCUMENTS + "/" + UUID.randomUUID(), oversized), 413, "DOCUMENT_TOO_LARGE");
         assertError(raw("POST", CATEGORIES, oversized), 400, "INVALID_REQUEST");
