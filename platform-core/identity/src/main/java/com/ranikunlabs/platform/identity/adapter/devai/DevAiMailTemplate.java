@@ -1,5 +1,7 @@
 package com.ranikunlabs.platform.identity.adapter.devai;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.web.util.HtmlUtils;
 import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.services.sesv2.model.Attachment;
@@ -15,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -26,10 +29,12 @@ import java.util.regex.Pattern;
  */
 final class DevAiMailTemplate {
 
+    private static final Logger LOG = LoggerFactory.getLogger(DevAiMailTemplate.class);
+    private static final Pattern CODE = Pattern.compile("[0-9]{6}");
     private static final String DIRECTORY = "/devai-mail/";
     private static final Pattern PLACE = Pattern.compile("\\{\\{([A-Z_]+)}}");
     /** 한 줄짜리 값만 받는다(줄바꿈 같은 제어 문자는 본문 모양을 바꾼다). */
-    private static final Pattern ONE_LINE = Pattern.compile("[^\\p{Cntrl}]+");
+    private static final Pattern ONE_LINE = Pattern.compile("[^\\p{Cc}\\u2028\\u2029]+");
 
     private final String html;
     private final String text;
@@ -39,6 +44,50 @@ final class DevAiMailTemplate {
         this.html = html;
         this.text = text;
         this.image = image;
+    }
+
+    /** 그림 없는 서식({@code <name>.html}, {@code <name>.txt}). 글자 방식이거나 읽지 못하면 null이고, 그때는 글자 메일을 보낸다. */
+    static DevAiMailTemplate loadOrNull(VerificationMailFormat format, String name) {
+        if (format == VerificationMailFormat.TEXT) {
+            return null;
+        }
+        try {
+            return load(name + ".html", name + ".txt");
+        } catch (RuntimeException failure) {
+            LOG.warn("mail template is unusable, sending text mail ({})", failure.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    /** 보낼 한 통을 정한다. 서식이 없거나, 값 검사나 채우기가 실패하면 글자 메일이다. 발송 전에만 부른다. */
+    static Message messageOrText(DevAiMailTemplate template, String subject, String text, Supplier<Map<String, String>> values) {
+        if (template != null) {
+            try {
+                return template.fill(subject, values.get());
+            } catch (RuntimeException failure) {
+                LOG.warn("mail template could not be filled, sending text mail ({})", failure.getClass().getSimpleName());
+            }
+        }
+        return Message.builder().subject(content(subject)).body(Body.builder().text(content(text)).build()).build();
+    }
+
+    static String code(String code) {
+        return require(CODE.matcher(code).matches(), code);
+    }
+
+    static String minutes(long minutes) {
+        return require(minutes > 0, Long.toString(minutes));
+    }
+
+    static String name(String name, int maxLength) {
+        return require(!name.isBlank() && name.codePointCount(0, name.length()) <= maxLength, name);
+    }
+
+    private static String require(boolean valid, String value) {
+        if (!valid) {
+            throw new IllegalArgumentException("mail value does not fit the template");
+        }
+        return value;
     }
 
     /** 그림 없는 서식. */

@@ -6,6 +6,7 @@ import io.jsonwebtoken.Jwts
 import io.jsonwebtoken.security.Keys
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
@@ -36,7 +37,6 @@ import java.util.concurrent.atomic.AtomicReference
         "PLATFORM_GATEWAY_REDIS_PORT=1",
         "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
         "PLATFORM_GATEWAY_AUTH_URI=http://127.0.0.1:39155",
-        "PLATFORM_GATEWAY_CARELOG_BE_URI=http://127.0.0.1:39154",
         "PLATFORM_GATEWAY_INTERNAL_SECRET=http-http-test-internal-secret",
         "PLATFORM_GATEWAY_JWT_VERIFICATION_SECRET=platform-gateway-http-regression-secret-key-0123456789"
     ]
@@ -110,10 +110,17 @@ class JwtUuidHttpIntegrationTest(
         )
         val upstreamInvocations = AtomicInteger()
         val capturedHeaders = AtomicReference<Map<String, String>>(emptyMap())
-        val upstream: DisposableServer = HttpServer.create()
-            .host("127.0.0.1")
-            .port(39154)
-            .handle { request, response ->
+        // Port 0: the OS picks a free port (a fixed port in the Linux ephemeral range can already be taken).
+        // The URI is set as a system property before the context starts; see startUpstream.
+        lateinit var upstream: DisposableServer
+
+        @JvmStatic
+        @BeforeAll
+        fun startUpstream() {
+            upstream = HttpServer.create()
+                .host("127.0.0.1")
+                .port(0)
+                .handle { request, response ->
                 upstreamInvocations.incrementAndGet()
                 capturedHeaders.set(
                     listOf(
@@ -129,11 +136,14 @@ class JwtUuidHttpIntegrationTest(
                 response.status(200).send()
             }
             .bindNow()
+            System.setProperty("PLATFORM_GATEWAY_CARELOG_BE_URI", "http://127.0.0.1:${upstream.port()}")
+        }
 
         @JvmStatic
         @AfterAll
         fun stopUpstream() {
             upstream.disposeNow()
+            System.clearProperty("PLATFORM_GATEWAY_CARELOG_BE_URI")
         }
     }
 }

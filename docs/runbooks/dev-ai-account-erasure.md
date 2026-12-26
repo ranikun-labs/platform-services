@@ -20,11 +20,32 @@
 - `undecided`는 삭제할 때의 처리를 계약이 정하지 않은 기록이다. 다른 제품의 이용 정보가 있는 계정은 이 절차의 대상이 아니다.
   이용 자격은 회수 사실을 남겨야 하는지와 회수 목록의 보관 위치(O-28)를 먼저 정해야 한다.
 - `execute`가 이력(`history_rows`)을 지우는 도중에 이런 기록을 만나 멈추면 가입 정보는 이미 지워진 뒤다. 대장의 마지막 단계가 `history_erase_interrupted`이면 이 경우다.
+- 문서 허브의 글, 카테고리, 사용량, 요청 횟수는 §1-1을 따른다.
 - 이메일별 횟수는 이메일 잠금으로만 이을 수 있어 삭제 뒤 `verify`에는 나오지 않는다.
 - 약관 동의 기록의 키는 `ACCT#<accountId>` 아래 `CONSENT_TERMS#<버전>`이다(도구의 `TERMS_CONSENT_PREFIX`). **이 기록의 저장보다 이 도구를 먼저 준비한다.** 저장하는 쪽의 이름이 바뀌면 도구도 함께 바꾼다.
 - 그 밖의 `CONSENT_TERMS#<제품>#<버전>`은 모르는 제품의 동의 기록이다. 하나라도 있으면 `UNKNOWN_ROWS_FOUND`로 멈춘다.
 - 메일 발송 서비스(SES)의 수신 거부 목록은 운영자가 §4-1로 먼저 정리하고, 도구에는 결과만 넘긴다.
 - 백업과 로그는 이 도구의 범위가 아니다.
+
+### 1-1. 문서 허브
+
+기준은 문서 허브 계약 §10.2와 인증 계약 부록 N.10이다. **N.10은 발효 전 제안이다.** 문서 허브 표를 만든 뒤에는 모든 명령에 `--document-hub-table <표 이름>`을 붙인다.
+
+| 순서 | 하는 일 | 명령 |
+|---|---|---|
+| 1 | 접근 차단을 확인한 뒤 사용량의 `status`를 `CLOSED`로 바꾼다. 없으면 만든다. 이때부터 새 저장이 모두 거부된다 | `execute` |
+| 2 | 이 계정의 글, 본문, 카테고리, 이름, 중복 방지 기록, 요청 횟수를 지운다. `ttl`을 기다리지 않는다 | `execute` |
+| 3 | 네 파티션을 다시 읽어 0건을 확인하고 대장에 종류별 건수와 남은 건수를 남긴다 | `execute` |
+| 4 | 91일 뒤 요청 횟수를 한 번 더 지우고 0건을 확인한다. 그다음 `CLOSED`와 계정 상태 행을 한 거래로 지운다 | `finish` |
+
+- **`CLOSED`를 지우는 때(DH-8)는 확정되지 않았다.** 도구는 제안 값인 91일을 상태 행과 같은 조건으로 건다. 설정이나 인자로 앞당길 수 없다. 확정하기 전에는 문서 허브 표를 준 `finish`를 `--execute`로 실행하지 않는다.
+- 가입 정보는 2와 3을 기다리지 않는다. 문서 허브에서 멈춰도 가입 정보는 지우고, 이력 삭제부터 멈춘다. 원인을 없앤 뒤 `plan`과 `execute`를 다시 한다.
+- 표가 없는 환경에서는 인자를 붙이지 않는다. 출력과 대장에 `"document_hub": "NOT_CHECKED"`가 남는다. **확인하지 않았다는 뜻이며 지웠다는 뜻이 아니다.**
+- 표가 있는데 인자를 빼먹으면 모든 명령이 `DOCUMENT_HUB_TABLE_REQUIRED`로 거부된다. 표가 있는지 확인하지 못해도 거부된다.
+- 표를 만들기 전에 `execute`를 마친 계정은 `finish` 전에 `plan`과 `execute`를 한 번 더 해야 한다(`finish_blockers`의 `document_hub_rows`).
+- 계정 번호가 정확히 같은 파티션만 읽는다. 표 전체를 훑지 않고, 제목과 본문은 읽지 않는다.
+- 지우기는 조건을 건 항목만 요청한다. 조건이 맞지 않으면 그 행을 같은 항목 묶음으로 다시 읽는다. 행이 남아 있으면 멈추고, 없으면 이미 지워진 것으로 계속한다. 행의 내용은 출력과 대장에 남지 않는다.
+- 이메일 인증을 마치지 않은 계정에는 문서 허브 기록이 생길 수 없다. 있으면 지우지 않고 `UNVERIFIED_HAS_CONNECTION_RECORDS`로 멈춘다.
 
 ## 2. 실행 전 확인
 
@@ -36,7 +57,7 @@
 3. 취소는 탈퇴 처리(`withdraw`) 전에만 받는다. 그 뒤에는 되돌릴 수 없다.
 4. `set +o history`로 셸 이력을 끈다. 계정 번호는 명령행에 적지 않고 물어볼 때 입력한다(표준 입력). 운영자 CLI의 `--account-id`는 예외다.
 
-공통 인자(값은 이 문서에 적지 않는다): `--region`, `--identity-table`, `--account-status-table`, `--handoff-table`, `--oauth-table`, `--aws-account-id`.
+공통 인자(값은 이 문서에 적지 않는다): `--region`, `--identity-table`, `--account-status-table`, `--handoff-table`, `--oauth-table`, `--aws-account-id`. 문서 허브 표가 있으면 `--document-hub-table`도 넣는다(§1-1).
 SSM 고정 경로 `/dev/platform/devai-grant/`의 값과 다르면 거부한다. 연결 테이블 이름은 코드에 고정돼 있다.
 
 아래 예에서 `<기록>`은 `--ticket <접수 번호> --ledger <대장> --approval <승인 Jira 키[:코멘트 번호]>`다.
@@ -47,8 +68,8 @@ SSM 고정 경로 `/dev/platform/devai-grant/`의 값과 다르면 거부한다.
 
 - 계정 테이블과 복원 대상 밖, 접근이 제한된 위치에 한 파일만 둔다. 처음 한 번 `install -m 600 /dev/null <대장>`으로 만든다. 도구는 만들지 않는다.
 - 파일이 없거나, 쓸 수 없거나, 형식이 틀리거나, 권한이 `0600`이 아니면 실행을 거부한다.
-- 남기는 것: 접수 번호, 계정 번호, 대상 종류, `withdrawnAt`, 단계와 시각, 결과 코드(수신 거부 목록 확인 결과 포함), 건수, 실행 역할, 승인 근거, 도구 버전.
-- 남기지 않는 것: 이메일, 로그인 아이디, 그 해시, 토큰, 요청 원문.
+- 남기는 것: 접수 번호, 계정 번호, 대상 종류, `withdrawnAt`, 단계와 시각, 결과 코드(수신 거부 목록 확인 결과 포함), 건수, 실행 역할, 승인 근거, 도구 버전, 문서 허브를 확인했는지(`document_hub`).
+- 남기지 않는 것: 이메일, 로그인 아이디, 그 해시, 토큰, 요청 원문, 문서의 제목·본문·번호, 카테고리의 이름·번호.
 - 계정 번호가 들어 있으므로 채팅·Jira·저장소에 붙이지 않는다. 보관 위치는 Owner가 정한다.
 - 계정 번호는 마지막 삭제 뒤 40일까지 둔다. 백업 보존 35일보다 짧게 두지 않는다. 복원해서 다시 지웠으면 그날부터 다시 센다.
 - 한 계정에 진행 중인 접수는 하나다. `completed`가 남아야 끝난 접수다.
@@ -56,8 +77,8 @@ SSM 고정 경로 `/dev/platform/devai-grant/`의 값과 다르면 거부한다.
 **복원 뒤.** 아래를 순서대로 한다(계약 부록 N.5). 한 단계라도 끝나지 않으면 다음으로 넘어가지 않고 서비스를 열지 않는다.
 
 1. **대장을 읽을 수 있는지 확인한다.** `jq -es length <대장>`이 0보다 큰 줄 수를 출력해야 한다. 아니면 Owner에게 알린다.
-2. **트래픽을 닫는다.** 가입, 로그인, refresh, 핸드오프, OAuth, MCP, Snapshot 모두다.
-3. **`identity`, `account-status`, `oauth-state`를 같은 시점으로 복원한다.** 일부만 복원했으면 서비스를 열기 전에 따로 검토를 받는다.
+2. **트래픽을 닫는다.** 가입, 로그인, refresh, 핸드오프, OAuth, MCP, Snapshot 모두다. 문서 허브가 있으면 웹과 AI 도구의 문서 요청도 닫는다.
+3. **`identity`, `account-status`, `oauth-state`, 문서 허브 표(있으면)를 같은 시점으로 복원한다.** 문서 허브 표만 복원했을 때도 5번과 6번을 한다. 일부만 복원했으면 서비스를 열기 전에 따로 검토를 받는다.
 4. **차단을 다시 적용한다.**
    - 기존 행의 `revokedAfter`와 `mcpRevokedAfter`를 올린다([`account-status-pitr-restore.md`](account-status-pitr-restore.md) §3). 올린 두 값을 대장에 남긴다.
 
@@ -67,14 +88,16 @@ SSM 고정 경로 `/dev/platform/devai-grant/`의 값과 다르면 거부한다.
    - 복원 시점 뒤에 한 정지와 회수를 작업 기록에서 찾아 다시 적용한다([`dev-ai-access-operator.md`](dev-ai-access-operator.md) §3-1, §3-2).
    - 탈퇴 처리 전 시점으로 복원된 계정은 `start` 뒤에 `withdraw`를 복원용 입력과 함께 다시 한다(같은 문서 §3-2). 시각은 대장에서 이 계정의 줄 가운데 `withdrawn_at`이 비어 있지 않은 **첫 줄**의 값이다. 91일과 100일은 그 시각부터 센다. 그 값이 한 번도 없으면 임의로 정하지 않고 Owner에게 알린다. 대장에 처음 탈퇴 시각이 있는 복원 계정이 `start`에서 거부되면 서비스를 열지 말고 Owner에게 알린다.
 5. **대장의 완료 계정과 진행 중 계정을 모두 다시 지운다.** 계정마다 `start`, §4-1, `plan`, `execute` 순서로 하고, 91일이 지났으면 `finish`까지 한다. `plan`이 `NOTHING_TO_ERASE`로 끝나면 `execute`는 건너뛴다. 대장에 `completed`가 있는 계정이 `STATUS_ROW_MISSING`으로 멈추면 복원 시점에 이미 지워진 계정이므로 6번으로 간다. 인증 전 계정은 §5-2로 한다. 회수 시각이 올라간 인증 전 계정은 `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`로 멈춘다. 지우지 않고 사람이 확인한다.
+   - 문서 허브 표만 복원해 `completed` 계정의 문서가 되살아났으면 `finish` 미리보기가 확인 문자열을 출력한다. 그 문자열로 `finish --execute`를 실행한다. 대장에 `completed`가 있고 다른 기록이 하나도 없을 때만 지운다.
 6. **대장의 계정마다 0건을 확인한 뒤에 트래픽을 연다.** 5번에서 지운 계정은 마지막 출력의 `remaining`이 0이어야 한다. 이미 지워져 있어 5번을 건너뛴 계정은 `inventory`(읽기만)로 확인한다.
 
    | 대장의 상태 | `inventory`에서 확인할 값 |
    |---|---|
-   | `completed` | `account_status`가 `null`, `rows`·`history_rows`·`finish_rows`가 모두 비어 있고 `unknown_rows`와 `product_records`가 0 |
-   | 진행 중(91일을 기다리는 탈퇴 계정) | `account_status`가 `WITHDRAWN`, `rows`와 `history_rows`가 비어 있고 `unknown_rows`와 `product_records`가 0. `finish_rows`는 남아 있는 것이 맞다 |
+   | `completed` | `account_status`가 `null`, `rows`·`history_rows`·`finish_rows`가 모두 비어 있고 `unknown_rows`와 `product_records`가 0. `document_hub`의 `rows`가 비어 있고 `usage_status`가 `null` |
+   | 진행 중(91일을 기다리는 탈퇴 계정) | `account_status`가 `WITHDRAWN`, `rows`와 `history_rows`가 비어 있고 `unknown_rows`와 `product_records`가 0. `finish_rows`는 남아 있는 것이 맞다. `document_hub`의 `rows`가 비어 있고 `usage_status`가 `CLOSED` |
 
    하나라도 다르면 열지 않고 5번부터 다시 한다. `unknown_rows`가 0이 아니면 지우지 않고 개발 세션에 알린다. `product_records`가 0이 아니면 서비스를 열지 않고 Owner에게 알린다.
+   문서 허브 표가 있는 환경에서 `document_hub`가 `NOT_CHECKED`면 확인한 것이 아니다. 이용자의 사용량과 문서 수를 실제 항목으로 다시 세는 일, 이용자가 하나씩 지운 문서의 처리(DH-9)는 이 도구에 없다. 정하기 전에는 복원한 문서 허브를 열지 않는다.
 7. **연결 해제는 끈 채로 둔다.** 백링크 점검이 PASS한 뒤에만 켠다.
 
 ## 4. 탈퇴한 계정
@@ -105,7 +128,7 @@ python3 $T finish    <공통 인자> <기록> --confirm "FINISH <접수 번호> 
 - 계정마다 탈퇴 91일째에 알림을 걸고, 그날부터 9일 안에 `finish`를 실행한다.
 - `finish`는 `finish_blockers`가 모두 0일 때만 실행된다. 91일이 지나면 상한을 기다리지 않고 실행한다.
 - 91일은 동의 재사용 8시간, 로그인 유지 토큰의 절대 수명 90일, 10초를 더해 날 단위로 올린 값이다.
-- 백업에는 각 삭제 뒤 최대 35일 동안 남는다. 이 기간은 상한 100일에 더하지 않고 따로 안내한다.
+- 백업에는 각 삭제 뒤 최대 35일 동안 남는다. 문서 허브의 글도 같다(DH-7). 이 기간은 상한 100일에 더하지 않고 따로 안내한다.
 
 | `finish_blockers` | 조치 |
 |---|---|
@@ -116,6 +139,7 @@ python3 $T finish    <공통 인자> <기록> --confirm "FINISH <접수 번호> 
 | `live_tokens` | 만료되지 않은 토큰이 있다. 만료를 기다린다 |
 | `unknown_rows` | 모르는 종류의 기록이다. 개발 세션에 알린다 |
 | `product_records` | 다른 제품의 이용 기록이다. `undecided`로 종류를 확인하고 Owner에게 알린다. 손으로 지우지 않는다 |
+| `document_hub_rows` | 문서 허브를 닫지 않았거나 지울 행이 남았다. `plan`과 `execute`를 다시 한다 |
 
 `past_upper_bound`가 `true`면 100일을 넘긴 것이다. 끝나지 않은 폐기 재시도(`revoke_retry`) 때문이어도 Owner에게 알린다. 상한을 넘겨도 `finish_blockers`를 건너뛰지 않는다.
 
@@ -222,8 +246,13 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 | `SIGNUP_STILL_OPEN`, `SIGNUP_TIME_UNKNOWN` | 아직 기다려야 하거나 가입 시각을 읽을 수 없다. 뒤쪽은 사람이 확인한다 |
 | `UNVERIFIED_ACCOUNT_NEEDS_REVIEW`, `UNVERIFIED_HAS_CONNECTION_RECORDS` | 인증 전 계정의 조건과 맞지 않는다. 지우지 않고 사람이 확인한다 |
 | `LEGACY_SIGNUP_NEEDS_REVIEW` | 이메일 잠금에 이관 표식(`legacyUnverified`)이 있다. `--mailbox-owner-confirmed`를 붙여도 더 지우지 않는다. 표식을 손으로 지우지 말고 Owner에게 알린다 |
-| `UNKNOWN_ROWS_FOUND` | 이 계정 번호가 든 모르는 종류의 기록이다. 더 지우지 않고 개발 세션에 알린다 |
 | `PRODUCT_RECORDS_FOUND` | 다른 제품의 이용 기록이 있다. `inventory`의 `undecided`로 종류를 확인하고 Owner에게 알린다. 손으로 지우고 다시 실행하지 않는다 |
+| `UNKNOWN_ROWS_FOUND` | 이 계정 번호가 든 모르는 종류의 기록이다. 더 지우지 않고 개발 세션에 알린다 |
+| `DOCUMENT_HUB_TABLE_REQUIRED` | 문서 허브 표가 있는 환경이다. `--document-hub-table`을 붙인다 |
+| `DOCUMENT_HUB_TABLE_MISSING`, `DOCUMENT_HUB_STATE_UNKNOWN` | 표가 없거나, 있는지 읽지 못했다. 환경과 `dynamodb:DescribeTable` 권한을 확인한다 |
+| `DOCUMENT_HUB_UNKNOWN_ROWS` | 문서 허브에 모르는 종류의 행이 있다. 문서 허브는 하나도 지우지 않았다. 개발 세션에 알린다 |
+| `DOCUMENT_HUB_ROWS_REMAIN` | 지우는 동안 행이 계속 생겼다. 이미 발급된 웹 access가 만료되는 30분 뒤 `plan`부터 다시 한다 |
+| `DOCUMENT_HUB_NOT_CLOSED` | 닫은 표시가 사라졌다. 복원 중인지 확인하고 `plan`부터 다시 한다 |
 | `TOO_MANY_ROWS` | 한 트랜잭션에 담을 수 없다. 나누지 않고 사람이 확인한다 |
 | `MAIL_SUPPRESSION_NOT_CLEARED` | 수신 거부 목록을 정리하지 못했다. §4-1을 다시 한다. 아무것도 지우지 않았다 |
 | `WITHDRAWN_AT_MISMATCH` | 상태 행의 탈퇴 시각이 대장의 처음 값과 다르다. 어느 쪽도 고치지 말고 Owner에게 알린다 |
@@ -245,12 +274,18 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 | `dynamodb:DeleteItem` | identity | `dynamodb:LeadingKeys`를 `ACCT#*`, `EMAIL#*`, `LOGIN#*`, `EXT#google#*`, `REVOKE_PENDING#*`, `GRANT_PENDING#*`로 제한 | `execute`, `cleanup-unverified`, `finish` |
 | `dynamodb:DeleteItem` | account-status | 없음(키가 계정 번호라 접두사로 좁힐 수 없다. 도구가 상태·`version`·기간을 조건으로 건다) | 인증 전 계정의 `execute`, `cleanup-unverified`, `finish` |
 | `dynamodb:DeleteItem` | oauth-state | `dynamodb:LeadingKeys`를 `DisconnectOp#*`, `LoginInteraction#*`로 제한 | `finish`. `cleanup`은 `LoginInteraction#*`만 |
+| `dynamodb:DescribeTable` | 문서 허브 | 없음. 표가 없는 환경에서도 필요하다 | 전부 |
+| `dynamodb:Query` | 문서 허브 | `dynamodb:LeadingKeys`를 `ACCT#*`, `RL#*`로 제한, `dynamodb:Attributes`를 `pk`, `sk`, `type`, `schemaVersion`, `status`로 제한, `dynamodb:Select`를 `SPECIFIC_ATTRIBUTES`로 제한 | `start`와 `cleanup`을 뺀 전부 |
+| `dynamodb:DeleteItem` | 문서 허브 | `dynamodb:LeadingKeys`를 `ACCT#*`, `RL#*`로 제한 | `execute`, `finish`, `cleanup-unverified` |
+| `dynamodb:UpdateItem` | 문서 허브 | `dynamodb:LeadingKeys`를 `ACCT#*`로 제한. 사용량을 `CLOSED`로 바꿀 때만 쓴다 | `execute` |
 | `ses:GetSuppressedDestination`, `ses:DeleteSuppressedDestination` | 계정 수준 수신 거부 목록(명령 이름은 `sesv2`, 권한 이름은 `ses:`) | 승인된 실행 동안만. 리전 제한 | §4-1. 도구가 아니라 운영자가 쓴다 |
 | `ssm:GetParameter` | `/dev/platform/devai-grant/`의 `aws-account-id`, `region`, `identity-table`, `account-status-table`, `handoff-table` | 없음 | 전부 |
 
+도구가 읽는 항목을 바꾸면 역할의 항목 목록도 같이 바꾼다.
+
 - `LeadingKeys` 조건은 `ForAllValues:StringLike`와 `Null`(`false`)을 함께 써서 키가 없는 요청이 통과하지 않게 한다.
 - `Scan`은 모든 이용자의 행을 읽을 수 있다. 상시 역할에 붙이지 않고 승인된 실행 동안만 준다.
-- 어느 테이블에도 `PutItem`·`UpdateItem`을 주지 않는다. 탈퇴 처리는 운영자 CLI의 역할로 한다.
+- 문서 허브의 `UpdateItem` 말고는 어느 테이블에도 `PutItem`·`UpdateItem`을 주지 않는다. 탈퇴 처리는 운영자 CLI의 역할로 한다.
 - 자동 정리용 역할에는 oauth-state의 `DeleteItem`을 주지 않는다.
 
 ## 8. 시험
@@ -260,4 +295,4 @@ docker run --rm -d -p 127.0.0.1:8000:8000 amazon/dynamodb-local:2.5.2
 DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:8000 python3 scripts/test-dev-ai-account-erasure.py
 ```
 
-dev 대상 PR에서도 실행된다(`Test Dev AI account erasure tool`). 서비스 코드가 identity 테이블에 새 종류의 행을 쓰면 이 시험이 실패한다. 연결 서버(oh-my-ai)의 키가 바뀌면 도구를 함께 검토한다.
+dev 대상 PR에서도 실행된다(`Test Dev AI account erasure tool`). 서비스 코드가 identity 테이블이나 문서 허브 표에 새 종류의 행을 쓰면 이 시험이 실패한다. 연결 서버(oh-my-ai)의 키가 바뀌면 도구를 함께 검토한다.

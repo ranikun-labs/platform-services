@@ -7,6 +7,8 @@ import com.amazonaws.serverless.proxy.spring.SpringBootLambdaContainerHandler;
 import com.amazonaws.services.lambda.runtime.Context;
 import com.amazonaws.services.lambda.runtime.RequestStreamHandler;
 import com.ranikunlabs.platform.core.PlatformCoreApplication;
+import com.ranikunlabs.platform.identity.adapter.accountcheck.DocumentHubAccountCheck;
+import org.springframework.web.context.support.WebApplicationContextUtils;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -49,6 +51,15 @@ public class StreamLambdaHandler implements RequestStreamHandler {
 
     @Override
     public void handleRequest(InputStream input, OutputStream output, Context context) throws IOException {
+        if (DocumentHubAccountCheckRoute.handle(context, input, output, StreamLambdaHandler::documentHubAccountCheck)) {
+            return;
+        }
         HANDLER.proxyStream(input, output, context);
+    }
+
+    /** Null while the check is switched off (the default). Looked up only for calls through the document hub alias. */
+    private static DocumentHubAccountCheck documentHubAccountCheck() {
+        return WebApplicationContextUtils.getRequiredWebApplicationContext(HANDLER.getServletContext())
+                .getBeanProvider(DocumentHubAccountCheck.class).getIfAvailable();
     }
 }
