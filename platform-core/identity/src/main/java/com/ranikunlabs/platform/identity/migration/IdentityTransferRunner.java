@@ -54,6 +54,8 @@ import java.util.function.Supplier;
  *   <li>영속 실행 기록이 없다. 되돌리기 목록({@link RunResult#createdItems})은 메모리에만 있으므로, 실행 중 예외가 나면 이 목록은 사라진다.
  *       그 뒤에는 되돌리기로 이 실행이 만든 항목을 찾을 수 없다.</li>
  *   <li>같은 이메일을 가진 두 계정 중 뒤의 계정만 불일치로 보고된다. 양쪽을 함께 보고하지 않는다.</li>
+ *   <li>중단과 이어 하기 사이에 원천이 같은 수로 바뀌면 {@link Report#complete()}가 알아채지 못한다. 총수는 개수만 비교하고,
+ *       이어 하기 실행은 앞 계정을 다시 읽지 않는다. 실제 연결 전에 원천 고정(스냅샷 시점 고정 또는 계정 단위 버전 확인)이 필요하다.</li>
  * </ul>
  */
 public final class IdentityTransferRunner {
@@ -169,7 +171,9 @@ public final class IdentityTransferRunner {
         }
 
         /**
-         * 전환 가능 판정. 처음부터 읽은 dry-run이어야 하고, 완료이고, 모든 계정이 이미 같은 값으로 적재되어 있을 때만 참이다.
+         * 전환 가능 판정. 체크포인트 없이 처음부터 시작한 실행({@code readFromStart})이어야 하고, {@link #complete()}이고,
+         * 모든 계정이 이미 같은 값으로 적재되어 있을 때만 참이다. dry-run 여부는 보지 않는다. 쓰기 실행이라도 쓸 것이 없었다면
+         * 참일 수 있고, dry-run도 {@link #complete()}가 참일 수 있다. 이어 하기 실행은 처음부터 시작하지 않았으므로 항상 거짓이다.
          */
         public boolean switchable() {
             return readFromStart && complete() && cumulative(Outcome.ALREADY_LOADED) == declaredStart.get().accounts();
