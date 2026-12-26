@@ -61,6 +61,8 @@ public final class OutboxRelayRunner {
      * 한 번의 실행 결과 요약. 이벤트 본문은 없다.
      *
      * @param deadlineReached 호출 기한에 닿아 새 임대를 멈췄는가
+     * @param emptyClaimLimitReached 조회 상한에 걸린 빈 claim이 {@link #MAX_EMPTY_CAPPED_CLAIM_CALLS_PER_RUN}회에 닿아 멈췄는가.
+     *                               true면 색인을 끝까지 읽지 못했으므로 "할 일 없음"이 아니다
      */
     public record RunSummary(
             int claimed,
@@ -72,7 +74,16 @@ public final class OutboxRelayRunner {
             int leaseLostAfterFailure,
             int publishedRecordFailed,
             int failureRecordFailed,
-            boolean deadlineReached) {
+            boolean deadlineReached,
+            boolean emptyClaimLimitReached) {
+
+        /**
+         * 조회 한도를 다 쓰고도 한 건도 내보내지 못했는가. 막힌 항목 뒤에 정상 건이 남아 있을 수 있으므로 운영자가 봐야 한다.
+         * 빈 큐·정상 발행·기한 종료에서는 false다. 기한 종료는 {@code deadlineReached}로 따로 본다.
+         */
+        public boolean stalled() {
+            return emptyClaimLimitReached && published == 0;
+        }
     }
 
     /** 새로 받은 임대의 여유가 부족한 설정 오류. 이미 기록된 건은 그대로 두고, 그때까지의 요약을 담는다. */
@@ -127,7 +138,7 @@ public final class OutboxRelayRunner {
 
     /**
      * 최대 {@code limit}건을 한 건씩 임대해 발행하고 건마다 결과를 기록한다.
-     * 임대할 건이 없으면 전부 0인 요약을 돌려준다.
+     * 임대할 건이 없으면 전부 0인 요약을 돌려준다. 건수가 전부 0이어도 {@link RunSummary#stalled()}가 true면 할 일이 없는 것이 아니다.
      *
      * @throws LeaseMarginConfigurationException 새 임대의 여유가 부족할 때
      */
@@ -170,6 +181,8 @@ public final class OutboxRelayRunner {
                 break;
             }
         }
+        // 위의 break는 모두 이 값이 한도보다 작을 때만 일어난다. 따라서 기한 종료·빈 큐·인터럽트와 겹치지 않는다.
+        tally.emptyClaimLimitReached = emptyCappedCalls >= MAX_EMPTY_CAPPED_CLAIM_CALLS_PER_RUN;
         return tally.summary();
     }
 
@@ -265,10 +278,12 @@ public final class OutboxRelayRunner {
         int publishedRecordFailed;
         int failureRecordFailed;
         boolean deadlineReached;
+        boolean emptyClaimLimitReached;
 
         RunSummary summary() {
             return new RunSummary(claimed, published, retried, permanentFailed, dead, leaseLostAfterPublish,
-                    leaseLostAfterFailure, publishedRecordFailed, failureRecordFailed, deadlineReached);
+                    leaseLostAfterFailure, publishedRecordFailed, failureRecordFailed, deadlineReached,
+                    emptyClaimLimitReached);
         }
     }
 }

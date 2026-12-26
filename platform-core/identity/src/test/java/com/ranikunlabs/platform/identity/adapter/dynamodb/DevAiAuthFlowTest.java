@@ -45,7 +45,7 @@ class DevAiAuthFlowTest {
     static final String ISSUER = "urn:test:issuer";
     static final String AUDIENCE = "test-audience";
 
-    private static final String[] BASE = {
+    static final String[] BASE = {
             "platform.identity.store=dynamodb",
             "platform.identity.account-status.enabled=true",
             "platform.identity.account-status.region=ap-northeast-2",
@@ -62,6 +62,8 @@ class DevAiAuthFlowTest {
             "platform.identity.dev-ai-auth.email-key-id=k1",
             "platform.identity.dev-ai-auth.allowed-origins[0]=https://fe.example.test",
             "platform.identity.dev-ai-auth.sender=dev",
+                            "platform.identity.dev-ai-auth.terms=1.0|2020-01-01|reagree",
+                            "platform.identity.dev-ai-auth.privacy-notice-version=1.0",
             "platform.identity.dev-ai-auth.pending-window-seconds=86400",
             "platform.identity.dev-ai-auth.code-ttl-seconds=600",
             "platform.identity.dev-ai-auth.max-attempts=3",
@@ -107,17 +109,11 @@ class DevAiAuthFlowTest {
         }
 
         String signupAndVerify(DevAiAuthServices s, String loginId, String email) {
-            assertThat(s.signup().signup(loginId, email, "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(s.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED)).isInstanceOf(DevAiSignupService.Created.class);
             assertThat(s.verification().request(loginId)).isEqualTo(RequestResult.ACCEPTED);
             String code = DevMailboxes.of(s).peek(email.toLowerCase()).orElseThrow();
             assertThat(s.verification().confirm(loginId, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
             return code;
-        }
-
-        /** 가입·인증 뒤 운영자 부여 결과를 흉내 낸다(테스트 전용 DB 설정). 이메일 인증만으로는 자격이 생기지 않는다(RPL-446). */
-        void signupVerifyAndOperatorGrant(DevAiAuthServices services, String loginId, String email) {
-            signupAndVerify(services, loginId, email);
-            db.setAttribute(STATUS, Map.of("accountId", s(accountOf(loginId).toString())), "devAiAccess", s("GRANTED"));
         }
 
         UUID accountOf(String loginId) {
@@ -141,6 +137,12 @@ class DevAiAuthFlowTest {
         return AttributeValue.builder().n(Long.toString(v)).build();
     }
 
+    /** 비밀번호 로그인은 통일된 실패로 끝나고, 그 이유가 자격 거부임은 세션 열기로 따로 확인한다(RPL-627). */
+    static void assertLoginDenied(DevAiAuthServices services, UUID account, String loginId) {
+        assertThat(services.session().login(loginId, "correct-horse")).isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
+        assertThat(services.session().openSession(account)).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+    }
+
     // ---- 정상 흐름 ---------------------------------------------------------------
 
     @Test
@@ -150,11 +152,8 @@ class DevAiAuthFlowTest {
             env.signupAndVerify(services, "Alice.Dev", "Alice@Example.com");
             UUID account = env.accountOf("alice.dev");
             assertThat(env.status(account).get("accountStatus").s()).isEqualTo("ACTIVE");
-            // 이메일 인증은 자격을 자동 부여하지 않는다(RPL-446). 권한 없는 ACTIVE 계정은 기존 권한 없음 응답을 받는다.
-            assertThat(env.status(account)).doesNotContainKey("devAiAccess");
-            assertThat(services.session().login("ALICE.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
-            // 운영자 부여 결과를 흉내 낸다(테스트 전용 DB 설정). 이 뒤에만 로그인이 열린다.
-            env.db.setAttribute(STATUS, Map.of("accountId", s(account.toString())), "devAiAccess", s("GRANTED"));
+            // Open Beta: 이메일 인증을 마치면 운영자 승인 없이 자격이 있고 바로 로그인된다(RPL-446).
+            assertThat(env.status(account).get("devAiAccess").s()).isEqualTo("GRANTED");
 
             var login = services.session().login("ALICE.dev", "correct-horse");
             assertThat(login).isInstanceOf(LoginSuccess.class);
@@ -177,11 +176,11 @@ class DevAiAuthFlowTest {
     void accessTokenHasOnlyTheDevAiClaimsAndLivesExactly30Minutes() {
         Env env = new Env();
         env.with(services -> {
-            env.signupVerifyAndOperatorGrant(services, "bob.dev", "bob@example.com");
+            env.signupAndVerify(services, "bob.dev", "bob@example.com");
             LoginSuccess ok = (LoginSuccess) services.session().login("bob.dev", "correct-horse");
             Claims claims = Jwts.parser().verifyWith(Keys.hmacShaKeyFor(env.signingKey)).build()
                     .parseSignedClaims(ok.access().value()).getPayload();
-            assertThat(claims.keySet()).containsExactlyInAnyOrder("iss", "aud", "sub", "jti", "iat", "exp");
+            assertThat(claims.keySet()).containsExactlyInAnyOrder("iss", "aud", "sub", "jti", "iat", "exp", "login_at", "login_method", "login_ref");
             assertThat(claims.getIssuer()).isEqualTo(ISSUER);
             assertThat(claims.getAudience()).containsExactly(AUDIENCE);
             assertThat(claims.getSubject()).isEqualTo(env.accountOf("bob.dev").toString());
@@ -225,11 +224,11 @@ class DevAiAuthFlowTest {
     void duplicateLoginIdOrEmailIsOneIndistinguishableConflict() {
         Env env = new Env();
         env.with(services -> {
-            assertThat(services.signup().signup("dave.dev", "dave@example.com", "correct-horse"))
+            assertThat(services.signup().signup("dave.dev", "dave@example.com", "correct-horse", DevMailboxes.AGREED))
                     .isInstanceOf(DevAiSignupService.Created.class);
-            assertThat(services.signup().signup("DAVE.dev", "other@example.com", "correct-horse"))
+            assertThat(services.signup().signup("DAVE.dev", "other@example.com", "correct-horse", DevMailboxes.AGREED))
                     .isInstanceOf(DevAiSignupService.Conflict.class);
-            assertThat(services.signup().signup("dave.two", " Dave@Example.com ", "correct-horse"))
+            assertThat(services.signup().signup("dave.two", " Dave@Example.com ", "correct-horse", DevMailboxes.AGREED))
                     .isInstanceOf(DevAiSignupService.Conflict.class);
             // 겹침은 응답으로 알리지 않고 그 이메일 주소로 가는 안내로만 전달한다. 새 가입에는 안내가 없다.
             assertThat(DevMailboxes.of(services).noticeCount("other@example.com")).isEqualTo(1);
@@ -238,9 +237,9 @@ class DevAiAuthFlowTest {
             // 겹친 요청은 계정도 코드도 만들지 않는다.
             assertThat(services.verification().request("dave.two")).isEqualTo(RequestResult.ACCEPTED);
             assertThat(DevMailboxes.of(services).sentCount("dave@example.com")).isZero();
-            assertThat(services.signup().signup("x", "x@example.com", "correct-horse"))
+            assertThat(services.signup().signup("x", "x@example.com", "correct-horse", DevMailboxes.AGREED))
                     .isInstanceOf(DevAiSignupService.InvalidInput.class);
-            assertThat(services.signup().signup("erin.dev", "no-at-sign", "correct-horse"))
+            assertThat(services.signup().signup("erin.dev", "no-at-sign", "correct-horse", DevMailboxes.AGREED))
                     .isInstanceOf(DevAiSignupService.InvalidInput.class);
         });
     }
@@ -249,7 +248,7 @@ class DevAiAuthFlowTest {
     void wrongCodesExhaustAttemptsAndThenEvenTheRightCodeIsRejected() {
         Env env = new Env();
         env.with(services -> {
-            services.signup().signup("fay.dev", "fay@example.com", "correct-horse");
+            services.signup().signup("fay.dev", "fay@example.com", "correct-horse", DevMailboxes.AGREED);
             services.verification().request("fay.dev");
             String right = DevMailboxes.of(services).peek("fay@example.com").orElseThrow();
             String wrong = right.equals("000000") ? "000001" : "000000";
@@ -259,7 +258,7 @@ class DevAiAuthFlowTest {
             assertThat(services.verification().confirm("fay.dev", right)).isEqualTo(ConfirmOutcome.REJECTED);
             assertThat(env.status(env.accountOf("fay.dev")).get("accountStatus").s()).isEqualTo("INACTIVE");
             // 인증 전에는 로그인도 거부된다.
-            assertThat(services.session().login("fay.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertLoginDenied(services, env.accountOf("fay.dev"), "fay.dev");
         });
     }
 
@@ -267,7 +266,7 @@ class DevAiAuthFlowTest {
     void expiredCodeIsRejectedAndRequestForUnknownAccountLooksTheSame() {
         Env env = new Env();
         env.with(services -> {
-            services.signup().signup("gus.dev", "gus@example.com", "correct-horse");
+            services.signup().signup("gus.dev", "gus@example.com", "correct-horse", DevMailboxes.AGREED);
             services.verification().request("gus.dev");
             String code = DevMailboxes.of(services).peek("gus@example.com").orElseThrow();
             env.clock.now = env.clock.now.plusSeconds(601);
@@ -283,7 +282,7 @@ class DevAiAuthFlowTest {
     void reusedRefreshRevokesTheWholeFamily() {
         Env env = new Env();
         env.with(services -> {
-            env.signupVerifyAndOperatorGrant(services, "hal.dev", "hal@example.com");
+            env.signupAndVerify(services, "hal.dev", "hal@example.com");
             LoginSuccess login = (LoginSuccess) services.session().login("hal.dev", "correct-horse");
             String r2 = ((RefreshSuccess) services.session().refresh(login.refreshToken())).refreshToken();
             // 이미 소비된 r1을 다시 낸다(탈취 시나리오). Grace는 없다.
@@ -297,7 +296,7 @@ class DevAiAuthFlowTest {
     void idleExpiryAfter30DaysRejectsRefresh() {
         Env env = new Env();
         env.with(services -> {
-            env.signupVerifyAndOperatorGrant(services, "ivy.dev", "ivy@example.com");
+            env.signupAndVerify(services, "ivy.dev", "ivy@example.com");
             LoginSuccess login = (LoginSuccess) services.session().login("ivy.dev", "correct-horse");
             env.clock.now = env.clock.now.plusSeconds(30L * 86_400 + 1);
             assertThat(services.session().refresh(login.refreshToken())).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
@@ -308,12 +307,12 @@ class DevAiAuthFlowTest {
     void suspendedAccountCannotRefreshOrLogin() {
         Env env = new Env();
         env.with(services -> {
-            env.signupVerifyAndOperatorGrant(services, "jon.dev", "jon@example.com");
+            env.signupAndVerify(services, "jon.dev", "jon@example.com");
             LoginSuccess login = (LoginSuccess) services.session().login("jon.dev", "correct-horse");
             UUID account = env.accountOf("jon.dev");
             env.db.setAttribute(STATUS, Map.of("accountId", s(account.toString())), "accountStatus", s("SUSPENDED"));
             assertThat(services.session().refresh(login.refreshToken())).isInstanceOf(DevAiSessionService.RefreshInvalidGrant.class);
-            assertThat(services.session().login("jon.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertLoginDenied(services, env.accountOf("jon.dev"), "jon.dev");
         });
     }
 
@@ -342,7 +341,7 @@ class DevAiAuthFlowTest {
             env.db.setAttribute(STATUS, key, "devAiAccess", s("REVOKED"));
             long versionBefore = Long.parseLong(env.status(account).get("version").n());
 
-            assertThat(services.session().login("lee.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertLoginDenied(services, env.accountOf("lee.dev"), "lee.dev");
             assertThat(env.status(account).get("devAiAccess").s()).isEqualTo("REVOKED");
             assertThat(Long.parseLong(env.status(account).get("version").n())).isEqualTo(versionBefore);
         });
@@ -358,7 +357,7 @@ class DevAiAuthFlowTest {
             env.db.putRaw(STATUS, Map.of("accountId", s(account.toString()), "accountStatus", s("ACTIVE"), "version", n(5)));
             env.db.putRaw(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT"), "createdAt", n(1)));
 
-            assertThat(services.session().login("max.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertLoginDenied(services, env.accountOf("max.dev"), "max.dev");
             assertThat(env.status(account)).doesNotContainKey("devAiAccess");
             assertThat(env.status(account).get("version").n()).isEqualTo("5");
             assertThat(env.db.item(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT"))))
@@ -376,7 +375,7 @@ class DevAiAuthFlowTest {
             env.db.putRaw(STATUS, Map.of("accountId", s(account.toString()), "accountStatus", s("ACTIVE"), "version", n(5)));
             env.db.remove(IDENTITY, Map.of("pk", s("GRANT_PENDING#" + account), "sk", s("GRANT")));
 
-            assertThat(services.session().login("nan.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertLoginDenied(services, env.accountOf("nan.dev"), "nan.dev");
             assertThat(env.status(account)).doesNotContainKey("devAiAccess");
         });
     }
@@ -385,12 +384,12 @@ class DevAiAuthFlowTest {
     void openRevokePendingBlocksLoginAndRefresh() {
         Env env = new Env();
         env.with(services -> {
-            env.signupVerifyAndOperatorGrant(services, "oli.dev", "oli@example.com");
+            env.signupAndVerify(services, "oli.dev", "oli@example.com");
             LoginSuccess login = (LoginSuccess) services.session().login("oli.dev", "correct-horse");
             UUID account = env.accountOf("oli.dev");
             env.db.putRaw(IDENTITY, Map.of("pk", s("REVOKE_PENDING#" + account), "sk", s("REVOKE"), "createdAt", n(1)));
             assertThat(services.session().refresh(login.refreshToken())).isInstanceOf(DevAiSessionService.RefreshNotGranted.class);
-            assertThat(services.session().login("oli.dev", "correct-horse")).isInstanceOf(DevAiSessionService.LoginNotGranted.class);
+            assertLoginDenied(services, env.accountOf("oli.dev"), "oli.dev");
         });
     }
 
@@ -402,7 +401,7 @@ class DevAiAuthFlowTest {
     void concurrentWrongConfirmsNeverExceedTheAttemptCapAndTheRightCodeStaysRejected() {
         Env env = new Env();
         env.with(services -> {
-            services.signup().signup("ken.dev", "ken@example.com", "correct-horse");
+            services.signup().signup("ken.dev", "ken@example.com", "correct-horse", DevMailboxes.AGREED);
             services.verification().request("ken.dev");
             String right = DevMailboxes.of(services).peek("ken@example.com").orElseThrow();
             String wrong = right.equals("000000") ? "000001" : "000000";
@@ -433,7 +432,7 @@ class DevAiAuthFlowTest {
     void reissueDoesNotResetTheAccumulatedAttempts() {
         Env env = new Env();
         env.with(services -> {
-            services.signup().signup("lia.dev", "lia@example.com", "correct-horse");
+            services.signup().signup("lia.dev", "lia@example.com", "correct-horse", DevMailboxes.AGREED);
             services.verification().request("lia.dev");
             String first = DevMailboxes.of(services).peek("lia@example.com").orElseThrow();
             String wrong = first.equals("000000") ? "000001" : "000000";
@@ -459,7 +458,7 @@ class DevAiAuthFlowTest {
         Env env = new Env();
         env.with(services -> {
             var mailbox = DevMailboxes.of(services);
-            services.signup().signup("mia.dev", "mia@example.com", "correct-horse");
+            services.signup().signup("mia.dev", "mia@example.com", "correct-horse", DevMailboxes.AGREED);
             services.verification().request("mia.dev");
             String first = mailbox.peek("mia@example.com").orElseThrow();
             String wrong = first.equals("000000") ? "000001" : "000000";
@@ -496,7 +495,7 @@ class DevAiAuthFlowTest {
         Env env = new Env();
         env.with(services -> {
             var mailbox = DevMailboxes.of(services);
-            services.signup().signup("olga.dev", "olga@example.com", "correct-horse");
+            services.signup().signup("olga.dev", "olga@example.com", "correct-horse", DevMailboxes.AGREED);
             services.verification().request("olga.dev");
             String first = mailbox.peek("olga@example.com").orElseThrow();
             String wrong = first.equals("000000") ? "000001" : "000000";
@@ -544,7 +543,7 @@ class DevAiAuthFlowTest {
         Env env = new Env();
         env.with(services -> {
             var mailbox = DevMailboxes.of(services);
-            services.signup().signup("nora.dev", "nora@example.com", "correct-horse");
+            services.signup().signup("nora.dev", "nora@example.com", "correct-horse", DevMailboxes.AGREED);
             spendEmailCap(env, services, "nora.dev", "nora@example.com");
             assertThat(mailbox.sentCount("nora@example.com")).isEqualTo(4);
             String last = mailbox.peek("nora@example.com").orElseThrow();
@@ -566,7 +565,7 @@ class DevAiAuthFlowTest {
         Env env = new Env();
         env.with(services -> {
             var mailbox = DevMailboxes.of(services);
-            services.signup().signup("pia.dev", "pia@example.com", "correct-horse");
+            services.signup().signup("pia.dev", "pia@example.com", "correct-horse", DevMailboxes.AGREED);
             // 가입 대기 1시간 안에 9회 사용(계정 제한을 넘을 때마다 시간을 넘긴다)
             for (int round = 0; round < 3; round++) {
                 services.verification().request("pia.dev");
@@ -578,7 +577,7 @@ class DevAiAuthFlowTest {
             }
             // 가입 대기 만료 뒤 같은 이메일로 새 로그인 ID 재가입(잠금 인수)
             env.clock.now = env.clock.now.plusSeconds(3_600 - 3 * 901 + 1);
-            assertThat(services.signup().signup("quinn.dev", "pia@example.com", "correct-horse"))
+            assertThat(services.signup().signup("quinn.dev", "pia@example.com", "correct-horse", DevMailboxes.AGREED))
                     .isInstanceOf(DevAiSignupService.Created.class);
             services.verification().request("quinn.dev");
             assertThat(mailbox.sentCount("pia@example.com")).as("10번째 시도 전 한 번은 허용").isEqualTo(4);
@@ -597,7 +596,7 @@ class DevAiAuthFlowTest {
         Env env = new Env();
         env.with(services -> {
             var mailbox = DevMailboxes.of(services);
-            services.signup().signup("rhea.dev", "rhea@example.com", "correct-horse");
+            services.signup().signup("rhea.dev", "rhea@example.com", "correct-horse", DevMailboxes.AGREED);
             long windowStart = env.clock.now.getEpochSecond(); // 첫 확인 시도 시각(기간 시작)과 같은 쪽으로 맞춘다
             spendEmailCap(env, services, "rhea.dev", "rhea@example.com");
             env.clock.now = Instant.ofEpochSecond(windowStart + 86_399);
@@ -615,7 +614,7 @@ class DevAiAuthFlowTest {
     void lockoutLengthIsConfigurableAndDefaultsToFifteenMinutes() {
         Env env = new Env();
         env.with(services -> {
-            services.signup().signup("ned.dev", "ned@example.com", "correct-horse");
+            services.signup().signup("ned.dev", "ned@example.com", "correct-horse", DevMailboxes.AGREED);
             services.verification().request("ned.dev");
             String wrong = DevMailboxes.of(services).peek("ned@example.com").orElseThrow().equals("000000") ? "000001" : "000000";
             for (int i = 0; i < 3; i++) {
@@ -686,7 +685,7 @@ class DevAiAuthFlowTest {
     void everyVerificationRequestBranchReturnsOnlyAfterTheSameFloor() {
         Env env = new Env();
         env.with(services -> {
-            services.signup().signup("pia.dev", "pia@example.com", "correct-horse");
+            services.signup().signup("pia.dev", "pia@example.com", "correct-horse", DevMailboxes.AGREED);
             long start = env.timing.now;
             services.verification().request("nobody.dev");
             assertThat(env.timing.now - start).as("없는 ID").isEqualTo(FLOOR_NANOS);
@@ -708,7 +707,7 @@ class DevAiAuthFlowTest {
     void everyVerificationConfirmBranchReturnsOnlyAfterTheSameFloor() {
         Env env = new Env();
         env.with(services -> {
-            services.signup().signup("qui.dev", "qui@example.com", "correct-horse");
+            services.signup().signup("qui.dev", "qui@example.com", "correct-horse", DevMailboxes.AGREED);
             services.verification().request("qui.dev");
             String real = DevMailboxes.of(services).peek("qui@example.com").orElseThrow();
             String wrong = real.equals("000000") ? "000001" : "000000";
@@ -752,7 +751,7 @@ class DevAiAuthFlowTest {
 
     private static com.ranikunlabs.platform.identity.DevAiAuthProperties defaults() {
         return new com.ranikunlabs.platform.identity.DevAiAuthProperties(true, "dev", "t", "i", "a", "s", "e", "k",
-                java.util.List.of("https://o"), null, "dev", null, 1L, 1L, 1, 1L, null, null, null, null, null, null);
+                java.util.List.of("https://o"), null, "dev", null, 1L, 1L, 1, 1L, null, null, null, null, null, null, null, null, null, null);
     }
 
     @Test
@@ -768,9 +767,9 @@ class DevAiAuthFlowTest {
     void staleOldPendingAccountGetsNoMailAfterAnotherAccountTookTheEmailLock() {
         Env env = new Env();
         env.with(services -> {
-            assertThat(services.signup().signup("max.dev", "same@example.com", "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(services.signup().signup("max.dev", "same@example.com", "correct-horse", DevMailboxes.AGREED)).isInstanceOf(DevAiSignupService.Created.class);
             env.clock.now = env.clock.now.plusSeconds(86_400 + 5);
-            assertThat(services.signup().signup("max.two", "same@example.com", "correct-horse")).isInstanceOf(DevAiSignupService.Created.class);
+            assertThat(services.signup().signup("max.two", "same@example.com", "correct-horse", DevMailboxes.AGREED)).isInstanceOf(DevAiSignupService.Created.class);
             assertThat(services.verification().request("max.dev")).isEqualTo(RequestResult.ACCEPTED);
             assertThat(DevMailboxes.of(services).peek("same@example.com")).isEmpty();
             assertThat(services.verification().request("max.two")).isEqualTo(RequestResult.ACCEPTED);

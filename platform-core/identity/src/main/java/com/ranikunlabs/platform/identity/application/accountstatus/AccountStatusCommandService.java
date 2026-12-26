@@ -19,10 +19,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Instant;
+import java.util.EnumSet;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -55,6 +58,41 @@ public class AccountStatusCommandService {
         ALREADY_REVOKED,
         NOT_GRANTED,
         NOT_FOUND
+    }
+
+    /** 운영자 상태 변경 명령. 열어 둔 전이는 여기 적힌 것뿐이다. WITHDRAWN에서 나가는 전이는 없다(계약 §3.3, 부록 N.1). */
+    public enum OperatorStatusCommand {
+        SUSPEND(AccountStatus.SUSPENDED, EnumSet.of(AccountStatus.ACTIVE)),
+        UNSUSPEND(AccountStatus.ACTIVE, EnumSet.of(AccountStatus.SUSPENDED)),
+        /** 탈퇴 처리(부록 N.2 W2). 되돌릴 수 없다. 미인증(INACTIVE) 계정은 대상이 아니다(부록 N.3). */
+        WITHDRAW(AccountStatus.WITHDRAWN, EnumSet.of(AccountStatus.ACTIVE, AccountStatus.SUSPENDED));
+
+        private final AccountStatus next;
+        private final Set<AccountStatus> from;
+
+        OperatorStatusCommand(AccountStatus next, Set<AccountStatus> from) {
+            this.next = next;
+            this.from = from;
+        }
+
+        /** 이 상태에서 실행했을 때의 결과. 확인 모드와 실행이 같은 규칙을 쓴다. */
+        public OperatorStatusResult judge(AccountStatus current) {
+            if (current == next) {
+                return OperatorStatusResult.ALREADY_DONE;
+            }
+            return from.contains(current) ? OperatorStatusResult.CHANGED : OperatorStatusResult.NOT_ALLOWED;
+        }
+    }
+
+    public enum OperatorStatusResult {
+        CHANGED,
+        /** 이미 목표 상태다. 상태를 쓰지 않았고 감사도 남기지 않았다. */
+        ALREADY_DONE,
+        /** 지금 상태에서는 할 수 없는 변경이거나 Dev AI 가입 기록이 없는 계정이다. 쓰지 않았다. */
+        NOT_ALLOWED,
+        NOT_FOUND,
+        /** 확인했던 version과 지금 version이 다르다. 쓰지 않았다. */
+        VERSION_CHANGED
     }
 
     /** 운영자 재부여 결과. PENDING_REVOKE_OPEN은 미완료 회수 표식 때문에 거부됐다는 뜻이다. */
@@ -158,13 +196,14 @@ public class AccountStatusCommandService {
      * 운영자 회수 진입점(DynamoDB 저장소). CLI는 이 메서드만 부른다.
      *
      * <p>입력 검증은 부여 서비스와 같다. 운영자는 검증된 principal ARN이어야 하고, 사유는 1~200자이며 제어 문자·글자 방향 문자·@를 쓰지 않는다.
-     * 검증은 저장소를 읽기 전에 한다. 계정을 읽은 뒤 GRANTED일 때만 회수 Transact를 쓴다. 쓰기가 조건으로 실패하면 다시 읽고
+     * 검증은 저장소를 읽기 전에 한다. 계정을 읽은 뒤 GRANTED이거나 값이 없을 때 회수 Transact를 쓴다. 쓰기가 조건으로 실패하면 다시 읽고
      * 상한까지 재시도한다. 회수와 감사는 한 Transact라 함께 남거나 함께 실패한다.
      *
      * <ul>
-     *   <li>{@link OperatorRevokeResult#REVOKED}: 이번 호출이 회수했다(감사 1건).</li>
+     *   <li>{@link OperatorRevokeResult#REVOKED}: 이번 호출이 회수했다(감사 1건). 값이 없던 Dev AI 계정(이메일 인증 전 포함)도 해당하며,
+     *       이후 인증해도 자격이 생기지 않는다.</li>
      *   <li>{@link OperatorRevokeResult#ALREADY_REVOKED}: 이미 회수된 상태다. 쓰지 않고 감사도 남기지 않는다(멱등).</li>
-     *   <li>{@link OperatorRevokeResult#NOT_GRANTED}: 부여된 적이 없다(값 없음 또는 알 수 없는 값). 쓰지 않는다.</li>
+     *   <li>{@link OperatorRevokeResult#NOT_GRANTED}: 회수를 쓰지 않았다. 알 수 없는 값이거나, 값이 없고 Dev AI 가입 기록도 없는 다른 제품 계정이다.</li>
      *   <li>{@link OperatorRevokeResult#NOT_FOUND}: 계정 항목이 없다. 만들지 않는다.</li>
      * </ul>
      *
@@ -192,7 +231,7 @@ public class AccountStatusCommandService {
                 }
                 continue;
             }
-            if (!GRANTED.equals(stored.devAiAccess())) {
+            if (stored.devAiAccess() != null && !GRANTED.equals(stored.devAiAccess())) {
                 return OperatorRevokeResult.NOT_GRANTED;
             }
             long newMcpRevokedAfter = Math.max(orZero(stored.mcpRevokedAfter()), target());
@@ -203,9 +242,101 @@ public class AccountStatusCommandService {
                 closeAfterOperatorRevoke(accountId, stored.version() + 1);
                 return OperatorRevokeResult.REVOKED;
             }
+            if (result == WriteResult.NOT_DEV_AI_ACCOUNT) {
+                return OperatorRevokeResult.NOT_GRANTED;
+            }
             // 조건 실패는 부여·회수·버전 변화 중 하나다. 다시 읽어 판정한다.
         }
         log.error("dev AI operator revoke kept conflicting; attempts={} accountRef={}", MAX_CONDITION_ATTEMPTS, accountRef(accountId));
+        throw new AccountStatusMirrorConflictException(MAX_CONDITION_ATTEMPTS);
+    }
+
+    /**
+     * 운영자 상태 변경 진입점(정지, 정지 해제, 탈퇴 처리). 입력 검증과 재시도 규칙은 {@link #revokeDevAiByOperator}와 같다.
+     *
+     * <p>저장소 장애는 예외로 보낸다. 쓰기 결과를 모를 수 있어도 같은 명령을 다시 실행하면 ALREADY_DONE으로 끝난다.
+     * 탈퇴 처리는 자격도 회수하므로, 열려 있던 회수 표식을 함께 닫는다. 다시 실행하면 남은 표식을 닫는다.
+     *
+     * @param expectedVersion 확인 모드에서 본 version. null이면 확인하지 않는다. 되돌릴 수 없는 WITHDRAW에는 반드시 필요하다
+     * @throws IllegalArgumentException 운영자 ARN, 사유, version이 맞지 않을 때(저장소를 읽기 전에 던진다)
+     * @throws AccountStatusMirrorConflictException 조건 재시도가 상한을 넘을 때(503 대상)
+     */
+    public OperatorStatusResult changeStatusByOperator(
+            UUID accountId, OperatorStatusCommand command, String operator, String reason, Long expectedVersion) {
+        return changeStatusByOperator(accountId, command, operator, reason, expectedVersion, null);
+    }
+
+    /**
+     * 백업을 탈퇴 전 시점으로 복원한 계정에 탈퇴를 다시 적용할 때 쓰는 값(계약 부록 N.5의 4). 삭제 대장에서 옮긴다.
+     *
+     * @param ticket      삭제 접수 번호({@code DSR-YYYYMMDD-NNNN})
+     * @param withdrawnAt 대장에 적힌 처음 탈퇴 시각
+     */
+    public record RestoredWithdrawal(String ticket, Instant withdrawnAt) {
+
+        private static final java.util.regex.Pattern TICKET = java.util.regex.Pattern.compile("DSR-[0-9]{8}-[0-9]{4}");
+
+        public RestoredWithdrawal {
+            Objects.requireNonNull(withdrawnAt);
+            if (ticket == null || !TICKET.matcher(ticket).matches()) {
+                throw new IllegalArgumentException("ticket must be DSR-YYYYMMDD-NNNN");
+            }
+        }
+    }
+
+    /**
+     * @param restored 복원된 계정에 처음 탈퇴 시각을 다시 적용할 때만 준다. WITHDRAW에서만 받고, 과거 시각이어야 한다. 두 마커는
+     *                 평소처럼 지금 시각으로 올린다. 감사 기록의 시각도 지금이고 동작 이름과 사유에 복원 재적용임을 남긴다
+     */
+    public OperatorStatusResult changeStatusByOperator(UUID accountId, OperatorStatusCommand command, String operator,
+                                                       String reason, Long expectedVersion, RestoredWithdrawal restored) {
+        Objects.requireNonNull(accountId);
+        if (restored != null && (command != OperatorStatusCommand.WITHDRAW || !restored.withdrawnAt().isBefore(clock.instant()))) {
+            throw new IllegalArgumentException("a restored withdrawal needs WITHDRAW and a past time");
+        }
+        if (!DevAiAccessService.isValidOperator(operator)) {
+            throw new IllegalArgumentException("operator must be a verified principal ARN");
+        }
+        if (command == OperatorStatusCommand.WITHDRAW && expectedVersion == null) {
+            throw new IllegalArgumentException("withdraw needs the version seen in confirm mode");
+        }
+        String checkedReason = checkReason(reason);
+        for (int attempt = 1; attempt <= MAX_CONDITION_ATTEMPTS; attempt++) {
+            Optional<AccountStatusMirror> read = store.read(accountId);
+            if (read.isEmpty()) {
+                return OperatorStatusResult.NOT_FOUND;
+            }
+            AccountStatusMirror stored = read.get();
+            OperatorStatusResult judged = command.judge(stored.status());
+            if (judged == OperatorStatusResult.ALREADY_DONE && command == OperatorStatusCommand.WITHDRAW) {
+                resolveRevokePending(accountId, stored.version());
+            }
+            if (judged != OperatorStatusResult.CHANGED) {
+                return judged;
+            }
+            if (expectedVersion != null && expectedVersion != stored.version()) {
+                return OperatorStatusResult.VERSION_CHANGED;
+            }
+            // 탈퇴 시각(감사 시각)과 폐기 시각은 같은 순간에서 계산한다. 따로 읽으면 초가 바뀔 때 탈퇴 시각이 더 늦을 수 있다.
+            Instant now = clock.instant();
+            WriteResult result = store.changeStatusByOperator(accountId, stored, command.next,
+                    now.getEpochSecond() + clockSkewSeconds,
+                    (restored == null ? now : restored.withdrawnAt()).getEpochSecond(),
+                    restored == null ? new Audit("DEV_AI_" + command.name(), now, operator, checkedReason)
+                            : new Audit("DEV_AI_WITHDRAW_RESTORED", now, operator,
+                                    "복원 재적용 " + restored.ticket() + ": " + checkedReason));
+            if (result == WriteResult.COMMITTED) {
+                if (command == OperatorStatusCommand.WITHDRAW) {
+                    closeAfterOperatorRevoke(accountId, stored.version() + 1);
+                }
+                return OperatorStatusResult.CHANGED;
+            }
+            if (result == WriteResult.NOT_DEV_AI_ACCOUNT) {
+                return OperatorStatusResult.NOT_ALLOWED;
+            }
+        }
+        log.error("account-status operator change kept conflicting; command={} attempts={} accountRef={}",
+                command, MAX_CONDITION_ATTEMPTS, accountRef(accountId));
         throw new AccountStatusMirrorConflictException(MAX_CONDITION_ATTEMPTS);
     }
 
@@ -333,7 +464,7 @@ public class AccountStatusCommandService {
     }
 
     /** 로그용 계정 참조. 감사 어댑터(Slf4jDevAiAuditAdapter.accountRef)와 같은 방식이다(UUID 소문자 SHA-256 앞 32자리). */
-    static String accountRef(UUID accountId) {
+    public static String accountRef(UUID accountId) {
         String canonical = accountId.toString().toLowerCase(Locale.ROOT);
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8));

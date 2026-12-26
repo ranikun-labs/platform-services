@@ -8,7 +8,7 @@
 
 - 해결할 문제: `DevAiAccessService.grant(accountId)`(Core, #94)는 있지만 부르는 곳이 없다. 운영자가 기존 Owner 계정에 Dev AI 이용 자격(`GRANTED`)을 줄 방법이 지금은 없다.
 - 추천: (b) 서비스 이미지와 분리된 별도 CLI 모듈. 운영자만 실행하며, 실행 권한을 서비스 배포 권한과 섞지 않는다.
-- 이번 산출물: 설계 문서와 운영자 CLI 모듈(`dev-ai-grant-cli`, RPL-447 수정 커밋). 자동 부여, DB 직접 수정, 공개 HTTP 운영자 API, 인증 우회는 만들지 않는다. 회수 CLI와 실제 DEV 값 채우기는 이번 범위 밖이다.
+- 이번 산출물: 설계 문서와 운영자 CLI 모듈(`dev-ai-grant-cli`, RPL-447 수정 커밋). 이 CLI 범위에서는 자동 부여(Open Beta 자동 부여는 RPL-446에서 가입 경로에 따로 구현), DB 직접 수정, 공개 HTTP 운영자 API, 인증 우회는 만들지 않는다. 회수 CLI와 실제 DEV 값 채우기는 이번 범위 밖이다.
 - 현재 실제 상태: 서비스 빈 `DevAiAccessService`는 `platform.identity.account-status.enabled=true`일 때만 생긴다(기본 OFF). 기본 설정에서 부여는 호출할 수 없다.
 
 ## 2. 진입 방식 비교

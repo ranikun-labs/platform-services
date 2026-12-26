@@ -33,17 +33,18 @@ import java.util.Set;
  * 설정으로만 등록돼 dynamodb 모드에서는 Bearer 인증도 컨트롤러도 없었다. 켜지는 조건은 Dev AI 인증 서비스 Bean이 있고
  * {@code platform.identity.dev-ai.consent-confirm.enabled=true}일 때뿐이다.
  *
- * <p>보안 체인(Order 2)은 두 경로만 맡는다: CORS(허용 Origin 정확 일치), Dev AI JWT 검증 + 계정 ACTIVE·GRANTED·회수 표식 재확인
+ * <p>보안 체인(Order 2)은 동의 두 경로와 연결 확인 두 경로(부록 M.7.4)만 맡는다: CORS(허용 Origin 정확 일치), Dev AI JWT 검증 + 계정 ACTIVE·GRANTED·회수 표식 재확인
  * ({@link DevAiConsentBearerFilter}), 나머지 전부 인증 필요. 기존 auth.enabled 체인과 Gateway 블랙리스트는 건드리지 않는다.
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 @ConditionalOnBean(DevAiAuthConfiguration.DevAiAuthServices.class)
 @ConditionalOnProperty(name = "platform.identity.dev-ai.consent-confirm.enabled", havingValue = "true")
-@Import({DevAiConsentConfirmController.class, DevAiConsentTokenController.class})
+@Import({DevAiConsentConfirmController.class, DevAiConsentTokenController.class, DevAiConnectCodeController.class})
 public class DevAiConsentHttpConfiguration {
 
-    private static final Set<String> PATHS = Set.of(DevAiConsentTokenController.PATH, DevAiConsentConfirmController.PATH);
+    private static final Set<String> PATHS = Set.of(DevAiConsentTokenController.PATH, DevAiConsentConfirmController.PATH,
+            DevAiConnectCodeController.REQUEST, DevAiConnectCodeController.CONFIRM);
 
     /**
      * auth.enabled(Redis·JPA 제품 Bearer)와 함께 켜면 동의 경로의 인증 방식이 바뀐다(제품 Bearer는 401, client 표가 비면 400). 두 기능을
@@ -87,7 +88,10 @@ public class DevAiConsentHttpConfiguration {
                 .addFilterAfter(new DevAiRequestBodyLimitFilter(), CorsFilter.class)
                 .addFilterAfter(new DevAiIpRateLimitFilter(Map.of(
                         DevAiConsentTokenController.PATH, DevAiAuthHttpConfiguration.bucket("consent", rateLimit.consent()),
-                        DevAiConsentConfirmController.PATH, DevAiAuthHttpConfiguration.bucket("consent", rateLimit.consent())),
+                        DevAiConsentConfirmController.PATH, DevAiAuthHttpConfiguration.bucket("consent", rateLimit.consent()),
+                        // 연결 확인은 동의와 같은 한도를 각자의 버킷으로 쓴다(새 설정 없음).
+                        DevAiConnectCodeController.REQUEST, DevAiAuthHttpConfiguration.bucket("connect-code-request", rateLimit.consent()),
+                        DevAiConnectCodeController.CONFIRM, DevAiAuthHttpConfiguration.bucket("connect-code-confirm", rateLimit.consent())),
                         Set.of(), limiter, rateLimit.requireClientIp()), CorsFilter.class)
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))

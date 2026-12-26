@@ -35,8 +35,9 @@ import java.util.regex.Pattern;
  *       프록시를 거치면 sourceIp가 프록시 주소가 되어 모든 사용자가 한 버킷을 공유한다. 이 구현은 그 경우를 막지 못한다.</li>
  *   <li>OPTIONS(CORS preflight)는 세지 않는다. 제외 목록(logout, Google callback)은 세지 않고 통과시킨다.</li>
  *   <li>저장소 장애는 503으로 거부한다(fail-closed).</li>
- *   <li>{@code requireClientIp}가 켜져 있으면(Lambda 프로필) 클라이언트 주소가 없거나 루프백·미지정·해석 불가일 때
- *       계수하지 않고 503으로 거부한다. 주소가 없는 요청이 전원 한 버킷을 공유하는 것을 막는다(RPL-450).</li>
+ *   <li>{@code requireClientIp}가 켜져 있으면(Lambda 프로필) 클라이언트 주소가 없거나 공개 주소가 아니거나 해석할 수
+ *       없을 때 계수하지 않고 503으로 거부한다. 여러 사람이 한 버킷을 공유하는 것을 막는다(RPL-450, RPL-557).
+ *       앞단에 프록시를 두게 되면 신뢰 경계와 클라이언트 주소 판별을 다시 검증한다.</li>
  *   <li>응답 본문은 고정 오류 코드만 쓴다. 계정 존재 여부·IP·한도 값은 싣지 않는다. 로그에는 버킷 이름과 예외 종류만 남긴다.</li>
  * </ul>
  */
@@ -161,7 +162,8 @@ final class DevAiIpRateLimitFilter extends OncePerRequestFilter {
 
     /**
      * 계수에 쓸 수 있는 원격 주소인지 판정한다. null·빈 값·IP 리터럴이 아닌 값·루프백(127.0.0.0/8, ::1, ::ffff:127.x)·
-     * 미지정(0.0.0.0, ::)은 거부한다. 루프백은 identity 없는 이벤트(payload 2.0, Function URL)에서 나오는 값이다.
+     * 미지정(0.0.0.0, ::)·사설(RFC 1918)·링크로컬·CGNAT(100.64.0.0/10)·ULA(fc00::/7)는 거부한다. IPv4-mapped IPv6는
+     * IPv4로 판정한다. 루프백은 identity 없는 이벤트(payload 2.0, Function URL)에서 나오는 값이다.
      */
     static boolean isUsableClientAddress(String address) {
         if (address == null || address.isBlank() || !IP_LITERAL.matcher(address).matches()) {
@@ -170,10 +172,18 @@ final class DevAiIpRateLimitFilter extends OncePerRequestFilter {
         try {
             // IP 리터럴이므로 DNS 조회 없이 파싱된다.
             InetAddress parsed = InetAddress.getByName(address);
-            return !parsed.isLoopbackAddress() && !parsed.isAnyLocalAddress();
+            return !parsed.isLoopbackAddress() && !parsed.isAnyLocalAddress() && !parsed.isSiteLocalAddress()
+                    && !parsed.isLinkLocalAddress() && !isCgnatOrUniqueLocal(parsed.getAddress());
         } catch (UnknownHostException invalid) {
             return false;
         }
+    }
+
+    /** {@link InetAddress}에 판정 메서드가 없는 두 대역: 100.64.0.0/10, fc00::/7. */
+    private static boolean isCgnatOrUniqueLocal(byte[] raw) {
+        return raw.length == 4
+                ? raw[0] == 100 && (raw[1] & 0xC0) == 0x40
+                : (raw[0] & 0xFE) == 0xFC;
     }
 
     private static void writeError(HttpServletResponse response, int status, String body) throws IOException {

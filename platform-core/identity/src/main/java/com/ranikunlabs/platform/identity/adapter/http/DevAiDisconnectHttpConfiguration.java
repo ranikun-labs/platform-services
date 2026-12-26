@@ -63,9 +63,16 @@ public class DevAiDisconnectHttpConfiguration {
     @Order(3)
     SecurityFilterChain devAiDisconnectSecurityFilterChain(
             HttpSecurity http, DevAiAuthProperties properties, DevAiAuthConfiguration.DevAiAuthServices services,
-            ObjectProvider<Clock> clockProvider, AccountStatusMirrorPort accountStatus) throws Exception {
+            ObjectProvider<Clock> clockProvider, AccountStatusMirrorPort accountStatus,
+            @org.springframework.beans.factory.annotation.Value("${PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE:}") String disconnectAudience)
+            throws Exception {
         var verifier = new DevAiAccessTokenVerifier(services.signingKeys(), properties.issuer(), properties.audience(),
                 clockProvider.getIfAvailable(Clock::systemUTC), properties.tokenClockSkewSeconds());
+        // 재동의가 필요한 이용자의 해제 전용 Access(부록 O.5)는 이 경로에서만 받는다.
+        var disconnectOnly = disconnectAudience.isBlank() ? null
+                : new DevAiAccessTokenVerifier(services.signingKeys(), properties.issuer(),
+                        com.ranikunlabs.platform.identity.adapter.devai.DevAiDisconnectAccessIssuer.requireAudience(disconnectAudience, properties.audience()),
+                        clockProvider.getIfAvailable(Clock::systemUTC), properties.tokenClockSkewSeconds());
         http
                 .securityMatcher(PATHS.toArray(String[]::new))
                 .cors(cors -> cors.configurationSource(DevAiAuthHttpConfiguration.corsSource(properties.allowedOrigins(), PATHS, false)))
@@ -77,7 +84,7 @@ public class DevAiDisconnectHttpConfiguration {
                         .anyRequest().authenticated())
                 .exceptionHandling(exception -> exception.authenticationEntryPoint(
                         (request, response, failure) -> response.setStatus(HttpStatus.UNAUTHORIZED.value())))
-                .addFilterBefore(DevAiConsentBearerFilter.activeAccountOnly(verifier, accountStatus),
+                .addFilterBefore(DevAiConsentBearerFilter.activeAccountOnly(verifier, disconnectOnly, accountStatus),
                         UsernamePasswordAuthenticationFilter.class);
         return http.build();
     }

@@ -32,6 +32,7 @@ class FinanceGeneralAnalysisSkillHandler(
     override fun execute(command: ExecutionCommand): ExecutionResult {
         val started = System.nanoTime()
         var terminalFailure: TechnicalFailureCategory? = null
+        val modelCallLog = ModelCallLog()
         return try {
             val fact = measured(command, ExecutionStage.PRODUCT_TOOL, TechnicalFailureCategory.PRODUCT_TOOL_FAILURE) {
                 productTool.readFact(command.context)
@@ -42,7 +43,8 @@ class FinanceGeneralAnalysisSkillHandler(
             val factObservedAt = clock.instant()
 
             val modelResult = measured(command, ExecutionStage.MODEL, TechnicalFailureCategory.MODEL_FAILURE) {
-                val result = modelGateway.interpret(
+                val result = modelCallLog.interpret(
+                    modelGateway,
                     ModelRequest(
                         command.context.executionReference,
                         command.context.scope,
@@ -90,10 +92,11 @@ class FinanceGeneralAnalysisSkillHandler(
                 evidence,
                 emptyList(),
                 modelResult.usage,
+                modelCallLog.calls,
             )
         } catch (failure: StageFailure) {
             terminalFailure = failure.category
-            ExecutionResult.TechnicalFailure(command.context.executionReference, failure.category)
+            ExecutionResult.TechnicalFailure(command.context.executionReference, failure.category, modelCallLog.calls)
         } finally {
             telemetry.record(
                 command.context,

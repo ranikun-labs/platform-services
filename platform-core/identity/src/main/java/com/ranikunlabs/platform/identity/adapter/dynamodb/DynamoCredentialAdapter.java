@@ -6,8 +6,6 @@ import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsExce
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
@@ -36,7 +34,7 @@ import java.util.UUID;
  * <p>계정별 연속 실패 제한(RPL-446): 시도 1회를 bcrypt 전에 조건부 쓰기로 예약한다. 카운터가 읽은 값과 같을 때만 1 증가시키는
  * CAS라서 동시 요청이 몇 건이든 잠금 전에 bcrypt까지 가는 시도는 한도(limit)를 넘지 못한다. 한도에 닿는 예약은 같은 쓰기에서
  * {@code lockedUntil}도 정한다. 잠금 중이거나 예약이 끝까지 어긋나면 bcrypt는 더미로 1회 돌리고 같은 401을 준다.
- * 잠금 만료 뒤 첫 예약은 카운터를 1부터 다시 센다. 성공하면 카운터를 0으로 되돌린다.
+ * 잠금 만료 뒤 첫 예약은 카운터를 1부터 다시 센다. 로그인이 성공하면 카운터를 0으로 되돌린다.
  *
  * <p>없는 로그인 ID의 카운터는 이메일 인덱스 HMAC 키를 도메인 접두("devai-loginfail-anon")로 나눠 HMAC한 행에 둔다. 모든 인스턴스가
  * 같은 설정 비밀에서 같은 키를 얻으므로, 없는 ID와 있는 계정이 같은 방식으로 경쟁하고 잠긴다. 평문 로그인 ID는 키·로그에 쓰지 않는다.
@@ -46,7 +44,9 @@ import java.util.UUID;
  */
 public class DynamoCredentialAdapter implements CredentialPort {
 
-    private static final Logger log = LoggerFactory.getLogger(DynamoCredentialAdapter.class);
+    /** 자격증명 행의 정렬 키와 버전 속성. 버전이 없는 기존 행은 0으로 본다(부록 P.5). */
+    static final String CREDENTIAL_SK = "CRED#PASSWORD";
+    static final String VERSION = "credentialRevision";
     static final int MAX_LOGIN_ID_LENGTH = 255;
     static final int MAX_PASSWORD_BYTES = 72;
     /** 실패 카운터 행의 정렬 키. 계정 행(pk = ACCT#id) 옆에 둔다. */
@@ -99,13 +99,26 @@ public class DynamoCredentialAdapter implements CredentialPort {
 
     @Override
     public AuthenticatedIdentity authenticate(String loginId, String password) throws InvalidCredentialsException {
+        AuthenticatedIdentity identity = verify(loginId, password);
+        loginCompleted(identity);
+        return identity;
+    }
+
+    @Override
+    public void loginCompleted(AuthenticatedIdentity identity) {
+        resetFailures("ACCT#" + identity.accountId(), clock.instant().getEpochSecond());
+    }
+
+    /** 예약한 시도를 되돌리지 않는다. 로그인이 끝까지 성공하면 호출자가 {@link #loginCompleted}로 되돌린다. */
+    @Override
+    public AuthenticatedIdentity verify(String loginId, String password) throws InvalidCredentialsException {
         if (!wellFormed(loginId, password)) {
             throw new InvalidCredentialsException();
         }
         Map<String, AttributeValue> login = getItem("LOGIN#" + loginId, "OWNER");
         boolean known = !login.isEmpty();
         UUID candidate = known ? parseAccountId(login) : null;
-        Map<String, AttributeValue> credential = getItem("ACCT#" + (known ? candidate : DUMMY_ACCOUNT), "CRED#PASSWORD");
+        Map<String, AttributeValue> credential = getItem("ACCT#" + (known ? candidate : DUMMY_ACCOUNT), CREDENTIAL_SK);
         // 키는 계정 존재 여부와 무관하게 항상 읽는다. 키 장애가 없는 ID에만 나면 응답으로 계정 존재가 드러난다(MINOR-4).
         String anonymousPk = ANON_FAILURE_PREFIX + anonymousId(loginId);
         String counterPk = known ? "ACCT#" + candidate : anonymousPk;
@@ -117,16 +130,13 @@ public class DynamoCredentialAdapter implements CredentialPort {
         // bcrypt 전에 시도를 예약한다. 잠금 중이면 같은 비용의 더미 비교 뒤 같은 401이다.
         if (!reserve(counterPk, now)) {
             encoder.matches(password, dummyHash);
-            log.warn("Identity login failed");
             throw new InvalidCredentialsException();
         }
         boolean passwordOk = encoder.matches(password, hash);
         if (matched && passwordOk) {
-            resetFailures(counterPk, now);
-            return new AuthenticatedIdentity(candidate, loginId);
+            return new AuthenticatedIdentity(candidate, loginId, numberOrZero(credential, VERSION));
         }
-        // loginId는 개인정보라서 기록하지 않는다. 잠금 여부·실패 이유는 외부에서 구분할 수 없다.
-        log.warn("Identity login failed");
+        // 여기서는 기록하지 않는다. 실패 로그는 Use Case가 이유 구분 없이 한 곳에서 남긴다(RPL-627).
         throw new InvalidCredentialsException();
     }
 
@@ -260,6 +270,11 @@ public class DynamoCredentialAdapter implements CredentialPort {
         }
     }
 
+    /** 자격증명 버전이 읽은 값과 같은지 보는 조건. 이름은 #cv, 값은 :cv를 쓴다. */
+    static String versionCondition(long version) {
+        return version == 0 ? "(attribute_not_exists(#cv) OR #cv = :cv)" : "#cv = :cv";
+    }
+
     private static long numberOrZero(Map<String, AttributeValue> row, String name) {
         AttributeValue value = row.get(name);
         if (value == null || value.n() == null) {
@@ -268,7 +283,7 @@ public class DynamoCredentialAdapter implements CredentialPort {
         try {
             return Long.parseLong(value.n());
         } catch (NumberFormatException malformed) {
-            throw new AccountStatusStoreException("login failure counter is malformed", malformed);
+            throw new AccountStatusStoreException("credential number is malformed", malformed);
         }
     }
 

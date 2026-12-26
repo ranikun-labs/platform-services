@@ -1,5 +1,7 @@
 package com.ranikunlabs.platform.identity;
 
+import com.ranikunlabs.platform.identity.application.port.devai.EmailSendQuota;
+
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.List;
@@ -24,12 +26,17 @@ import java.util.Set;
  * @param tokenClockSkewSeconds Access JWT 검증의 시계 오차 허용. 기본 10(계약 O-2, 2026-12-10 Owner 결정), 상한 30. 30을 넘거나 음수면 기동에 실패한다
  * @param loginFailureLimit  계정별 연속 로그인 실패 상한. 기본 10. 이 횟수에 닿으면 잠근다
  * @param loginLockoutSeconds 로그인 잠금 시간. 기본 900(15분, 이메일 코드 제한과 같은 값). 잠금 중에도 응답은 일반 실패와 같다
- * @param verificationMinResponseMillis 인증 코드 요청·확인의 최소 응답 시간. 기본 1500, 1~10000. 계정 유무에 따른 처리 시간 차이를 덮는다
+ * @param verificationMinResponseMillis 가입, 인증 코드 요청·확인과 비밀번호 로그인 실패의 최소 응답 시간. 기본 1500, 1~10000. 계정 유무에 따른 처리 시간 차이를 덮는다
  * @param signupEnabled      Dev AI 신규 계정 생성 스위치. 기본 true(현재 동작). false면 새 계정이 만들어지는 경로를 막는다:
  *                           가입 요청과 가입용 이메일 코드 발송(503 temporarily_unavailable, 계정 존재 비노출), 그리고 Google 로그인의
  *                           신규 생성과 미인증 잠금 인수(리디렉트 일반 실패 general_error). 이미 연결된 Google 계정 로그인, 로그인·갱신·로그아웃,
  *                           이메일 인증 완료는 그대로 둔다. Finance·Carelog·공용 가입·Kakao는 대상이 아니다.
  *                           `enabled=false`(기능 전체 끄기)와 다르다. 그쪽은 로그인까지 끈다.
+ * @param emailSendDailyLimit 한 이메일 주소로 24시간 안에 보내는 인증 메일 수의 상한(RPL-450). 기본 10. 1 미만이면 기동에 실패한다
+ * @param terms              약관 목록 {@code 버전|시행일|reagree 또는 notice}를 {@code ;}로 이은 값({@link com.ranikunlabs.platform.identity.core.TermsCatalog}).
+ *                           비어 있거나 시행 중인 버전이 없으면 이메일 가입은 503으로 닫힌다. 로그인에는 영향이 없다
+ * @param privacyNoticeVersion 가입 화면이 보여 주는 개인정보 고지의 버전. terms와 함께 설정한다
+ * @param verificationMail   Dev AI 메일 전체의 모양(sender=ses, 그림은 가입 인증 메일에만 있다): {@code text}(기본) | {@code html} | {@code html-image}. 비었거나 모르는 값이면 text다
  */
 @ConfigurationProperties(prefix = "platform.identity.dev-ai-auth")
 public record DevAiAuthProperties(
@@ -54,7 +61,11 @@ public record DevAiAuthProperties(
         Integer loginFailureLimit,
         Long loginLockoutSeconds,
         Long verificationMinResponseMillis,
-        Boolean signupEnabled
+        Boolean signupEnabled,
+        Integer emailSendDailyLimit,
+        String terms,
+        String privacyNoticeVersion,
+        String verificationMail
 ) {
 
     /** 시도 상한 뒤 임시 제한 기본값(15분). */
@@ -100,6 +111,9 @@ public record DevAiAuthProperties(
         if (signupEnabled == null) {
             signupEnabled = true;
         }
+        if (emailSendDailyLimit == null) {
+            emailSendDailyLimit = EmailSendQuota.DEFAULT_LIMIT;
+        }
     }
 
     public void requireCompleteWhenEnabled() {
@@ -136,6 +150,9 @@ public record DevAiAuthProperties(
         // 0 은 재발급 제한을 없애 시도 상한 우회의 한 축이 되므로 허용하지 않는다.
         positive(resendCooldownSeconds, "resend-cooldown-seconds");
         positive(attemptLockoutSeconds, "attempt-lockout-seconds");
+        if (emailSendDailyLimit < 1) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth.email-send-daily-limit must be positive");
+        }
         if (loginFailureLimit < 1) {
             throw new IllegalStateException("platform.identity.dev-ai-auth.login-failure-limit must be positive (0 would remove the limit)");
         }

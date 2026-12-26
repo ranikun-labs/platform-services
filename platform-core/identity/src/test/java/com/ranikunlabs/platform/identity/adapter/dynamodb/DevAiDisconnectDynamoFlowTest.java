@@ -60,11 +60,11 @@ class DevAiDisconnectDynamoFlowTest {
     private static final String SIGNING_SECRET = "secret/signing";
     private static final String EMAIL_SECRET = "secret/email";
     private static final String ORIGIN = "https://fe.example.test";
-    private static final String BODY = "{\"clientId\":\"client-42\",\"disconnectKey\":\"disconnect-key-0001\","
+    static final String BODY = "{\"clientId\":\"client-42\",\"disconnectKey\":\"disconnect-key-0001\","
             + "\"bindingHash\":\"" + "c".repeat(64) + "\",\"interactionUid\":\"interaction-uid-0001\"}";
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    private static final class Env {
+    static final class Env {
         final MutableClock clock = new MutableClock(Instant.now());
         final InMemoryDynamoDb db = new InMemoryDynamoDb(Map.of(
                 IDENTITY, List.of("pk", "sk"), STATUS, List.of("accountId"), HANDOFF, List.of("nonceHash")));
@@ -136,6 +136,8 @@ class DevAiDisconnectDynamoFlowTest {
                             "platform.identity.dev-ai-auth.email-key-id=k1",
                             "platform.identity.dev-ai-auth.allowed-origins[0]=" + ORIGIN,
                             "platform.identity.dev-ai-auth.sender=dev",
+                            "platform.identity.dev-ai-auth.terms=1.0|2020-01-01|reagree",
+                            "platform.identity.dev-ai-auth.privacy-notice-version=1.0",
                             "platform.identity.dev-ai-auth.pending-window-seconds=86400",
                             "platform.identity.dev-ai-auth.code-ttl-seconds=600",
                             "platform.identity.dev-ai-auth.max-attempts=3",
@@ -155,13 +157,10 @@ class DevAiDisconnectDynamoFlowTest {
                 String loginId = "disc." + UUID.randomUUID().toString().substring(0, 8);
                 this.loginId = loginId;
                 String email = loginId + "@example.com";
-                services.signup().signup(loginId, email, "correct-horse");
+                services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED);
                 services.verification().request(loginId);
                 assertThat(services.verification().confirm(loginId, DevMailboxes.of(services).peek(email).orElseThrow()))
                         .isEqualTo(ConfirmOutcome.CONFIRMED);
-                // 운영자 부여 결과를 흉내 낸다(RPL-446: 이메일 인증은 자격을 주지 않는다).
-                db.setAttribute(STATUS, Map.of("accountId", s(db.item(IDENTITY, Map.of("pk", s("LOGIN#" + loginId), "sk", s("OWNER")))
-                        .get("accountId").s())), "devAiAccess", s("GRANTED"));
                 LoginSuccess login = (LoginSuccess) services.session().login(loginId, "correct-horse");
                 UUID account = UUID.fromString(db.item(IDENTITY, Map.of("pk", s("LOGIN#" + loginId), "sk", s("OWNER")))
                         .get("accountId").s());
@@ -178,12 +177,12 @@ class DevAiDisconnectDynamoFlowTest {
         return AttributeValue.builder().s(v).build();
     }
 
-    private static MockMvc mvc(ApplicationContext context) {
+    static MockMvc mvc(ApplicationContext context) {
         return MockMvcBuilders.webAppContextSetup((WebApplicationContext) context)
                 .addFilters(context.getBean("springSecurityFilterChain", Filter.class)).build();
     }
 
-    private static MvcResult start(MockMvc mvc, String bearer, String body) throws Exception {
+    static MvcResult start(MockMvc mvc, String bearer, String body) throws Exception {
         var request = post(PATH).contentType(MediaType.APPLICATION_JSON).header("Origin", ORIGIN).content(body);
         if (bearer != null) {
             request.header("Authorization", "Bearer " + bearer);
@@ -290,8 +289,7 @@ class DevAiDisconnectDynamoFlowTest {
             Map<String, AttributeValue> key = Map.of("accountId", s(account.toString()));
             env.db.setAttribute(STATUS, key, "devAiAccess", s("REVOKED"));
             // 로그인: 거부
-            assertThat(services.session().login(env.loginId, "correct-horse"))
-                    .isInstanceOf(com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.LoginNotGranted.class);
+            DevAiAuthFlowTest.assertLoginDenied(services, account, env.loginId);
             // 갱신: 새 토큰을 받지 못한다
             assertThat(services.session().refresh(login.refreshToken()))
                     .isNotInstanceOf(com.ranikunlabs.platform.identity.application.devai.DevAiSessionService.RefreshSuccess.class);

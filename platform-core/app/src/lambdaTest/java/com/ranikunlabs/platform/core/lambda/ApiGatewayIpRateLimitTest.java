@@ -63,6 +63,19 @@ class ApiGatewayIpRateLimitTest {
         set("platform.identity.dev-ai-auth.login-lockout-seconds", "900");
         set("platform.identity.dev-ai-auth.ip-rate-limit.login.limit", "3");
         set("platform.identity.dev-ai-auth.ip-rate-limit.login.window-seconds", "60");
+        // 재설정·Google·동의 경로도 같은 컨텍스트에 올린다. 메일 발송이나 외부 호출은 없다.
+        set("platform.identity.dev-ai-auth.terms", "1.0|2020-01-01|reagree");
+        set("platform.identity.dev-ai-auth.privacy-notice-version", "1.0");
+        set("platform.identity.dev-ai-auth.password-reset.enabled", "true");
+        set("platform.identity.dev-ai-auth.password-reset.daily-mail-limit", "100");
+        set("PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED", "true");
+        set("PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTID", "lambda-test-client");
+        set("PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_CLIENTSECRETID", "lambda-test/google");
+        set("PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_REDIRECTURI", "https://api.example.invalid/callback");
+        set("PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE", "devai-identity-disconnect");
+        set("platform.identity.dev-ai.consent-confirm.enabled", "true");
+        set("platform.identity.dev-ai.fe-origin", "https://fe.example.invalid");
+        set("platform.identity.document-hub-account-check.enabled", "true");
     }
 
     private static void set(String key, String value) {

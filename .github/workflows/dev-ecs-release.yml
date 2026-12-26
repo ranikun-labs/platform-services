@@ -21,6 +21,33 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: Plan DEV release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Read-only: lists earlier release runs to find the last successful Gateway release on dev.
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      gateway: ${{ steps.decide.outputs.gateway }}
+      core: ${{ steps.decide.outputs.core }}
+    steps:
+      - name: Check out head SHA with history
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide which services to deploy (fail-safe)
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.sha }}
+        run: python3 scripts/dev_release_plan.py
+
   test-gateway:
     name: Test Gateway at release SHA
     if: github.event_name == 'push' || inputs.service == 'gateway'
@@ -148,8 +175,9 @@ jobs:
 
   release-gateway:
     name: Release Gateway to DEV
-    needs: [test-gateway]
-    if: ${{ always() && needs.test-gateway.result == 'success' }}
+    needs: [test-gateway, plan]
+    # Deploy unless the plan job output is 'false'. A failed, cancelled or missing plan has an empty output, which deploys.
+    if: ${{ always() && needs.test-gateway.result == 'success' && needs.plan.outputs.gateway != 'false' }}
     permissions:
       contents: read
       id-token: write
@@ -166,10 +194,27 @@ jobs:
       test_sha: ${{ needs.test-gateway.outputs.test_sha }}
       deploy_ref: dev
 
+  # The plan job's baseline is this job's success, not the release job's. The shared workflow reports success
+  # even when it skipped the deploy (deploy_mode skipped), so only a real deploy mode runs and succeeds here.
+  # Keep the name in sync with RECORD_GATEWAY_JOB_NAME in scripts/dev_release_plan.py (contract test checks it).
+  record-gateway:
+    name: Record Gateway DEV deploy
+    needs: [release-gateway]
+    if: ${{ needs.release-gateway.result == 'success' && (needs.release-gateway.outputs.deploy_mode == 'live' || needs.release-gateway.outputs.deploy_mode == 'dormant' || needs.release-gateway.outputs.deploy_mode == 'woken') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Record the deployed mode
+        env:
+          DEPLOY_MODE: ${{ needs.release-gateway.outputs.deploy_mode }}
+        run: echo "Gateway deployed to DEV (deploy_mode=$DEPLOY_MODE). 'woken' is not verified by the shared workflow."
+
   release-core:
     name: Release Core to DEV
-    needs: [test-core]
-    if: ${{ always() && needs.test-core.result == 'success' }}
+    needs: [test-core, plan]
+    if: ${{ always() && needs.test-core.result == 'success' && needs.plan.outputs.core != 'false' }}
     permissions:
       contents: read
       id-token: write
@@ -189,3 +234,39 @@ jobs:
       db_applied_sha: ${{ vars.DB_APPLIED_SHA_CORE }}
       # Flyway migrations of the only Flyway-enabled module (identity).
       migration_path_regex: '^platform-core/identity/src/main/resources/db/migration/'
+
+  # Summary only (RPL-651): shows Core and Gateway as deployed, skipped, blocked or unknown. It never fails the run and
+  # does not change any deploy condition. A Core skip caused by the DB migration gate is a blocker (warning), not success.
+  status:
+    name: DEV release status
+    needs: [plan, test-gateway, test-core, release-gateway, release-core]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out head SHA with history
+        # Full history: the DB migration check diffs db_applied_sha..test_sha, and test_sha is on this history.
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Summarize DEV release status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DEPLOY_REF: dev
+          PLAN_GATEWAY: ${{ needs.plan.outputs.gateway }}
+          PLAN_CORE: ${{ needs.plan.outputs.core }}
+          GATEWAY_RESULT: ${{ needs.release-gateway.result }}
+          GATEWAY_MODE: ${{ needs.release-gateway.outputs.deploy_mode }}
+          GATEWAY_TEST_SHA: ${{ needs.test-gateway.outputs.test_sha }}
+          CORE_RESULT: ${{ needs.release-core.result }}
+          CORE_MODE: ${{ needs.release-core.outputs.deploy_mode }}
+          CORE_TEST_SHA: ${{ needs.test-core.outputs.test_sha }}
+          DB_APPLIED_SHA_CORE: ${{ vars.DB_APPLIED_SHA_CORE }}
+          # Same regex as release-core's migration_path_regex (the contract test checks that they match).
+          MIGRATION_PATH_REGEX: '^platform-core/identity/src/main/resources/db/migration/'
+        run: python3 scripts/dev_release_status.py

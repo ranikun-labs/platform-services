@@ -54,4 +54,16 @@ class IdentityAccountStatusConfigurationTest {
                 true, "ap-northeast-2", "a", "b", -1L, null).requireCompleteWhenEnabled())
                 .isInstanceOf(IllegalStateException.class);
     }
+
+    /** 회수 시각에 더하는 여유는 O-2(10초)보다 짧을 수 없다. */
+    @Test
+    void clockSkewBelowTenSecondsRefusesStartup() {
+        for (long tooShort : new long[] {-1, 0, 9}) {
+            assertThatThrownBy(() -> new IdentityAccountStatusProperties(true, "r", "a", "h", tooShort, null).requireCompleteWhenEnabled())
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("clock-skew-seconds");
+        }
+        for (long enough : new long[] {10, 30}) {
+            new IdentityAccountStatusProperties(true, "r", "a", "h", enough, null).requireCompleteWhenEnabled();
+        }
+    }
 }

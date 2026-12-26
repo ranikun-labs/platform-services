@@ -6,9 +6,13 @@
 ## 1. 범위
 
 - 운영자 HTTP API는 만들지 않는다. 이 runbook은 승인된 절차로 Core 메서드를 호출할 때의 순서와 확인 항목만 정한다.
+- Open Beta(RPL-446, 2026-12-22 Owner 결정): 새 Dev AI 계정은 이메일 인증 완료 또는 Google 신규 가입 때 자격을 자동으로 받는다. 운영자 부여는 필요 없다.
+  - 값이 이미 있거나(`REVOKED` 등) 미완료 회수 표식이 열려 있으면 이메일 인증만 완료되고 자격은 생기지 않는다.
+  - 운영자 부여가 필요한 경우는 두 가지다: Open Beta 이전에 인증을 마쳐 값이 없는 계정, 회수 뒤 재부여할 계정. 이전 계정은 자동으로 소급하지 않으므로 §2-2로 계정마다 부여한다.
+  - Carelog·Finance 가입 계정에는 자격이 자동으로 생기지 않는다.
 - 부여 대상 메서드: `DevAiAccessService.grant(accountId)`. 운영자 CLI `grant --account-id`로만 호출한다.
 - 운영자 회수는 `revoke` 명령(§3-1)으로 실행한다. 서버 쪽 쓰기는 `AccountStatusCommandService.revokeDevAiByOperator` 한 곳이다.
-- 모든 호출은 감사 기록(`identity.dev-ai-audit` 로거, §4)을 남긴다.
+- 운영자 호출은 모두 감사 기록(`identity.dev-ai-audit` 로거, §4)을 남긴다.
 - 기능은 기본 OFF다. 판정은 사본의 `devAiAccess`가 정확히 `GRANTED`일 때만 허용한다.
 
 ## 2. 부여 (grant)
@@ -70,7 +74,7 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
   - `PLATFORM_IDENTITY_ACCOUNT_STATUS_REGION`: SSM `region`과 같은 값
   - `PLATFORM_IDENTITY_ACCOUNT_STATUS_ACCOUNT_STATUS_TABLE`: SSM `account-status-table`과 같은 값
   - `PLATFORM_IDENTITY_ACCOUNT_STATUS_HANDOFF_TABLE`: SSM `handoff-table`과 같은 값
-  - `PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS`: 서비스와 같은 O-2 값(기본값 없음)
+  - `PLATFORM_IDENTITY_ACCOUNT_STATUS_CLOCK_SKEW_SECONDS`: 서비스와 같은 O-2 값(기본값 없음, 10초 미만이면 기동하지 않음)
   - `PLATFORM_IDENTITY_DEV_AI_AUTH_IDENTITY_TABLE`: SSM `identity-table`과 같은 값
 - SSM 경로(`/dev/platform/devai-grant/` 아래 6개, 모두 String, 복호화 없이 읽음): `aws-account-id`, `operator-role-arn`, `region`, `account-status-table`, `handoff-table`, `identity-table`. 이 모드는 `aurora-host`, `aurora-database`를 읽지 않는다. 새로 필요한 경로는 `identity-table` 하나다.
   - 기존 JPA 모드 경로 7개는 그대로 둔다. 같은 SSM 경로 계층을 쓴다.
@@ -102,13 +106,15 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
 
 1. 회수는 §3-1의 `revoke` 명령으로 실행한다. 확인 모드(기본)로 대상과 현재 상태를 먼저 본다.
 2. 실제 쓰기는 `--execute`를 붙였을 때만 한다. 확인 모드 결과가 맞을 때만 실행한다.
-3. 종료 코드 0(`REVOKED`)과 5·6(이미 회수됨, 부여 기록 없음)은 자격 상태가 회수 상태임을 뜻한다. 그 밖의 실패는 성공으로 보고하지 않는다.
+3. `--execute` 실행의 종료 코드 0(`REVOKED`)과 5(이미 회수됨)만 회수가 기록된 상태를 뜻한다. 그 밖은 회수 완료로 보고하지 않는다.
+   - 6은 아무것도 기록하지 않았다는 뜻이다. 지금은 자격이 없지만 회수된 것은 아니다.
+   - 이메일 인증 전이라 값이 없는 Dev AI 계정도 회수할 수 있다. 회수가 기록되면 이후 인증해도 자격이 생기지 않는다.
 4. 실패(1)나 경합(7)은 같은 명령을 다시 실행해 종결한다. 재실행은 멱등이다.
 5. 회수 중에는 다른 자격 전이를 시작하지 않는다.
 
 ### 3-1. 운영자 회수 CLI (`revoke`, RPL-611)
 
-운영자가 승인된 절차로 계정의 Dev AI 자격(GRANTED)을 회수하는 CLI 경로다. 서버의 `AccountStatusCommandService.revokeDevAiByOperator`만 호출한다.
+운영자가 승인된 절차로 계정의 Dev AI 자격(GRANTED)을 회수하거나, 아직 값이 없는 Dev AI 가입 계정에 회수를 미리 기록하는 CLI 경로다. 서버의 `AccountStatusCommandService.revokeDevAiByOperator`만 호출한다.
 
 - 확인 모드(기본): `<dev-ai-grant-cli 실행 파일> revoke --account-id <UUID> --reason <사유>`. 계정 ID, `accountStatus`, `devAiGranted`를 출력한다. 아무것도 쓰지 않는다.
 - 실행: 같은 명령 끝에 `--execute`를 붙인다. 이때만 DynamoDB에 쓴다. 확인 모드 출력을 보고 대상이 맞는지 확인한 뒤 실행한다.
@@ -120,27 +126,55 @@ Aurora 행이 없는 Dev AI 이메일 가입 계정은 이 모드로만 부여�
 - 실행 전제: §2-2와 같은 DynamoDB 모드 환경 변수와 SSM 고정 경로, 운영자 역할, `PLATFORM_ENVIRONMENT=dev`, `PLATFORM_IDENTITY_ACCOUNT_STATUS_ENABLED=true`.
 - 사유: 1~200자. `@`, 줄·문단 구분 문자, 글자 방향 제어 문자는 쓸 수 없다(종료 코드 2). 사유는 출력하지 않으며 감사 기록에만 남는다.
 - 종료 코드(실행):
-  - 0 회수됨
+  - 0 회수됨(GRANTED였거나, 값이 없던 Dev AI 가입 계정)
   - 1 실패(저장소 장애, 같은 명령 재실행 가능)
   - 2 입력 오류
   - 3 거부(주체·계정·환경·설정·대상 불일치)
   - 4 대상 없음
   - 5 이미 회수됨
-  - 6 부여 기록 없음
+  - 6 회수를 기록하지 않음(Dev AI 가입 기록이 없는 다른 제품 계정, 또는 자격 값이 알 수 없는 값)
   - 7 경합으로 실패(쓰기 미성립, 재실행 안전)
-- 종료 코드(확인 모드, 쓰지 않음): 0 회수 대상(GRANTED), 3 거부, 4 대상 없음, 5 이미 회수됨, 6 부여 기록 없음, 1 상태 확인 실패.
+- 종료 코드(확인 모드, 쓰지 않음): 0 회수 대상(GRANTED), 3 거부, 4 대상 없음, 5 이미 회수됨, 6 부여 기록 없음, 1 상태 확인 실패. 확인 모드의 6은 회수할 수 없다는 뜻이 아니다. 값이 없는 Dev AI 가입 계정은 `--execute`로 회수를 기록할 수 있다(실행 결과 0).
 - 멱등: 이미 회수된 계정은 5로 끝나고 감사 기록을 늘리지 않는다. 이때 이전 회수가 남긴 미완료 회수 표식이 있으면 함께 닫는다.
 - 표식 종결 실패: 회수는 성립했는데 미완료 표식 종결만 실패하면 새 표식을 만들지 않는다. 기존 표식은 열린 채 남고 경보가 기록된다. 같은 명령을 다시 실행하면 닫힌다.
-- 감사: 실제 회수가 성립하면 identity 테이블에 `action=DEV_AI_REVOKE` 항목이 같은 쓰기에서 남는다. 항목에는 검증된 실행 주체 ARN과 사유가 들어간다. 계정은 UUID로만 식별하고 이메일은 넣지 않는다. 확인 모드, 이미 회수됨, 대상 없음, 부여된 적 없음은 감사 항목을 남기지 않는다.
+- 감사: 실제 회수가 성립하면 identity 테이블에 `action=DEV_AI_REVOKE` 항목이 같은 쓰기에서 남는다. 항목에는 검증된 실행 주체 ARN과 사유가 들어간다. 계정은 UUID로만 식별하고 이메일은 넣지 않는다. 확인 모드, 이미 회수됨, 대상 없음, 기록하지 않음(6)은 감사 항목을 남기지 않는다.
 - 실행 결과 줄: `--execute` 실행 결과는 `dev_ai_audit` 형식 한 줄로도 남는다(`operation=REVOKE`, outcome은 `COMPLETED`·`NO_OP`·`NOT_GRANTED`·`NOT_FOUND`·`CONFLICT`·`FAILED`). 사유와 이메일은 들어가지 않는다. 대상 불일치와 권한 거부는 `DENIED_*` 줄로 남는다.
 - 되돌리기(재부여): 회수된 계정은 §2 `grant --account-id <UUID>`를 다시 실행해 부여한다. 재부여는 계정이 ACTIVE이고 REVOKED일 때만 쓴다. 미완료 회수 표식이 열려 있으면 거부(종료 코드 1)되므로, 회수 명령을 한 번 더 실행해 표식을 닫은 뒤 재부여한다.
 - 재부여 직후 주의: 회수는 `mcpRevokedAfter`를 현재 시각 + O-2 이상으로 올린다. 그래서 재부여 직후 로그인이 시계 오차(O-2)만큼 거부될 수 있다. 잠시 뒤 다시 시도하거나 거부 원인을 확인한다.
 - 회수가 바꾸는 것: 계정 항목의 `devAiAccess`를 REVOKED로 바꾸고 `mcpRevokedAfter` 마커를 현재 시각 + O-2 이상으로 올린다. 마커 값은 줄어들지 않는다. `accountStatus`와 `revokedAfter`는 바꾸지 않는다.
 - 토큰: 이미 발급된 access 토큰은 최대 30분 유효하지만, 동의와 MCP 호출은 매번 자격을 다시 확인해 거부한다. refresh 토큰 family는 회수 명령이 닫지 않는다. 다음 갱신 때 거부된다.
 
+### 3-2. 계정 정지, 정지 해제, 탈퇴 처리 CLI (`suspend`, `unsuspend`, `withdraw`, RPL-626)
+
+회수(§3-1)는 Dev AI 자격만 거둔다. 이 명령은 계정 상태를 바꿔 로그인까지 막는다. 실행 전제, 셸 이력, 사유 규칙, 실행 주체 확인은 §3-1과 같다. **DEV 실행도 건별 승인을 받는다.**
+
+| 명령 | 바꾸는 것 | 되돌리기 |
+|---|---|---|
+| `suspend` | `ACTIVE` → `SUSPENDED`, `revokedAfter`와 `mcpRevokedAfter`를 올린다 | `unsuspend` |
+| `unsuspend` | `SUSPENDED` → `ACTIVE`. 두 시각은 그대로 둔다. 이용자는 다시 로그인하고 AI를 다시 연결해야 한다 | `suspend` |
+| `withdraw` | `ACTIVE`·`SUSPENDED` → `WITHDRAWN`, 자격 회수, 두 시각 상향, `withdrawnAt` 기록을 한 번에 쓴다 | **없음** |
+
+```bash
+<dev-ai-grant-cli 실행 파일> suspend   --account-id <UUID> --reason <사유> [--execute]
+<dev-ai-grant-cli 실행 파일> unsuspend --account-id <UUID> --reason <사유> [--execute]
+<dev-ai-grant-cli 실행 파일> withdraw  --account-id <UUID> --reason <사유> [--execute --version <확인 모드에서 본 version>]
+```
+
+- `--execute`가 없으면 확인 모드다. 상태, 자격, `version`과 실행했을 때의 결과만 보이고 쓰지 않는다.
+- 실행 전에 이 컴퓨터의 시계가 동기화됐는지 확인한다(`timedatectl`의 `System clock synchronized: yes`). 탈퇴 시각과 폐기 시각을 이 시계로 쓴다.
+- `withdraw`는 삭제 요청 처리의 한 단계다. 먼저 [`dev-ai-account-erasure.md`](dev-ai-account-erasure.md) §4의 `start`로 대장에 접수를 남긴 뒤 실행한다. 확인 모드 뒤 `version`이 바뀌면 7로 끝나고 쓰지 않는다.
+- 종료 코드: 0 변경함(확인 모드: 변경할 수 있음), 1 저장소 장애(결과를 모를 수 있다. 같은 명령을 다시 실행한다), 2 입력 오류, 3 거부, 4 대상 없음, 5 이미 그 상태, 6 할 수 없는 변경, 7 경합 또는 `version` 불일치.
+  - 6은 인증 전(`INACTIVE`) 계정, `WITHDRAWN` 계정의 정지·해제, Dev AI 가입 기록이 없는 다른 제품 계정이다. 쓰지 않는다.
+- **백업을 탈퇴 전 시점으로 복원한 계정에만** 끝에 `--restored --ticket <접수 번호> --withdrawn-at <대장의 처음 withdrawn_at>`을 붙인다(확인 모드와 실행 모두). 셋을 함께 붙여야 하고 지난 시각만 받는다. `withdrawnAt`만 처음 값으로 쓰고, 두 폐기 시각은 평소처럼 올리며 낮추지 않는다. 이미 `withdrawnAt`이 있는 계정에는 쓰지 않는다. 확인 모드가 보여 주는 시각을 대장과 비교한 뒤 실행한다. 감사 동작은 `DEV_AI_WITHDRAW_RESTORED`이고 사유 앞에 `복원 재적용 <접수 번호>`가 붙는다.
+- `withdraw`를 다시 실행하면 5로 끝나고, 남아 있던 미완료 회수 표식을 닫는다.
+- 감사: 상태와 같은 트랜잭션으로 `DEV_AI_SUSPEND`·`DEV_AI_UNSUSPEND`·`DEV_AI_WITHDRAW` 항목을 남긴다. 실행 주체 ARN과 사유가 들어간다. `dev_ai_audit` 줄의 operation은 `SUSPEND`·`UNSUSPEND`·`WITHDRAW`다.
+- 권한은 §3-1과 같다. 새 권한은 없다.
+- 이미 발급된 웹 access 토큰은 회수하지 않으며 최대 30분 뒤 만료된다. 그 사이에도 동의, 연결 해제, MCP 사용은 거부된다.
+
 ## 4. 감사 기록
 
-- 형식: `dev_ai_audit operationId=<uuid> operation=<GRANT|REVOKE|RECONCILE_REVOKE> accountRef=<32자 hex> outcome=<결과> operator=<검증된 AWS 주체 ARN 또는 ->`.
+- 자동 부여는 이 로거에 남지 않는다. identity 테이블의 계정 감사 항목(`action=EMAIL_VERIFIED` 또는 `DEV_AI_GOOGLE_SIGNUP`)에 `reason=OPEN_BETA_AUTO_GRANT`로 남는다. `reason`이 없는 `EMAIL_VERIFIED`는 자격을 주지 않은 인증이다. 운영자 부여는 `action=DEV_AI_GRANT`다.
+- 형식: `dev_ai_audit operationId=<uuid> operation=<GRANT|REVOKE|RECONCILE_REVOKE|SUSPEND|UNSUSPEND|WITHDRAW> accountRef=<32자 hex> outcome=<결과> operator=<검증된 AWS 주체 ARN 또는 ->`.
 - 원본 accountId는 로그에 남지 않는다. `accountRef`는 계정 UUID(소문자 정규형)의 SHA-256 앞 32자다. 키 없는 해시라서 후보 UUID를 가진 쪽은 같은 값을 계산해 대조할 수 있다(알려진 한계).
 - `operationId`는 호출마다 새로 만든 UUID다. 한 번의 부여·회수 호출을 로그 줄 단위로 추적할 때 쓴다.
 - 로그에는 nonce, bindSecret, 토큰을 남기지 않는다.

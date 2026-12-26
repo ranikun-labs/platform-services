@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.identity.adapter.devai;
 
 import com.ranikunlabs.platform.identity.application.port.devai.SigningKeyProvider;
+import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jws;
 import io.jsonwebtoken.JwtException;
@@ -18,7 +19,7 @@ import java.util.regex.Pattern;
 /**
  * Dev AI Access JWT 검증(동의 확인 G4·G2 경로 전용). 발급기({@link DevAiJwtAccessTokenIssuer})와 같은 서명 키 공급자를 쓴다.
  *
- * <p>규칙: 알고리즘은 HS256 하나로 고정한다(헤더 alg가 다르면 거부, unsecured·다른 HS 계열도 거부). 필수 클레임은 iss·aud·exp·sub·jti이고
+ * <p>규칙: 알고리즘은 HS256 하나로 고정한다(헤더 alg가 다르면 거부, unsecured·다른 HS 계열도 거부). 필수 클레임은 iss·aud·iat·exp·sub·jti이고
  * iss·aud는 설정과 정확히 같아야 한다. sub는 UUID, jti는 소문자 표준 UUID 36자다(계약 §10.2 jti 규칙). 시계 오차 허용은
  * {@link #MAX_CLOCK_SKEW_SECONDS}초 상한이다. 서명이 맞아도 호출자는 계정 상태(ACTIVE·GRANTED·회수 표식)를 다시 확인해야 한다.
  *
@@ -38,8 +39,8 @@ public final class DevAiAccessTokenVerifier {
         }
     }
 
-    /** 검증을 통과한 토큰의 계정과 jti. */
-    public record Verified(UUID accountId, String jti) {
+    /** 검증을 통과한 토큰의 계정, jti, 발급 시각(epoch 초), 로그인 증거. 증거가 없거나 형식이 틀리면 그 값만 비운다(토큰 자체는 유효하다). */
+    public record Verified(UUID accountId, String jti, long issuedAt, LoginEvidence login) {
     }
 
     private final SigningKeyProvider keys;
@@ -95,15 +96,33 @@ public final class DevAiAccessTokenVerifier {
                 return Optional.empty();
             }
             Claims claims = jws.getPayload();
-            if (claims.getExpiration() == null || claims.getSubject() == null || claims.getId() == null) {
+            if (claims.getExpiration() == null || claims.getIssuedAt() == null
+                    || claims.getSubject() == null || claims.getId() == null) {
                 return Optional.empty();
             }
             if (!JTI.matcher(claims.getId()).matches()) {
                 return Optional.empty();
             }
-            return Optional.of(new Verified(UUID.fromString(claims.getSubject()), claims.getId()));
+            return Optional.of(new Verified(UUID.fromString(claims.getSubject()), claims.getId(),
+                    claims.getIssuedAt().toInstant().getEpochSecond(), login(claims)));
         } catch (JwtException | IllegalArgumentException | IllegalStateException invalid) {
             return Optional.empty();
         }
+    }
+
+    /** 이전 Access에는 이 클레임이 없다. 형식이 다르면 없는 것으로 보고, 연결 동의 판정이 거부한다. */
+    private static LoginEvidence login(Claims claims) {
+        return new LoginEvidence(text(claims, DevAiJwtAccessTokenIssuer.LOGIN_METHOD), seconds(claims, DevAiJwtAccessTokenIssuer.LOGIN_AT),
+                text(claims, DevAiJwtAccessTokenIssuer.LOGIN_INTERACTION), text(claims, DevAiJwtAccessTokenIssuer.LOGIN_REF),
+                seconds(claims, DevAiJwtAccessTokenIssuer.LOGIN_COMPLETED_AT));
+    }
+
+    private static String text(Claims claims, String name) {
+        return claims.get(name) instanceof String value ? value : null;
+    }
+
+    private static Long seconds(Claims claims, String name) {
+        Object value = claims.get(name);
+        return value instanceof Integer || value instanceof Long ? (Long) ((Number) value).longValue() : null;
     }
 }

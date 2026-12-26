@@ -1,5 +1,11 @@
 package com.ranikunlabs.platform.identity;
 
+import com.ranikunlabs.platform.identity.adapter.devai.DevConnectCodeMailbox;
+import com.ranikunlabs.platform.identity.adapter.devai.HmacConnectCodeHasher;
+import com.ranikunlabs.platform.identity.adapter.devai.SesConnectCodeMailer;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoConnectCodeStore;
+import com.ranikunlabs.platform.identity.application.devai.DevAiConnectCodeService;
+import com.ranikunlabs.platform.identity.application.port.devai.ConnectCodeMailer;
 import com.ranikunlabs.platform.identity.adapter.devai.BcryptPasswordHashAdapter;
 import com.ranikunlabs.platform.identity.adapter.devai.DevAiEnvironmentGuard;
 import com.ranikunlabs.platform.identity.adapter.devai.DevAiJwtAccessTokenIssuer;
@@ -8,18 +14,26 @@ import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
 import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
 import com.ranikunlabs.platform.identity.adapter.devai.SecretsManagerSecretFetcher;
 import com.ranikunlabs.platform.identity.adapter.devai.SesVerificationCodeSender;
+import com.ranikunlabs.platform.identity.adapter.devai.VerificationMailFormat;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountRegistrationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusStoreAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoDevAiAccountDirectory;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailSendQuota;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoEmailVerificationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRefreshTokenAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusMirrorAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoRevokePendingAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoGoogleAccountAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoGoogleSignupPendingAdapter;
+import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoTermsConsent;
+import com.ranikunlabs.platform.identity.adapter.devai.DevAiDisconnectAccessIssuer;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoOAuthStateAdapter;
 import com.ranikunlabs.platform.identity.adapter.devai.GoogleTokenClient;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
+import com.ranikunlabs.platform.identity.application.devai.GoogleSignupService;
 import java.nio.charset.StandardCharsets;
 import java.util.function.Supplier;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
@@ -27,6 +41,7 @@ import com.ranikunlabs.platform.identity.application.devai.DevAiEntitlementServi
 import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService;
 import com.ranikunlabs.platform.identity.application.devai.DevAiSignupService;
 import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeSender;
+import com.ranikunlabs.platform.identity.core.TermsCatalog;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.beans.factory.annotation.Value;
@@ -80,6 +95,19 @@ public class DevAiAuthConfiguration {
         return new DevVerificationMailbox();
     }
 
+    /**
+     * 가입 안내 메일의 제한 시간은 최소 응답 시간 안에서 끝나야 한다. 비밀번호 재설정과 같은 규칙(메일 제한 < 최소 응답 - 500)이다.
+     * 가입이 꺼져 있으면 안내 메일을 보내지 않으므로 기동을 막지 않는다(RPL-621).
+     */
+    static void requireSignupNoticeUsable(long minResponseMillis) {
+        if (SesVerificationCodeSender.NOTICE_SEND_TIMEOUT_MILLIS >= minResponseMillis - DevAiPasswordResetProperties.PROCESSING_MARGIN_MILLIS) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth.verification-min-response-millis must be at least "
+                    + (SesVerificationCodeSender.NOTICE_SEND_TIMEOUT_MILLIS + DevAiPasswordResetProperties.PROCESSING_MARGIN_MILLIS + 1)
+                    + " while signup is enabled (signup notice timeout plus " + DevAiPasswordResetProperties.PROCESSING_MARGIN_MILLIS
+                    + " ms for processing)");
+        }
+    }
+
     @Bean
     DevAiAuthServices devAiAuthServices(
             DevAiAuthProperties properties,
@@ -90,13 +118,21 @@ public class DevAiAuthConfiguration {
             ObjectProvider<Clock> clockProvider,
             ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
             ObjectProvider<SesV2Client> sesProvider,
-            ObjectProvider<com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing> timingProvider
+            ObjectProvider<com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing> timingProvider,
+            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin
     ) {
         properties.requireCompleteWhenEnabled();
         accountStatus.requireCompleteWhenEnabled();
+        if (properties.signupEnabled()) {
+            requireSignupNoticeUsable(properties.verificationMinResponseMillis());
+        }
         // 빈 값이나 이름 오타면 기본 true로 남는다. 적용된 값을 기동 로그 한 줄로 남긴다(비밀값 없음).
         LOG.info("dev-ai signup switch applied: signupEnabled={}", properties.signupEnabled());
         Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);
+        TermsCatalog terms = TermsCatalog.parse(properties.terms(), properties.privacyNoticeVersion());
+        if (terms.isEmpty()) {
+            LOG.warn("dev-ai signup is closed: no terms version is configured");
+        }
         String identity = properties.identityTable();
         String statusTable = accountStatus.accountStatusTable();
 
@@ -108,7 +144,7 @@ public class DevAiAuthConfiguration {
         var hmac = new HmacEmailIndexKeyer(emailKeys);
 
         var statusStore = new DynamoAccountStatusStoreAdapter(dynamo, statusTable, identity, clock);
-        // 자동 부여 없음(RPL-446). 판정은 읽기만 한다. 부여 표식(GRANT_PENDING#)은 더 이상 쓰이지 않는다.
+        // 판정은 읽기만 한다. Open Beta 자격은 인증 완료·Google 신규 가입의 Transact가 쓴다(RPL-446). 부여 표식(GRANT_PENDING#)은 더 이상 쓰이지 않는다.
         var entitlement = new DevAiEntitlementService(statusStore);
 
         VerificationCodeSender sender;
@@ -118,20 +154,26 @@ public class DevAiAuthConfiguration {
         } else {
             // sender=ses: 클라이언트 Bean이 있으면 그것을(시험·특수 설정), 없으면 기본 SesV2Client를 쓴다.
             // 기본 클라이언트의 지역·자격증명은 실행 환경(Lambda)에서 SDK가 찾는다. 발송 때까지 값을 설정에 두지 않는다.
-            sender = new SesVerificationCodeSender(() -> sesProvider.getIfAvailable(SesV2Client::create), properties.sesFromAddress());
+            // 메일 모양은 이름 오타면 기본(글자)으로 남는다. 적용된 모양을 기동 로그 한 줄로 남긴다.
+            var mailFormat = VerificationMailFormat.of(properties.verificationMail());
+            LOG.info("dev-ai verification mail format applied: {}", mailFormat);
+            sender = new SesVerificationCodeSender(() -> sesProvider.getIfAvailable(SesVerificationCodeSender::createClient),
+                    properties.sesFromAddress(), mailFormat, feOrigin);
         }
 
         var registration = new DynamoAccountRegistrationAdapter(dynamo, identity, statusTable, clock,
                 Duration.ofSeconds(properties.pendingWindowSeconds()), CONFLICT_RETRY_DELAY_MILLIS, hmac);
-        var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder), sender);
-
         var floor = new com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor(
                 properties.verificationMinResponseMillis(),
                 timingProvider.getIfAvailable(com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing::system));
+        // 주소로 메일을 보내는 두 경로(인증 코드, 가입 안내)가 같은 하루 한도를 쓴다.
+        var sendQuota = new DynamoEmailSendQuota(dynamo, identity, hmac, clock, properties.emailSendDailyLimit());
+        var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder), sender, terms, clock,
+                DynamoEmailSendQuota.signupNotice(dynamo, identity, hmac, clock, sendQuota), floor);
         var verification = new DevAiEmailVerificationService(
                 new DynamoDevAiAccountDirectory(dynamo, identity, hmac), statusStore,
                 new DynamoEmailVerificationAdapter(dynamo, identity, statusTable, clock, hmac),
-                hmac, sender, clock,
+                sendQuota, hmac, sender, clock,
                 new DevAiEmailVerificationService.Settings(
                         properties.codeTtlSeconds(), properties.maxAttempts(), properties.resendCooldownSeconds(),
                         properties.attemptLockoutSeconds()),
@@ -141,7 +183,8 @@ public class DevAiAuthConfiguration {
                 new DynamoCredentialAdapter(dynamo, identity, passwordEncoder, clock,
                         properties.loginFailureLimit(), properties.loginLockoutSeconds(), emailKeys), entitlement,
                 new DynamoRefreshTokenAdapter(dynamo, identity, statusTable, clock, CONFLICT_RETRY_DELAY_MILLIS),
-                new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock), clock);
+                new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock),
+                new DynamoDevAiAccountDirectory(dynamo, identity, hmac), clock, floor);
         return new DevAiAuthServices(signup, verification, session, signingKeys);
     }
 
@@ -167,8 +210,71 @@ public class DevAiAuthConfiguration {
      */
     @Bean
     @ConditionalOnExpression("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED:false}")
+    GoogleSignupService googleSignupService(
+            DevAiAuthServices services, DevAiAuthProperties properties, IdentityAccountStatusProperties accountStatus, DynamoDbClient dynamo,
+            ObjectProvider<Clock> clockProvider, ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
+            @Value("${PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE:}") String disconnectAudience
+    ) {
+        TermsCatalog terms = TermsCatalog.parse(properties.terms(), properties.privacyNoticeVersion());
+        if (terms.isEmpty()) {
+            throw new IllegalStateException("Google login is enabled but terms and privacy-notice-version are missing");
+        }
+        Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);
+        String identity = properties.identityTable();
+        String statusTable = accountStatus.accountStatusTable();
+        var hmac = googleEmailKeyer(properties, fetcherProvider);
+        return new GoogleSignupService(
+                new DynamoGoogleSignupPendingAdapter(dynamo, identity, statusTable, CONFLICT_RETRY_DELAY_MILLIS),
+                new DynamoGoogleAccountAdapter(dynamo, identity, statusTable, clock, hmac, CONFLICT_RETRY_DELAY_MILLIS, properties.signupEnabled()),
+                new DynamoTermsConsent(dynamo, identity), terms,
+                new DynamoAccountStatusMirrorAdapter(dynamo, statusTable, clock), new DynamoRevokePendingAdapter(dynamo, identity),
+                new DynamoDevAiAccountDirectory(dynamo, identity, hmac), services.session(),
+                new DevAiDisconnectAccessIssuer(services.signingKeys(), properties.issuer(), disconnectAudience, properties.audience(), clock),
+                clock);
+    }
+
+    private static final String CONNECT_CODE_ON =
+            "${platform.identity.dev-ai.consent-confirm.enabled:false} and ${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED:false}";
+    /** 메일 발송이 요청을 붙잡는 상한(재시도 포함). */
+    private static final Duration CONNECT_MAIL_TIMEOUT = Duration.ofSeconds(5);
+
+    /** sender=dev일 때만 생긴다. DEV 전용 가드를 통과하지 못하면 기동에 실패한다. */
+    @Bean
+    @ConditionalOnProperty(prefix = "platform.identity.dev-ai-auth", name = "sender", havingValue = "dev")
+    @ConditionalOnExpression(CONNECT_CODE_ON)
+    DevConnectCodeMailbox devConnectCodeMailbox(DevAiAuthProperties properties, Environment environment) {
+        DevAiEnvironmentGuard.requireDevOnly(properties.environment(), List.of(environment.getActiveProfiles()), environment);
+        return new DevConnectCodeMailbox();
+    }
+
+    /** Google 로그인 이용자의 연결 확인(부록 M.7). 동의 경로와 Google 로그인이 모두 켜졌을 때만 있다. */
+    @Bean
+    @ConditionalOnExpression(CONNECT_CODE_ON)
+    DevAiConnectCodeService devAiConnectCodeService(
+            DevAiAuthProperties properties, DynamoDbClient dynamo, ObjectProvider<DevConnectCodeMailbox> mailbox,
+            ObjectProvider<Clock> clockProvider, ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
+            ObjectProvider<SesV2Client> sesProvider
+    ) {
+        var hmac = googleEmailKeyer(properties, fetcherProvider);
+        ConnectCodeMailer mailer = "dev".equals(properties.sender()) ? mailbox.getObject()
+                : new SesConnectCodeMailer(() -> sesProvider.getIfAvailable(SesV2Client::create), properties.sesFromAddress(), CONNECT_MAIL_TIMEOUT,
+                        VerificationMailFormat.of(properties.verificationMail()));
+        return new DevAiConnectCodeService(
+                new DynamoConnectCodeStore(dynamo, properties.identityTable(), hmac, CONFLICT_RETRY_DELAY_MILLIS),
+                new HmacConnectCodeHasher(hmac), mailer, clockProvider.getIfAvailable(Clock::systemUTC));
+    }
+
+    private static HmacEmailIndexKeyer googleEmailKeyer(DevAiAuthProperties properties,
+                                                        ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider) {
+        return new HmacEmailIndexKeyer(LazySecretKeyProvider.forEmailIndex(properties.emailKeySecretId(), properties.emailKeyId(),
+                fetcherProvider.getIfAvailable(SecretsManagerSecretFetcher::new)));
+    }
+
+    @Bean
+    @ConditionalOnExpression("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED:false}")
     GoogleOidcLoginService googleOidcLoginService(
             DevAiAuthServices services,
+            GoogleSignupService googleSignup,
             DevAiAuthProperties properties,
             IdentityAccountStatusProperties accountStatus,
             DynamoDbClient dynamo,
@@ -187,12 +293,11 @@ public class DevAiAuthConfiguration {
         String identity = properties.identityTable();
         LazySecretKeyProvider.SecretFetcher secrets = fetcherProvider.getIfAvailable(SecretsManagerSecretFetcher::new);
         Supplier<String> clientSecret = () -> new String(secrets.fetch(googleClientSecretId), StandardCharsets.UTF_8);
-        var emailKeys = LazySecretKeyProvider.forEmailIndex(properties.emailKeySecretId(), properties.emailKeyId(), secrets);
         return new GoogleOidcLoginService(
                 new DynamoOAuthStateAdapter(dynamo, identity),
                 GoogleTokenClient.create(googleClientId, clientSecret),
                 new DynamoGoogleAccountAdapter(dynamo, identity, accountStatus.accountStatusTable(), clock,
-                        new HmacEmailIndexKeyer(emailKeys), CONFLICT_RETRY_DELAY_MILLIS, properties.signupEnabled()),
-                services.session(), clock, googleClientId, googleRedirectUri, properties.tokenClockSkewSeconds());
+                        googleEmailKeyer(properties, fetcherProvider), CONFLICT_RETRY_DELAY_MILLIS, properties.signupEnabled()),
+                services.session(), googleSignup, clock, googleClientId, googleRedirectUri, properties.tokenClockSkewSeconds());
     }
 }

@@ -1,8 +1,11 @@
 package com.ranikunlabs.platform.identity.application.devai;
 
+import com.ranikunlabs.platform.identity.application.accountstatus.AccountStatusCommandService;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusMirror;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort;
 import com.ranikunlabs.platform.identity.application.port.devai.DevAiAccountDirectory;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailSendQuota;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore.ConfirmResult;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore.PendingCode;
@@ -21,12 +24,13 @@ import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
  * 이메일 인증 요청·확인. 요청은 계정 존재·상태·쿨다운과 무관하게 같은 결과(ACCEPTED)를 돌려 계정 존재를 드러내지 않는다.
  * 코드 TTL·최대 시도·재전송 간격은 Owner 값이 없어(UNKNOWN) 설정 필수값으로 받는다.
- * 확인에 성공하면 자격 부여를 요청당 1회 시도하되, 그 결과는 응답에 영향을 주지 않는다(계약 §3.10 보충).
+ * 확인에 성공하면 저장소가 계정 활성화와 Open Beta 자격을 한 번에 쓴다(RPL-446). 이 서비스는 자격을 따로 쓰지 않는다.
  */
 public class DevAiEmailVerificationService {
 
@@ -67,6 +71,7 @@ public class DevAiEmailVerificationService {
     private final DevAiAccountDirectory directory;
     private final AccountStatusStorePort status;
     private final EmailVerificationStore store;
+    private final EmailSendQuota sendQuota;
     private final VerificationCodeHasher hasher;
     private final VerificationCodeSender sender;
     private final Clock clock;
@@ -74,12 +79,13 @@ public class DevAiEmailVerificationService {
     private final ResponseTimeFloor floor;
 
     public DevAiEmailVerificationService(
-            DevAiAccountDirectory directory, AccountStatusStorePort status, EmailVerificationStore store,
+            DevAiAccountDirectory directory, AccountStatusStorePort status, EmailVerificationStore store, EmailSendQuota sendQuota,
             VerificationCodeHasher hasher, VerificationCodeSender sender,
             Clock clock, Settings settings, ResponseTimeFloor floor) {
         this.directory = Objects.requireNonNull(directory);
         this.status = Objects.requireNonNull(status);
         this.store = Objects.requireNonNull(store);
+        this.sendQuota = Objects.requireNonNull(sendQuota);
         this.hasher = Objects.requireNonNull(hasher);
         this.sender = Objects.requireNonNull(sender);
         this.clock = Objects.requireNonNull(clock);
@@ -102,11 +108,21 @@ public class DevAiEmailVerificationService {
         if (normalized.isEmpty()) {
             return RequestResult.INVALID_INPUT;
         }
-        Optional<UUID> accountId = directory.accountIdByLoginId(normalized.get());
+        requireDependencies();
+        Optional<UUID> accountId = require("VERIFICATION_LOOKUP_UNAVAILABLE", () -> directory.accountIdByLoginId(normalized.get()));
         if (accountId.isEmpty()) {
             return RequestResult.ACCEPTED;
         }
-        UUID id = accountId.get();
+        try {
+            return issueAndSend(accountId.get());
+        } catch (RuntimeException failure) {
+            // 계정별 단계의 실패는 발송 실패와 같이 다룬다. 응답은 같고 운영자는 로그의 코드로 안다.
+            logFailure("VERIFICATION_REQUEST_STEP_FAILED", failure);
+            return RequestResult.ACCEPTED;
+        }
+    }
+
+    private RequestResult issueAndSend(UUID id) {
         AccountStatusMirror stored = status.read(id).orElse(null);
         if (stored == null || stored.status() != AccountStatus.INACTIVE) {
             return RequestResult.ACCEPTED;
@@ -137,6 +153,11 @@ public class DevAiEmailVerificationService {
             written = 0;
             lastAttemptAt = 0;
         }
+        // 이 주소로 보낼 수 있는 하루 발송 수를 먼저 예약한다(RPL-450). 새 코드를 쓰기 전이라 상한에 닿아도 기존 코드는 그대로 유효하다.
+        // 이후 코드 쓰기나 발송이 실패해도 예약은 되돌리지 않는다. 응답은 같다.
+        if (!sendQuota.reserve(email.get())) {
+            return RequestResult.ACCEPTED;
+        }
         String code = newCode();
         if (!store.issue(id, hasher.hash(id, code), now, now + settings.codeTtlSeconds(), carried, written, lastAttemptAt,
                 existing.map(PendingCode::issuedAt).orElse(null))) {
@@ -146,7 +167,7 @@ public class DevAiEmailVerificationService {
             sender.send(email.get(), code, settings.codeTtlSeconds());
         } catch (VerificationCodeSender.SendFailedException failure) {
             // 발송 실패도 202로 통일한다(계정 존재 여부가 응답 코드로 드러나지 않게). 실패는 내부 로그에만 남기고 이메일은 싣지 않는다.
-            LOG.warn("verification code delivery failed (accountId={})", id);
+            LOG.warn("verification code delivery failed accountRef={}", AccountStatusCommandService.accountRef(id));
             return RequestResult.ACCEPTED;
         }
         return RequestResult.ACCEPTED;
@@ -167,35 +188,82 @@ public class DevAiEmailVerificationService {
         if (normalized.isEmpty() || code == null || !CODE.matcher(code).matches()) {
             return ConfirmOutcome.INVALID_INPUT;
         }
-        Optional<UUID> accountId = directory.accountIdByLoginId(normalized.get());
+        requireDependencies();
+        Optional<UUID> accountId = require("VERIFICATION_LOOKUP_UNAVAILABLE", () -> directory.accountIdByLoginId(normalized.get()));
         if (accountId.isEmpty()) {
             return ConfirmOutcome.REJECTED;
         }
         UUID id = accountId.get();
+        Optional<String> matched = matchCodeOrReject(id, code);
+        if (matched.isEmpty()) {
+            return ConfirmOutcome.REJECTED;
+        }
+        // 맞는 코드를 낸 요청만 여기에 온다. 저장 실패는 503으로 알려 같은 코드로 다시 시도할 수 있게 한다.
+        return require("VERIFICATION_CONFIRM_WRITE_UNAVAILABLE",
+                () -> store.confirm(id, matched.get(), settings.maxAttempts())) == ConfirmResult.CONFIRMED
+                ? ConfirmOutcome.CONFIRMED : ConfirmOutcome.REJECTED;
+    }
+
+    /** 코드가 맞는지 끝까지 확인하지 못하면 통과시키지 않고 일반 거절과 같이 다룬다. */
+    private Optional<String> matchCodeOrReject(UUID id, String code) {
+        try {
+            return matchCode(id, code);
+        } catch (RuntimeException failure) {
+            logFailure("VERIFICATION_CONFIRM_STEP_FAILED", failure);
+            return Optional.empty();
+        }
+    }
+
+    /** 시도를 예약하고 코드를 비교한다. 맞으면 저장용 해시, 아니면 빈 값이다. */
+    private Optional<String> matchCode(UUID id, String code) {
         PendingCode pending = store.read(id).orElse(null);
         long now = clock.instant().getEpochSecond();
         if (pending == null || now >= pending.expiresAt() || pending.attempts() >= settings.maxAttempts()) {
-            return ConfirmOutcome.REJECTED;
+            return Optional.empty();
         }
         // 비교 전에 시도를 원자적으로 예약한다. 동시 요청이 같은 attempts를 읽어도 상한 이상은 통과하지 못한다.
         if (!store.reserveAttempt(id, settings.maxAttempts(), now)) {
-            return ConfirmOutcome.REJECTED;
+            return Optional.empty();
         }
         // 같은 이메일의 실패 총량을 계정 시도와 같은 시점(비교 전)에 올린다. 계정을 바꿔도(재발급·재가입) 이 총량은 이어진다.
         Optional<String> email = directory.primaryEmail(id);
         if (email.isEmpty() || !store.reserveEmailAttempt(email.get(), now, settings.emailAttemptLimit(),
                 settings.emailAttemptWindowSeconds())) {
-            return ConfirmOutcome.REJECTED;
+            return Optional.empty();
         }
         String presented = hasher.hash(id, code);
         if (!MessageDigest.isEqual(presented.getBytes(StandardCharsets.UTF_8), pending.codeHash().getBytes(StandardCharsets.UTF_8))) {
-            return ConfirmOutcome.REJECTED;
+            return Optional.empty();
         }
-        if (store.confirm(id, presented, settings.maxAttempts()) != ConfirmResult.CONFIRMED) {
-            return ConfirmOutcome.REJECTED;
+        return Optional.of(presented);
+    }
+
+    /**
+     * 두 경로가 쓰는 저장소와 키를 요청마다 같은 방식으로 먼저 확인한다(RPL-627). 요청한 계정과 무관한 임의의 ID를 쓰므로 결과는
+     * 장애에만 달려 있고, 하나라도 쓸 수 없으면 모든 요청이 같은 503으로 끝난다. 쓰기 확인은 없는 행의 조건부 쓰기라 아무것도 남기지 않는다.
+     */
+    private void requireDependencies() {
+        UUID probe = UUID.randomUUID();
+        require("VERIFICATION_STATUS_STORE_UNAVAILABLE", () -> status.read(probe));
+        require("VERIFICATION_STORE_READ_UNAVAILABLE", () -> store.read(probe));
+        require("VERIFICATION_STORE_WRITE_UNAVAILABLE",
+                () -> store.reserveAttempt(probe, settings.maxAttempts(), clock.instant().getEpochSecond()));
+        require("VERIFICATION_KEY_UNAVAILABLE", () -> hasher.hash(probe, "0".repeat(CODE_DIGITS)));
+    }
+
+    private static <T> T require(String code, Supplier<T> call) {
+        try {
+            return call.get();
+        } catch (RuntimeException failure) {
+            logFailure(code, failure);
+            throw new AccountStatusStoreException("verification dependency is unavailable", null);
         }
-        // 이메일 인증은 자격을 주지 않는다(RPL-446). Beta 이용 권한은 운영자 부여 절차로만 생긴다.
-        return ConfirmOutcome.CONFIRMED;
+    }
+
+    /** 고정 코드와 예외 종류만 남긴다. 메시지와 식별자는 싣지 않는다. */
+    private static void logFailure(String code, RuntimeException failure) {
+        LOG.error("verification failure code={} error={} cause={}", code, failure.getClass().getSimpleName(),
+                failure.getCause() == null ? "none" : failure.getCause().getClass().getSimpleName());
     }
 
     private static String newCode() {
