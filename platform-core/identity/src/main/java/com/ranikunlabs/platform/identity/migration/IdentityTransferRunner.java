@@ -395,7 +395,7 @@ public final class IdentityTransferRunner {
         return new AccountResult(id, allEqual ? Outcome.ALREADY_LOADED : Outcome.MISMATCH, List.of());
     }
 
-    private static void validatePage(Snapshot page, int limit) {
+    static void validatePage(Snapshot page, int limit) {
         if (page.accounts().size() > limit) {
             throw new TransferException("원천 페이지 크기 초과");
         }
@@ -475,18 +475,18 @@ public final class IdentityTransferRunner {
         return out;
     }
 
-    private static List<CredentialRow> credentialsOf(Snapshot page, UUID id) {
+    static List<CredentialRow> credentialsOf(Snapshot page, UUID id) {
         return page.credentials().stream().filter(c -> c.accountId().equals(id)).toList();
     }
 
-    private static List<ExternalRow> externalsOf(Snapshot page, UUID id) {
+    static List<ExternalRow> externalsOf(Snapshot page, UUID id) {
         return page.externals().stream().filter(e -> e.accountId().equals(id)).toList();
     }
 
     /**
      * 외부 호출을 감싼다. 원인 예외 메시지와 원인은 버린다(값이 섞일 수 있다). 클래스 이름만 남긴다.
      */
-    private static <T> T guarded(String what, Supplier<T> call) {
+    static <T> T guarded(String what, Supplier<T> call) {
         try {
             return call.get();
         } catch (TransferException e) {
