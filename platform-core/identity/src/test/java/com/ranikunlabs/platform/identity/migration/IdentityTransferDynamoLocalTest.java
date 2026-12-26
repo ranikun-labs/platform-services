@@ -1,0 +1,217 @@
+package com.ranikunlabs.platform.identity.migration;
+
+import com.amazonaws.services.dynamodbv2.local.main.ServerRunner;
+import com.amazonaws.services.dynamodbv2.local.server.DynamoDBProxyServer;
+import com.ranikunlabs.platform.identity.migration.IdentityFullRecheck.RecheckReport;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.MigratedItem;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.Options;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.Outcome;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.RunResult;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferRunnerTest.MemoryCheckpoint;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferRunnerTest.MemorySource;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferRunnerTest.MemoryTarget;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.BillingMode;
+import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
+import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
+import software.amazon.awssdk.services.dynamodb.model.KeyType;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
+
+import java.net.ServerSocket;
+import java.net.URI;
+import java.util.Map;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * 이관 실행 틀을 실제 DynamoDB 엔진(DynamoDB Local 인메모리, 내장 서버)에 대고 시험한다(RPL-601). Docker는 필요 없다.
+ * 쓰기, 재실행 중복 없음, 중단 뒤 이어 하기, 되돌리기, 전체 재비교(누락·값 차이)를 본다.
+ * 시험용 대상은 {@link DynamoTransferTestTarget}이며 운영 연결 코드가 아니다. 실제 AWS에는 연결하지 않는다.
+ */
+class IdentityTransferDynamoLocalTest {
+
+    private static final String VERSION = "identity-transfer-runner/1";
+    private static DynamoDBProxyServer server;
+    private static DynamoDbClient client;
+
+    @BeforeAll
+    static void start() throws Exception {
+        int port;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            port = socket.getLocalPort();
+        }
+        server = ServerRunner.createServerFromCommandLineArgs(new String[] {"-inMemory", "-port", Integer.toString(port)});
+        server.start();
+        client = DynamoDbClient.builder()
+                .endpointOverride(URI.create("http://localhost:" + port))
+                .region(Region.US_EAST_1)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("local", "local")))
+                .build();
+    }
+
+    @AfterAll
+    static void stop() throws Exception {
+        if (client != null) {
+            client.close();
+        }
+        if (server != null) {
+            server.stop();
+        }
+    }
+
+    /** 테스트마다 새 테이블 두 개. identity는 pk·sk, account-status는 accountId 키다. */
+    private static DynamoTransferTestTarget freshTarget() {
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String identity = "identity-it-" + suffix;
+        String status = "account-status-it-" + suffix;
+        client.createTable(CreateTableRequest.builder().tableName(identity)
+                .attributeDefinitions(attr("pk"), attr("sk"))
+                .keySchema(key("pk", KeyType.HASH), key("sk", KeyType.RANGE))
+                .billingMode(BillingMode.PAY_PER_REQUEST).build());
+        client.createTable(CreateTableRequest.builder().tableName(status)
+                .attributeDefinitions(attr("accountId"))
+                .keySchema(key("accountId", KeyType.HASH))
+                .billingMode(BillingMode.PAY_PER_REQUEST).build());
+        return new DynamoTransferTestTarget(client, identity, status);
+    }
+
+    private static AttributeDefinition attr(String name) {
+        return AttributeDefinition.builder().attributeName(name).attributeType(ScalarAttributeType.S).build();
+    }
+
+    private static KeySchemaElement key(String name, KeyType type) {
+        return KeySchemaElement.builder().attributeName(name).keyType(type).build();
+    }
+
+    private static IdentityTransferRunner runner(MemorySource source, DynamoTransferTestTarget target,
+                                                 MemoryCheckpoint checkpoint) {
+        return new IdentityTransferRunner(IdentityTransferRunnerTest.KEYER, source, target, checkpoint);
+    }
+
+    /** 메모리 기준 결과(깨끗한 한 번 실행). 엔진 내용과 같아야 한다. */
+    private static Map<String, MigratedItem> expectedStore(Snapshot source) {
+        MemoryTarget clean = new MemoryTarget();
+        new IdentityTransferRunner(IdentityTransferRunnerTest.KEYER, new MemorySource(source), clean,
+                new MemoryCheckpoint()).run(Options.write(VERSION));
+        return clean.store;
+    }
+
+    @Test
+    void writeThenRerunOnRealEngineWritesOnceWithoutDuplicates() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        DynamoTransferTestTarget target = freshTarget();
+
+        RunResult first = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        assertThat(first.report().count(Outcome.WRITTEN)).isEqualTo(3);
+        assertThat(first.report().complete()).isTrue();
+        assertThat(target.snapshot()).isEqualTo(expectedStore(source));
+        Map<String, MigratedItem> afterFirst = target.snapshot();
+
+        RunResult rerun = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        assertThat(rerun.report().count(Outcome.WRITTEN)).isZero();
+        assertThat(rerun.report().count(Outcome.ALREADY_LOADED)).isEqualTo(3);
+        assertThat(rerun.report().complete()).isTrue();
+        assertThat(target.snapshot()).isEqualTo(afterFirst);
+        assertThat(target.snapshot()).hasSize(17);
+    }
+
+    @Test
+    void interruptedRunResumesOnRealEngineToTheSameStateAsCleanRun() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        DynamoTransferTestTarget target = freshTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        target.failWriteAt = 2;
+
+        assertThatThrownBy(() -> runner(new MemorySource(source), target, checkpoint).run(Options.write(VERSION)))
+                .isInstanceOf(TransferException.class);
+        assertThat(checkpoint.saved.processed()).isEqualTo(1L);
+
+        target.failWriteAt = -1;
+        RunResult resumed = runner(new MemorySource(source), target, checkpoint).run(Options.write(VERSION));
+        assertThat(resumed.report().resumed()).isTrue();
+        assertThat(resumed.report().readFromStart()).isFalse();
+        assertThat(resumed.report().complete()).isTrue();
+        assertThat(target.snapshot()).isEqualTo(expectedStore(source));
+    }
+
+    @Test
+    void rollbackRemovesAccountGroupsOnRealEngineAndRewriteRestoresThem() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        DynamoTransferTestTarget target = freshTarget();
+        IdentityTransferRunner r = runner(new MemorySource(source), target, new MemoryCheckpoint());
+        RunResult written = r.run(Options.write(VERSION));
+
+        IdentityTransferRunner.RollbackReport applied = r.rollback(written.createdItems(), true);
+        assertThat(applied.accountsTargeted()).isEqualTo(3);
+        assertThat(applied.itemsTargeted()).isEqualTo(17);
+        assertThat(target.snapshot()).isEmpty();
+
+        RunResult again = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        assertThat(again.report().count(Outcome.WRITTEN)).isEqualTo(3);
+        assertThat(target.snapshot()).isEqualTo(expectedStore(source));
+    }
+
+    @Test
+    void recheckOnRealEngineFindsOneMissingAndOneValueDifferenceAndWritesNothing() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        DynamoTransferTestTarget target = freshTarget();
+        runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        assertThat(recheck(source, target).complete()).isTrue();
+
+        // 값 차이 1건: 개수는 그대로 두고 BOB 상태의 version만 바꾼다.
+        client.putItem(PutItemRequest.builder().tableName(statusTableName(target)).item(Map.of(
+                "accountId", s(IdentityTransferRunnerTest.BOB.toString()),
+                "accountStatus", s("INACTIVE"),
+                "version", n(9L),
+                "updatedAt", n(1_700_000_200L),
+                "updatedAtMicros", n(1_700_000_200_000_000L),
+                "devAiAccess", s("GRANTED"))).build());
+        // 누락 1건: ANN의 PROFILE 항목을 지운다.
+        client.deleteItem(DeleteItemRequest.builder().tableName(identityTableName(target))
+                .key(Map.of("pk", s("ACCT#" + IdentityTransferRunnerTest.ANN), "sk", s("PROFILE"))).build());
+
+        Map<String, MigratedItem> before = target.snapshot();
+        RecheckReport report = recheck(source, target);
+        assertThat(target.snapshot()).isEqualTo(before);
+        assertThat(report.complete()).isFalse();
+        assertThat(report.findings())
+                .containsEntry("MISSING.IDENTITY/ACCT#/PROFILE", 1L)
+                .containsKey("DIFFERS.ACCOUNT_STATUS/ID/-");
+        assertThat(report.findings().get("DIFFERS.ACCOUNT_STATUS/ID/-")).isEqualTo(1L);
+        assertThat(report.toString()).doesNotContain("@example.test").doesNotContain("SYNTHETIC");
+    }
+
+    private static RecheckReport recheck(Snapshot source, DynamoTransferTestTarget target) {
+        return new IdentityFullRecheck(IdentityTransferRunnerTest.KEYER, new MemorySource(source), target).run(100);
+    }
+
+    private static String identityTableName(DynamoTransferTestTarget target) {
+        return target.identityTableName();
+    }
+
+    private static String statusTableName(DynamoTransferTestTarget target) {
+        return target.statusTableName();
+    }
+
+    private static AttributeValue s(String value) {
+        return AttributeValue.builder().s(value).build();
+    }
+
+    private static AttributeValue n(long value) {
+        return AttributeValue.builder().n(Long.toString(value)).build();
+    }
+}
