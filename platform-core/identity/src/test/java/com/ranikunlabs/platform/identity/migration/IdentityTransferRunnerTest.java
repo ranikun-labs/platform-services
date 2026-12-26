@@ -43,8 +43,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class IdentityTransferRunnerTest {
 
     private static final String VERSION = "identity-transfer-runner/1";
-    private static final UUID ANN = UUID.fromString("11111111-1111-4111-8111-111111111111");
-    private static final UUID BOB = UUID.fromString("22222222-2222-4222-8222-222222222222");
+    static final UUID ANN = UUID.fromString("11111111-1111-4111-8111-111111111111");
+    static final UUID BOB = UUID.fromString("22222222-2222-4222-8222-222222222222");
     private static final UUID CAROL = UUID.fromString("33333333-3333-4333-8333-333333333333");
     private static final String ANN_EMAIL = "ann@example.test";
     private static final String BOB_EMAIL = "  Bob@Example.TEST ";
