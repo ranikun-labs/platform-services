@@ -11,6 +11,8 @@ on:
       - scripts/test-dev-release-plan.py
       - scripts/dev_ai_account_erasure.py
       - scripts/test-dev-ai-account-erasure.py
+      - scripts/dev_ai_restore_markers.py
+      - scripts/test-dev-ai-restore-markers.py
       - gateway-app/**
       - platform-core/**
       - gradle/**
@@ -144,3 +146,7 @@ jobs:
         env:
           DYNAMODB_LOCAL_ENDPOINT: http://127.0.0.1:8000
         run: $RUNNER_TEMP/erasure-venv/bin/python scripts/test-dev-ai-account-erasure.py
+      - name: Test restore marker tool
+        env:
+          DYNAMODB_LOCAL_ENDPOINT: http://127.0.0.1:8000
+        run: $RUNNER_TEMP/erasure-venv/bin/python scripts/test-dev-ai-restore-markers.py
