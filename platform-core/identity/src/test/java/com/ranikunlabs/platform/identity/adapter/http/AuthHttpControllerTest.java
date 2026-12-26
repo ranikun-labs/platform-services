@@ -249,6 +249,23 @@ class AuthHttpControllerTest {
     }
 
     @Test
+    void logoutIncompleteReturnsRetryableServiceUnavailableWithoutInternalDetail() throws Exception {
+        doThrow(new com.ranikunlabs.platform.identity.application.port.LogoutIncompleteException(
+                com.ranikunlabs.platform.identity.application.port.LogoutIncompleteException.Stage.TOKEN_BLACKLIST,
+                new IllegalStateException("redis-host-secret")))
+                .when(authService).logout(ACCOUNT_ID, "access-token");
+
+        mockMvc.perform(post("/api/v1/auth/logout")
+                        .principal(new UsernamePasswordAuthenticationToken(
+                                ACCOUNT_ID.toString(), null, List.of()))
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer access-token"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.status").value(503))
+                .andExpect(content().string(org.hamcrest.Matchers.not(
+                        org.hamcrest.Matchers.containsString("redis-host-secret"))));
+    }
+
+    @Test
     void logoutPreservesCanonicalNonBearerNoContentBehavior() throws Exception {
         mockMvc.perform(post("/api/v1/auth/logout")
                         .principal(new UsernamePasswordAuthenticationToken(

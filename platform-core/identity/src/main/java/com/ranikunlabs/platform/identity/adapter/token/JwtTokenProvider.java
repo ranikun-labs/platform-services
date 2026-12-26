@@ -127,7 +127,14 @@ public class JwtTokenProvider implements TokenProviderPort {
 
     @Override
     public Duration getRemainingValidity(String token) {
-        Date expiration = getClaims(token).getExpiration();
+        Date expiration;
+        try {
+            expiration = getClaims(token).getExpiration();
+        } catch (ExpiredJwtException exception) {
+            // jjwt verifies the signature before it judges expiry, so this token's signature is valid.
+            // A signed, expired token has nothing left to blacklist. Other failures still propagate.
+            return Duration.ZERO;
+        }
         long remaining = expiration.getTime() - Instant.now(clock).toEpochMilli();
         return Duration.ofMillis(Math.max(remaining, 0));
     }
