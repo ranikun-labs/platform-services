@@ -95,6 +95,19 @@ public class DevAiAuthConfiguration {
         return new DevVerificationMailbox();
     }
 
+    /**
+     * 가입 안내 메일의 제한 시간은 최소 응답 시간 안에서 끝나야 한다. 비밀번호 재설정과 같은 규칙(메일 제한 < 최소 응답 - 500)이다.
+     * 가입이 꺼져 있으면 안내 메일을 보내지 않으므로 기동을 막지 않는다(RPL-621).
+     */
+    static void requireSignupNoticeUsable(long minResponseMillis) {
+        if (SesVerificationCodeSender.NOTICE_SEND_TIMEOUT_MILLIS >= minResponseMillis - DevAiPasswordResetProperties.PROCESSING_MARGIN_MILLIS) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth.verification-min-response-millis must be at least "
+                    + (SesVerificationCodeSender.NOTICE_SEND_TIMEOUT_MILLIS + DevAiPasswordResetProperties.PROCESSING_MARGIN_MILLIS + 1)
+                    + " while signup is enabled (signup notice timeout plus " + DevAiPasswordResetProperties.PROCESSING_MARGIN_MILLIS
+                    + " ms for processing)");
+        }
+    }
+
     @Bean
     DevAiAuthServices devAiAuthServices(
             DevAiAuthProperties properties,
@@ -110,6 +123,9 @@ public class DevAiAuthConfiguration {
     ) {
         properties.requireCompleteWhenEnabled();
         accountStatus.requireCompleteWhenEnabled();
+        if (properties.signupEnabled()) {
+            requireSignupNoticeUsable(properties.verificationMinResponseMillis());
+        }
         // 빈 값이나 이름 오타면 기본 true로 남는다. 적용된 값을 기동 로그 한 줄로 남긴다(비밀값 없음).
         LOG.info("dev-ai signup switch applied: signupEnabled={}", properties.signupEnabled());
         Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);

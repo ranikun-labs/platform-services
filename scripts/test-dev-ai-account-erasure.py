@@ -724,6 +724,7 @@ class ErasureTest(unittest.TestCase):
     def test_every_email_counter_is_counted_and_left_to_its_ttl(self):
         """가입 인증, 비밀번호 재설정, 연결 확인의 이메일별 횟수는 지우지 않고 건수로만 알린다(부록 N.2)."""
         self.assertLessEqual({"CONNECTSENDS", "CONNECTATTEMPTS"}, set(tool.EMAIL_COUNTERS))
+        self.assertIn("NOTICESENDS", tool.EMAIL_COUNTERS)  # 가입 안내 횟수(RPL-621)
         me, other = self.add(Person("me")), self.add(Person("other"))
         for person in (me, other):
             for name in tool.EMAIL_COUNTERS:

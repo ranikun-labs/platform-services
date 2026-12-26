@@ -38,8 +38,9 @@ public final class SesVerificationCodeSender implements VerificationCodeSender {
      * 자격 증명 조회와 TLS 연결까지 여유를 둔다. DEV에서 실제 시간을 재기 전의 값이다.
      */
     static final Duration CODE_SEND_TIMEOUT = Duration.ofSeconds(3);
-    /** 가입 안내 호출의 전체 제한 시간. 최선 노력 메일이라 기본 최소 응답 시간(1.5초) 안에서 끝낸다. */
-    static final Duration NOTICE_SEND_TIMEOUT = Duration.ofSeconds(1);
+    /** 가입 안내 호출의 전체 제한 시간(ms). 최선 노력 메일이라 최소 응답 시간 안에서 끝낸다. 기동 시 최소 응답 시간과 비교한다(RPL-621). */
+    public static final long NOTICE_SEND_TIMEOUT_MILLIS = 900;
+    static final Duration NOTICE_SEND_TIMEOUT = Duration.ofMillis(NOTICE_SEND_TIMEOUT_MILLIS);
     /** 끊긴 연결이나 일시적 거부는 한 번만 다시 보낸다. 제한 시간 초과는 다시 보내지 않는다(이미 접수된 메일의 중복 방지). */
     static final int MAX_ATTEMPTS = 2;
 
@@ -107,6 +108,12 @@ public final class SesVerificationCodeSender implements VerificationCodeSender {
     @Override
     public void send(String normalizedEmail, String code, long ttlSeconds) throws SendFailedException {
         deliver(normalizedEmail, message(code, Math.max(1, ttlSeconds / 60)), CODE_SEND_TIMEOUT);
+    }
+
+    /** 첫 발송에 드는 클라이언트 생성을 미리 끝낸다. 요청 처리 중에 호출되며, 기동(SnapStart init) 때는 호출되지 않는다. */
+    @Override
+    public void prepare() {
+        client();
     }
 
     /** 문구에는 로그인 ID도, 이메일과 로그인 ID 중 어느 쪽이 겹쳤는지도 적지 않는다. 가입 안내는 글자 메일만 보낸다. */

@@ -69,7 +69,7 @@ TERMS_CONSENT_PREFIX = "CONSENT_TERMS#"
 # PWRESETCODE는 RPL-631, 나머지 셋은 RPL-557 구현과 같은 이름이다.
 SHORT_LIVED_ACCOUNT_ROWS = {"PWRESETCODE": "reset_code", "CONNECTCHECK#": "connect_check", "LOGINUSE#": "login_use"}
 EMAIL_COUNTERS = ("CODESENDS", "CODEATTEMPTS", "PWRESETATTEMPTS", "PWRESETSENDS", "PWRESETGAP",
-                  "CONNECTSENDS", "CONNECTATTEMPTS")
+                  "CONNECTSENDS", "CONNECTATTEMPTS", "NOTICESENDS")
 SHORT_LIVED_PARTITIONS = {"GSIGNUP#": "terms_pending"}
 
 # 인증 계약 부록 N.2의 기록 종류별 표와 맞춘다. 이 계정 번호가 든 행이 여기 없는 종류면 지우지 않고 멈춘다.
