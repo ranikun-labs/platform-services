@@ -33,7 +33,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-TOOL_VERSION = "4"  # 대장에 남는다. 지우는 대상이나 조건을 바꾸면 올린다.
+TOOL_VERSION = "5"  # 대장에 남는다. 지우는 대상이나 조건을 바꾸면 올린다.
 REGION = "ap-northeast-2"
 # 기존 부여·회수 CLI(TrustedDevTarget)와 같은 고정 경로다. 값은 Terraform이 소유하고 이 도구는 읽기만 한다.
 SSM_PREFIX = "/dev/platform/devai-grant/"
@@ -1036,7 +1036,9 @@ def restored_hub(target, account):
     if "hub" not in target.tables:
         return 0
     found = take_inventory(target, account, None)
-    return 0 if found.signup or found.history or found.final or found.unknown else len(found.hub.everything())
+    # 사람이 정해야 하는 제품 기록이 있으면 0이다. 0이 아니면 finish 미리보기가 실행할 수 없는 확인 문자열을 보여준다.
+    blocked = found.signup or found.history or found.final or found.unknown or found.undecided
+    return 0 if blocked else len(found.hub.everything())
 
 
 def run_finish(args, target, account):

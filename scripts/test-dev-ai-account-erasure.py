@@ -1438,6 +1438,53 @@ class ErasureTest(unittest.TestCase):
                 self.assertEqual(self.dump(), before)
                 self.assertNotIn("completed", [e["step"] for e in self.entries()])
 
+    def test_missing_status_row_with_a_product_record_and_hub_row_keeps_both_and_is_not_completed(self):
+        """두 중단 판정이 함께 걸린다. 제품 기록(ENT#FINANCE_HARNESS)이 있으면 허브 행도 지우지 않고, 둘 다 남은 채 완료로 적지 않는다."""
+        self.open_hub()
+        me = self.finishable(days=95)
+        self.db.delete_item(TableName=T["status"], Key={"accountId": {"S": me.id}})
+        entitlement = [row for kind, row in self.product_rows(me) if kind == "finance_entitlement"][0]
+        self.put("identity", entitlement)
+        self.hub_put({"pk": f"RL#{me.id}#READ", "sk": "DAY#1", "type": "RL", "schemaVersion": 1, "count": 1, "ttl": NOW + 99})
+        # 상태 행이 없는 finish 단계에서 멈춘 상황을 대장에 만든다. 이 줄이 있어야 정리 판정까지 간다.
+        step = {**self.entries()[-1], "step": "finish_started", "result": "OK", "counts": {}}
+        self.ledger.write_text(self.ledger.read_text() + json.dumps(step) + "\n")
+
+        self.refuses(me, tool.REFUSED, "PRODUCT_RECORDS_FOUND", self.finish_args(me))
+        last = self.entries()[-1]
+        self.assertEqual((last["step"], last["result"]), ("finish_verify_found_rows", "PRODUCT_RECORDS_FOUND"), last)
+        self.assertGreater(last["counts"]["remaining"], 0)
+        self.assertNotIn("completed", [e["step"] for e in self.entries()])
+        key = tool.key_of("identity", {k: typed(v) for k, v in entitlement.items()})
+        self.assertIsNotNone(self.db.get_item(TableName=T["identity"], Key=key).get("Item"), "제품 기록은 남아야 한다")
+        self.assertTrue(self.hub_rows(me.id), "문서 허브 행도 남아야 한다")
+
+    def test_finish_preview_never_shows_a_confirmation_that_cannot_run(self):
+        """허브 표만 되살아난 계정이라도 사람이 정해야 하는 제품 기록이 있으면 확인 문자열을 보여주지 않는다."""
+        self.open_hub()
+        me = self.finishable(days=95)
+        self.assertEqual(self.run_tool(me, *self.finish_args(me))[0], tool.OK)
+        self.hub_put({"pk": f"RL#{me.id}#READ", "sk": "DAY#1", "type": "RL", "schemaVersion": 1, "count": 1, "ttl": NOW + 99})
+        code, lines = self.run_tool(me, *self.finish_args(me, execute=False))
+        self.assertEqual((code, lines[0]["confirm"]), (tool.OK, f"FINISH {TICKET} 1"), lines)
+
+        entitlement = [row for kind, row in self.product_rows(me) if kind == "finance_entitlement"][0]
+        self.put("identity", entitlement)
+        before = self.dump()
+        code, lines = self.run_tool(me, *self.finish_args(me, execute=False))
+        self.assertNotEqual(code, tool.OK, lines)
+        self.assertNotIn("confirm", lines[-1], "실행할 수 없는 확인 문자열을 보이면 안 된다")
+        self.assertEqual(self.dump(), before, "미리보기는 아무것도 바꾸지 않는다")
+
+    def test_tool_version_is_five_and_a_ledger_from_version_four_still_resumes(self):
+        """도구 버전은 대장 기록용이다. 중단 판정이 버전으로 갈리지 않으므로 이전 버전(4)이 남긴 접수를 이어서 지운다."""
+        self.assertEqual(tool.TOOL_VERSION, "5")
+        me = self.add(Person("me"))
+        plan = self.make_plan(me)
+        self.ledger.write_text("".join(json.dumps({**e, "tool_version": "4"}) + "\n" for e in self.entries()))
+        self.assertEqual(self.run_tool(me, *self.execute_args(plan))[0], tool.OK)
+        self.assertEqual({e["tool_version"] for e in self.entries()}, {"4", "5"})
+
     # ----- 문서 허브 (문서 허브 계약 §10.2, 인증 계약 부록 N.10) -----
 
     def open_hub(self):
