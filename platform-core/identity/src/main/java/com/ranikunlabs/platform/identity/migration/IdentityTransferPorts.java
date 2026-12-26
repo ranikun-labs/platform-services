@@ -5,6 +5,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapsh
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -16,31 +17,53 @@ public final class IdentityTransferPorts {
     private IdentityTransferPorts() {
     }
 
-    /** 원천 읽기 전용 포트. 계정 UUID 문자열 순서로 {@code afterAccountId}보다 큰 계정을 최대 {@code limit}개 준다. */
+    /**
+     * 원천 읽기 전용 포트. 계정 UUID 문자열 순서로 {@code afterAccountId}보다 큰 계정을 최대 {@code limit}개 준다.
+     *
+     * <p>계약: 페이지에 든 계정의 자격 증명과 외부 계정 행은 전부 같은 페이지에 있어야 한다. 소속 계정이 페이지에 없는
+     * 행이 있으면 실행기는 중단한다. 빈 페이지는 원천의 끝일 때만 준다.
+     */
     public interface Source {
         Snapshot readPage(String afterAccountId, int limit);
     }
 
     /**
-     * 대상 저장 포트. 쓰기 메서드는 실행기가 쓰기 모드일 때만 호출한다(dry-run은 {@link #get}만 쓴다).
+     * 대상 저장 포트. 쓰기·삭제 메서드는 실행기가 쓰기 모드이고 되돌리기를 적용할 때만 호출한다(dry-run은 조회만 한다).
      */
     public interface Target {
         Optional<MigratedItem> get(Table table, String pk, String sk);
 
         /**
          * 묶음 전체를 원자적으로 쓴다. 항목 하나라도 이미 있거나 쓰기가 실패하면 아무것도 쓰지 않고 예외를 던진다.
+         * 예외가 나도 실제로는 써졌을 수 있다(응답 유실). 실행기는 이를 확정 실패로 보지 않고 재개 때 다시 비교한다.
          */
         void writeAllIfAbsent(List<MigratedItem> items);
 
-        /** 현재 값이 {@code expected}와 같을 때만 지운다. 지웠으면 true다. */
-        boolean deleteIfEquals(MigratedItem expected);
+        /**
+         * 계정 소속 항목 전부. 계약: 키 종류와 무관하게 이 계정 것으로 판정되는 모든 항목을 돌려준다.
+         * 상태 항목(pk가 계정 UUID), ACCT# 키 항목, accountId 속성을 가진 외부 계정 행, REVOKE_PENDING#&lt;계정 UUID&gt; 항목을 포함한다.
+         * 외부 계정 행을 찾지 못하는 구현은 되돌리기를 적용하면 안 된다.
+         */
+        List<MigratedItem> queryAccountItems(String accountId);
+
+        /**
+         * 원자적으로: {@code expected}가 모두 현재 값과 같고, 계정 소속 항목이 {@code expected}와 정확히 같고,
+         * 회수 표식(REVOKE_PENDING#&lt;계정 UUID&gt; 포함)이 없을 때만 전부 지운다. 조건이 하나라도 어긋나면 아무것도 지우지 않고 false다.
+         */
+        boolean deleteAccountGroupIfUnchanged(String accountId, List<MigratedItem> expected);
     }
 
-    /** 체크포인트. 마지막 처리 계정 UUID, 처리 개수, 도구 버전만 담는다. */
-    public record Checkpoint(String lastAccountId, long processed, String toolVersion) {
+    /**
+     * 체크포인트. 마지막 처리 계정 UUID, 처리 개수, 도구 버전, 결과 종류별 누적 개수만 담는다.
+     */
+    public record Checkpoint(String lastAccountId, long processed, String toolVersion, Map<String, Long> counts) {
+        public Checkpoint {
+            counts = Map.copyOf(counts);
+        }
+
         @Override
         public String toString() {
-            return "Checkpoint[processed=" + processed + ", toolVersion=" + toolVersion + "]";
+            return "Checkpoint[processed=" + processed + ", toolVersion=" + toolVersion + ", counts=" + counts + "]";
         }
     }
 
@@ -48,9 +71,12 @@ public final class IdentityTransferPorts {
         Optional<Checkpoint> load();
 
         void save(Checkpoint checkpoint);
+
+        /** 되돌리기 뒤 호출한다. 대상이 체크포인트 가정과 달라졌으므로 다음 실행은 처음부터 다시 비교한다. */
+        void clear();
     }
 
-    /** 실행 중단 예외. 메시지에는 고정 문구·계정 UUID·검증 코드 이름만 담고, 원인 예외는 연결하지 않는다. */
+    /** 실행 중단 예외. 메시지에는 고정 문구·계정 UUID·검증 코드 이름·예외 클래스 이름만 담고, 원인 예외는 연결하지 않는다. */
     public static final class TransferException extends RuntimeException {
         public TransferException(String message) {
             super(message);

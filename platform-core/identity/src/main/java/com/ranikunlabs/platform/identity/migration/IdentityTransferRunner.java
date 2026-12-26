@@ -18,11 +18,15 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Transfe
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * PostgreSQL Identity → DynamoDB 이관 실행기(RPL-601). 변환·검증은 기존 {@link IdentityItemConverter},
@@ -30,13 +34,23 @@ import java.util.UUID;
  *
  * <p>규칙:
  * <ul>
- *   <li>기본은 dry-run이다. dry-run은 대상 쓰기·삭제를 호출하지 않고 체크포인트도 저장하지 않는다.</li>
+ *   <li>기본은 dry-run이다. dry-run은 체크포인트를 읽지 않고 처음부터 끝까지 읽으며, 대상 쓰기·삭제와 체크포인트 저장을 하지 않는다.</li>
  *   <li>계정 하나의 항목 묶음은 전부 쓰거나 하나도 쓰지 않는다({@link Target#writeAllIfAbsent}).</li>
  *   <li>대상에 항목이 있으면 어떤 속성도 쓰지 않는다. 같으면 "이미 적재됨", 다르면 "불일치"다.</li>
- *   <li>원천이 회수 상태인 계정은 회수 정보(revokedAfter, mcpRevokedAfter, REVOKE_PENDING#)를 모두 만들 수 있을 때만
- *       쓴다. 현재 변환기는 그 정보를 만들지 않으므로 새로 쓰지 않고 거절한다(추측 금지).</li>
- *   <li>원천에만 회수가 있고 대상이 회수 상태가 아니면 "전환 차단"이다. 다른 불일치보다 우선한다.</li>
- *   <li>보고서·체크포인트·예외에는 계정 UUID, 종류, 개수, 검증 코드 이름만 담는다.</li>
+ *   <li>원천이 회수 상태인 계정은 대상 상태를 먼저 본다. 대상이 회수 상태가 아니면 "전환 차단"이고, 변환 이슈 코드는 사유에 함께 남긴다.</li>
+ *   <li>원천 회수 계정은 회수 정보(revokedAfter, mcpRevokedAfter, REVOKE_PENDING#)를 모두 만들 수 있을 때만 쓴다.
+ *       현재 변환기는 그 정보를 만들지 않으므로 새로 쓰지 않고 거절한다(추측 금지).</li>
+ *   <li>되돌리기는 계정 단위다. 계정의 항목이 모두 이관 값과 같고, 추가 항목과 회수 표식이 없을 때만 그 계정을 전부 지운다.
+ *       하나라도 어긋나면 그 계정은 하나도 지우지 않고 보고한다.</li>
+ *   <li>보고서는 이번 실행의 결과와 체크포인트에 누적된 결과를 나눠 보여준다. 완료 뒤 재실행이 빈 결과로 성공처럼 보이지 않게 한다.</li>
+ *   <li>보고서·체크포인트·예외에는 계정 UUID, 종류, 개수, 검증 코드 이름, 예외 클래스 이름만 담는다.</li>
+ * </ul>
+ *
+ * <p>한계(이번 범위에서 하지 않은 것):
+ * <ul>
+ *   <li>영속 실행 기록이 없다. 되돌리기 목록({@link RunResult#createdItems})은 메모리에만 있으므로, 실행 중 예외가 나면 이 목록은 사라진다.
+ *       그 뒤에는 되돌리기로 이 실행이 만든 항목을 찾을 수 없다.</li>
+ *   <li>같은 이메일을 가진 두 계정 중 뒤의 계정만 불일치로 보고된다. 양쪽을 함께 보고하지 않는다.</li>
  * </ul>
  */
 public final class IdentityTransferRunner {
@@ -47,6 +61,7 @@ public final class IdentityTransferRunner {
             Set.of(Code.EMAIL_KEY_MISMATCH, Code.LOCK_HAS_VERIFIED_OR_PENDING, Code.COUNT_MISMATCH);
     private static final String REVOKED = "REVOKED";
     private static final String REVOKE_PENDING = "REVOKE_PENDING#";
+    private static final String ACCT = "ACCT#";
     private static final String REASON_REVOCATION_UNMAPPED = "REVOCATION_UNMAPPED";
     private static final String REASON_PLANNED_DUPLICATE = "PLANNED_DUPLICATE_KEY";
     private static final String REASON_SOURCE_ONLY_REVOKED = "SOURCE_ONLY_REVOKED";
@@ -57,9 +72,9 @@ public final class IdentityTransferRunner {
         WRITTEN,
         /** dry-run에서 쓸 대상으로 판정했다. */
         WOULD_WRITE,
-        /** 대상에 같은 항목이 이미 있다. */
+        /** 대상에 같은 항목이 모두 이미 있다. */
         ALREADY_LOADED,
-        /** 대상에 항목이 있으나 값이 다르다. 사람이 판단한다. */
+        /** 대상에 항목이 있으나 값이 다르거나 일부만 있다. 사람이 판단한다. */
         MISMATCH,
         /** 원천에만 회수가 있다. 회수 상태가 아닌 대상을 회수로 바꾸지 않는다. */
         BLOCKED,
@@ -91,13 +106,33 @@ public final class IdentityTransferRunner {
         }
     }
 
-    public record Report(boolean dryRun, boolean resumed, long processed, List<AccountResult> results) {
+    /**
+     * 실행 보고서. {@code runCounts}와 {@code results}는 이번 실행만 담는다. {@code cumulativeCounts}는 체크포인트에
+     * 누적된 전체 결과다(dry-run은 체크포인트를 읽지 않으므로 이번 실행과 같다).
+     */
+    public record Report(boolean dryRun, boolean resumed, boolean readFromStart, boolean reachedEnd,
+                         long processedThisRun, Map<String, Long> runCounts, Map<String, Long> cumulativeCounts,
+                         List<AccountResult> results) {
         public Report {
+            runCounts = Map.copyOf(runCounts);
+            cumulativeCounts = Map.copyOf(cumulativeCounts);
             results = List.copyOf(results);
         }
 
         public long count(Outcome outcome) {
-            return results.stream().filter(r -> r.outcome() == outcome).count();
+            return runCounts.getOrDefault(outcome.name(), 0L);
+        }
+
+        public long cumulative(Outcome outcome) {
+            return cumulativeCounts.getOrDefault(outcome.name(), 0L);
+        }
+
+        /**
+         * 전환 가능 판정. 이번 실행이 처음부터 끝까지 읽었고, 읽은 계정이 하나 이상이며, 모두 이미 적재됨일 때만 참이다.
+         */
+        public boolean switchable() {
+            return readFromStart && reachedEnd && processedThisRun > 0
+                    && count(Outcome.ALREADY_LOADED) == processedThisRun;
         }
     }
 
@@ -108,9 +143,10 @@ public final class IdentityTransferRunner {
         }
     }
 
-    /** 되돌리기 결과. 지운 수, 이미 없음, 런타임 변경, 회수 표식으로 나눠 보고한다. */
-    public record RollbackReport(boolean applied, int targeted, int alreadyGone, int skippedRuntimeChanged,
-                                 int skippedRevocationMarked) {
+    /** 되돌리기 결과. 계정 단위로 적용·건너뜀을 나눠 보고한다. 적용하면 체크포인트를 비운다. */
+    public record RollbackReport(boolean applied, int accountsTargeted, int itemsTargeted,
+                                 int accountsSkippedChanged, int accountsSkippedRevocationMarked,
+                                 boolean checkpointCleared) {
     }
 
     private final IdentityItemConverter converter;
@@ -130,9 +166,12 @@ public final class IdentityTransferRunner {
 
     public RunResult run(Options options) {
         Objects.requireNonNull(options, "options");
-        Optional<Checkpoint> saved = checkpoints.load();
+        boolean write = options.writeEnabled();
+        // dry-run은 체크포인트를 읽지 않는다. 처음부터 끝까지 읽어야 전환 판정이 의미를 가진다.
+        Optional<Checkpoint> saved = write ? guarded("체크포인트 읽기", checkpoints::load) : Optional.empty();
         String cursor = "";
         long processed = 0L;
+        Map<String, Long> cumulative = new TreeMap<>();
         if (saved.isPresent()) {
             Checkpoint checkpoint = saved.get();
             if (!options.toolVersion().equals(checkpoint.toolVersion())) {
@@ -140,14 +179,22 @@ public final class IdentityTransferRunner {
             }
             cursor = checkpoint.lastAccountId();
             processed = checkpoint.processed();
+            cumulative.putAll(checkpoint.counts());
         }
+        boolean readFromStart = cursor.isEmpty();
 
         List<AccountResult> results = new ArrayList<>();
         List<MigratedItem> created = new ArrayList<>();
         Set<String> plannedKeys = new HashSet<>();
-        while (true) {
-            Snapshot page = source.readPage(cursor, options.pageSize());
+        Map<String, Long> runCounts = new TreeMap<>();
+        long processedThisRun = 0L;
+        boolean reachedEnd = false;
+        while (!reachedEnd) {
+            String from = cursor;
+            Snapshot page = guarded("원천 읽기", () -> source.readPage(from, options.pageSize()));
+            validatePage(page, options.pageSize());
             if (page.accounts().isEmpty()) {
+                reachedEnd = true;
                 break;
             }
             for (AccountRow account : page.accounts()) {
@@ -155,79 +202,121 @@ public final class IdentityTransferRunner {
                 if (id.compareTo(cursor) <= 0) {
                     throw new TransferException("원천 정렬 위반: 계정 순서가 커서보다 뒤가 아니다");
                 }
-                results.add(processAccount(account, page, options, plannedKeys, created));
+                AccountResult result = processAccount(account, page, options, plannedKeys, created);
+                results.add(result);
+                processedThisRun++;
                 processed++;
+                runCounts.merge(result.outcome().name(), 1L, Long::sum);
+                cumulative.merge(result.outcome().name(), 1L, Long::sum);
                 cursor = id;
-                if (options.writeEnabled()) {
-                    saveCheckpoint(new Checkpoint(cursor, processed, options.toolVersion()));
+                if (write) {
+                    Checkpoint next = new Checkpoint(cursor, processed, options.toolVersion(), cumulative);
+                    guarded("체크포인트 저장", () -> {
+                        checkpoints.save(next);
+                        return null;
+                    });
                 }
             }
         }
-        return new RunResult(new Report(!options.writeEnabled(), saved.isPresent(), processed, results), created);
+        Report report = new Report(!write, saved.isPresent(), readFromStart, reachedEnd, processedThisRun,
+                runCounts, cumulative, results);
+        return new RunResult(report, created);
     }
 
     /**
-     * 이 실행이 만든 항목만 되돌린다. 값이 이관 값과 같고 회수 표식이 없을 때만 지운다.
-     * {@code apply}가 false면 지우지 않고 대상 수만 센다.
+     * 이 실행이 만든 항목을 계정 단위로 되돌린다. 계정의 항목이 모두 이관 값과 같고, 계정 소속 항목이 그것뿐이며,
+     * 회수 표식이 없을 때만 그 계정을 전부 지운다. 하나라도 어긋나면 그 계정은 하나도 지우지 않는다.
+     * {@code apply}가 false면 지우지 않고 대상만 센다. 적용하면 체크포인트를 비운다.
      */
     public RollbackReport rollback(List<MigratedItem> created, boolean apply) {
         Objects.requireNonNull(created, "created");
-        int targeted = 0;
-        int gone = 0;
-        int runtime = 0;
-        int revocation = 0;
-        for (MigratedItem expected : created) {
-            Optional<MigratedItem> current = target.get(expected.table(), expected.pk(), expected.sk());
-            if (current.isEmpty()) {
-                gone++;
-            } else if (isRevocationMarked(current.get())) {
-                revocation++;
-            } else if (!current.get().equals(expected)) {
-                runtime++;
-            } else if (!apply) {
-                targeted++;
-            } else if (target.deleteIfEquals(expected)) {
-                targeted++;
-            } else {
-                runtime++;
+        Map<String, List<MigratedItem>> byAccount = new LinkedHashMap<>();
+        for (MigratedItem item : created) {
+            String accountId = accountOf(item);
+            if (accountId == null) {
+                throw new TransferException("되돌리기 중단: 계정 소속을 알 수 없는 항목이 있다");
             }
+            byAccount.computeIfAbsent(accountId, k -> new ArrayList<>()).add(item);
         }
-        return new RollbackReport(apply, targeted, gone, runtime, revocation);
+        int accountsTargeted = 0;
+        int itemsTargeted = 0;
+        int changed = 0;
+        int revocation = 0;
+        for (Map.Entry<String, List<MigratedItem>> entry : byAccount.entrySet()) {
+            String accountId = entry.getKey();
+            List<MigratedItem> expected = entry.getValue();
+            List<MigratedItem> current = guarded("되돌리기 조회", () -> target.queryAccountItems(accountId));
+            if (current.stream().anyMatch(i -> isRevocationMarked(i) || isPendingFor(i, accountId))) {
+                revocation++;
+                continue;
+            }
+            if (!sameItems(current, expected)) {
+                changed++;
+                continue;
+            }
+            if (apply) {
+                boolean deleted = guarded("되돌리기 삭제", () -> target.deleteAccountGroupIfUnchanged(accountId, expected));
+                if (!deleted) {
+                    changed++;
+                    continue;
+                }
+            }
+            accountsTargeted++;
+            itemsTargeted += expected.size();
+        }
+        if (apply) {
+            guarded("체크포인트 초기화", () -> {
+                checkpoints.clear();
+                return null;
+            });
+        }
+        return new RollbackReport(apply, accountsTargeted, itemsTargeted, changed, revocation, apply);
     }
 
     private AccountResult processAccount(AccountRow account, Snapshot page, Options options,
                                          Set<String> plannedKeys, List<MigratedItem> created) {
         UUID id = account.id();
+        boolean sourceRevoked = REVOKED.equals(account.devAiAccess());
         Snapshot single = new Snapshot(List.of(account), credentialsOf(page, id), externalsOf(page, id));
         ConversionResult conversion = converter.convert(single);
-        if (!conversion.issues().isEmpty()) {
-            return rejected(id, conversion.issues().stream().map(i -> i.code().name()).toList());
+        List<String> issueCodes = conversion.issues().stream().map(i -> i.code().name()).distinct().toList();
+
+        // 회수 차단은 변환 이슈보다 먼저 본다. 원천이 회수이고 대상이 회수가 아니면 이슈가 있어도 전환 차단이다.
+        if (sourceRevoked) {
+            Optional<MigratedItem> status = guarded("대상 읽기",
+                    () -> target.get(Table.ACCOUNT_STATUS, id.toString(), null));
+            if (status.isPresent() && !REVOKED.equals(status.get().attribute("devAiAccess"))) {
+                return new AccountResult(id, Outcome.BLOCKED, reasons(REASON_SOURCE_ONLY_REVOKED, issueCodes));
+            }
+        }
+        if (!issueCodes.isEmpty()) {
+            return new AccountResult(id, Outcome.REJECTED, issueCodes);
         }
         VerificationReport verification = verifier.verify(single, conversion);
         if (!verification.passed()) {
             List<String> reasons = verification.violations().stream().map(i -> i.code().name()).distinct().toList();
-            for (Code code : codesOf(verification)) {
-                if (ABORT_CODES.contains(code)) {
-                    throw new TransferException("실행 중단: 검증 코드 " + code.name() + ", 계정 " + id);
+            for (var violation : verification.violations()) {
+                if (ABORT_CODES.contains(violation.code())) {
+                    throw new TransferException("실행 중단: 검증 코드 " + violation.code().name() + ", 계정 " + id);
                 }
             }
-            return rejected(id, reasons);
+            return new AccountResult(id, Outcome.REJECTED, reasons);
         }
 
         List<MigratedItem> planned = conversion.items();
         List<String> keys = planned.stream().map(IdentityTransferRunner::keyOf).toList();
-        List<Optional<MigratedItem>> current = planned.stream()
-                .map(item -> target.get(item.table(), item.pk(), item.sk()))
-                .toList();
-        boolean sourceRevoked = REVOKED.equals(account.devAiAccess());
+        List<Optional<MigratedItem>> current = new ArrayList<>();
+        for (MigratedItem item : planned) {
+            current.add(guarded("대상 읽기", () -> target.get(item.table(), item.pk(), item.sk())));
+        }
         long present = current.stream().filter(Optional::isPresent).count();
 
         if (present == 0) {
             if (sourceRevoked && !revocationComplete(planned)) {
-                return rejected(id, List.of(REASON_REVOCATION_UNMAPPED));
+                return new AccountResult(id, Outcome.REJECTED, List.of(REASON_REVOCATION_UNMAPPED));
             }
             if (new HashSet<>(keys).size() != keys.size() || keys.stream().anyMatch(plannedKeys::contains)) {
-                return rejected(id, List.of(REASON_PLANNED_DUPLICATE));
+                return new AccountResult(id, Outcome.REJECTED, List.of(REASON_PLANNED_DUPLICATE));
             }
             if (!options.writeEnabled()) {
                 plannedKeys.addAll(keys);
@@ -236,8 +325,8 @@ public final class IdentityTransferRunner {
             try {
                 target.writeAllIfAbsent(planned);
             } catch (RuntimeException e) {
-                // 원인 예외 메시지에는 값이 섞일 수 있어 연결하지 않는다.
-                throw new TransferException("쓰기 실패, 계정 " + id + "의 항목 묶음은 하나도 쓰이지 않았다");
+                // 응답이 유실됐을 수도 있다. 값이 섞일 수 있어 원인 예외는 연결하지 않는다. 재개하면 다시 비교한다.
+                throw new TransferException("쓰기 결과를 확인하지 못했다(계정 " + id + "). 재개하면 다시 비교한다");
             }
             plannedKeys.addAll(keys);
             created.addAll(planned);
@@ -251,17 +340,25 @@ public final class IdentityTransferRunner {
                 return new AccountResult(id, Outcome.BLOCKED, List.of(REASON_SOURCE_ONLY_REVOKED));
             }
         }
-        boolean allEqual = present == planned.size()
-                && java.util.stream.IntStream.range(0, planned.size())
-                .allMatch(i -> current.get(i).isPresent() && current.get(i).get().equals(planned.get(i)));
+        boolean allEqual = present == planned.size();
+        for (int i = 0; allEqual && i < planned.size(); i++) {
+            allEqual = current.get(i).isPresent() && current.get(i).get().equals(planned.get(i));
+        }
         return new AccountResult(id, allEqual ? Outcome.ALREADY_LOADED : Outcome.MISMATCH, List.of());
     }
 
-    private void saveCheckpoint(Checkpoint checkpoint) {
-        try {
-            checkpoints.save(checkpoint);
-        } catch (RuntimeException e) {
-            throw new TransferException("체크포인트 저장 실패. 마지막으로 저장된 위치부터 재개한다");
+    private static void validatePage(Snapshot page, int limit) {
+        if (page.accounts().size() > limit) {
+            throw new TransferException("원천 페이지 크기 초과");
+        }
+        Set<UUID> ids = new HashSet<>();
+        for (AccountRow account : page.accounts()) {
+            ids.add(account.id());
+        }
+        boolean orphan = page.credentials().stream().anyMatch(c -> !ids.contains(c.accountId()))
+                || page.externals().stream().anyMatch(e -> !ids.contains(e.accountId()));
+        if (orphan) {
+            throw new TransferException("원천 페이지에 소속 계정이 없는 행이 있어 중단한다");
         }
     }
 
@@ -285,6 +382,27 @@ public final class IdentityTransferRunner {
                 || startsWith(item.pk(), REVOKE_PENDING) || startsWith(item.sk(), REVOKE_PENDING);
     }
 
+    static boolean isPendingFor(MigratedItem item, String accountId) {
+        String prefix = REVOKE_PENDING + accountId;
+        return startsWith(item.pk(), prefix) || startsWith(item.sk(), prefix);
+    }
+
+    /** 항목이 속한 계정 UUID. 상태 항목은 pk가 계정 UUID이고, 나머지는 ACCT# 키 또는 accountId 속성이다. */
+    static String accountOf(MigratedItem item) {
+        if (item.table() == Table.ACCOUNT_STATUS) {
+            return item.pk();
+        }
+        if (item.pk() != null && item.pk().startsWith(ACCT)) {
+            return item.pk().substring(ACCT.length());
+        }
+        Object accountId = item.attribute("accountId");
+        return accountId == null ? null : accountId.toString();
+    }
+
+    private static boolean sameItems(List<MigratedItem> current, List<MigratedItem> expected) {
+        return current.size() == expected.size() && new HashSet<>(current).equals(new HashSet<>(expected));
+    }
+
     private static boolean startsWith(String value, String prefix) {
         return value != null && value.startsWith(prefix);
     }
@@ -302,8 +420,11 @@ public final class IdentityTransferRunner {
         return item.table() + "|" + item.pk() + "|" + item.sk();
     }
 
-    private static List<Code> codesOf(VerificationReport report) {
-        return report.violations().stream().map(i -> i.code()).distinct().toList();
+    private static List<String> reasons(String first, List<String> rest) {
+        List<String> out = new ArrayList<>();
+        out.add(first);
+        out.addAll(rest);
+        return out;
     }
 
     private static List<CredentialRow> credentialsOf(Snapshot page, UUID id) {
@@ -314,7 +435,16 @@ public final class IdentityTransferRunner {
         return page.externals().stream().filter(e -> e.accountId().equals(id)).toList();
     }
 
-    private static AccountResult rejected(UUID id, List<String> reasons) {
-        return new AccountResult(id, Outcome.REJECTED, reasons);
+    /**
+     * 외부 호출을 감싼다. 원인 예외 메시지와 원인은 버린다(값이 섞일 수 있다). 클래스 이름만 남긴다.
+     */
+    private static <T> T guarded(String what, Supplier<T> call) {
+        try {
+            return call.get();
+        } catch (TransferException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new TransferException(what + " 실패(" + e.getClass().getSimpleName() + ")");
+        }
     }
 }
