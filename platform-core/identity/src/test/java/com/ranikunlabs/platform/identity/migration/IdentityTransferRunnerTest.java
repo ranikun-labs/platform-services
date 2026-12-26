@@ -12,6 +12,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Checkpoint;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.CheckpointStore;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Target;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.Options;
@@ -227,6 +228,86 @@ class IdentityTransferRunnerTest {
         Snapshot nothing = withAccounts(List.of(), List.of(), List.of());
         assertThat(runner(nothing, new MemoryTarget(), new MemoryCheckpoint()).run(Options.dryRun(VERSION))
                 .report().switchable()).isFalse();
+    }
+
+    @Test
+    void t12_truncatedSourceWithoutDeclaredTotalsIsNeverSwitchable() {
+        // 원천이 앞쪽 계정 하나만 주고 끝을 알린다. 원천에는 계정이 3개 있을 수 있으므로 완료가 아니다(총수를 모르면 fail-closed).
+        Snapshot source = sample();
+        MemoryTarget loaded = new MemoryTarget();
+        loaded.store.putAll(cleanRunStore(source));
+        Source truncated = (after, limit) -> after.isEmpty()
+                ? new Snapshot(List.of(source.accounts().get(0)), List.of(source.credentials().get(0)),
+                        List.of(source.externals().get(0)))
+                : new Snapshot(List.of(), List.of(), List.of());
+
+        RunResult result = new IdentityTransferRunner(KEYER, truncated, loaded, new MemoryCheckpoint())
+                .run(Options.dryRun(VERSION));
+
+        assertThat(result.report().count(Outcome.ALREADY_LOADED)).isEqualTo(1);
+        assertThat(result.report().switchable()).isFalse();
+    }
+
+    @Test
+    void t13_completeNeedsEveryDeclaredRowKindRead() {
+        Snapshot source = sample();
+        MemoryTarget clean = new MemoryTarget();
+        RunResult ok = runner(source, clean, new MemoryCheckpoint()).run(Options.write(VERSION));
+        assertThat(ok.report().complete()).isTrue();
+
+        // 계정 3개는 모두 쓰이지만, 원천은 자격 증명 4개를 알린다. 종류별 읽기 개수가 맞지 않으므로 완료가 아니다.
+        MemoryTarget target = new MemoryTarget();
+        RunResult short_ = new IdentityTransferRunner(KEYER, new TotalsOverride(source, new SourceTotals(3, 4, 1)),
+                target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        assertThat(short_.report().count(Outcome.WRITTEN)).isEqualTo(3);
+        assertThat(short_.report().complete()).isFalse();
+        assertThat(short_.report().switchable()).isFalse();
+    }
+
+    @Test
+    void t13_sourceChangedDuringRunIsNotComplete() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        TotalsOverride changing = new TotalsOverride(source, new SourceTotals(3, 3, 1), new SourceTotals(4, 3, 1));
+
+        RunResult result = new IdentityTransferRunner(KEYER, changing, target, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+
+        assertThat(result.report().count(Outcome.WRITTEN)).isEqualTo(3);
+        assertThat(result.report().declaredStart()).contains(new SourceTotals(3, 3, 1));
+        assertThat(result.report().declaredEnd()).contains(new SourceTotals(4, 3, 1));
+        assertThat(result.report().complete()).isFalse();
+    }
+
+    @Test
+    void t13_resumeUsesCumulativeReadCountsAcrossCheckpoint() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        target.failWriteAt = 2;
+        assertThatThrownBy(() -> runner(source, target, checkpoint).run(Options.write(VERSION)))
+                .isInstanceOf(TransferException.class);
+        assertThat(checkpoint.saved.counts()).containsEntry("READ_ACCOUNT", 1L).containsEntry("READ_CREDENTIAL", 1L);
+
+        target.failWriteAt = -1;
+        RunResult resumed = runner(source, target, checkpoint).run(Options.write(VERSION));
+        assertThat(resumed.report().cumulative(Outcome.WRITTEN)).isEqualTo(3L);
+        assertThat(resumed.report().complete()).isTrue();
+    }
+
+    @Test
+    void t13_checkpointWithoutReadCountsIsNotComplete() {
+        // 읽기 개수를 남기지 않은 옛 체크포인트로 이어 하면, 앞 계정의 읽기가 빠진 것으로 보고 완료로 치지 않는다.
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        target.store.putAll(cleanRunStore(source));
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.saved = new Checkpoint(ANN.toString(), 1L, VERSION, Map.of("ALREADY_LOADED", 1L));
+
+        RunResult resumed = runner(source, target, checkpoint).run(Options.write(VERSION));
+
+        assertThat(resumed.report().complete()).isFalse();
+        assertThat(resumed.report().switchable()).isFalse();
     }
 
     @Test
@@ -702,6 +783,35 @@ class IdentityTransferRunnerTest {
         return item.table() + "|" + item.pk() + "|" + item.sk();
     }
 
+    /** 원천 총수만 바꿔 보이는 래퍼. 첫 호출은 {@code start}, 이후 호출은 {@code end}를 준다(없으면 start). */
+    static final class TotalsOverride implements Source {
+        private final Source delegate;
+        private final SourceTotals start;
+        private final SourceTotals end;
+        private int calls;
+
+        TotalsOverride(Snapshot all, SourceTotals start) {
+            this(all, start, start);
+        }
+
+        TotalsOverride(Snapshot all, SourceTotals start, SourceTotals end) {
+            this.delegate = new MemorySource(all);
+            this.start = start;
+            this.end = end;
+        }
+
+        @Override
+        public Snapshot readPage(String afterAccountId, int limit) {
+            return delegate.readPage(afterAccountId, limit);
+        }
+
+        @Override
+        public Optional<SourceTotals> declaredTotals() {
+            calls++;
+            return Optional.of(calls == 1 ? start : end);
+        }
+    }
+
     /** 원천 메모리 구현. 계정 UUID 문자열 순서로 읽는다. */
     static final class MemorySource implements Source {
         private final Snapshot all;
@@ -709,6 +819,11 @@ class IdentityTransferRunnerTest {
 
         MemorySource(Snapshot all) {
             this.all = all;
+        }
+
+        @Override
+        public Optional<SourceTotals> declaredTotals() {
+            return Optional.of(new SourceTotals(all.accounts().size(), all.credentials().size(), all.externals().size()));
         }
 
         @Override

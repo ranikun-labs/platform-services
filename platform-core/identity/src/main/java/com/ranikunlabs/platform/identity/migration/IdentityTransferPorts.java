@@ -25,19 +25,30 @@ public final class IdentityTransferPorts {
      */
     public interface Source {
         Snapshot readPage(String afterAccountId, int limit);
+
+        /**
+         * 원천이 알려 준 총수(계정·자격 증명·외부 계정 행 수). 알 수 없으면 empty다. 실행기는 empty를 완료로 보지 않는다
+         * (fail-closed). 실행 전후 두 번 읽어 같은지 비교해 실행 도중 원천이 바뀌었는지 본다.
+         */
+        default Optional<SourceTotals> declaredTotals() {
+            return Optional.empty();
+        }
+    }
+
+    /** 원천 총수. 종류별 행 수다. 음수는 허용하지 않는다. */
+    public record SourceTotals(long accounts, long credentials, long externals) {
+        public SourceTotals {
+            if (accounts < 0 || credentials < 0 || externals < 0) {
+                throw new IllegalArgumentException("source totals must not be negative");
+            }
+        }
     }
 
     /**
-     * 대상 저장 포트. 쓰기·삭제 메서드는 실행기가 쓰기 모드이고 되돌리기를 적용할 때만 호출한다(dry-run은 조회만 한다).
+     * 대상 읽기 전용 포트. 전체 재비교(IdentityFullRecheck)는 이 타입만 받아 쓰기·삭제 호출이 구조적으로 불가능하다.
      */
-    public interface Target {
+    public interface TargetReader {
         Optional<MigratedItem> get(Table table, String pk, String sk);
-
-        /**
-         * 묶음 전체를 원자적으로 쓴다. 항목 하나라도 이미 있거나 쓰기가 실패하면 아무것도 쓰지 않고 예외를 던진다.
-         * 예외가 나도 실제로는 써졌을 수 있다(응답 유실). 실행기는 이를 확정 실패로 보지 않고 재개 때 다시 비교한다.
-         */
-        void writeAllIfAbsent(List<MigratedItem> items);
 
         /**
          * 계정 소속 항목 전부. 계약: 키 종류와 무관하게 이 계정 것으로 판정되는 모든 항목을 돌려준다.
@@ -47,6 +58,17 @@ public final class IdentityTransferPorts {
          * 외부 계정 행을 찾지 못하는 구현은 되돌리기를 적용하면 안 된다.
          */
         List<MigratedItem> queryAccountItems(String accountId);
+    }
+
+    /**
+     * 대상 저장 포트. 쓰기·삭제 메서드는 실행기가 쓰기 모드이고 되돌리기를 적용할 때만 호출한다(dry-run은 조회만 한다).
+     */
+    public interface Target extends TargetReader {
+        /**
+         * 묶음 전체를 원자적으로 쓴다. 항목 하나라도 이미 있거나 쓰기가 실패하면 아무것도 쓰지 않고 예외를 던진다.
+         * 예외가 나도 실제로는 써졌을 수 있다(응답 유실). 실행기는 이를 확정 실패로 보지 않고 재개 때 다시 비교한다.
+         */
+        void writeAllIfAbsent(List<MigratedItem> items);
 
         /**
          * 원자적으로: {@code expected}가 모두 현재 값과 같고, 계정 소속 항목이 {@code expected}와 정확히 같고,
