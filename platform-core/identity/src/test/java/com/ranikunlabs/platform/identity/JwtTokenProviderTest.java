@@ -104,6 +104,32 @@ class JwtTokenProviderTest {
     }
 
     @Test
+    void expiredSignedAccessTokenHasZeroRemainingValidityAndForgedTokenIsRejected() {
+        Instant now = Instant.now();
+        String expiredToken = Jwts.builder()
+                .subject(ACCOUNT_ID.toString())
+                .claim("organizationId", ORGANIZATION_ID.toString())
+                .claim("role", "MANAGER")
+                .claim("publicId", PUBLIC_ID.toString())
+                .issuedAt(Date.from(now.minusSeconds(120)))
+                .expiration(Date.from(now.minusSeconds(60)))
+                .signWith(verificationKey)
+                .compact();
+        String forgedExpiredToken = Jwts.builder()
+                .subject(ACCOUNT_ID.toString())
+                .issuedAt(Date.from(now.minusSeconds(120)))
+                .expiration(Date.from(now.minusSeconds(60)))
+                .signWith(Keys.hmacShaKeyFor("another-secret-with-enough-length-for-hs256-test".getBytes(StandardCharsets.UTF_8)))
+                .compact();
+
+        assertThat(provider.getRemainingValidity(expiredToken)).isEqualTo(Duration.ZERO);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> provider.getRemainingValidity(forgedExpiredToken))
+                .isInstanceOf(io.jsonwebtoken.security.SignatureException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> provider.getRemainingValidity("not-a-jwt"))
+                .isInstanceOf(io.jsonwebtoken.JwtException.class);
+    }
+
+    @Test
     void refreshTokenRemainsAuthenticButIsNotAnAccessCredential() {
         String token = provider.generateRefreshToken(ACCOUNT_ID);
 
