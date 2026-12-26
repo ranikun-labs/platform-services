@@ -1,0 +1,26 @@
+# Document hub execution unit (profile lambda-document-hub). It contains only the document hub web and AI entry
+# points. No Identity, Shared AI, Redis, or relational store is imported; the document hub reaches Identity only
+# through the account check alias. Activate it alone. ExecutionUnitProfileGuard refuses it with lambda or the other units.
+# Values come from the environment at runtime. Nothing secret is committed here.
+#
+# Auto-configuration exclusions are not set in this file. The common file (execution-unit-common.yml) is imported here and
+# its exclude list wins, so an exclude list written below is ignored. The Redis auto-configurations are excluded with
+# excludeName on DocumentHubExecutionUnitConfiguration, which is the form the startup test verified.
+spring:
+  config:
+    import: classpath:execution-unit-common.yml
+
+management:
+  health:
+    redis:
+      enabled: false
+
+platform:
+  document-hub:
+    # Required. Startup fails when empty.
+    table: ${PLATFORM_DOCUMENT_HUB_TABLE:}
+    # Required. Must be the Identity function's document-hub alias ARN. The alias is checked, not configured.
+    identity-alias-arn: ${PLATFORM_DOCUMENT_HUB_IDENTITY_ALIAS_ARN:}
+    cors:
+      # Optional. Comma-separated exact origins. Empty allows no origin.
+      allowed-origins: ${PLATFORM_DOCUMENT_HUB_CORS_ALLOWED_ORIGINS:}

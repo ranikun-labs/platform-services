@@ -35,6 +35,10 @@ dependencies {
     implementation(project(":shared-ai"))
     implementation(project(":shared-audit"))
     implementation(project(":document-hub"))
+    // 문서 허브 실행 단위가 클라이언트 타입(DynamoDbClient, LambdaClient)을 직접 만든다. 버전은 document-hub·identity와 같다.
+    implementation(platform("software.amazon.awssdk:bom:2.60.3"))
+    implementation("software.amazon.awssdk:dynamodb")
+    implementation("software.amazon.awssdk:lambda")
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-validation")
     implementation("org.springframework.boot:spring-boot-starter-web")

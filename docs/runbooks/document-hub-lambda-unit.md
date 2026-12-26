@@ -1,0 +1,51 @@
+# 문서 허브 Lambda 실행 단위 (RPL-633)
+
+## 상태
+
+- 아직 배포되지 않았다. AWS에 함수·별칭·표를 만들지 않았고, 켜는 설정도 어디에도 넣지 않았다.
+- 이 문서는 코드가 무엇을 기대하는지 적은 것이다. 배포 승인과 적용 절차는 별도 티켓에서 다룬다.
+
+## 핸들러
+
+- 핸들러: `com.ranikunlabs.platform.executionunit.documenthub.DocumentHubLambdaHandler::handleRequest`
+- 런타임: java21, API Gateway 프록시 이벤트(웹)와 MCP 서버의 직접 호출(AI)을 함께 받는다.
+- 문서 허브만 들어 있다. Identity, Shared AI, 앱 본체는 들어 있지 않다.
+
+## 배포 시 전제 (배포 전에 맞출 것)
+
+- 함수 제한 시간은 29초다. API Gateway 제한 안에서 문서 처리에 시간을 남기기 위한 값이다.
+- API Gateway 연결은 payload 형식 1.0 전용이다. 다른 형식은 계정 확인과 요청 해석이 맞지 않는다.
+- API Gateway에는 계약 경로만 하나씩 등록한다. 각 경로의 OPTIONS도 함께 등록한다. 모든 경로를 받는 설정은 쓰지 않는다.
+
+## 프로필
+
+- Spring 프로필: `lambda-document-hub` (하나로만 뜬다)
+- 다른 실행 단위 프로필(`lambda`, `lambda-shared-ai`, `lambda-reclaim`)과 함께 켜지면 기동이 멈춘다.
+- 이 프로필이 없으면 기동이 멈춘다.
+
+## 필요한 환경 변수 (이름만 적는다. 값은 배포 설정에서 받는다)
+
+| 이름 | 필수 | 내용 |
+|---|---|---|
+| `PLATFORM_DOCUMENT_HUB_TABLE` | 필수 | 문서 허브 DynamoDB 표 이름. 횟수 제한 항목도 같은 표에 있다 |
+| `PLATFORM_DOCUMENT_HUB_IDENTITY_ALIAS_ARN` | 필수 | Identity 함수의 `document-hub` 별칭 ARN. 별칭이 다르면 기동이 멈춘다 |
+| `PLATFORM_DOCUMENT_HUB_CORS_ALLOWED_ORIGINS` | 선택 | 웹 허용 출처를 쉼표로 나눈 목록. 정확한 주소만 받는다. 비우면 어떤 출처도 허용하지 않는다 |
+
+- 비밀값은 환경 변수에 넣지 않는다. 이 실행 단위는 비밀값을 읽지 않는다.
+- 값이 비었거나 형식이 틀리면 기동이 멈추고, 오류 메시지에는 변수 이름만 나온다.
+
+## 별칭
+
+| 별칭 | 호출하는 쪽 | 처리 |
+|---|---|---|
+| `web` | API Gateway (허용된 경로만) | HTTP 처리. 계정은 `Authorization` 헤더로 Identity에서 확인한다 |
+| `mcp` | MCP 서버 (IAM으로만 호출) | AI 진입. 여섯 동작만 받는다 |
+
+- 경로는 호출된 함수의 별칭으로만 나눈다. 요청 내용으로는 나누지 않는다.
+- 별칭이 없거나, `$LATEST`이거나, 다른 이름이면 어느 경로로도 보내지 않고 거부한다.
+
+## 시험
+
+- 단위 시험: `./gradlew -p platform-core :app:test --tests '*ExecutionUnit*' --tests '*DocumentHub*'`
+- Lambda 시험: `./gradlew -p platform-core :app:lambdaTestTask`
+- 통합 시험(실제 DynamoDB Local)은 Docker가 필요하다. Docker가 없는 환경에서는 실행하지 않는다.
