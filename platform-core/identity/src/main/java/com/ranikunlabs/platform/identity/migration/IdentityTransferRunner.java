@@ -13,6 +13,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Verifi
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Checkpoint;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.CheckpointStore;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Target;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
 
@@ -43,6 +44,8 @@ import java.util.function.Supplier;
  *   <li>되돌리기는 계정 단위다. 계정의 항목이 모두 이관 값과 같고, 추가 항목과 회수 표식이 없을 때만 그 계정을 전부 지운다.
  *       하나라도 어긋나면 그 계정은 하나도 지우지 않고 보고한다.</li>
  *   <li>보고서는 이번 실행의 결과와 체크포인트에 누적된 결과를 나눠 보여준다. 완료 뒤 재실행이 빈 결과로 성공처럼 보이지 않게 한다.</li>
+ *   <li>완료는 {@link Report#complete()}만 판정한다(fail-closed). 원천 총수를 모르거나, 실행 도중 총수가 바뀌었거나,
+ *       종류별 읽기 개수 또는 계정 처리 개수가 총수와 다르면 완료가 아니다.</li>
  *   <li>보고서·체크포인트·예외에는 계정 UUID, 종류, 개수, 검증 코드 이름, 예외 클래스 이름만 담는다.</li>
  * </ul>
  *
@@ -65,6 +68,10 @@ public final class IdentityTransferRunner {
     private static final String REASON_REVOCATION_UNMAPPED = "REVOCATION_UNMAPPED";
     private static final String REASON_PLANNED_DUPLICATE = "PLANNED_DUPLICATE_KEY";
     private static final String REASON_SOURCE_ONLY_REVOKED = "SOURCE_ONLY_REVOKED";
+    /** 체크포인트·누적 맵에 함께 남는 원천 읽기 개수 키(결과 종류가 아니다). 계정마다 그 계정의 행 수를 더한다. */
+    static final String READ_ACCOUNT = "READ_ACCOUNT";
+    static final String READ_CREDENTIAL = "READ_CREDENTIAL";
+    static final String READ_EXTERNAL = "READ_EXTERNAL";
 
     /** 계정 하나의 결과. */
     public enum Outcome {
@@ -108,15 +115,19 @@ public final class IdentityTransferRunner {
 
     /**
      * 실행 보고서. {@code runCounts}와 {@code results}는 이번 실행만 담는다. {@code cumulativeCounts}는 체크포인트에
-     * 누적된 전체 결과다(dry-run은 체크포인트를 읽지 않으므로 이번 실행과 같다).
+     * 누적된 전체 결과와 원천 읽기 개수다(dry-run은 체크포인트를 읽지 않으므로 이번 실행과 같다).
+     * {@code declaredStart}·{@code declaredEnd}는 실행 시작과 끝에 원천이 알려 준 총수다.
      */
     public record Report(boolean dryRun, boolean resumed, boolean readFromStart, boolean reachedEnd,
                          long processedThisRun, Map<String, Long> runCounts, Map<String, Long> cumulativeCounts,
-                         List<AccountResult> results) {
+                         List<AccountResult> results, Optional<SourceTotals> declaredStart,
+                         Optional<SourceTotals> declaredEnd) {
         public Report {
             runCounts = Map.copyOf(runCounts);
             cumulativeCounts = Map.copyOf(cumulativeCounts);
             results = List.copyOf(results);
+            Objects.requireNonNull(declaredStart, "declaredStart");
+            Objects.requireNonNull(declaredEnd, "declaredEnd");
         }
 
         public long count(Outcome outcome) {
@@ -128,11 +139,40 @@ public final class IdentityTransferRunner {
         }
 
         /**
-         * 전환 가능 판정. 이번 실행이 처음부터 끝까지 읽었고, 읽은 계정이 하나 이상이며, 모두 이미 적재됨일 때만 참이다.
+         * 완료 판정(fail-closed). 참이려면 모두 성립해야 한다.
+         * <ul>
+         *   <li>총수를 알고, 실행 시작과 끝의 총수가 같다(실행 도중 원천이 바뀌지 않았다).</li>
+         *   <li>끝까지 읽었고, 계정 수가 0보다 크다.</li>
+         *   <li>누적 읽기 개수(계정·자격 증명·외부 계정 행)가 총수와 같다(체크포인트 재개 포함).</li>
+         *   <li>누적 기준으로 계정마다 쓰거나(WRITTEN) 이미 같다고 확인한(ALREADY_LOADED) 수가 총수와 같다.
+         *       dry-run의 쓸 예정(WOULD_WRITE)도 같은 수에 든다.</li>
+         *   <li>차단·거부·불일치(BLOCKED·REJECTED·MISMATCH)가 하나도 없다.</li>
+         * </ul>
+         */
+        public boolean complete() {
+            if (!reachedEnd || declaredStart.isEmpty() || !declaredStart.equals(declaredEnd)) {
+                return false;
+            }
+            SourceTotals total = declaredStart.get();
+            if (total.accounts() == 0L
+                    || cumulativeCounts.getOrDefault(READ_ACCOUNT, 0L) != total.accounts()
+                    || cumulativeCounts.getOrDefault(READ_CREDENTIAL, 0L) != total.credentials()
+                    || cumulativeCounts.getOrDefault(READ_EXTERNAL, 0L) != total.externals()) {
+                return false;
+            }
+            long accounted = cumulative(Outcome.WRITTEN) + cumulative(Outcome.WOULD_WRITE)
+                    + cumulative(Outcome.ALREADY_LOADED);
+            return accounted == total.accounts()
+                    && cumulative(Outcome.BLOCKED) == 0L
+                    && cumulative(Outcome.REJECTED) == 0L
+                    && cumulative(Outcome.MISMATCH) == 0L;
+        }
+
+        /**
+         * 전환 가능 판정. 처음부터 읽은 dry-run이어야 하고, 완료이고, 모든 계정이 이미 같은 값으로 적재되어 있을 때만 참이다.
          */
         public boolean switchable() {
-            return readFromStart && reachedEnd && processedThisRun > 0
-                    && count(Outcome.ALREADY_LOADED) == processedThisRun;
+            return readFromStart && complete() && cumulative(Outcome.ALREADY_LOADED) == declaredStart.get().accounts();
         }
     }
 
@@ -182,6 +222,7 @@ public final class IdentityTransferRunner {
             cumulative.putAll(checkpoint.counts());
         }
         boolean readFromStart = cursor.isEmpty();
+        Optional<SourceTotals> declaredStart = guarded("원천 총수 읽기", source::declaredTotals);
 
         List<AccountResult> results = new ArrayList<>();
         List<MigratedItem> created = new ArrayList<>();
@@ -208,6 +249,10 @@ public final class IdentityTransferRunner {
                 processed++;
                 runCounts.merge(result.outcome().name(), 1L, Long::sum);
                 cumulative.merge(result.outcome().name(), 1L, Long::sum);
+                // 읽기 개수는 계정마다 그 계정의 행 수만큼 더한다. 페이지 단위로 더하면 중간 중단 뒤 체크포인트와 어긋난다.
+                cumulative.merge(READ_ACCOUNT, 1L, Long::sum);
+                cumulative.merge(READ_CREDENTIAL, (long) credentialsOf(page, account.id()).size(), Long::sum);
+                cumulative.merge(READ_EXTERNAL, (long) externalsOf(page, account.id()).size(), Long::sum);
                 cursor = id;
                 if (write) {
                     Checkpoint next = new Checkpoint(cursor, processed, options.toolVersion(), cumulative);
@@ -218,8 +263,9 @@ public final class IdentityTransferRunner {
                 }
             }
         }
+        Optional<SourceTotals> declaredEnd = guarded("원천 총수 읽기", source::declaredTotals);
         Report report = new Report(!write, saved.isPresent(), readFromStart, reachedEnd, processedThisRun,
-                runCounts, cumulative, results);
+                runCounts, cumulative, results, declaredStart, declaredEnd);
         return new RunResult(report, created);
     }
 
