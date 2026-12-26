@@ -72,6 +72,20 @@ def main():
         check(record.get("if") == RECORD_IF, "record job if must be exactly the real-deploy gate")
         check(record.get("permissions") in (None, {"contents": "read"}), "record job must be read-only")
 
+    # RPL-651: the status job only summarizes. It must run always, never deploy, and never add permissions.
+    status = jobs.get("status", {})
+    check(status.get("name") == "DEV release status", "status job must be named 'DEV release status'")
+    check(set(status.get("needs", [])) == {"plan", "test-gateway", "test-core", "release-gateway", "release-core"},
+          "status job must need plan, both tests and both release jobs")
+    check(status.get("if") == "${{ always() }}", "status job must run always (it reports skipped and blocked states)")
+    check(status.get("permissions") == {"contents": "read"}, "status job permissions must be contents: read only")
+    status_env = next((step.get("env", {}) for step in status.get("steps", [])
+                       if "scripts/dev_release_status.py" in str(step.get("run", ""))), {})
+    check(status_env.get("MIGRATION_PATH_REGEX") == MIGRATION_REGEX,
+          "status MIGRATION_PATH_REGEX must match release-core's migration_path_regex")
+    check(status_env.get("DB_APPLIED_SHA_CORE") == "${{ vars.DB_APPLIED_SHA_CORE }}",
+          "status must read the same DB_APPLIED_SHA_CORE variable as release-core")
+
     dispatch = triggers.get("workflow_dispatch", {})
     inputs = dispatch.get("inputs", {})
     check(inputs.get("service", {}).get("options") == ["gateway", "core"], "dispatch service choices changed")

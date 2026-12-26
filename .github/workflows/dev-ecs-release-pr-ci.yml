@@ -113,6 +113,8 @@ jobs:
         run: $RUNNER_TEMP/contract-venv/bin/python scripts/test-dev-ecs-release-contract.py
       - name: Check DEV release plan decisions
         run: python3 scripts/test-dev-release-plan.py
+      - name: Check DEV release status decisions
+        run: python3 scripts/test-dev-release-status.py
 
   # Added job only (RPL-626). It talks to DynamoDB Local in this job and has no AWS credentials.
   account-erasure-tool:
