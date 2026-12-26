@@ -339,12 +339,15 @@ def now_text(seconds=NOW):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
 
 
-def restored_table(source, created=NOW - 3600, **changes):
-    """DescribeTable이 돌려주는 복원된 표의 모양. changes로 일부 값만 바꾼다."""
-    table = {"TableStatus": "ACTIVE", "RestoreInProgress": False,
-             "CreationDateTime": datetime.datetime.fromtimestamp(created, tz=datetime.timezone.utc),
-             "RestoreSummary": {"SourceTableArn": f"arn:aws:dynamodb:{erase.REGION}:{ACCOUNT}:table/{source}"}}
-    table.update(changes)
+def restored_table(source, created=NOW - 3600, status="ACTIVE", in_progress=False, summary=True):
+    """DescribeTable 응답의 Table 모양. 복원 진행 여부는 RestoreSummary 안에 둔다(botocore 모델과 같다, 아래 Stubber 시험 참고)."""
+    stamp = datetime.datetime.fromtimestamp(created, tz=datetime.timezone.utc)
+    table = {"TableStatus": status, "CreationDateTime": stamp}
+    if summary:
+        table["RestoreSummary"] = {"SourceTableArn": f"arn:aws:dynamodb:{erase.REGION}:{ACCOUNT}:table/{source}",
+                                   "RestoreDateTime": stamp}
+        if in_progress is not None:
+            table["RestoreSummary"]["RestoreInProgress"] = in_progress
     return table
 
 
@@ -441,6 +444,8 @@ class AwsPathTest(unittest.TestCase):
         account = self.add(revoked=0, mcp=0)
         aws = FakeAws(self.real, good_tables())
         _, preview, _ = self.run_aws(self.aws_args(), aws)
+        self.assertIn("복원 완료 시각이 아니다", preview[0]["note"])  # 미리보기에 생성 시각과 안내가 나온다
+        self.assertEqual(preview[0]["status_table_created_at"], now_text(NOW - 3600))
         code, lines, out = self.run_aws(self.aws_args(execute=True, confirm=preview[0]["confirm"]), aws)
         self.assertEqual(code, restore.OK, lines)
         self.assertIn("완료", out)
@@ -472,19 +477,22 @@ class AwsPathTest(unittest.TestCase):
 
     def test_missing_restore_information_is_refused(self):
         self.refused(FakeAws(self.real, {RESTORED_IDENTITY: restored_table(SRC_IDENTITY)}), "RESTORED_TABLE_UNKNOWN")
-        for name, changes in (("not active", {"TableStatus": "UPDATING"}),
-                              ("restore in progress", {"RestoreInProgress": True}),
-                              ("progress value missing", {"RestoreInProgress": None}),
-                              ("not a restore", {"RestoreSummary": None})):
+        cases = (("not active", {"status": "UPDATING"}, "RESTORED_TABLE_NOT_ACTIVE"),
+                 ("restore in progress", {"in_progress": True}, "RESTORE_IN_PROGRESS_OR_UNKNOWN"),
+                 ("progress value missing", {"in_progress": None}, "RESTORE_IN_PROGRESS_OR_UNKNOWN"),
+                 ("not a restore", {"summary": False}, "RESTORED_TABLE_NOT_A_RESTORE"))
+        for name, changes, code in cases:
             with self.subTest(name):
                 tables = good_tables(**{RESTORED: restored_table(SRC_STATUS, **changes)})
-                if changes.get("RestoreInProgress", 0) is None:
-                    del tables[RESTORED]["RestoreInProgress"]
-                if changes.get("RestoreSummary", 0) is None:
-                    del tables[RESTORED]["RestoreSummary"]
-                code = {"not active": "RESTORED_TABLE_NOT_ACTIVE", "restore in progress": "RESTORE_IN_PROGRESS_OR_UNKNOWN",
-                        "progress value missing": "RESTORE_IN_PROGRESS_OR_UNKNOWN", "not a restore": "RESTORED_TABLE_NOT_A_RESTORE"}[name]
                 self.refused(FakeAws(self.real, tables), code)
+
+    def test_restore_in_progress_at_the_top_level_is_not_read(self):
+        """옛 위치(최상위 Table)에만 있는 값은 복원 진행 여부로 쓰지 않는다. 실제 응답에는 그 위치에 값이 없다."""
+        table = restored_table(SRC_STATUS)
+        table.pop("RestoreSummary")
+        table["RestoreInProgress"] = False
+        table["RestoreSummary"] = {"SourceTableArn": f"arn:aws:dynamodb:{erase.REGION}:{ACCOUNT}:table/{SRC_STATUS}"}
+        self.refused(FakeAws(self.real, good_tables(**{RESTORED: table})), "RESTORE_IN_PROGRESS_OR_UNKNOWN")
 
     def test_source_table_must_be_the_one_ssm_points_to(self):
         other = good_tables(**{RESTORED: restored_table("prod-some-other")})
@@ -509,6 +517,47 @@ class AwsPathTest(unittest.TestCase):
             with self.subTest(bad):
                 self.refused(FakeAws(self.real, good_tables()), "SKEW_OUT_OF_RANGE", self.aws_args(skew=bad))
         self.assertEqual(restore.CLOCK_SKEW_SECONDS, 10)
+
+
+class ShapeTest(unittest.TestCase):
+    """DescribeTable 가짜 응답이 botocore 서비스 모델에 맞는지 Stubber로 검사한다. 모양을 추측하지 않는다."""
+
+    def setUp(self):
+        from botocore.stub import Stubber
+        self.client = erase.boto3.client("dynamodb", region_name=erase.REGION, aws_access_key_id="x",
+                                         aws_secret_access_key="x")
+        self.stub = Stubber(self.client)
+        self.stub.activate()
+        self.addCleanup(self.stub.deactivate)
+
+    def response(self, **summary_changes):
+        stamp = datetime.datetime.fromtimestamp(NOW - 3600, tz=datetime.timezone.utc)
+        summary = {"SourceTableArn": f"arn:aws:dynamodb:{erase.REGION}:{ACCOUNT}:table/{SRC_STATUS}",
+                   "RestoreDateTime": stamp, "RestoreInProgress": False}
+        summary.update(summary_changes)
+        table = {"TableName": RESTORED, "TableStatus": "ACTIVE", "CreationDateTime": stamp, "RestoreSummary": summary}
+        return {"Table": table}
+
+    def test_correct_shape_is_accepted_by_the_model_and_read(self):
+        self.stub.add_response("describe_table", self.response(), {"TableName": RESTORED})
+        created = restore.check_restored_table(self.client, RESTORED, SRC_STATUS, ACCOUNT)
+        self.assertEqual(created, NOW - 3600)
+        self.stub.assert_no_pending_responses()
+
+    def test_restore_in_progress_inside_summary_is_read_from_the_right_place(self):
+        self.stub.add_response("describe_table", self.response(RestoreInProgress=True), {"TableName": RESTORED})
+        with self.assertRaises(erase.Stop) as caught:
+            restore.check_restored_table(self.client, RESTORED, SRC_STATUS, ACCOUNT)
+        self.assertEqual(caught.exception.code, "RESTORE_IN_PROGRESS_OR_UNKNOWN")
+
+    def test_old_top_level_position_does_not_fit_the_model(self):
+        """옛 위치(최상위 Table.RestoreInProgress)는 botocore 모델에 없는 필드라 검사가 실패한다."""
+        response = self.response()
+        response["Table"].pop("RestoreSummary")
+        response["Table"]["RestoreInProgress"] = False
+        response["Table"]["RestoreSummary"] = {"SourceTableArn": "x", "RestoreDateTime": NOW}
+        with self.assertRaisesRegex(Exception, "RestoreInProgress"):
+            self.stub.add_response("describe_table", response, {"TableName": RESTORED})
 
 
 if __name__ == "__main__":
