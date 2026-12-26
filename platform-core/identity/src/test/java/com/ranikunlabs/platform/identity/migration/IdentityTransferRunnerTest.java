@@ -311,6 +311,24 @@ class IdentityTransferRunnerTest {
     }
 
     @Test
+    void t14_completeAndSwitchableDoNotDistinguishDryRunFromWrite() {
+        // 문서화된 현재 동작(characterization): dry-run도 complete()가 참일 수 있고, 쓸 것이 없는 처음부터의 쓰기 실행도
+        // switchable()이 참이다. switchable()은 dry-run 여부를 보지 않는다.
+        Snapshot source = sample();
+        MemoryTarget loaded = new MemoryTarget();
+        loaded.store.putAll(cleanRunStore(source));
+
+        RunResult dry = runner(source, loaded, new MemoryCheckpoint()).run(Options.dryRun(VERSION));
+        assertThat(dry.report().complete()).isTrue();
+        assertThat(dry.report().switchable()).isTrue();
+
+        RunResult write = runner(source, loaded, new MemoryCheckpoint()).run(Options.write(VERSION));
+        assertThat(write.report().count(Outcome.WRITTEN)).isZero();
+        assertThat(write.report().complete()).isTrue();
+        assertThat(write.report().switchable()).isTrue();
+    }
+
+    @Test
     void t7_differentValueIsMismatchAndNeverRewritten() {
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();

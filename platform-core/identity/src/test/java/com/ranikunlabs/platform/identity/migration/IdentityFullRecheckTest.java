@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity.migration;
 
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.MigratedItem;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
@@ -9,14 +10,17 @@ import com.ranikunlabs.platform.identity.migration.IdentityFullRecheck.RecheckRe
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunnerTest.MemorySource;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunnerTest.MemoryTarget;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunnerTest.TotalsOverride;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** 전체 재비교 시험(RPL-601). 합성 값과 메모리 대체만 쓴다. 쓰기 호출이 0건임을 함께 본다. */
 class IdentityFullRecheckTest {
@@ -155,6 +159,130 @@ class IdentityFullRecheckTest {
         RecheckReport report = recheck(changing, target);
 
         assertThat(report.findings()).isEmpty();
+        assertThat(report.complete()).isFalse();
+    }
+
+    @Test
+    void sourceReadFailurePropagatesWithoutValues() {
+        MemorySource failing = new MemorySource(IdentityTransferRunnerTest.sample());
+        failing.failRead = true;
+
+        assertThatThrownBy(() -> recheck(failing, new MemoryTarget()))
+                .isInstanceOf(TransferException.class)
+                .hasMessage("원천 읽기 실패(IllegalStateException)")
+                .hasMessageNotContaining("9@example.test");
+    }
+
+    @Test
+    void declaredTotalsFailureAtStartPropagatesWithoutValues() {
+        Source failing = new Source() {
+            @Override
+            public Snapshot readPage(String after, int limit) {
+                return new Snapshot(List.of(), List.of(), List.of());
+            }
+
+            @Override
+            public Optional<SourceTotals> declaredTotals() {
+                throw new IllegalStateException("total down 9@example.test");
+            }
+        };
+
+        assertThatThrownBy(() -> recheck(failing, new MemoryTarget()))
+                .isInstanceOf(TransferException.class)
+                .hasMessage("원천 총수 읽기 실패(IllegalStateException)")
+                .hasMessageNotContaining("9@example.test");
+    }
+
+    @Test
+    void declaredTotalsFailureAtEndPropagatesWithoutValues() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        MemorySource delegate = new MemorySource(source);
+        AtomicInteger calls = new AtomicInteger();
+        Source failingEnd = new Source() {
+            @Override
+            public Snapshot readPage(String after, int limit) {
+                return delegate.readPage(after, limit);
+            }
+
+            @Override
+            public Optional<SourceTotals> declaredTotals() {
+                if (calls.incrementAndGet() == 2) {
+                    throw new IllegalStateException("total down 9@example.test");
+                }
+                return delegate.declaredTotals();
+            }
+        };
+
+        assertThatThrownBy(() -> recheck(failingEnd, new MemoryTarget()))
+                .isInstanceOf(TransferException.class)
+                .hasMessage("원천 총수 읽기 실패(IllegalStateException)")
+                .hasMessageNotContaining("9@example.test");
+    }
+
+    @Test
+    void targetGetFailurePropagatesWithoutValues() {
+        MemoryTarget failingGet = new MemoryTarget();
+        failingGet.failGet = true;
+
+        assertThatThrownBy(() -> recheck(new MemorySource(IdentityTransferRunnerTest.sample()), failingGet))
+                .isInstanceOf(TransferException.class)
+                .hasMessage("대상 읽기 실패(IllegalStateException)")
+                .hasMessageNotContaining("9@example.test");
+    }
+
+    @Test
+    void targetQueryFailurePropagatesWithoutValues() {
+        MemoryTarget failingQuery = new MemoryTarget();
+        failingQuery.failQuery = true;
+
+        assertThatThrownBy(() -> recheck(new MemorySource(IdentityTransferRunnerTest.sample()), failingQuery))
+                .isInstanceOf(TransferException.class)
+                .hasMessage("대상 조회 실패(IllegalStateException)")
+                .hasMessageNotContaining("9@example.test");
+    }
+
+    @Test
+    void unsortedPageStopsTheRecheck() {
+        Snapshot base = IdentityTransferRunnerTest.sample();
+        AccountRow bob = base.accounts().get(1);
+        AccountRow ann = base.accounts().get(0);
+        Source unsorted = new Source() {
+            @Override
+            public Snapshot readPage(String after, int limit) {
+                // BOB(2222…) 다음에 ANN(1111…)이 와서 순서가 거꾸로다.
+                return after.isEmpty()
+                        ? new Snapshot(List.of(bob, ann),
+                                base.credentials().stream().filter(c -> c.accountId().equals(ANN) || c.accountId().equals(BOB)).toList(),
+                                base.externals())
+                        : new Snapshot(List.of(), List.of(), List.of());
+            }
+
+            @Override
+            public Optional<SourceTotals> declaredTotals() {
+                return Optional.of(new SourceTotals(2, 2, 1));
+            }
+        };
+
+        assertThatThrownBy(() -> recheck(unsorted, new MemoryTarget()))
+                .isInstanceOf(TransferException.class)
+                .hasMessage("원천 정렬 위반: 계정 순서가 커서보다 뒤가 아니다");
+    }
+
+    @Test
+    void rejectedAccountMakesRecheckIncompleteEvenWhenCountsMatch() {
+        Snapshot base = IdentityTransferRunnerTest.sample();
+        AccountRow withdrawn = new AccountRow(BOB, "WITHDRAWN", "bob@example.test", 1_700_000_200_999_999L,
+                1_700_000_200_000_000L, 1L, "GRANTED");
+        Snapshot withdrawnBob = new Snapshot(
+                base.accounts().stream().map(a -> a.id().equals(BOB) ? withdrawn : a).toList(),
+                base.credentials(), base.externals());
+        MemoryTarget target = new MemoryTarget();
+        target.store.putAll(IdentityTransferRunnerTest.cleanRunStore(base));
+
+        RecheckReport report = recheck(new MemorySource(withdrawnBob), target);
+
+        assertThat(report.accountsRead()).isEqualTo(3L);
+        assertThat(report.findings()).containsKey("REJECTED.UNKNOWN_ENUM");
         assertThat(report.complete()).isFalse();
     }
 }
