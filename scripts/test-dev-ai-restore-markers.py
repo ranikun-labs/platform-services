@@ -5,6 +5,7 @@
 """
 import argparse
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -15,6 +16,8 @@ import unittest
 import uuid
 from pathlib import Path
 from unittest import mock
+
+from botocore.exceptions import ClientError
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -131,7 +134,7 @@ class RestoreTest(unittest.TestCase):
         code, lines, _ = self.run_tool(args(execute=True, confirm=preview[0]["confirm"], ledger=str(self.ledger)),
                                        lambda c: Client(c, page=2))
         self.assertEqual(code, restore.OK, lines)
-        goal = NOW + SKEW
+        goal = NOW + 10  # 여유 10초는 숫자 10으로 확인한다
         for account in accounts:
             row = self.row(account)
             self.assertEqual((int(row["revokedAfter"]["N"]), int(row["mcpRevokedAfter"]["N"])), (goal, goal))
@@ -193,7 +196,9 @@ class RestoreTest(unittest.TestCase):
         self.assertEqual(self.run_tool(args(execute=True, confirm=bad_table, ledger=str(self.ledger)))[1][0]["stopped"],
                          "CONFIRMATION_MISMATCH")
         self.assertEqual(self.dump(), before)
-        wrong_count = phrase.rsplit(" ", 1)[0] + " 9"
+        parts = phrase.split(" ")
+        parts[3] = "9"  # 대상 수 자리
+        wrong_count = " ".join(parts)
         self.assertEqual(self.run_tool(args(execute=True, confirm=wrong_count, ledger=str(self.ledger)))[1][0]["stopped"],
                          "TARGET_COUNT_CHANGED")
         self.add(revoked=0, mcp=0)  # 미리보기 뒤 대상이 늘었다
@@ -279,6 +284,7 @@ class RestoreTest(unittest.TestCase):
         self.assertNotIn("완료", out)
 
     def test_profile_without_status_row_is_counted_and_blocks(self):
+        self.add(revoked=0, mcp=0)  # 정상 계정 한 개. 표가 비어 있다는 이유로 멈추지 않게 한다
         account = self.add(revoked=0, mcp=0, profile=False)
         self.real.put_item(TableName=RESTORED_IDENTITY, Item={"pk": {"S": "ACCT#" + account}, "sk": {"S": "PROFILE"}})
         self.real.delete_item(TableName=RESTORED, Key={"accountId": {"S": account}})
@@ -322,6 +328,187 @@ class RestoreTest(unittest.TestCase):
 
 
 MARKERS_FOR_TEST = ("revokedAfter", "mcpRevokedAfter")
+ACCOUNT = "123456789012"
+SRC_STATUS, SRC_IDENTITY = "prod-account-status", "prod-identity"
+SERVING = {"aws-account-id": ACCOUNT, "region": erase.REGION, "identity-table": SRC_IDENTITY,
+           "account-status-table": SRC_STATUS, "handoff-table": "prod-handoff"}
+ASSUMED = "arn:aws:sts::123456789012:assumed-role/OpsRole/session"
+
+
+def now_text(seconds=NOW):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+
+def restored_table(source, created=NOW - 3600, **changes):
+    """DescribeTable이 돌려주는 복원된 표의 모양. changes로 일부 값만 바꾼다."""
+    table = {"TableStatus": "ACTIVE", "RestoreInProgress": False,
+             "CreationDateTime": datetime.datetime.fromtimestamp(created, tz=datetime.timezone.utc),
+             "RestoreSummary": {"SourceTableArn": f"arn:aws:dynamodb:{erase.REGION}:{ACCOUNT}:table/{source}"}}
+    table.update(changes)
+    return table
+
+
+class FakeAws:
+    """AWS 경로를 흉내 낸다. STS·SSM·DescribeTable만 가짜이고, 행 읽기와 쓰기는 DynamoDB Local로 간다."""
+
+    def __init__(self, real, tables=None, ssm=None, caller=ACCOUNT):
+        self.real, self.tables, self.caller = real, dict(tables or {}), caller
+        self.ssm = dict(SERVING, **(ssm or {}))
+
+    def client(self, service, **_options):
+        if service == "sts":
+            return _Sts(self)
+        if service == "ssm":
+            return _Ssm(self)
+        return _Ddb(self)
+
+
+class _Sts:
+    def __init__(self, aws):
+        self.aws = aws
+
+    def get_caller_identity(self):
+        return {"Account": self.aws.caller, "Arn": ASSUMED}
+
+
+class _Ssm:
+    def __init__(self, aws):
+        self.aws = aws
+
+    def get_parameter(self, Name, WithDecryption):
+        value = self.aws.ssm[Name[len(erase.SSM_PREFIX):]]
+        if isinstance(value, Exception):
+            raise value
+        return {"Parameter": {"Value": value}}
+
+
+class _Ddb:
+    def __init__(self, aws):
+        self.aws, self.exceptions = aws, aws.real.exceptions
+
+    def describe_table(self, TableName):
+        value = self.aws.tables.get(TableName)
+        if value is None:
+            raise ClientError({"Error": {"Code": "ResourceNotFoundException"}}, "DescribeTable")
+        if isinstance(value, Exception):
+            raise value
+        return {"Table": value}
+
+    def __getattr__(self, name):
+        return getattr(self.aws.real, name)
+
+
+def good_tables(**changes):
+    tables = {RESTORED: restored_table(SRC_STATUS), RESTORED_IDENTITY: restored_table(SRC_IDENTITY)}
+    tables.update(changes)
+    return tables
+
+
+class AwsPathTest(unittest.TestCase):
+    setUpClass = classmethod(RestoreTest.setUpClass.__func__)
+    setUp = RestoreTest.setUp
+    add = RestoreTest.add
+    row = RestoreTest.row
+    dump = RestoreTest.dump
+    ledger_steps = RestoreTest.ledger_steps
+
+    def aws_args(self, *extra, restored_at=None, table=RESTORED, identity=RESTORED_IDENTITY, execute=False,
+                 confirm=None, skew=None):
+        base = ["--region", erase.REGION, "--restored-status-table", table, "--restored-identity-table", identity,
+                "--restored-at", restored_at if restored_at is not None else now_text(), "--aws-account-id", ACCOUNT]
+        if skew is not None:
+            base += ["--skew-seconds", str(skew)]
+        if execute:
+            base += ["--execute", "--ticket", TICKET, "--approval", APPROVAL, "--ledger", str(self.ledger)]
+        if confirm is not None:
+            base += ["--confirm", confirm]
+        return base + list(extra)
+
+    def run_aws(self, argv, aws):
+        out = io.StringIO()
+        with mock.patch.object(erase.boto3, "client", aws.client), \
+                mock.patch.object(restore, "time", mock.Mock(time=lambda: NOW)), contextlib.redirect_stdout(out):
+            code = restore.main(argv)
+        return code, [json.loads(line) for line in out.getvalue().splitlines() if line.startswith("{")], out.getvalue()
+
+    def refused(self, aws, code_name, argv=None):
+        code, lines, _ = self.run_aws(argv or self.aws_args(), aws)
+        expected = {"AWS_ERROR": restore.FAILED, "TABLE_NAME_INVALID": restore.USAGE, "SKEW_OUT_OF_RANGE": restore.USAGE}.get(code_name, restore.REFUSED)
+        self.assertEqual((code, lines[0].get("stopped")), (expected, code_name), lines)
+        return lines
+
+    def test_good_aws_run_writes_and_ledger_has_table_and_goal_but_no_account_numbers(self):
+        account = self.add(revoked=0, mcp=0)
+        aws = FakeAws(self.real, good_tables())
+        _, preview, _ = self.run_aws(self.aws_args(), aws)
+        code, lines, out = self.run_aws(self.aws_args(execute=True, confirm=preview[0]["confirm"]), aws)
+        self.assertEqual(code, restore.OK, lines)
+        self.assertIn("완료", out)
+        self.assertEqual(int(self.row(account)["revokedAfter"]["N"]), NOW + 10)
+        meta = [json.loads(l) for l in self.ledger.read_text().splitlines() if '"restore_markers_started"' in l][0]
+        self.assertEqual((meta["counts"]["table"], meta["counts"]["goal"], meta["counts"]["restore_tool_version"]),
+                         (RESTORED, NOW + 10, restore.TOOL_VERSION))
+        self.assertNotIn(account, out + self.ledger.read_text())
+
+    def test_arn_or_bad_name_is_refused(self):
+        self.refused(FakeAws(self.real, good_tables()), "TABLE_NAME_INVALID",
+                     self.aws_args(table="arn:aws:dynamodb:ap-northeast-2:123456789012:table/x"))
+        self.refused(FakeAws(self.real, good_tables()), "TABLE_NAME_INVALID", self.aws_args(table="bad name"))
+
+    def test_other_account_is_refused(self):
+        self.refused(FakeAws(self.real, good_tables(), caller="999999999999"), "AWS_ACCOUNT_MISMATCH")
+
+    def test_ssm_failure_is_reported_without_a_write(self):
+        before = self.dump()
+        aws = FakeAws(self.real, good_tables(), ssm={"identity-table": ClientError({"Error": {"Code": "AccessDenied"}}, "GetParameter")})
+        code, lines, _ = self.run_aws(self.aws_args(), aws)
+        self.assertEqual((code, lines[0]["stopped"]), (restore.FAILED, "AWS_ERROR"), lines)
+        self.assertEqual(self.dump(), before)
+
+    def test_blank_or_newline_ssm_value_is_refused(self):
+        for value in ("", "prod-account-status\n", " prod-account-status"):
+            with self.subTest(value=value):
+                self.refused(FakeAws(self.real, good_tables(), ssm={"account-status-table": value}), "TRUSTED_TARGET_INVALID")
+
+    def test_missing_restore_information_is_refused(self):
+        self.refused(FakeAws(self.real, {RESTORED_IDENTITY: restored_table(SRC_IDENTITY)}), "RESTORED_TABLE_UNKNOWN")
+        for name, changes in (("not active", {"TableStatus": "UPDATING"}),
+                              ("restore in progress", {"RestoreInProgress": True}),
+                              ("progress value missing", {"RestoreInProgress": None}),
+                              ("not a restore", {"RestoreSummary": None})):
+            with self.subTest(name):
+                tables = good_tables(**{RESTORED: restored_table(SRC_STATUS, **changes)})
+                if changes.get("RestoreInProgress", 0) is None:
+                    del tables[RESTORED]["RestoreInProgress"]
+                if changes.get("RestoreSummary", 0) is None:
+                    del tables[RESTORED]["RestoreSummary"]
+                code = {"not active": "RESTORED_TABLE_NOT_ACTIVE", "restore in progress": "RESTORE_IN_PROGRESS_OR_UNKNOWN",
+                        "progress value missing": "RESTORE_IN_PROGRESS_OR_UNKNOWN", "not a restore": "RESTORED_TABLE_NOT_A_RESTORE"}[name]
+                self.refused(FakeAws(self.real, tables), code)
+
+    def test_source_table_must_be_the_one_ssm_points_to(self):
+        other = good_tables(**{RESTORED: restored_table("prod-some-other")})
+        self.refused(FakeAws(self.real, other), "RESTORE_SOURCE_MISMATCH")
+
+    def test_after_ssm_is_switched_to_the_new_table_the_tool_refuses(self):
+        switched = FakeAws(self.real, good_tables(), ssm={"account-status-table": RESTORED})
+        self.refused(switched, "RESTORED_TABLE_IS_SERVING")
+        moved = FakeAws(self.real, good_tables(), ssm={"account-status-table": "prod-account-status-new"})
+        self.refused(moved, "RESTORE_SOURCE_MISMATCH")
+
+    def test_restored_at_before_the_table_existed_is_refused(self):
+        self.refused(FakeAws(self.real, good_tables()), "RESTORED_AT_BEFORE_TABLE_CREATED",
+                     self.aws_args(restored_at=now_text(NOW - 7200)))
+
+    def test_empty_restored_table_is_refused(self):
+        aws = FakeAws(self.real, good_tables())
+        self.refused(aws, "RESTORED_TABLE_EMPTY")  # 행이 없는 표
+
+    def test_skew_must_be_between_ten_and_thirty(self):
+        for bad in (9, 31):
+            with self.subTest(bad):
+                self.refused(FakeAws(self.real, good_tables()), "SKEW_OUT_OF_RANGE", self.aws_args(skew=bad))
+        self.assertEqual(restore.CLOCK_SKEW_SECONDS, 10)
 
 
 if __name__ == "__main__":
