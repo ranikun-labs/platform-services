@@ -1,0 +1,42 @@
+# Document hub execution unit (profile lambda-document-hub). It contains only the document hub web and AI entry
+# points. No Identity, Shared AI, Redis, or relational store is imported; the document hub reaches Identity only
+# through the account check alias. Activate it alone. ExecutionUnitProfileGuard refuses it with lambda or the other units.
+# Values come from the environment at runtime. Nothing secret is committed here.
+#
+# spring.autoconfigure.exclude is a list, so this file replaces the common list in full. Keep the common JDBC, JPA,
+# and Flyway entries from execution-unit-common.yml, and add the Redis entries this unit does not use.
+spring:
+  config:
+    import: classpath:execution-unit-common.yml
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration
+      - org.springframework.boot.jdbc.autoconfigure.DataSourceInitializationAutoConfiguration
+      - org.springframework.boot.jdbc.autoconfigure.DataSourceTransactionManagerAutoConfiguration
+      - org.springframework.boot.jdbc.autoconfigure.JdbcTemplateAutoConfiguration
+      - org.springframework.boot.jdbc.autoconfigure.JdbcClientAutoConfiguration
+      - org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration
+      - org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration
+      # Redis auto-configurations. The same names are repeated as excludeName on DocumentHubExecutionUnitConfiguration,
+      # which is the form the startup test verified (a Redis connection factory stayed registered with this list alone).
+      - org.springframework.boot.data.redis.autoconfigure.DataRedisAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.DataRedisReactiveAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.DataRedisRepositoriesAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.health.DataRedisHealthContributorAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.health.DataRedisReactiveHealthContributorAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.observation.LettuceObservationAutoConfiguration
+
+management:
+  health:
+    redis:
+      enabled: false
+
+platform:
+  document-hub:
+    # Required. Startup fails when empty.
+    table: ${PLATFORM_DOCUMENT_HUB_TABLE:}
+    # Required. Must be the Identity function's document-hub alias ARN. The alias is checked, not configured.
+    identity-alias-arn: ${PLATFORM_DOCUMENT_HUB_IDENTITY_ALIAS_ARN:}
+    cors:
+      # Optional. Comma-separated exact origins. Empty allows no origin.
+      allowed-origins: ${PLATFORM_DOCUMENT_HUB_CORS_ALLOWED_ORIGINS:}

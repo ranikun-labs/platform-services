@@ -68,7 +68,10 @@ class DocumentHubArchitectureTest {
         });
     }
 
-    /** 메모리 저장소는 시험 전용이고, 앱은 아직 문서 허브를 쓰지 않는다. */
+    /**
+     * 메모리 저장소는 시험 전용이다. 앱 본체(PlatformCoreApplication, 로그인 Lambda)에는 문서 허브가 들어가지 않는다.
+     * 예외는 문서 허브만 담는 Lambda 실행 단위(RPL-633)의 두 소스 폴더뿐이다. 그 폴더는 앱 본체와 섞이지 않는지 따로 확인한다.
+     */
     @Test
     void nothingIsWiredIntoTheRunningApplication() throws IOException {
         Path root = Path.of(System.getProperty("platformCoreRoot"));
@@ -76,10 +79,25 @@ class DocumentHubArchitectureTest {
                 .isNotEmpty()
                 .allMatch(file -> file.toString().endsWith(".java"))
                 .noneMatch(file -> file.getFileName().toString().contains("InMemory"));
+        List<Path> unit = List.of(
+                root.resolve("app/src/main/java/com/ranikunlabs/platform/executionunit/documenthub"),
+                root.resolve("app/src/lambda/java/com/ranikunlabs/platform/executionunit/documenthub"));
         for (String sources : List.of("app/src/main", "app/src/lambda")) {
             for (Path file : files(root.resolve(sources))) {
+                if (unit.stream().anyMatch(file::startsWith)) {
+                    continue;
+                }
                 assertThat(new String(Files.readAllBytes(file), StandardCharsets.ISO_8859_1))
                         .as(file.toString()).doesNotContain("documenthub");
+            }
+        }
+        for (Path directory : unit) {
+            for (Path file : files(directory)) {
+                assertThat(new String(Files.readAllBytes(file), StandardCharsets.ISO_8859_1))
+                        .as(file.toString())
+                        .doesNotContain("com.ranikunlabs.platform.core")
+                        .doesNotContain("com.ranikunlabs.platform.identity.")
+                        .doesNotContain("com.ranikunlabs.platform.sharedai");
             }
         }
     }
