@@ -37,11 +37,14 @@ class DocumentHubLambdaLogTest {
     private ListAppender<ILoggingEvent> logs;
 
     @BeforeAll
-    static void environment() {
+    static void environment() throws ClassNotFoundException {
         System.setProperty("aws.region", "ap-northeast-2");
         System.setProperty("PLATFORM_DOCUMENT_HUB_TABLE", "test-document-hub");
         System.setProperty("PLATFORM_DOCUMENT_HUB_IDENTITY_ALIAS_ARN",
                 "arn:aws:lambda:ap-northeast-2:123456789012:function:test-identity:document-hub");
+        // 핸들러 첫 초기화(Spring 문맥 시작) 때 Boot가 로그 설정을 다시 잡아, 시험 중에 붙인 수집기가 떨어진다.
+        // 수집기를 붙이기 전에 미리 초기화해 두어야 로그 시험이 실제로 로그를 본다.
+        Class.forName("com.ranikunlabs.platform.executionunit.documenthub.DocumentHubLambdaHandler");
     }
 
     @BeforeEach
