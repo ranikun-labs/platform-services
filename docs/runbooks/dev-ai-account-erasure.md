@@ -275,7 +275,7 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 | `dynamodb:DeleteItem` | account-status | 없음(키가 계정 번호라 접두사로 좁힐 수 없다. 도구가 상태·`version`·기간을 조건으로 건다) | 인증 전 계정의 `execute`, `cleanup-unverified`, `finish` |
 | `dynamodb:DeleteItem` | oauth-state | `dynamodb:LeadingKeys`를 `DisconnectOp#*`, `LoginInteraction#*`로 제한 | `finish`. `cleanup`은 `LoginInteraction#*`만 |
 | `dynamodb:DescribeTable` | 문서 허브 | 없음. 표가 없는 환경에서도 필요하다 | 전부 |
-| `dynamodb:Query` | 문서 허브 | `dynamodb:LeadingKeys`를 `ACCT#*`, `RL#*`로 제한, `dynamodb:Attributes`를 `pk`, `sk`, `type`, `schemaVersion`, `status`로 제한, `dynamodb:Select`를 `SPECIFIC_ATTRIBUTES`로 제한 | `start`와 `cleanup`을 뺀 전부 |
+| `dynamodb:Query` | 문서 허브 | `dynamodb:LeadingKeys`를 `ACCT#*`, `RL#*`로 제한, `dynamodb:Attributes`를 `pk`, `sk`, `type`, `schemaVersion`, `status`로 제한, `dynamodb:Select`를 `SPECIFIC_ATTRIBUTES`로 제한 | `cleanup`(만료된 연결 시작 기록 정리)을 뺀 전부. `start`와 `cleanup-unverified`도 읽는다 |
 | `dynamodb:DeleteItem` | 문서 허브 | `dynamodb:LeadingKeys`를 `ACCT#*`, `RL#*`로 제한 | `execute`, `finish`, `cleanup-unverified` |
 | `dynamodb:UpdateItem` | 문서 허브 | `dynamodb:LeadingKeys`를 `ACCT#*`로 제한. 사용량을 `CLOSED`로 바꿀 때만 쓴다 | `execute` |
 | `ses:GetSuppressedDestination`, `ses:DeleteSuppressedDestination` | 계정 수준 수신 거부 목록(명령 이름은 `sesv2`, 권한 이름은 `ses:`) | 승인된 실행 동안만. 리전 제한 | §4-1. 도구가 아니라 운영자가 쓴다 |
