@@ -121,6 +121,33 @@ class DevAiSignupNoticeTest {
         });
     }
 
+    /** 메일 준비가 실패해도 가입 결과는 그대로다(새 가입은 Created, 겹침은 Conflict). */
+    @Test
+    void aFailingMailPrepareDoesNotChangeTheSignupResult() {
+        VerificationCodeSender broken = new VerificationCodeSender() {
+            @Override
+            public void send(String normalizedEmail, String code, long ttlSeconds) {
+            }
+
+            @Override
+            public void notifyRegistrationNotCreated(String normalizedEmail) {
+            }
+
+            @Override
+            public void prepare() {
+                throw new IllegalStateException("no client");
+            }
+        };
+        var created = new DevAiSignupService(account -> new AccountRegistrationPort.Registered(java.util.UUID.randomUUID()),
+                raw -> "hash", broken, TermsCatalog.parse("1.0|2020-01-01|reagree", "1.0"), env.clock, email -> false,
+                new ResponseTimeFloor(1_500, env.timing));
+        assertThat(created.signup("prepare.dev", EMAIL, PASSWORD, DevMailboxes.AGREED)).isInstanceOf(Created.class);
+        var duplicate = new DevAiSignupService(account -> new AccountRegistrationPort.DuplicateEmail(), raw -> "hash", broken,
+                TermsCatalog.parse("1.0|2020-01-01|reagree", "1.0"), env.clock, email -> false,
+                new ResponseTimeFloor(1_500, env.timing));
+        assertThat(duplicate.signup("prepare.dev", EMAIL, PASSWORD, DevMailboxes.AGREED)).isInstanceOf(Conflict.class);
+    }
+
     private long took(AccountRegistrationPort.RegistrationResult result, EmailSendQuota quota, VerificationCodeSender sender) {
         var signup = new DevAiSignupService(account -> result, raw -> "hash", sender,
                 TermsCatalog.parse("1.0|2020-01-01|reagree", "1.0"), env.clock, quota,

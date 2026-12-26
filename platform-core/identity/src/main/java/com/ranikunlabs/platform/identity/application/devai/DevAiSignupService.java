@@ -94,6 +94,7 @@ public class DevAiSignupService {
     }
 
     private Result signupBody(String loginId, String email, String password, Agreement agreement) {
+        prepareMail();
         Instant now = clock.instant();
         switch (terms.check(agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion(), now)) {
             case ACCEPTED -> { }
@@ -121,6 +122,15 @@ public class DevAiSignupService {
             case AccountRegistrationPort.DuplicateEmail ignored -> notCreated(normalizedEmail.get());
             case AccountRegistrationPort.DuplicateLoginId ignored -> notCreated(normalizedEmail.get());
         };
+    }
+
+    /** 결과가 갈리기 전에 메일 준비를 끝낸다. 준비가 실패해도 가입 결과는 바뀌지 않는다. */
+    private void prepareMail() {
+        try {
+            notifier.prepare();
+        } catch (RuntimeException failure) {
+            LOG.warn("signup mail prepare skipped ({})", failure.getClass().getSimpleName());
+        }
     }
 
     private Result notCreated(String email) {

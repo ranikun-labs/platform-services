@@ -66,9 +66,12 @@ Response-time floor and its limits (RPL-446, 2026-12-18 Owner instruction). The 
 - The SES client is created on the first send (lazy), not at initialization. The first send after a cold start may be slower than the floor. The floor is not raised for it; the choice is to keep lazy creation and measure it in DEV.
 - Every signup response keeps the minimum time (RPL-621).
 - SES calls have a total time limit and at most one retry. A timeout is handled like any other failed send: same response, only the error type is logged.
+- Signup notice limit (RPL-621): the notice slot (`NOTICESENDS`, one per address per 24 hours) is reserved before the send. A failed or timed-out send still uses it, so the address gets no second notice until the window ends.
+- Signup notice time limit: 900 ms (`NOTICE_SEND_TIMEOUT_MILLIS`). While signup is enabled, startup is refused unless the minimum response time is above 1400 ms (same rule as password reset: limit below minimum minus 500 ms).
+- The notice client is prepared (created) before the signup result is decided. A failure there is logged by type only and does not change the response. It is created on a request, never at init, so SnapStart does not freeze it.
 - An interrupted wait returns early. This is rare and is not fixed.
 
-DEV measurement procedure (to confirm the floor is enough; NOT_RUN until done in DEV): for each branch (unknown ID, pending account with send, cooldown, active, wrong code), take at least 30 requests each, record the response time, compare the medians and p95, and run a Mann-Whitney U test between the branches. If any pair differs significantly, raise the floor (within 10000 ms) or move the send out of the request path.
+DEV measurement procedure (to confirm the floor is enough; NOT_RUN until done in DEV): for each branch (unknown ID, pending account with send, cooldown, active, wrong code, and signup with a new account and with a duplicate email or login ID that sends a notice), take at least 30 requests each, record the response time, compare the medians and p95, and run a Mann-Whitney U test between the branches. If any pair differs significantly, raise the floor (within 10000 ms) or move the send out of the request path.
 
 Operator unlock (manual, no code change). Use only for an existing account, and only after the attacking source is blocked. Record only the accountId in the ticket; never the login ID, email, or password. Steps, run by a separate operator role with only GetItem and UpdateItem on the identity table:
 1. Read `LOGIN#<normalized loginId>` / `OWNER` with ConsistentRead and take the accountId.
