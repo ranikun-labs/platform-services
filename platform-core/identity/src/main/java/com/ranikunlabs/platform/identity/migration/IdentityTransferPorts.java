@@ -282,9 +282,34 @@ public final class IdentityTransferPorts {
     }
 
     /** 실행 중단 예외. 메시지에는 고정 문구·검증 코드 이름·예외 클래스 이름만 담고(계정 UUID는 담지 않는다), 원인 예외는 연결하지 않는다. */
-    public static final class TransferException extends RuntimeException {
+    public static class TransferException extends RuntimeException {
         public TransferException(String message) {
             super(message);
+        }
+    }
+
+    /**
+     * 되돌리기는 끝났지만 잠금 해제만 실패했다. 결과를 잃지 않도록 결과 객체와 잠금 소유자를 담는다(N2).
+     * 호출자는 결과를 그대로 보고하고, 잠금이 남았다는 사실과 소유자를 함께 알린다.
+     */
+    public static final class RollbackCompletedUnlockFailed extends TransferException {
+        private final String owner;
+        private final transient Object result;
+
+        public RollbackCompletedUnlockFailed(String owner, Object result) {
+            super("되돌리기는 끝났지만 잠금 해제에 실패했다(잠금 소유자 " + owner
+                    + "). 운영자가 잠금을 확인한 뒤 명시 해제해야 다음 쓰기와 되돌리기가 진행된다");
+            this.owner = owner;
+            this.result = result;
+        }
+
+        public String owner() {
+            return owner;
+        }
+
+        /** 완료된 되돌리기 결과(WholeRollbackReport 또는 RecoveryReport). */
+        public Object result() {
+            return result;
         }
     }
 }

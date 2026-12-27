@@ -1373,8 +1373,7 @@ class IdentityTransferRunnerTest {
         return new IdentityTransferRunner(KEYER, source, target, checkpoint);
     }
 
-    /** 실행이 저장한 첫 실행 목록. 되돌리기는 저장된 목록과 같아야 하므로 목록 인자 대신 저장된 값을 넘긴다. 목록 불일치 거절은 전용 시험이 본다. */
-    /** 되돌리기 점검에 넣을 첫 실행 목록. 저장소 판정이 거절하면 빈 목록을 넣고, 되돌리기는 그 사유로 거절된다. */
+    /** 되돌리기 점검에 넣을 첫 실행 목록. 저장소 판정이 거절하면 빈 목록을 넣고, 되돌리기는 그 사유로 거절된다. 목록 불일치 거절은 전용 시험이 본다. */
     private static List<MigratedItem> storedCopies(List<String> ids) {
         RunStore.FirstRunLookup lookup = new MemoryCheckpoint().lookupFirstRun(ids);
         return lookup.refusal() == null ? lookup.copies() : List.of();

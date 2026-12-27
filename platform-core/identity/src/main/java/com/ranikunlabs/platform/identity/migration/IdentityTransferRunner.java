@@ -16,6 +16,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Target;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RollbackCompletedUnlockFailed;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.WriteConditionFailed;
 
 import java.util.ArrayList;
@@ -496,9 +497,8 @@ public final class IdentityTransferRunner {
         try {
             checkpoints.releaseRunLock(owner);
         } catch (RuntimeException unlockFailed) {
-            // 되돌리기 자체는 끝났다. 잠금이 남으면 다음 쓰기와 되돌리기가 막히므로 조용히 넘기지 않고 소유자를 알린다.
-            throw new TransferException("되돌리기는 끝났지만 잠금 해제에 실패했다(잠금 소유자 " + owner
-                    + "). 운영자가 잠금을 확인한 뒤 명시 해제해야 다음 쓰기와 되돌리기가 진행된다");
+            // 되돌리기 자체는 끝났다. 결과를 담아 알리고, 잠금이 남았다는 사실을 조용히 넘기지 않는다.
+            throw new RollbackCompletedUnlockFailed(owner, result);
         }
         return result;
     }
