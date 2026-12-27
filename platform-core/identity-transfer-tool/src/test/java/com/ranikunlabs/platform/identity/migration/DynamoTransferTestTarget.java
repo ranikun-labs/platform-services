@@ -103,6 +103,11 @@ final class DynamoTransferTestTarget implements Target {
     }
 
     @Override
+    public List<MigratedItem> scanAllItems() {
+        return delegate.scanAllItems();
+    }
+
+    @Override
     public Set<String> listAccountIds() {
         return delegate.listAccountIds();
     }

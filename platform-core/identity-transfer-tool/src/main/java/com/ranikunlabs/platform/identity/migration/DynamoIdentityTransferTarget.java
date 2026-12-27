@@ -456,6 +456,24 @@ public final class DynamoIdentityTransferTarget implements Target {
         return rows;
     }
 
+    /** 두 테이블 전체를 끝까지 읽는다. 계정 번호가 없는 항목도 그대로 담는다(묶음으로 나누지 않는다). */
+    @Override
+    public List<MigratedItem> scanAllItems() {
+        List<MigratedItem> out = new ArrayList<>();
+        for (Map<String, AttributeValue> row : scanAll(statusTable)) {
+            out.add(toItem(Table.ACCOUNT_STATUS, textOrNull(row, "accountId"), null, row));
+        }
+        for (Map<String, AttributeValue> row : scanAll(identityTable)) {
+            out.add(toItem(Table.IDENTITY, textOrNull(row, "pk"), textOrNull(row, "sk"), row));
+        }
+        return out;
+    }
+
+    private static String textOrNull(Map<String, AttributeValue> row, String name) {
+        AttributeValue v = row.get(name);
+        return v == null ? null : v.s();
+    }
+
     /** 키 속성은 identity 테이블에서만 뺀다. account-status의 accountId는 원래 속성이기도 하다. */
     private static MigratedItem toItem(Table table, String pk, String sk, Map<String, AttributeValue> row) {
         Map<String, Object> attrs = new LinkedHashMap<>();

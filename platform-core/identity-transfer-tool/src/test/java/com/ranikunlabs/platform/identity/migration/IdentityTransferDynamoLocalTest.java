@@ -1098,4 +1098,32 @@ class IdentityTransferDynamoLocalTest {
         assertThat(base.scanAccountGroups().values().stream().flatMap(List::stream)
                 .anyMatch(i -> ("REVOKE_PENDING#" + unrelated).equals(i.pk()))).isTrue();
     }
+
+    @Test
+    void g4PreloadCheckBothReproductionsStopOnRealEngineWithCountsOnly() {
+        Snapshot source = TransferTestFixtures.sample();
+        // 재현 1: 준비용 테이블에 원천과 무관한 계정 번호 없는 항목. 첫 실행 검사가 걸러야 한다.
+        DynamoTransferTestTarget keylessTarget = freshTarget();
+        putRaw(keylessTarget.identityTableName(), Map.of("pk", sv("OTHER#KEYLESS"), "sk", sv("NOTE"), "note", sv("x")));
+        IdentityTransferRunner.PreloadCheckReport keyless = runner(new MemorySource(source), keylessTarget,
+                new MemoryCheckpoint()).preloadCheck(List.of());
+        assertThat(keyless.stagingLeftover()).isEqualTo(1L);
+        assertThat(keyless.keylessItems()).isEqualTo(1L);
+        assertThat(keyless.reasons()).containsExactly("STAGING_NOT_EMPTY");
+        assertThat(keyless.toString()).doesNotContain("OTHER#KEYLESS");
+        assertThat(keylessTarget.snapshot()).hasSize(1); // 검사는 아무것도 쓰지 않는다. 넣은 항목 하나만 있다.
+
+        // 재현 2: 원천에 없는 계정의 xferRunId 표식 항목. 적재 전 표식 검사가 걸러야 한다.
+        DynamoTransferTestTarget markerTarget = freshTarget();
+        UUID unrelated = UUID.fromString("55555555-5555-4555-8555-555555555555");
+        putRaw(markerTarget.identityTableName(), Map.of("pk", sv("OTHER#MARK"), "sk", sv("X"),
+                "accountId", sv(unrelated.toString()), "xferRunId", sv("old-run")));
+        IdentityTransferRunner.PreloadCheckReport marker = runner(new MemorySource(source), markerTarget,
+                new MemoryCheckpoint()).preloadCheck(List.of());
+        assertThat(marker.runMarkerItems()).isEqualTo(1L);
+        assertThat(marker.reasons()).contains("RUN_MARKER_PRESENT");
+        assertThat(marker.clear()).isFalse();
+        assertThat(markerTarget.scanAccountGroups().values().stream().flatMap(List::stream)
+                .anyMatch(i -> i.attribute("xferRunId") != null)).isTrue();
+    }
 }
