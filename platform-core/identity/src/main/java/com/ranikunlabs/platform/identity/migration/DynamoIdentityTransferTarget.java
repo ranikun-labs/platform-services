@@ -7,6 +7,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Transfe
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
 import software.amazon.awssdk.services.dynamodb.model.Delete;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.Put;
@@ -15,6 +16,9 @@ import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -24,34 +28,52 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * 이관 대상의 DynamoDB 구현(RPL-601). 테이블 이름과 클라이언트는 호출자가 준다. 이 클래스는 Spring Bean이 아니고,
- * 실행 진입점도 없고, 기본 AWS 자격 증명이나 리전을 만들지 않는다. 이 클래스를 쓰는 코드가 없으면 실행되지 않는다.
+ * 이관 대상의 DynamoDB 구현(RPL-601). 테이블 이름과 클라이언트는 호출자가 준다. Spring Bean도 실행 진입점도 기본
+ * 자격 증명 체인도 없다. 이 클래스를 쓰는 코드가 없으면 실행되지 않는다.
  *
- * <p>조건식(시험용 구현과 같은 계약):
+ * <p>조회 방식: 계정에 속한 항목은 키로 한 번에 찾을 수 없다. EXT#·RT#·REVOKE_PENDING# 같은 항목은 키에 계정 UUID가 없거나
+ * 런타임이 나중에 만들 수 있다. 그래서 계정 묶음은 {@link #scanAccountGroups()}가 두 테이블을 한 번씩 끝까지 읽어 만든다.
+ * 항목은 키와 문자열 속성 어디에든 나오는 계정 UUID마다 그 계정 묶음에 넣는다(한 항목이 여러 계정에 나오면 모두에 넣는다.
+ * 보수적으로 "바뀜"이 되는 쪽). 읽기 횟수는 전체 항목 수에 비례하고 계정 수와 무관하다. 메모리는 두 테이블 전체 크기만큼 든다.
+ *
+ * <p>조건식(시험용 대상과 같은 계약):
  * <ul>
- *   <li>생성: 한 트랜잭션에 모든 항목을 넣고, 항목마다 키가 없어야 한다({@code attribute_not_exists}). 하나라도 있으면 아무것도 쓰지 않는다.</li>
- *   <li>삭제: 기대 항목마다 키가 있고 모든 기대 속성 값이 같아야 한다. 상태 항목에는 기대하지 않은 회수 속성
+ *   <li>생성: 한 트랜잭션에 모든 항목을 넣고, 항목마다 키가 없어야 한다({@code attribute_not_exists}).</li>
+ *   <li>삭제: 기대 항목마다 키가 있고 기대 속성 값이 모두 같다. 상태 항목에는 기대하지 않은 회수 속성
  *       ({@code revokedAfter}, {@code mcpRevokedAfter}, {@code devAiAccess}, {@code withdrawnAt})이 없어야 한다.
- *       다른 항목에 새 속성이 생기는 경우와 새 항목이 생기는 경우는 이 조건식으로 막지 못한다. 쓰기 동결이 필요하다(계약 문서 3.7).</li>
+ *       새 항목이 생기는 경우는 이 조건식으로 막지 못한다. 그래서 되돌리기 직전 묶음 확인 뒤에도 쓰기 동결이 필요하다(계약 3.7).</li>
  * </ul>
  *
- * <p>재시도 원칙: 결과를 모르는 쓰기는 이 클래스가 다시 하지 않는다. 생성이나 삭제가 결과를 알 수 없이 실패하면
- * {@link TransferException}으로 멈추고, 실행기는 "결과 불명"으로 보고한다. 재실행은 사람이 한다(재실행하면 이미 같음 또는 이미 없음으로 센다).
- * SDK 자동 재시도는 끄지 않는다. 근거: 두 쓰기 모두 조건부라서 재시도가 두 번 적용되지 않는다. 앞선 시도가 성공했으면
- * 재시도는 조건 실패({@link TransactionCanceledException})로 돌아오고, 이 클래스는 그때 그룹을 다시 읽어 결과를 구분한다.
- * 운영 클라이언트의 재시도 횟수는 이 클래스 밖에서 정해지므로 운영 설정에서 따로 확인해야 한다.
+ * <p>멱등성: 쓰기·삭제 요청에는 {@code ClientRequestToken}을 넣는다. 토큰은 실행 번호와 계정 UUID의 해시 앞 31자리에 연산
+ * 문자 하나를 붙인 32자다. 계정 UUID 원문은 토큰에 나오지 않는다. 같은 토큰의 요청이 10분 안에 다시 오면 DynamoDB는
+ * 처음 요청의 결과를 돌려준다. 그래서 SDK 자동 재시도가 응답 유실 뒤 같은 요청을 보내면 성공으로 돌아온다. 10분이 지나면
+ * 같은 요청도 조건 실패로 돌아올 수 있다. 토큰 파라미터가 다르면 DynamoDB가 거부하고, 그 경우 결과를 확인하지 못한 것으로 멈춘다.
  *
- * <p>로그와 예외 메시지에는 계정 식별자·값을 담지 않는다. 고정 문구만 쓴다.
+ * <p>취소 원인 구분: {@link TransactionCanceledException}의 원인이 모두 {@code ConditionalCheckFailed}(또는 {@code None})일
+ * 때만 "조건이 어긋남(바뀜 또는 이미 있음)"으로 본다. 충돌, 용량, 검증 오류, 원인 없음 등 하나라도 다른 값이면 결과를 확인하지
+ * 못한 것으로 보고 멈춘다.
+ *
+ * <p>재시도 원칙: 결과를 모르는 쓰기·삭제는 이 클래스가 다시 하지 않는다. {@link TransferException}으로 멈추고, 재실행 때
+ * 실행기가 현재 상태를 다시 비교한다. SDK 자동 재시도는 끄지 않는다. 위 토큰 덕분에 응답 유실 뒤 재시도는 중복 적용이 아니다.
+ *
+ * <p>로그와 예외 메시지에는 계정 식별자·값을 담지 않는다. 고정 문구와 실행 번호 외에는 넣지 않는다.
  */
 public final class DynamoIdentityTransferTarget implements Target {
 
     /** DynamoDB 한 트랜잭션의 최대 항목 수. */
     public static final int MAX_TRANSACT_ITEMS = 100;
     static final List<String> REVOCATION_ATTRIBUTES = List.of("revokedAfter", "mcpRevokedAfter", "devAiAccess", "withdrawnAt");
+    static final String RUN_ID_ATTR = "xferRunId";
     private static final String ACCT = "ACCT#";
-    private static final String REVOKE_PENDING = "REVOKE_PENDING#";
+    private static final Pattern UUID_TEXT = Pattern.compile(
+            "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+    private static final String CONDITION_FAILED = "ConditionalCheckFailed";
+    private static final String NO_FAILURE = "None";
 
     private final DynamoDbClient client;
     private final String identityTable;
@@ -62,7 +84,7 @@ public final class DynamoIdentityTransferTarget implements Target {
         this(client, identityTable, statusTable, 0);
     }
 
-    /** 스캔 한 번에 읽을 최대 항목 수를 바꾼다. 0이면 기본 페이지 크기다. 시험에서 여러 페이지를 강제할 때만 쓴다. */
+    /** 스캔 한 번에 읽을 최대 항목 수. 0이면 기본 페이지 크기다. 시험에서 여러 페이지를 강제할 때만 쓴다. */
     DynamoIdentityTransferTarget(DynamoDbClient client, String identityTable, String statusTable, int scanPageLimit) {
         this.client = Objects.requireNonNull(client, "client");
         this.identityTable = requireName(identityTable);
@@ -105,6 +127,7 @@ public final class DynamoIdentityTransferTarget implements Target {
         if (items.size() > MAX_TRANSACT_ITEMS) {
             throw new TransferException("묶음이 트랜잭션 상한을 넘어 쓰지 않는다");
         }
+        String token = requestToken('w', items);
         List<TransactWriteItem> actions = new ArrayList<>();
         for (MigratedItem item : items) {
             Map<String, AttributeValue> row = new HashMap<>();
@@ -126,38 +149,67 @@ public final class DynamoIdentityTransferTarget implements Target {
                     .expressionAttributeNames(Map.of("#k", keyName)).build()).build());
         }
         try {
-            client.transactWriteItems(TransactWriteItemsRequest.builder().transactItems(actions).build());
+            client.transactWriteItems(TransactWriteItemsRequest.builder()
+                    .transactItems(actions).clientRequestToken(token).build());
         } catch (TransactionCanceledException e) {
-            // 키가 이미 있거나 다른 조건이 어긋났다. 앞선 시도가 써 두었을 수도 있으므로 자동으로 다시 쓰지 않는다.
-            throw new TransferException("쓰기 조건이 어긋나 쓰지 않았다. 재실행하면 다시 비교한다");
+            if (onlyConditionFailures(e)) {
+                // 키가 이미 있다. 실행기는 재실행 때 다시 비교하며, 여기서는 자동으로 다시 쓰지 않는다.
+                throw new TransferException("쓰기 조건이 어긋나 쓰지 않았다(항목이 이미 있다). 재실행하면 다시 비교한다");
+            }
+            throw new TransferException("쓰기 결과를 확인하지 못했다(조건 실패 외의 취소 원인). 자동으로 다시 쓰지 않는다");
         } catch (SdkException e) {
             throw new TransferException("쓰기 결과를 확인하지 못했다(" + e.getClass().getSimpleName() + "). 자동으로 다시 쓰지 않는다");
         }
     }
 
+    /**
+     * 계정 하나의 묶음. 전체 테이블을 읽는다. 계정이 많으면 {@link #scanAccountGroups()}를 한 번 쓰는 편이 낫다.
+     */
     @Override
     public List<MigratedItem> queryAccountItems(String accountId) {
-        List<MigratedItem> out = new ArrayList<>();
-        get(Table.ACCOUNT_STATUS, accountId, null).ifPresent(out::add);
-        Map<String, AttributeValue> values = Map.of(
-                ":acct", s(ACCT + accountId),
-                ":id", s(accountId),
-                ":pend", s(REVOKE_PENDING + accountId));
-        for (Map<String, AttributeValue> row : scanAll(identityTable,
-                "begins_with(#pk, :acct) OR #acc = :id OR begins_with(#pk, :pend) OR begins_with(#sk, :pend)",
-                Map.of("#pk", "pk", "#sk", "sk", "#acc", "accountId"), values)) {
-            out.add(toItem(Table.IDENTITY, row.get("pk").s(), row.get("sk").s(), row));
+        return scanAccountGroups().getOrDefault(accountId, List.of());
+    }
+
+    /**
+     * 두 테이블을 끝까지 한 번씩 읽어 계정별 묶음을 만든다. 읽기 횟수는 테이블 항목 수에 비례하고 계정 수와 무관하다.
+     * 항목 하나가 계정 UUID를 두 개 이상 담으면 그 계정들 모두의 묶음에 들어간다. 그러면 기대 묶음과 달라져 "바뀜"이 된다.
+     */
+    @Override
+    public Map<String, List<MigratedItem>> scanAccountGroups() {
+        Map<String, List<MigratedItem>> groups = new TreeMap<>();
+        for (Map<String, AttributeValue> row : scanAll(statusTable)) {
+            MigratedItem item = toItem(Table.ACCOUNT_STATUS, row.get("accountId").s(), null, row);
+            addToOwners(groups, row, item);
         }
-        return out;
+        for (Map<String, AttributeValue> row : scanAll(identityTable)) {
+            MigratedItem item = toItem(Table.IDENTITY, row.get("pk").s(), row.get("sk").s(), row);
+            addToOwners(groups, row, item);
+        }
+        return groups;
+    }
+
+    private static void addToOwners(Map<String, List<MigratedItem>> groups, Map<String, AttributeValue> row, MigratedItem item) {
+        Set<String> owners = new HashSet<>();
+        for (AttributeValue value : row.values()) {
+            if (value.s() != null) {
+                Matcher m = UUID_TEXT.matcher(value.s());
+                while (m.find()) {
+                    owners.add(m.group().toLowerCase(java.util.Locale.ROOT));
+                }
+            }
+        }
+        for (String owner : owners) {
+            groups.computeIfAbsent(owner, k -> new ArrayList<>()).add(item);
+        }
     }
 
     @Override
     public Set<String> listAccountIds() {
         Set<String> ids = new HashSet<>();
-        for (Map<String, AttributeValue> row : scanAll(statusTable, null, null, null)) {
+        for (Map<String, AttributeValue> row : scanAll(statusTable)) {
             ids.add(row.get("accountId").s());
         }
-        for (Map<String, AttributeValue> row : scanAll(identityTable, null, null, null)) {
+        for (Map<String, AttributeValue> row : scanAll(identityTable)) {
             String pk = row.get("pk").s();
             if (pk.startsWith(ACCT)) {
                 ids.add(pk.substring(ACCT.length()));
@@ -166,16 +218,18 @@ public final class DynamoIdentityTransferTarget implements Target {
         return ids;
     }
 
+    /**
+     * 삭제. 조회를 다시 하지 않는다. 기대 항목의 키·값과 상태 항목의 회수 속성 부재를 한 트랜잭션 조건으로 검사한다.
+     * 실행기는 이 호출 직전에 {@link #scanAccountGroups()} 결과와 기대 묶음을 비교한다.
+     */
     @Override
     public boolean deleteAccountGroupIfUnchanged(String accountId, List<MigratedItem> expected) {
+        Objects.requireNonNull(accountId, "accountId");
         Objects.requireNonNull(expected, "expected");
-        List<MigratedItem> current = queryAccountItems(accountId);
-        if (current.stream().anyMatch(IdentityTransferRunner::isRevocationMarked)) {
-            return false;
+        if (expected.isEmpty()) {
+            throw new TransferException("삭제 묶음이 비었다. 아무것도 지우지 않는다");
         }
-        if (current.size() != expected.size() || !new HashSet<>(current).equals(new HashSet<>(expected))) {
-            return false;
-        }
+        String token = requestToken('d', expected);
         List<TransactWriteItem> actions = new ArrayList<>();
         for (MigratedItem item : expected) {
             Map<String, AttributeValue> key = new HashMap<>();
@@ -219,30 +273,77 @@ public final class DynamoIdentityTransferTarget implements Target {
             actions.add(TransactWriteItem.builder().delete(delete.build()).build());
         }
         try {
-            client.transactWriteItems(TransactWriteItemsRequest.builder().transactItems(actions).build());
+            client.transactWriteItems(TransactWriteItemsRequest.builder()
+                    .transactItems(actions).clientRequestToken(token).build());
         } catch (TransactionCanceledException e) {
-            // 조건이 어긋났다. 값이 바뀌었거나, 앞선 시도가 이미 지운 뒤 응답을 잃었을 수 있다. 그룹을 다시 읽어 구분한다.
-            if (queryAccountItems(accountId).isEmpty()) {
-                throw new TransferException("삭제 결과를 확인하지 못했다. 재실행하면 이미 없음으로 센다");
+            if (onlyConditionFailures(e)) {
+                // 값이 바뀌었거나 회수 속성이 생겼거나 이미 없다. 이미 없음은 실행기가 현재 조회로 따로 센다.
+                return false;
             }
-            return false;
+            throw new TransferException("삭제 결과를 확인하지 못했다(조건 실패 외의 취소 원인). 자동으로 다시 지우지 않는다");
         } catch (SdkException e) {
             throw new TransferException("삭제 결과를 확인하지 못했다(" + e.getClass().getSimpleName() + "). 자동으로 다시 지우지 않는다");
         }
         return true;
     }
 
-    private List<Map<String, AttributeValue>> scanAll(String table, String filter, Map<String, String> names,
-                                                      Map<String, AttributeValue> values) {
+    /** 취소 원인이 전부 조건 실패(또는 원인 없음)이고 조건 실패가 하나 이상일 때만 참이다. */
+    static boolean onlyConditionFailures(TransactionCanceledException e) {
+        List<CancellationReason> reasons = e.cancellationReasons();
+        if (reasons == null || reasons.isEmpty()) {
+            return false;
+        }
+        boolean anyConditionFailure = false;
+        for (CancellationReason reason : reasons) {
+            String code = reason.code();
+            if (NO_FAILURE.equals(code)) {
+                continue;
+            }
+            if (!CONDITION_FAILED.equals(code)) {
+                return false;
+            }
+            anyConditionFailure = true;
+        }
+        return anyConditionFailure;
+    }
+
+    /**
+     * 멱등 토큰. 실행 번호(상태 항목의 표식)와 계정 UUID, 연산 종류를 해시한 32자다. 계정 UUID 원문은 넣지 않는다.
+     * 표식이 없는 묶음은 토큰을 만들 수 없으므로 쓰지 않는다. 이 경우 실행기가 표식을 항상 붙이므로 정상 경로에서는 나오지 않는다.
+     */
+    static String requestToken(char operation, List<MigratedItem> group) {
+        String runId = null;
+        String accountId = null;
+        for (MigratedItem item : group) {
+            if (item.table() == Table.ACCOUNT_STATUS) {
+                accountId = item.pk();
+                Object value = item.attribute(RUN_ID_ATTR);
+                runId = value instanceof String str ? str : null;
+            }
+        }
+        if (runId == null || accountId == null || runId.isBlank()) {
+            throw new TransferException("실행 표식이 없는 묶음은 요청 토큰을 만들 수 없어 쓰지 않는다");
+        }
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(("RPL-601|" + operation + "|" + runId + "|" + accountId).getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(64);
+            for (byte b : hash) {
+                hex.append(String.format("%02x", b));
+            }
+            return operation + hex.substring(0, 31);
+        } catch (NoSuchAlgorithmException e) {
+            throw new TransferException("해시 알고리즘을 쓸 수 없다");
+        }
+    }
+
+    private List<Map<String, AttributeValue>> scanAll(String table) {
         List<Map<String, AttributeValue>> rows = new ArrayList<>();
         Map<String, AttributeValue> startKey = null;
         do {
             ScanRequest.Builder scan = ScanRequest.builder().tableName(table).consistentRead(true);
             if (scanPageLimit > 0) {
                 scan.limit(scanPageLimit);
-            }
-            if (filter != null) {
-                scan.filterExpression(filter).expressionAttributeNames(names).expressionAttributeValues(values);
             }
             if (startKey != null) {
                 scan.exclusiveStartKey(startKey);

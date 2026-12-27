@@ -63,6 +63,13 @@ public final class IdentityTransferPorts {
         List<MigratedItem> queryAccountItems(String accountId);
 
         /**
+         * 두 테이블을 끝까지 한 번씩 읽어 계정 UUID별 묶음을 돌려준다. 계정이 여럿이면 계정마다 조회하지 말고 이것을 한 번 쓴다.
+         * 계약: 키와 문자열 속성 어디에든 계정 UUID가 나오는 항목을 그 계정 묶음에 넣는다(EXT#·RT#처럼 키에 UUID가 없는 항목 포함).
+         * 조회가 중간에 끊기면 예외다. 일부만 읽은 결과를 완전한 묶음처럼 돌려주면 안 된다.
+         */
+        Map<String, List<MigratedItem>> scanAccountGroups();
+
+        /**
          * 대상에 항목이 있는 계정 UUID 문자열 전부(상태 항목과 ACCT# 항목 기준). 전체 재비교가 대상에만 있는 계정을 찾을 때 쓴다.
          * 계약: 조회가 중간에 끊기거나 일부만 읽었으면 예외를 던진다. 일부 결과를 완전한 목록처럼 돌려주면 안 된다.
          */
@@ -113,7 +120,7 @@ public final class IdentityTransferPorts {
         void clear();
     }
 
-    /** 실행 중단 예외. 메시지에는 고정 문구·계정 UUID·검증 코드 이름·예외 클래스 이름만 담고, 원인 예외는 연결하지 않는다. */
+    /** 실행 중단 예외. 메시지에는 고정 문구·검증 코드 이름·예외 클래스 이름만 담고(계정 UUID는 담지 않는다), 원인 예외는 연결하지 않는다. */
     public static final class TransferException extends RuntimeException {
         public TransferException(String message) {
             super(message);

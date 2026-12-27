@@ -65,6 +65,8 @@ public final class IdentityFullRecheck {
         long externals = 0L;
         String cursor = "";
         Set<String> sourceIds = new HashSet<>();
+        // 대상 묶음은 테이블을 한 번만 읽어 만든다(읽기 전용).
+        Map<String, List<MigratedItem>> targetGroups = IdentityTransferRunner.guarded("대상 조회", target::scanAccountGroups);
         while (true) {
             String from = cursor;
             Snapshot page = IdentityTransferRunner.guarded("원천 읽기", () -> source.readPage(from, pageSize));
@@ -84,7 +86,7 @@ public final class IdentityFullRecheck {
                 List<ExternalRow> ownExternals = IdentityTransferRunner.externalsOf(page, account.id());
                 credentials += ownCredentials.size();
                 externals += ownExternals.size();
-                compareAccount(account, ownCredentials, ownExternals, findings);
+                compareAccount(account, ownCredentials, ownExternals, findings, targetGroups);
             }
         }
         // 대상 열거가 끊기면 여기서 예외다. 일부만 본 결과를 일치로 내지 않는다.
@@ -99,7 +101,7 @@ public final class IdentityFullRecheck {
     }
 
     private void compareAccount(AccountRow account, List<CredentialRow> ownCredentials, List<ExternalRow> ownExternals,
-                                Map<String, Long> findings) {
+                                Map<String, Long> findings, Map<String, List<MigratedItem>> targetGroups) {
         UUID id = account.id();
         Snapshot single = new Snapshot(List.of(account), ownCredentials, ownExternals);
         ConversionResult conversion = converter.convert(single);
@@ -131,7 +133,7 @@ public final class IdentityFullRecheck {
                 increment(findings, "DIFFERS." + labelOf(item));
             }
         }
-        List<MigratedItem> owned = IdentityTransferRunner.guarded("대상 조회", () -> target.queryAccountItems(id.toString()));
+        List<MigratedItem> owned = targetGroups.getOrDefault(id.toString(), List.of());
         for (MigratedItem item : owned) {
             if (!plannedKeys.contains(keyOf(item))) {
                 increment(findings, "TARGET_ONLY." + labelOf(item));

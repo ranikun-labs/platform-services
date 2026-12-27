@@ -21,7 +21,12 @@ import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
+import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
+import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsResponse;
+import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.BillingMode;
 import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
@@ -32,9 +37,13 @@ import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -334,4 +343,186 @@ class IdentityTransferDynamoLocalTest {
     private static AttributeValue n(long value) {
         return AttributeValue.builder().n(Long.toString(value)).build();
     }
+
+    // ---- RPL-601 강화: 읽기 방식, 취소 원인 구분, 멱등 토큰, 응답 유실 뒤 재실행 ----
+
+    /** 쓰기 요청을 가로채는 훅. {@code real}로 실제 호출을 넘길 수 있다. */
+    interface TransactHook {
+        TransactWriteItemsResponse apply(TransactWriteItemsRequest request, DynamoDbClient real);
+    }
+
+    /** 호출 횟수를 세고 쓰기 요청만 훅으로 넘기는 클라이언트 감싸기. */
+    private static DynamoDbClient instrument(Map<String, Integer> calls, TransactHook hook) {
+        return (DynamoDbClient) Proxy.newProxyInstance(DynamoDbClient.class.getClassLoader(),
+                new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
+                    String name = method.getName();
+                    calls.merge(name, 1, Integer::sum);
+                    if ("transactWriteItems".equals(name) && hook != null) {
+                        return hook.apply((TransactWriteItemsRequest) args[0], client);
+                    }
+                    try {
+                        return method.invoke(client, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+    }
+
+    private static boolean hasDelete(TransactWriteItemsRequest request) {
+        return request.transactItems().stream().anyMatch(a -> a.delete() != null);
+    }
+
+    @Test
+    void readsScanEachTableOnceForTheWholeRollbackNotOncePerAccount() {
+        Snapshot source = IdentityTransferRunnerTest.sample(); // 계정 3개
+        DynamoTransferTestTarget base = freshTarget();
+        IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        Map<String, Integer> calls = new HashMap<>();
+        DynamoIdentityTransferTarget counted = new DynamoIdentityTransferTarget(
+                instrument(calls, null), base.identityTableName(), base.statusTableName());
+
+        IdentityTransferRunner.RollbackReport dry = new IdentityTransferRunner(IdentityTransferRunnerTest.KEYER,
+                new MemorySource(source), counted, new MemoryCheckpoint()).rollback(run.createdItems(), false);
+
+        // 상태 테이블과 identity 테이블을 한 번씩 끝까지 읽는다. 계정 수(3)에 곱해지지 않는다.
+        assertThat(calls.getOrDefault("scan", 0)).isEqualTo(2);
+        assertThat(calls.getOrDefault("query", 0)).isZero();
+        assertThat(dry.accountsTargeted()).isEqualTo(3);
+    }
+
+    @Test
+    void itemWithoutAccountKeyThatNamesTheAccountInAnAttributeBlocksThatAccountsDelete() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        DynamoTransferTestTarget base = freshTarget();
+        IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        // 런타임이 나중에 만든 것처럼, 키에는 계정 UUID가 없고 속성에만 있는 항목을 넣는다.
+        client.putItem(PutItemRequest.builder().tableName(base.identityTableName()).item(Map.of(
+                "pk", AttributeValue.builder().s("RT#late").build(),
+                "sk", AttributeValue.builder().s("row").build(),
+                "owner", AttributeValue.builder().s(IdentityTransferRunnerTest.ANN.toString()).build())).build());
+
+        IdentityTransferRunner.RollbackReport applied = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .rollback(run.createdItems(), true);
+
+        assertThat(applied.accountsSkippedChanged()).isEqualTo(1);
+        assertThat(applied.accountsTargeted()).isEqualTo(2);
+        assertThat(base.get(Table.IDENTITY, "RT#late", "row")).isPresent();
+    }
+
+    @Test
+    void conditionOnlyCancelReturnsChangedWhileAnyOtherCancelReasonStopsWithoutDeleting() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        DynamoTransferTestTarget base = freshTarget();
+        runner(new MemorySource(source), base, new MemoryCheckpoint()).run(Options.write(VERSION));
+        List<MigratedItem> group = base.scanAccountGroups().get(IdentityTransferRunnerTest.ANN.toString());
+        Map<String, MigratedItem> before = base.snapshot();
+        List<String> codes = new ArrayList<>();
+        TransactHook cancel = (request, real) -> {
+            TransactionCanceledException e = TransactionCanceledException.builder()
+                    .message("canceled")
+                    .cancellationReasons(codes.stream().map(c -> CancellationReason.builder().code(c).build()).toList())
+                    .build();
+            throw e;
+        };
+        DynamoIdentityTransferTarget target = new DynamoIdentityTransferTarget(
+                instrument(new HashMap<>(), cancel), base.identityTableName(), base.statusTableName());
+
+        codes.clear();
+        codes.addAll(List.of("ConditionalCheckFailed", "None", "ConditionalCheckFailed"));
+        assertThat(target.deleteAccountGroupIfUnchanged(IdentityTransferRunnerTest.ANN.toString(), group)).isFalse();
+
+        codes.clear();
+        codes.addAll(List.of("ConditionalCheckFailed", "TransactionConflict"));
+        assertThatThrownBy(() -> target.deleteAccountGroupIfUnchanged(IdentityTransferRunnerTest.ANN.toString(), group))
+                .isInstanceOf(TransferException.class)
+                .hasMessageNotContaining(IdentityTransferRunnerTest.ANN.toString());
+
+        codes.clear();
+        codes.addAll(List.of("ThrottlingError"));
+        assertThatThrownBy(() -> target.deleteAccountGroupIfUnchanged(IdentityTransferRunnerTest.ANN.toString(), group))
+                .isInstanceOf(TransferException.class);
+        assertThat(base.snapshot()).isEqualTo(before);
+    }
+
+    @Test
+    void requestTokenIsBoundedHashedPerOperationAndNeverContainsTheAccountId() {
+        String accountId = IdentityTransferRunnerTest.ANN.toString();
+        List<MigratedItem> group = List.of(new MigratedItem(Table.ACCOUNT_STATUS, accountId, null,
+                Map.of("xferRunId", "run-1", "version", 0L)));
+        String write = DynamoIdentityTransferTarget.requestToken('w', group);
+        String delete = DynamoIdentityTransferTarget.requestToken('d', group);
+        String otherRun = DynamoIdentityTransferTarget.requestToken('w', List.of(new MigratedItem(
+                Table.ACCOUNT_STATUS, accountId, null, Map.of("xferRunId", "run-2", "version", 0L))));
+
+        assertThat(write).hasSize(32).startsWith("w");
+        assertThat(delete).hasSize(32).startsWith("d");
+        assertThat(write).isEqualTo(DynamoIdentityTransferTarget.requestToken('w', group));
+        assertThat(otherRun).isNotEqualTo(write);
+        assertThat(write).doesNotContain(accountId.replace("-", "")).doesNotContain(accountId);
+        assertThatThrownBy(() -> DynamoIdentityTransferTarget.requestToken('w', List.of(new MigratedItem(
+                Table.ACCOUNT_STATUS, accountId, null, Map.of("version", 0L)))))
+                .isInstanceOf(TransferException.class);
+    }
+
+    @Test
+    void writeResponseLostStopsThenRerunSeesTheGroupAlreadyLoadedWithSameToken() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        DynamoTransferTestTarget base = freshTarget();
+        List<String> tokens = new ArrayList<>();
+        boolean[] lost = {true};
+        // 첫 쓰기는 DynamoDB에 적용되고 응답만 잃는다.
+        DynamoDbClient faulty = instrument(new HashMap<>(), (request, real) -> {
+            tokens.add(request.clientRequestToken());
+            TransactWriteItemsResponse response = real.transactWriteItems(request);
+            if (lost[0]) {
+                lost[0] = false;
+                throw SdkClientException.create("response lost after apply");
+            }
+            return response;
+        });
+        IdentityTransferRunner first = new IdentityTransferRunner(IdentityTransferRunnerTest.KEYER,
+                new MemorySource(source), new DynamoIdentityTransferTarget(faulty, base.identityTableName(),
+                base.statusTableName()), new MemoryCheckpoint());
+
+        assertThatThrownBy(() -> first.run(Options.write(VERSION))).isInstanceOf(TransferException.class);
+        assertThat(tokens).hasSize(1);
+        assertThat(tokens.get(0)).hasSize(32).doesNotContain(IdentityTransferRunnerTest.ANN.toString());
+
+        // 재실행은 이미 적용된 묶음을 "이미 같음"으로 센다. 나머지 묶음은 새로 쓴다.
+        IdentityTransferRunner.RunResult again = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        assertThat(IdentityTransferRunnerTest.withoutRunMarkers(base.snapshot())).isEqualTo(expectedStore(source));
+        assertThat(again.report().runId()).isNotBlank();
+    }
+
+    @Test
+    void deleteResponseLostStopsThenRerunCountsTheDeletedAccountAsAlreadyAbsent() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        DynamoTransferTestTarget base = freshTarget();
+        IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        boolean[] lost = {true};
+        DynamoDbClient faulty = instrument(new HashMap<>(), (request, real) -> {
+            TransactWriteItemsResponse response = real.transactWriteItems(request);
+            if (hasDelete(request) && lost[0]) {
+                lost[0] = false;
+                throw SdkClientException.create("response lost after apply");
+            }
+            return response;
+        });
+        IdentityTransferRunner first = new IdentityTransferRunner(IdentityTransferRunnerTest.KEYER,
+                new MemorySource(source), new DynamoIdentityTransferTarget(faulty, base.identityTableName(),
+                base.statusTableName()), new MemoryCheckpoint());
+
+        assertThatThrownBy(() -> first.rollback(run.createdItems(), true)).isInstanceOf(TransferException.class);
+        // 첫 계정은 지워졌지만 결과를 확인하지 못했다. 재실행은 그 계정을 "이미 없음"으로, 나머지를 되돌린 것으로 센다.
+        IdentityTransferRunner.RollbackReport again = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .rollback(run.createdItems(), true);
+        assertThat(again.accountsAlreadyAbsent()).isEqualTo(1);
+        assertThat(again.accountsTargeted()).isEqualTo(2);
+        assertThat(base.snapshot()).isEmpty();
+    }
+
 }
