@@ -1,0 +1,306 @@
+package com.ranikunlabs.platform.identity.migration;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.amazonaws.services.dynamodbv2.local.main.ServerRunner;
+import com.amazonaws.services.dynamodbv2.local.server.DynamoDBProxyServer;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferOperator.Deps;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.net.ServerSocket;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
+import software.amazon.awssdk.services.dynamodb.model.BillingMode;
+import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
+import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
+import software.amazon.awssdk.services.dynamodb.model.KeyType;
+import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
+
+/**
+ * 명령 왕복을 DynamoDB Local에서 본다. 테이블 이름은 실제 규칙(구분과 리허설 번호)을 그대로 쓰고,
+ * 엔드포인트는 이 시험 코드의 클라이언트에만 있다.
+ */
+class IdentityTransferOperatorDynamoLocalTest {
+
+    private static final String ACCOUNT = "000000000000";
+    private static final String REGION = "us-east-1";
+    private static final String LOCAL_ARN_REGION = "ddblocal";
+    private static DynamoDBProxyServer server;
+    private static DynamoDbClient client;
+
+    @BeforeAll
+    static void start() throws Exception {
+        int port;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            port = socket.getLocalPort();
+        }
+        server = ServerRunner.createServerFromCommandLineArgs(new String[] {"-inMemory", "-disableTelemetry", "-port", Integer.toString(port)});
+        server.start();
+        client = DynamoDbClient.builder()
+                .endpointOverride(URI.create("http://localhost:" + port))
+                .region(Region.of(REGION))
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("local", "local")))
+                .build();
+    }
+
+    @AfterAll
+    static void stop() throws Exception {
+        if (client != null) {
+            client.close();
+        }
+        if (server != null) {
+            server.stop();
+        }
+    }
+
+    private static AttributeDefinition attr(String name) {
+        return AttributeDefinition.builder().attributeName(name).attributeType(ScalarAttributeType.S).build();
+    }
+
+    private static KeySchemaElement key(String name, KeyType type) {
+        return KeySchemaElement.builder().attributeName(name).keyType(type).build();
+    }
+
+    /** 구분 STAGING과 리허설 번호로 만들어지는 세 테이블 중 식별과 적재에 필요한 둘을 만든다(진행 기록은 명령이 만든다). */
+    private static void createStagingIdentityTables(String rehearsal) {
+        IdentityTransferOperator.Names names = IdentityTransferOperator.namesFor(IdentityTransferOperator.Env.STAGING, rehearsal);
+        client.createTable(CreateTableRequest.builder().tableName(names.identity())
+                .attributeDefinitions(attr("pk"), attr("sk"))
+                .keySchema(key("pk", KeyType.HASH), key("sk", KeyType.RANGE))
+                .billingMode(BillingMode.PAY_PER_REQUEST).build());
+        client.createTable(CreateTableRequest.builder().tableName(names.accountStatus())
+                .attributeDefinitions(attr("accountId"))
+                .keySchema(key("accountId", KeyType.HASH))
+                .billingMode(BillingMode.PAY_PER_REQUEST).build());
+    }
+
+    /** 진행 기록 테이블까지 만든다. 명령의 쓰기 전에 있어야 하는 테이블이다. */
+    private static void createRunTable(String rehearsal) {
+        IdentityTransferOperator.Names names = IdentityTransferOperator.namesFor(IdentityTransferOperator.Env.STAGING, rehearsal);
+        client.createTable(CreateTableRequest.builder().tableName(names.runStore())
+                .attributeDefinitions(attr("pk"), attr("sk"))
+                .keySchema(key("pk", KeyType.HASH), key("sk", KeyType.RANGE))
+                .billingMode(BillingMode.PAY_PER_REQUEST).build());
+    }
+
+    /** 네트워크 호출을 셈하는 접점. 원천은 주어진 것을 쓴다. */
+    static final class TestDeps implements Deps {
+        final AtomicInteger dynamoCalls = new AtomicInteger();
+        final AtomicInteger sourceCalls = new AtomicInteger();
+        final Source source;
+        final DynamoDbClient clientOverride;
+
+        TestDeps(Source source, DynamoDbClient clientOverride) {
+            this.source = source;
+            this.clientOverride = clientOverride;
+        }
+
+        @Override
+        public DynamoDbClient dynamo(String region) {
+            dynamoCalls.incrementAndGet();
+            return clientOverride;
+        }
+
+        @Override
+        public Source openSource() {
+            sourceCalls.incrementAndGet();
+            return source;
+        }
+
+        @Override
+        public EmailIndexKeyer keyer() {
+            return TransferTestFixtures.KEYER;
+        }
+
+        /** DynamoDB Local이 ARN에 쓰는 리전 표기. 요청 리전과 다르다. 시험 접점에서만 맞춘다. */
+        @Override
+        public String arnRegion(String region) {
+            return LOCAL_ARN_REGION;
+        }
+    }
+
+    /** n번째 대상 쓰기부터 실패하는 클라이언트. 쓰기 도중 중단을 흉내 낸다(실행 id는 이미 알려진 뒤다). */
+    static DynamoDbClient failingWriteClient(int nth) {
+        AtomicInteger writes = new AtomicInteger();
+        return (DynamoDbClient) Proxy.newProxyInstance(IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
+                new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("transactWriteItems") && writes.incrementAndGet() == nth) {
+                        throw software.amazon.awssdk.core.exception.SdkClientException.create("simulated interruption");
+                    }
+                    try {
+                        return method.invoke(client, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+    }
+
+    private static int run(Deps deps, ByteArrayOutputStream out, ByteArrayOutputStream err, String... args) {
+        return IdentityTransferOperator.run(args, deps, new PrintStream(out, true), new PrintStream(err, true));
+    }
+
+    private static String[] split(String rehearsal, String command, String... extra) {
+        List<String> args = new ArrayList<>();
+        args.add(command);
+        args.add("--env");
+        args.add("stg");
+        args.add("--rehearsal");
+        args.add(rehearsal);
+        args.add("--aws-account");
+        args.add(ACCOUNT);
+        args.add("--region");
+        args.add(REGION);
+        args.addAll(List.of(extra));
+        return args.toArray(new String[0]);
+    }
+
+    private static List<String> runIdsFrom(String out) {
+        List<String> ids = new ArrayList<>();
+        for (String line : out.split("\n")) {
+            if (line.startsWith("실행 ID: ")) {
+                ids.add(line.substring("실행 ID: ".length()).trim());
+            }
+        }
+        return ids;
+    }
+
+    /** 명령의 점검, 적재(중단), 잠금 풀기, 재개, 재비교, 되돌리기를 한 번씩 거친다. */
+    @Test
+    void checkLoadInterruptUnlockResumeRecompareRollbackRoundTrip() {
+        String rehearsal = "41";
+        createStagingIdentityTables(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        IdentityTransferOperator.Names names = IdentityTransferOperator.namesFor(IdentityTransferOperator.Env.STAGING, rehearsal);
+
+        // 진행 기록 테이블이 없어도 상태 보기는 "없음"으로 끝난다.
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int statusCode = run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err, split(rehearsal, "status"));
+        assertThat(statusCode).as(err.toString() + out).isZero();
+        assertThat(out.toString()).contains("진행 기록: 없음");
+
+        // 점검은 쓰지 않는다. 진행 기록 테이블이 필요하므로 먼저 만든다.
+        createRunTable(rehearsal);
+        out.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err, split(rehearsal, "check")))
+                .isZero();
+        assertThat(out.toString()).contains(names.identity()).contains("쓰지 않음");
+
+        // 적재는 첫 페이지 뒤 중단된다. 실행 ID는 출력되고 종료 코드는 오류다.
+        out.reset();
+        int interrupted = run(new TestDeps(new TransferTestFixtures.MemorySource(source), failingWriteClient(2)), out, err,
+                split(rehearsal, "load", "--confirm-write"));
+        assertThat(interrupted).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
+        List<String> ids = runIdsFrom(out.toString());
+        assertThat(ids).hasSize(1);
+
+        // 잠금이 남았다고 가정하고 잘못된 소유자는 풀지 못하며, 맞는 소유자는 푼다.
+        IdentityTransferPorts.RunStore lockStore = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+        lockStore.acquireRunLock("run-dead-process");
+        out.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "unlock", "--owner", "run-other", "--confirm-process-ended")))
+                .isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+        assertThat(lockStore.lockHolder().owner()).isEqualTo("run-dead-process");
+        out.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "unlock", "--owner", "run-dead-process", "--confirm-process-ended")))
+                .isZero();
+        assertThat(lockStore.lockHolder()).isNull();
+
+        // 재개: 체크포인트부터 끝까지 쓴다. 되돌리기 집합은 중단된 실행과 재개 실행을 모두 담아야 한다.
+        out.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isZero();
+        assertThat(out.toString()).contains("적재 완료");
+        List<String> allIds = new ArrayList<>(ids);
+        allIds.addAll(runIdsFrom(out.toString()));
+        assertThat(allIds).hasSize(2);
+
+        out.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "recompare"))).isZero();
+
+        // 되돌리기: 확인 없이는 거절하고, 확인하면 집합 전부를 지운다.
+        out.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "rollback", "--run-ids", String.join(",", allIds))))
+                .isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+        out.reset();
+        int rolled = run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "rollback", "--run-ids", String.join(",", allIds), "--confirm-rollback"));
+        assertThat(rolled).isEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
+        assertThat(out.toString()).contains("되돌리기 완료");
+        assertThat(client.scan(software.amazon.awssdk.services.dynamodb.model.ScanRequest.builder()
+                .tableName(names.identity()).build()).count()).isZero();
+    }
+
+    /** 되돌리기 뒤 잠금 해제만 실패하면 종료 코드 4와 소유자를 알리고, 결과 줄을 잃지 않는다(N2). */
+    @Test
+    void rollbackThatCompletesButCannotUnlockExitsFour() {
+        String rehearsal = "42";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isZero();
+        List<String> ids = runIdsFrom(out.toString());
+
+        AtomicInteger unlockHits = new AtomicInteger();
+        Predicate<Object> lockDelete = r -> r instanceof DeleteItemRequest d
+                && "LOCK".equals(d.key().get("pk").s());
+        DynamoDbClient failingUnlock = (DynamoDbClient) Proxy.newProxyInstance(
+                IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
+                new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("deleteItem") && args != null && args.length == 1 && lockDelete.test(args[0])) {
+                        unlockHits.incrementAndGet();
+                        throw software.amazon.awssdk.core.exception.SdkClientException.create("simulated");
+                    }
+                    try {
+                        return method.invoke(client, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        out.reset();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(source), failingUnlock), out, err,
+                split(rehearsal, "rollback", "--run-ids", ids.get(0), "--confirm-rollback"));
+        assertThat(code).isEqualTo(IdentityTransferOperator.EXIT_ROLLBACK_UNLOCK_FAILED);
+        assertThat(out.toString()).contains("되돌리기 완료, 잠금 남음").contains("rollback-");
+        assertThat(unlockHits.get()).isEqualTo(1);
+    }
+
+    /** 실제 ARN과 입력 계정이 다르면 첫 읽기 전에 거절한다. 원천은 열리지 않는다. */
+    @Test
+    void arnMismatchRefusesBeforeTheSourceIsOpened() {
+        String rehearsal = "43";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        TestDeps deps = new TestDeps(new TransferTestFixtures.MemorySource(TransferTestFixtures.sample()), client);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        String[] args = {"check", "--env", "stg", "--rehearsal", rehearsal, "--aws-account", "111111111111", "--region", REGION};
+        assertThat(run(deps, out, err, args)).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+        assertThat(deps.sourceCalls.get()).isZero();
+        assertThat(err.toString()).contains("ARN");
+    }
+}

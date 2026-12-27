@@ -47,6 +47,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -593,8 +594,13 @@ class DynamoRunStoreTest {
         Predicate<Object> lockDelete = r -> r instanceof DeleteItemRequest d && "LOCK".equals(str(d.key(), "pk"));
         DynamoRunStore broken = new DynamoRunStore(faulty("deleteItem", lockDelete, simulated(), false, unlockHits),
                 t.run(), t.identity(), t.status());
-        assertThatThrownBy(() -> rollbackAll(broken, target, source, ids))
-                .isInstanceOf(TransferException.class).hasMessageContaining("잠금 해제에 실패");
+        Throwable thrown = catchThrowable(() -> rollbackAll(broken, target, source, ids));
+        assertThat(thrown).isInstanceOf(IdentityTransferPorts.RollbackCompletedUnlockFailed.class)
+                .hasMessageContaining("잠금 해제에 실패");
+        IdentityTransferPorts.RollbackCompletedUnlockFailed failed = (IdentityTransferPorts.RollbackCompletedUnlockFailed) thrown;
+        assertThat(failed.owner()).startsWith("rollback-");
+        assertThat(failed.result()).isInstanceOf(IdentityTransferRunner.WholeRollbackReport.class);
+        assertThat(((IdentityTransferRunner.WholeRollbackReport) failed.result()).complete()).isTrue();
         assertThat(unlockHits.get()).isEqualTo(1);
         assertThat(target.scanAllItems()).isEmpty();
         assertThat(store(t).lockHolder()).isNotNull();

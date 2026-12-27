@@ -409,6 +409,58 @@
 - 되돌린 실행의 목록과 기록은 실행 기록 테이블에 남는다. 보존 기간과 정리 정책은 정하지 않았다.
 - 원천 계정 범위 목록(G-5)은 이 변경 범위가 아니다.
 
+### 3.13 운영 실행 명령 (RPL-565 G-6)
+
+구현: `identity-transfer-tool` 모듈의 `IdentityTransferOperator`(`main`). 이 모듈은 서비스 이미지에 들어가지 않는다(루트 `verifyModuleBoundaries`가 검사). 명령은 판정 규칙을 새로 만들지 않고 `IdentityTransferRunner`와 `DynamoRunStore`를 부른다.
+
+**구분과 테이블 이름(이름 규칙의 근거).** 사용자는 테이블 이름을 직접 넣지 않는다. 구분과 리허설 번호에서만 만들고, 실행 전에 출력한다.
+
+| 구분 | identity | account-status | 진행 기록(제안, 테이블은 아직 없음) |
+|---|---|---|---|
+| `stg` (준비용) | `dev-identity-stg-<번호>-identity` | `dev-identity-stg-<번호>-account-status` | `dev-identity-stg-<번호>-transfer-run` |
+| `op` (운영) | `dev-platform-identity` | `dev-platform-account-status` | `dev-platform-identity-transfer-run` |
+
+- 준비용 근거: 계획 문서 `identity-migration-staging-and-backup-plan.md`(커밋 4574a8ce) 2.1단계 1행(`dev-identity-stg-<리허설 번호>-identity`, `-account-status`).
+- 운영 근거: platform-infra 커밋 1d773364의 `environments/dev/platform/dynamodb-platform.tf`(`${local.platform_table_env}-platform-account-status`), `environments/dev/identity-lambda/variables.tf`(기본값 `dev-platform-account-status`), `environments/dev/platform/dev-pinned.tfvars`(`devai_grant_operator_identity_table_name = "dev-platform-identity"`). 계획 문서 14행의 운영 정의와 일치한다.
+- 환경은 `dev` 하나뿐이다. 다른 환경 이름은 만들지 않고 거절한다.
+- 진행 기록 테이블 이름은 근거가 없다. 위 이름은 제안이며 테이블은 아직 없다. 실제 생성 전에 운영 세션이 확정한다.
+- 리허설 번호는 숫자 1~4자리만 받는다(이 계약이 정한 제한). 준비용 이름은 운영 이름과 겹치지 않는다(시험으로 확인).
+
+**구분과 인자.**
+- `--env stg|op` 생략이나 그 밖의 값은 거절한다. 준비용은 `--rehearsal` 필수, 운영은 `--rehearsal` 금지.
+- `--aws-account`(12자리 숫자)와 `--region`(예: `ap-northeast-2`)은 필수다. 실제 테이블 ARN이 `arn:aws:dynamodb:<리전>:<계정>:table/<이름>`과 같아야 한다. 첫 읽기 전에 `DescribeTable`로 세 테이블을 확인한다. 진행 기록 테이블은 `status`에서만 없어도 된다.
+- 비밀번호는 인자로 받지 않는다. 원천 접속 정보는 환경 변수(`IDENTITY_TRANSFER_SOURCE_JDBC_URL`, `IDENTITY_TRANSFER_SOURCE_USER`, `IDENTITY_TRANSFER_SOURCE_PASSWORD`), 이메일 키는 `IDENTITY_TRANSFER_EMAIL_KEY_ID`와 `IDENTITY_TRANSFER_EMAIL_KEY`(base64)에서 읽는다. 값은 출력하지 않는다. 키를 가져오는 원천(SSM, Secrets Manager 등)은 아직 정하지 않았다(한계).
+- 테이블 이름, 엔드포인트를 인자나 환경 변수로 바꾸는 옵션은 없다. 시험 엔드포인트는 시험 코드의 접점에서만 연다.
+- 명령은 기본값 `check`(점검)다. 쓰는 명령에는 확인 인자가 필요하다: 적재 `--confirm-write`, 되돌리기 `--run-ids a,b --confirm-rollback`(실행 ID 목록은 명시), 잠금 풀기 `--owner <현재 소유자 값> --confirm-process-ended`. 대화형 입력은 없다.
+
+**명령과 구분 표.**
+
+| 명령 | `stg` | `op` |
+|---|---|---|
+| `check`(기본), `recompare` | 점검(쓰지 않음) | 가능 |
+| `status` | 실행 ID, 체크포인트, 잠금(종류·시각) 보기. 진행 기록 테이블이 없으면 "없음" | 가능 |
+| `load` | 적재(`--confirm-write`) | 거절(어떤 인자로도 불가) |
+| `rollback` | 되돌리기(목록 명시) | 거절 |
+| `unlock` | 잠금 풀기(소유자 정확히 일치 + 확인) | 거절 |
+
+- `op`에서 쓰는 명령은 인자 조합과 관계없이 거절한다(설계 7.2가 정해지기 전까지). 이 거절은 네트워크 호출 전에 끝난다.
+- `recompare`는 이번 구현에서 `check`와 같은 쓰지 않는 실행이다. 적재 뒤 재비교용 별도 경로는 없다(한계).
+- `unlock`은 현재 소유자 값이 정확히 같을 때만 푼다. 잠금이 없으면 거절한다. 잠금이 `ROLLBACK`인지 `TRANSFER`인지와 잡은 시각은 `status`로 본다.
+
+**종료 코드.** 0 완료, 1 미완료(판정이 거짓), 2 거절(인자, 이름, ARN, 운영 쓰기, 확인 누락, 잠금 소유자 불일치. 네트워크 호출 전 또는 아무것도 쓰기 전), 3 오류(원천·저장소 예외. 예외 세부는 출력하지 않는다), 4 되돌리기는 완료됐으나 잠금 해제 실패(출력에 "되돌리기 완료, 잠금 남음"과 소유자, 결과 건수를 남긴다. N2).
+
+**자동 재시도.** 명령은 결과를 모르는 쓰기를 자동으로 다시 하지 않는다. AWS SDK의 자동 재시도는 끄지 않는다. 대상 쓰기와 실행 기록 쓰기는 조건부이고 `writeId`를 읽어 자기 쓰기인지 확인하므로(3.10, 3.12), SDK가 자동으로 다시 보내도 두 번 적용되지 않는다. 재시도 횟수는 클라이언트 기본값이다(운영 설정에서 따로 확인).
+
+**최소 권한(명령이 추가로 쓰는 것).** 두 이관 테이블과 진행 기록 테이블에 대해 `dynamodb:DescribeTable`이 필요하다(ARN 확인). 그 밖의 권한은 3.12의 목록과 3.10·3.11의 읽기·쓰기를 따른다. IAM 변경은 이 저장소가 하지 않는다(운영 세션 티켓 대상).
+
+**한계.**
+- 원천 식별이 같은 주소의 다른 서버를 구분하지 못하는 문제(3.2a)는 이번 라운드에서 고치지 않았다. 식별을 더하려면 `pg_control_system()` 권한과 실제 서버 확인이 필요하다. 준비용 적재 전에 해결하거나 운영 절차로 막아야 한다.
+- 잠금 해제는 사람이 확인한 뒤에만 한다(3.12 남은 위험). `unlock`은 그 확인을 대신하지 않는다.
+- 이메일 키와 원천 접속 정보의 출처는 정해지지 않았다. 환경 변수는 임시 접점이다.
+- DynamoDB Local 시험은 로컬 서버의 ARN 리전 표기(`ddblocal`)만 시험 접점에서 맞춘다. 운영 접점은 요청 리전을 그대로 쓴다.
+
+**완료 기준 대조(설계 G-6).** 준비용 구분에 운영 이름을 넣거나 그 반대는 이름이 구분에서만 만들어지므로 입력으로 불가능하다. 구분 생략은 거절한다. 운영 되돌리기는 `op`에서 거절한다. 시험은 `IdentityTransferOperatorParseTest`(인자 조합, 네트워크 호출 0건)와 `IdentityTransferOperatorDynamoLocalTest`(점검, 적재 중단, 잠금 풀기, 재개, 재비교, 되돌리기 왕복, 잠금 남은 되돌리기 종료 코드 4, ARN 거절)다.
+
 ## 4. M2 시험 목록과 통과 기준
 
 | 번호 | 시험 | 통과 기준 | 상태 |
