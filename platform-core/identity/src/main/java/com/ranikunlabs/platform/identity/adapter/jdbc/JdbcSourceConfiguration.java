@@ -55,6 +55,29 @@ public final class JdbcSourceConfiguration {
         return sourceKind;
     }
 
+    /**
+     * 원천 식별 지문: 쿼리와 fragment, 사용자 정보를 뺀 JDBC 주소의 SHA-256 앞 16자리 16진수다.
+     * 주소 원문과 호스트 원문은 드러나지 않는다. 생성자가 사용자 정보가 든 주소를 이미 거절한다.
+     */
+    public String sourceFingerprint() {
+        String base = jdbcUrl;
+        int cut = base.length();
+        for (char delimiter : new char[]{'?', '#'}) {
+            int at = base.indexOf(delimiter);
+            if (at >= 0) {
+                cut = Math.min(cut, at);
+            }
+        }
+        base = base.substring(0, cut);
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(base.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest).substring(0, 16);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256을 쓸 수 없다");
+        }
+    }
+
     String jdbcUrl() {
         return jdbcUrl;
     }

@@ -280,4 +280,23 @@ class JdbcIdentitySourceIntegrationTest {
             assertThat(closed == null || closed instanceof TransferException).isTrue();
         }
     }
+    /** RPL-565: 원천 식별값은 데이터베이스마다 다르고, 접속 주소·사용자·비밀번호를 드러내지 않는다. */
+    @Test
+    void sourceIdentityDistinguishesDatabasesAndHidesAddressUserAndPassword() throws SQLException {
+        String otherDb = pg.createDatabase("source_ident");
+        pg.migrate(otherDb, null);
+        String first;
+        try (JdbcIdentitySource source = open()) {
+            first = source.sourceIdentity();
+        }
+        try (JdbcIdentitySource sameDbOtherApp = JdbcIdentitySource.open(pg.config(mainDb, "other-app"), pg.profile())) {
+            assertThat(sameDbOtherApp.sourceIdentity()).isEqualTo(first);
+        }
+        try (JdbcIdentitySource other = JdbcIdentitySource.open(pg.config(otherDb), pg.profile())) {
+            assertThat(other.sourceIdentity()).isNotEqualTo(first);
+            assertThat(first).startsWith("pg:").endsWith(":identity");
+            assertThat(first).doesNotContain(pg.password()).doesNotContain("postgres").doesNotContain("127.0.0.1")
+                    .doesNotContain(mainDb).doesNotContain("@");
+        }
+    }
 }

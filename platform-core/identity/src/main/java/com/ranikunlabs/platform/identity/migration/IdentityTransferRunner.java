@@ -252,18 +252,39 @@ public final class IdentityTransferRunner {
         Objects.requireNonNull(runIdListener, "runIdListener");
         boolean write = options.writeEnabled();
         // dry-run은 체크포인트를 읽지 않는다. 처음부터 끝까지 읽어야 전환 판정이 의미를 가진다.
+        // 쓰기 실행은 원천·대상 식별값이 있어야 한다. 식별값은 체크포인트에 묶여, 다른 원천이나 다른 대상으로 재개하지 못한다.
+        String sourceId = write ? guarded("원천 식별값 읽기", source::sourceIdentity) : "";
+        String targetId = write ? guarded("대상 식별값 읽기", target::targetIdentity) : "";
+        if (write && (sourceId == null || sourceId.isBlank() || targetId == null || targetId.isBlank())) {
+            throw new TransferException("원천 또는 대상 식별값이 비어 있어 쓰기를 거절한다");
+        }
         Optional<Checkpoint> saved = write ? guarded("체크포인트 읽기", checkpoints::load) : Optional.empty();
         String cursor = "";
         long processed = 0L;
         Map<String, Long> cumulative = new TreeMap<>();
+        List<String> priorRuns = new ArrayList<>();
         if (saved.isPresent()) {
             Checkpoint checkpoint = saved.get();
             if (!options.toolVersion().equals(checkpoint.toolVersion())) {
                 throw new TransferException("체크포인트 도구 버전이 달라 재개를 거절한다");
             }
+            // 옛 형식은 식별값과 실행 ID 목록이 없다. 자동으로 처음부터 시작하지 않고 멈춘다.
+            if (checkpoint.sourceId() == null || checkpoint.targetId() == null || checkpoint.runIds() == null) {
+                throw new TransferException("옛 형식 체크포인트라 재개를 거절한다. 자동으로 처음부터 시작하지 않는다");
+            }
+            if (checkpoint.sourceId().isBlank() || checkpoint.targetId().isBlank()) {
+                throw new TransferException("체크포인트 식별값이 비어 있어 재개를 거절한다");
+            }
+            if (!sourceId.equals(checkpoint.sourceId())) {
+                throw new TransferException("체크포인트 원천이 달라 재개를 거절한다");
+            }
+            if (!targetId.equals(checkpoint.targetId())) {
+                throw new TransferException("체크포인트 대상이 달라 재개를 거절한다");
+            }
             cursor = checkpoint.lastAccountId();
             processed = checkpoint.processed();
             cumulative.putAll(checkpoint.counts());
+            priorRuns.addAll(checkpoint.runIds());
         }
         boolean readFromStart = cursor.isEmpty();
         Optional<SourceTotals> declaredStart = guarded("원천 총수 읽기", source::declaredTotals);
@@ -273,6 +294,17 @@ public final class IdentityTransferRunner {
         Set<String> plannedKeys = new HashSet<>();
         String runId = UUID.randomUUID().toString();
         runIdListener.accept(runId);
+        List<String> runIds = new ArrayList<>(priorRuns);
+        runIds.add(runId);
+        if (write) {
+            // 첫 쓰기 전에 실행 ID 목록을 저장한다. 저장에 실패하면 아무것도 쓰지 않는다.
+            Checkpoint start = new Checkpoint(cursor, processed, options.toolVersion(), cumulative, sourceId, targetId,
+                    runIds);
+            guarded("체크포인트 저장", () -> {
+                checkpoints.save(start);
+                return null;
+            });
+        }
         Map<String, Long> runCounts = new TreeMap<>();
         long processedThisRun = 0L;
         boolean reachedEnd = false;
@@ -301,7 +333,8 @@ public final class IdentityTransferRunner {
                 cumulative.merge(READ_EXTERNAL, (long) externalsOf(page, account.id()).size(), Long::sum);
                 cursor = id;
                 if (write) {
-                    Checkpoint next = new Checkpoint(cursor, processed, options.toolVersion(), cumulative);
+                    Checkpoint next = new Checkpoint(cursor, processed, options.toolVersion(), cumulative, sourceId,
+                            targetId, runIds);
                     guarded("체크포인트 저장", () -> {
                         checkpoints.save(next);
                         return null;

@@ -324,7 +324,8 @@ class IdentityTransferRunnerTest {
         MemoryTarget target = new MemoryTarget();
         target.store.putAll(cleanRunStore(source));
         MemoryCheckpoint checkpoint = new MemoryCheckpoint();
-        checkpoint.saved = new Checkpoint(ANN.toString(), 1L, VERSION, Map.of("ALREADY_LOADED", 1L));
+        checkpoint.saved = new Checkpoint(ANN.toString(), 1L, VERSION, Map.of("ALREADY_LOADED", 1L),
+                "memory-source", "memory-target", List.of("earlier-run"));
 
         RunResult resumed = runner(source, target, checkpoint).run(Options.write(VERSION));
 
@@ -501,13 +502,15 @@ class IdentityTransferRunnerTest {
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();
         MemoryCheckpoint checkpoint = new MemoryCheckpoint();
-        checkpoint.failSaveAt = 1;
+        // 1번 저장은 쓰기 전 실행 ID 저장이다. 2번 저장(첫 계정 뒤)을 실패시켜 계정 쓰기 뒤의 저장 실패를 본다.
+        checkpoint.failSaveAt = 2;
 
         assertThatThrownBy(() -> runner(source, target, checkpoint).run(Options.write(VERSION)))
                 .isInstanceOf(TransferException.class)
                 .hasMessage("체크포인트 저장 실패(IllegalStateException)")
                 .hasMessageNotContaining(ANN_EMAIL);
-        assertThat(checkpoint.saved).isNull();
+        assertThat(checkpoint.saved.lastAccountId()).isEmpty();
+        assertThat(checkpoint.saved.runIds()).hasSize(1);
         assertThat(target.store).isNotEmpty();
 
         checkpoint.failSaveAt = -1;
@@ -530,7 +533,9 @@ class IdentityTransferRunnerTest {
                 .isInstanceOf(TransferException.class)
                 .hasMessageContaining("쓰기 결과를 확인하지 못했다");
         assertThat(target.get(Table.IDENTITY, "ACCT#" + ANN, "PROFILE")).isPresent();
-        assertThat(checkpoint.saved).isNull();
+        // 쓰기 전 저장된 체크포인트는 실행 ID만 가진다. 계정 진행은 아직 없다.
+        assertThat(checkpoint.saved.lastAccountId()).isEmpty();
+        assertThat(checkpoint.saved.runIds()).hasSize(1);
 
         target.failAfterWriteAt = -1;
         RunResult rerun = runner(source, target, checkpoint).run(Options.write(VERSION));
@@ -554,11 +559,21 @@ class IdentityTransferRunnerTest {
 
     @Test
     void t8_orphanRowInPageStopsRun() {
-        Source orphan = (after, limit) -> after.isEmpty()
-                ? new Snapshot(List.of(sample().accounts().get(0)),
-                        List.of(new CredentialRow(UUID.fromString("77777777-7777-4777-8777-777777777777"), "x", "y", 0L)),
-                        List.of())
-                : new Snapshot(List.of(), List.of(), List.of());
+        Source orphan = new Source() {
+            @Override
+            public String sourceIdentity() {
+                return "orphan-source";
+            }
+
+            @Override
+            public Snapshot readPage(String after, int limit) {
+                return after.isEmpty()
+                        ? new Snapshot(List.of(sample().accounts().get(0)),
+                                List.of(new CredentialRow(UUID.fromString("77777777-7777-4777-8777-777777777777"), "x", "y", 0L)),
+                                List.of())
+                        : new Snapshot(List.of(), List.of(), List.of());
+            }
+        };
         MemoryTarget target = new MemoryTarget();
 
         assertThatThrownBy(() -> new IdentityTransferRunner(KEYER, orphan, target, new MemoryCheckpoint())
@@ -1265,6 +1280,11 @@ class IdentityTransferRunnerTest {
 
     /** 원천 총수만 바꿔 보이는 래퍼. 첫 호출은 {@code start}, 이후 호출은 {@code end}를 준다(없으면 start). */
     static final class TotalsOverride implements Source {
+        @Override
+        public String sourceIdentity() {
+            return delegate.sourceIdentity();
+        }
+
         private final Source delegate;
         private final SourceTotals start;
         private final SourceTotals end;
@@ -1294,6 +1314,13 @@ class IdentityTransferRunnerTest {
 
     /** 원천 메모리 구현. 계정 UUID 문자열 순서로 읽는다. */
     static final class MemorySource implements Source {
+        String identity = "memory-source";
+
+        @Override
+        public String sourceIdentity() {
+            return identity;
+        }
+
         private final Snapshot all;
         boolean failRead;
 
@@ -1325,6 +1352,13 @@ class IdentityTransferRunnerTest {
 
     /** 대상 메모리 구현. 묶음 쓰기는 전부 아니면 전무다. 계정 소속 항목 조회는 상태·ACCT#·accountId·회수 표식을 모두 본다. */
     static final class MemoryTarget implements Target {
+        String identity = "memory-target";
+
+        @Override
+        public String targetIdentity() {
+            return identity;
+        }
+
         final Map<String, MigratedItem> store = new LinkedHashMap<>();
         int writeCalls;
         int deleteCalls;
@@ -1624,5 +1658,95 @@ class IdentityTransferRunnerTest {
         assertThat(bob.outcome()).isEqualTo(IdentityTransferRunner.Outcome.REJECTED);
         assertThat(bob.reasons()).anyMatch(r -> r.contains("MISSING_VALUE"));
         assertThat(run.createdItems()).noneMatch(i -> BOB.toString().equals(i.pk()) || ("ACCT#" + BOB).equals(i.pk()));
+    }
+    // RPL-565 체크포인트 식별: 대상·원천 식별값과 실행 ID 목록. 수정 전에는 이 시험들이 실패해야 한다.
+
+    private static IdentityTransferRunner runnerWith(Snapshot source, String sourceId, MemoryTarget target,
+                                                     MemoryCheckpoint checkpoint) {
+        MemorySource src = new MemorySource(source);
+        src.identity = sourceId;
+        return new IdentityTransferRunner(KEYER, src, target, checkpoint);
+    }
+
+    @Test
+    void checkpointFromAnotherTargetIsRejectedBeforeAnyWrite() {
+        Snapshot source = sample();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        runner(source, new MemoryTarget(), checkpoint).run(Options.write(VERSION));
+        MemoryTarget other = new MemoryTarget();
+        other.identity = "memory-target-other";
+        assertThatThrownBy(() -> runnerWith(source, "memory-source", other, checkpoint).run(Options.write(VERSION)))
+                .isInstanceOf(TransferException.class);
+        assertThat(other.writeCalls).isZero();
+        assertThat(other.store).isEmpty();
+    }
+
+    @Test
+    void checkpointFromAnotherSourceIsRejectedBeforeAnyWrite() {
+        Snapshot source = sample();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        MemoryTarget target = new MemoryTarget();
+        runnerWith(source, "source-a", target, checkpoint).run(Options.write(VERSION));
+        int before = target.writeCalls;
+        assertThatThrownBy(() -> runnerWith(source, "source-b", target, checkpoint).run(Options.write(VERSION)))
+                .isInstanceOf(TransferException.class);
+        assertThat(target.writeCalls).isEqualTo(before);
+    }
+
+    @Test
+    void legacyCheckpointWithoutIdentityIsRejectedAndNothingIsWritten() {
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.saved = new Checkpoint("11111111-1111-4111-8111-111111111111", 1L, VERSION,
+                Map.of("READ_ACCOUNT", 1L));
+        assertThatThrownBy(() -> runner(sample(), target, checkpoint).run(Options.write(VERSION)))
+                .isInstanceOf(TransferException.class)
+                .hasMessageContaining("옛 형식");
+        assertThat(target.writeCalls).isZero();
+        assertThat(checkpoint.saveCalls).isZero();
+    }
+
+    @Test
+    void blankTargetOrSourceIdentityIsRejectedBeforeAnyWrite() {
+        Snapshot source = sample();
+        MemoryTarget blankTarget = new MemoryTarget();
+        blankTarget.identity = "";
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        assertThatThrownBy(() -> runner(source, blankTarget, checkpoint).run(Options.write(VERSION)))
+                .isInstanceOf(TransferException.class);
+        assertThat(blankTarget.writeCalls).isZero();
+        assertThat(checkpoint.saveCalls).isZero();
+
+        MemoryTarget target = new MemoryTarget();
+        assertThatThrownBy(() -> runnerWith(source, "", target, new MemoryCheckpoint()).run(Options.write(VERSION)))
+                .isInstanceOf(TransferException.class);
+        assertThat(target.writeCalls).isZero();
+    }
+
+    @Test
+    void failingFirstCheckpointSaveMeansNoWriteAtAll() {
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.failSaveAt = 1;
+        assertThatThrownBy(() -> runner(sample(), target, checkpoint).run(Options.write(VERSION)))
+                .isInstanceOf(TransferException.class);
+        assertThat(target.writeCalls).isZero();
+        assertThat(target.store).isEmpty();
+    }
+
+    @Test
+    void resumeKeepsEarlierRunIdsInOrderAndRunIdIsSavedBeforeWriting() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        List<String> ids = new ArrayList<>();
+        target.failWriteAt = 2;
+        assertThatThrownBy(() -> runner(source, target, checkpoint).run(Options.write(VERSION), ids::add))
+                .isInstanceOf(TransferException.class);
+        assertThat(checkpoint.saved.runIds()).containsExactly(ids.get(0));
+        target.failWriteAt = -1;
+        runner(source, target, checkpoint).run(Options.write(VERSION), ids::add);
+        assertThat(ids).hasSize(2);
+        assertThat(checkpoint.saved.runIds()).containsExactly(ids.get(0), ids.get(1));
     }
 }

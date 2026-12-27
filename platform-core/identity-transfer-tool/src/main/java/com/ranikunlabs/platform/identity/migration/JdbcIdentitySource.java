@@ -43,10 +43,17 @@ public final class JdbcIdentitySource implements Source, AutoCloseable {
     private static final String TIME_MICROS = "(EXTRACT(EPOCH FROM %s) * 1000000)::bigint";
 
     private final ReadOnlyJdbcConnection session;
+    private final String identity;
     private boolean broken;
 
-    private JdbcIdentitySource(ReadOnlyJdbcConnection session) {
+    private JdbcIdentitySource(ReadOnlyJdbcConnection session, String identity) {
         this.session = session;
+        this.identity = identity;
+    }
+
+    @Override
+    public String sourceIdentity() {
+        return identity;
     }
 
     /** 구조와 이력을 확인한 뒤 스냅샷 세션을 연다. 기대와 다르면 읽기 전에 예외다. */
@@ -66,7 +73,8 @@ public final class JdbcIdentitySource implements Source, AutoCloseable {
                     + "). 읽기 전에 멈춘다");
         }
         try {
-            return new JdbcIdentitySource(ReadOnlyJdbcConnection.openRepeatableRead(config));
+            return new JdbcIdentitySource(ReadOnlyJdbcConnection.openRepeatableRead(config),
+                    "pg:" + config.sourceFingerprint() + ":" + profile.schema());
         } catch (SQLException | SourceInspectionException e) {
             throw new TransferException("원천 스냅샷 열기 실패(" + IdentityTransferRunner.diagnosis(e) + ")");
         }
