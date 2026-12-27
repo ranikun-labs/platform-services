@@ -576,9 +576,10 @@ public final class IdentityTransferRunner {
                                            Map<String, List<MigratedItem>> firstScan, Set<String> sourceAccountIds,
                                            Map<String, String> outcomes, boolean resetPosition) {
         Objects.requireNonNull(created, "created");
-        if (apply) {
-            // 저장된 체크포인트가 다른 대상에 묶였으면 아무것도 지우지 않고 거절한다.
-            rejectRollbackAgainstOtherTarget(false);
+        if (apply && resetPosition) {
+            // 이 호출이 위치를 초기화하기 전이다. 다른 대상에 묶였으면 아무것도 지우지 않고 거절한다(거절 2, MINOR-4).
+            // resetPosition이 false인 호출자(전체 되돌리기)는 초기화 전에 이미 같은 확인을 했다.
+            rejectRollbackAgainstOtherTarget(true);
         }
         Map<String, List<MigratedItem>> byAccount = new LinkedHashMap<>();
         for (MigratedItem item : created) {
