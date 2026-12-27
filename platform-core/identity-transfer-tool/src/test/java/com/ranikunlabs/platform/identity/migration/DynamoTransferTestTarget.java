@@ -25,6 +25,11 @@ import java.util.Set;
  * 실제 AWS에는 연결하지 않는다(DynamoDB Local 엔드포인트만 받는다).
  */
 final class DynamoTransferTestTarget implements Target {
+    @Override
+    public String targetIdentity() {
+        return identityTable + "|" + statusTable + "|" + client.serviceClientConfiguration().region();
+    }
+
 
     private final DynamoDbClient client;
     private final String identityTable;

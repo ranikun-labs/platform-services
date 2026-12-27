@@ -111,6 +111,12 @@ public final class DynamoIdentityTransferTarget implements Target {
         return getItem(identityTable, Map.of("pk", s(pk), "sk", s(sk)), Table.IDENTITY, pk, sk);
     }
 
+    /** 대상 식별값: 두 표 이름과 리전. 리전은 클라이언트 설정에서 읽는다. */
+    @Override
+    public String targetIdentity() {
+        return identityTable + "|" + statusTable + "|" + client.serviceClientConfiguration().region();
+    }
+
     private Optional<MigratedItem> getItem(String tableName, Map<String, AttributeValue> key, Table table, String pk, String sk) {
         var response = client.getItem(GetItemRequest.builder().tableName(tableName).key(key).consistentRead(true).build());
         if (!response.hasItem() || response.item().isEmpty()) {

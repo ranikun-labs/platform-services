@@ -124,6 +124,13 @@ final class TransferTestFixtures {
 
     /** 원천 메모리 구현. 계정 UUID 문자열 순서로 읽는다. */
     static final class MemorySource implements Source {
+        String identity = "memory-source";
+
+        @Override
+        public String sourceIdentity() {
+            return identity;
+        }
+
         private final Snapshot all;
         boolean failRead;
 
@@ -155,6 +162,13 @@ final class TransferTestFixtures {
 
     /** 대상 메모리 구현. 묶음 쓰기는 전부 아니면 전무다. 계정 소속 항목 조회는 상태·ACCT#·accountId·회수 표식을 모두 본다. */
     static final class MemoryTarget implements Target {
+        String identity = "memory-target";
+
+        @Override
+        public String targetIdentity() {
+            return identity;
+        }
+
         final Map<String, MigratedItem> store = new LinkedHashMap<>();
         int writeCalls;
         int deleteCalls;

@@ -898,4 +898,24 @@ class IdentityTransferDynamoLocalTest {
             }
         }
     }
+    /** RPL-565: 한 쌍의 표에 묶인 체크포인트는 같은 원천이라도 빈 다른 표 쌍으로 재개할 수 없다(쓰기 0건, 거절). */
+    @Test
+    void checkpointBoundToOneTablePairCannotResumeOntoAnotherEmptyPair() throws Exception {
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            String db = pg.createDatabase("source_bind");
+            pg.migrate(db, null);
+            pg.seed(db, TransferTestFixtures.sample());
+            TransferTestFixtures.MemoryCheckpoint checkpoint = new TransferTestFixtures.MemoryCheckpoint();
+            DynamoTransferTestTarget first = freshTarget();
+            DynamoTransferTestTarget second = freshTarget();
+            try (JdbcIdentitySource source = JdbcIdentitySource.open(pg.config(db), pg.profile())) {
+                new IdentityTransferRunner(TransferTestFixtures.KEYER, source, first, checkpoint)
+                        .run(Options.write(VERSION));
+                assertThat(first.snapshot()).hasSize(17);
+                assertThatThrownBy(() -> new IdentityTransferRunner(TransferTestFixtures.KEYER, source, second,
+                        checkpoint).run(Options.write(VERSION))).isInstanceOf(TransferException.class);
+                assertThat(second.snapshot()).isEmpty();
+            }
+        }
+    }
 }

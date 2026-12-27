@@ -25,6 +25,14 @@ public final class IdentityTransferPorts {
      * 행이 있으면 실행기는 중단한다. 빈 페이지는 원천의 끝일 때만 준다.
      */
     public interface Source {
+        /**
+         * 원천 식별값. 체크포인트에 저장되고 재개 때 비교된다. 주소 원문·사용자 이름·비밀번호를 담지 않는다.
+         * 기본값은 빈 값이다. 쓰기 실행은 빈 식별값을 거절하므로 쓰기를 하는 구현체는 반드시 재정의한다.
+         */
+        default String sourceIdentity() {
+            return "";
+        }
+
         Snapshot readPage(String afterAccountId, int limit);
 
         /**
@@ -76,6 +84,9 @@ public final class IdentityTransferPorts {
      * 대상 저장 포트. 쓰기·삭제 메서드는 실행기가 쓰기 모드이고 되돌리기를 적용할 때만 호출한다(dry-run은 조회만 한다).
      */
     public interface Target extends TargetReader {
+        /** 대상 식별값(표 이름과 리전). 체크포인트에 저장되고 재개 때 비교된다. 비어 있으면 쓰기 실행을 거절한다. */
+        String targetIdentity();
+
         /**
          * 묶음 전체를 원자적으로 쓴다. 항목 하나라도 이미 있거나 쓰기가 실패하면 아무것도 쓰지 않고 예외를 던진다.
          * 예외가 나도 실제로는 써졌을 수 있다(응답 유실). 실행기는 이를 확정 실패로 보지 않고 재개 때 다시 비교한다.
@@ -96,14 +107,22 @@ public final class IdentityTransferPorts {
     /**
      * 체크포인트. 마지막 처리 계정 UUID, 처리 개수, 도구 버전, 결과 종류별 누적 개수만 담는다.
      */
-    public record Checkpoint(String lastAccountId, long processed, String toolVersion, Map<String, Long> counts) {
+    public record Checkpoint(String lastAccountId, long processed, String toolVersion, Map<String, Long> counts,
+                             String sourceId, String targetId, List<String> runIds) {
         public Checkpoint {
             counts = Map.copyOf(counts);
+            runIds = runIds == null ? null : List.copyOf(runIds);
+        }
+
+        /** 옛 형식: 원천·대상 식별값과 실행 ID 목록이 없다. 재개 때 거절된다. */
+        public Checkpoint(String lastAccountId, long processed, String toolVersion, Map<String, Long> counts) {
+            this(lastAccountId, processed, toolVersion, counts, null, null, null);
         }
 
         @Override
         public String toString() {
-            return "Checkpoint[processed=" + processed + ", toolVersion=" + toolVersion + ", counts=" + counts + "]";
+            return "Checkpoint[processed=" + processed + ", toolVersion=" + toolVersion + ", counts=" + counts
+                    + ", runs=" + (runIds == null ? "none" : runIds.size()) + "]";
         }
     }
 
