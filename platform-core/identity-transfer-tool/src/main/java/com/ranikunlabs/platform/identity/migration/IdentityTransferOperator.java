@@ -47,13 +47,11 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
-import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.Optional;
-import java.util.Set;
 import java.util.regex.Pattern;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
@@ -387,7 +385,7 @@ public final class IdentityTransferOperator {
             case "rehearsal-source" -> Command.REHEARSAL_SOURCE;
             case "rehearsal-copies" -> Command.REHEARSAL_COPIES;
             case "reverse-compare" -> Command.REVERSE_COMPARE;
-            default -> throw new Refused("알 수 없는 명령이다(check, recompare, status, load, rollback, unlock, rehearsal-source, rehearsal-copies)");
+            default -> throw new Refused("알 수 없는 명령이다(check, recompare, status, load, rollback, unlock, rehearsal-source, rehearsal-copies, reverse-compare)");
         };
     }
 
@@ -905,15 +903,16 @@ public final class IdentityTransferOperator {
      */
     private static int reverseCompare(Names names, DynamoDbClient dynamo, Deps deps, DynamoRunStore store, PrintStream out) {
         deps.verifySourceServer();
-        if (store.lockHolder() != null) {
+        // 진행 기록을 맨 먼저 한 번 읽고, 잠금과 체크포인트 유무는 이 시점 값으로 판정한다.
+        RunRecord before = RunRecord.read(store);
+        if (before.lock() != null) {
             out.println("판정 불가: 잠금이 잡혀 있다(진행 중이거나 끊긴 실행). 일치로 답하지 않는다");
             return EXIT_INCOMPLETE;
         }
-        if (store.load().isEmpty()) {
+        if (before.checkpoint() == null) {
             out.println("판정 불가: 체크포인트가 없다(적재가 시작되지 않았다). 일치로 답하지 않는다");
             return EXIT_INCOMPLETE;
         }
-        RunRecord before = RunRecord.read(store);
         DynamoIdentityTransferTarget target = new DynamoIdentityTransferTarget(dynamo, names.identity(), names.accountStatus());
         List<MigratedItem> targetItems = target.scanAllItems();
         Snapshot source = readAllSource(deps);
@@ -948,10 +947,15 @@ public final class IdentityTransferOperator {
         return clean ? EXIT_COMPLETE : EXIT_INCOMPLETE;
     }
 
-    /** 진행 기록 한 시점의 모습(잠금, 체크포인트 전체, 실행 ID 목록). 두 시점이 같은지 비교한다. */
-    private record RunRecord(Object lock, Object checkpoint, List<String> runIds) {
+    /**
+     * 진행 기록 한 시점의 모습(잠금, 체크포인트 내용, 체크포인트 버전, 실행 ID 목록). 두 시점이 같은지 비교한다.
+     * 한계: 잠금을 잡았다 푸는 동작은 체크포인트 버전을 바꾸지 않으면 두 시점 사이에서 보이지 않는다(계약 3.15).
+     */
+    private record RunRecord(Object lock, Object checkpoint, long version, List<String> runIds) {
         static RunRecord read(DynamoRunStore store) {
-            return new RunRecord(store.lockHolder(), store.load().orElse(null), store.indexedRunIds());
+            Object lock = store.lockHolder();
+            Object checkpoint = store.load().orElse(null);
+            return new RunRecord(lock, checkpoint, store.loadedVersion(), store.indexedRunIds());
         }
     }
 

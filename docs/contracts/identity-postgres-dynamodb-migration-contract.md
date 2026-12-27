@@ -585,13 +585,13 @@
 - 실제 원천 연결 시험(운영 Aurora 또는 실제 스테이징 원천)은 NOT_RUN이다.
 - 읽기 전용 역할 시험(`readOnlyRoleRunsCheckLoadAndRecompareButThreeTablesAreRefused`, 로컬 PostgreSQL 16): `identity` 스키마 USAGE, 표 7개와 `flyway_schema_history`의 SELECT만 준 역할로 `check`·`load`·`recompare`가 종료 0으로 통과한다. 표 3개(`refresh_token`, `product_clients`, `flyway_schema_history`)만 준 역할은 `check`가 0이 아닌 종료 코드로 거절한다. 다른 권한(예: CREATE, 다른 표의 SELECT)은 필요하지 않았다. 실제 Aurora의 역할 권한은 NOT_RUN이다.
 - 별도 프로세스를 죽이는 시험(쓰기 뒤 체크포인트 저장 전 강제 종료 후 잠금 유지 확인)은 NOT_RUN이다. 같은 프로세스 안의 중단 흉내(쓰기 실패 주입)로 대신한다.
-- 역변환(M5)과 연습 절차 2(권한 거부 확인), 10(M5 명령)은 이 도구로 수행할 수 없다.
+- 역변환 비교(M5)는 3.15의 `reverse-compare`로 수행한다. 연습 절차 2(권한 거부 확인)는 이 도구로 수행할 수 없다(NOT_RUN).
 - 로컬 PostgreSQL은 `postgres:16`이다. 운영 Aurora 버전과 같은지는 UNKNOWN이다.
 - 두 명령은 운영 도구 배포물(`identity-transfer-tool`의 `installDist`)에 들어 있다. 운영 구분(`op`)은 인자 단계에서 거절하고, `--confirm-rehearsal`을 요구하며, 원천 DB 이름을 고정하고, Aurora 표시가 있으면 쓰기 전에 거절한다. 이 방어는 배포물에 들었다는 사실과 별개로 동작해야 한다.
 
 ### 3.15 역변환 비교 (RPL-565 M5, `reverse-compare`)
 
-대상 항목을 전부 읽고, 기존 역변환 코드(`IdentityReverseItemConverter`)로 원천 모양으로 되돌린 뒤 원천 읽기 스냅샷과 계정 단위로 센다. 쓰기는 하지 않는다(대상 표, 진행 기록, 원천 DB 모두). 연습 절차 9b단계에서 쓴다.
+대상 항목을 전부 읽고, 기존 역변환 코드(`IdentityReverseItemConverter`)로 원천 모양으로 되돌린 뒤 원천 읽기 스냅샷과 계정 단위로 센다. 쓰기는 하지 않는다(대상 표, 진행 기록, 원천 DB 모두). 연습 절차 5단계(설계 11번)에서 쓴다.
 
 **인자.** `reverse-compare --env stg --rehearsal <번호 1~4자리> --aws-account <12자리> --region <리전>`. 원천 접속 값은 환경 변수(`IDENTITY_TRANSFER_SOURCE_JDBC_URL`, `_USER`, `_PASSWORD`)로 받는다. `--confirm-*` 인자는 없다(읽기 전용이다).
 
@@ -607,7 +607,7 @@
 
 1. 시작할 때 잠금이 없다.
 2. 체크포인트가 있다(적재가 시작됐다). 적재가 끝났다는 것을 저장된 기록으로는 알 수 없으므로(완료 여부는 실행 중에만 판정된다), 아래 4번의 정방향 전체 재비교 완료로 대신 확인한다.
-3. 대상과 원천을 읽고 정방향 전체 재비교를 끝낸 뒤에도 잠금, 체크포인트 전체(버전 포함), 실행 ID 목록이 처음과 같다. 바뀌면 "진행 기록이 바뀌었다"로 판정 불가다.
+3. 대상과 원천을 읽고 정방향 전체 재비교를 끝낸 뒤에도 진행 기록이 처음과 같다. 진행 기록은 잠금, 체크포인트 내용, 체크포인트 버전, 실행 ID 목록이다. 처음 읽기 값으로 잠금과 체크포인트 유무를 판정하며, 바뀌면 "진행 기록이 바뀌었다"로 판정 불가다. 한계: 잠금을 잡았다 풀면서 체크포인트 버전을 바꾸지 않으면 두 시점 사이에서 보이지 않는다. 체크포인트 저장은 버전을 올리므로 실행 한 번의 모양은 잡힌다.
 4. 역변환 문제가 없다(`TIME_MISMATCH` 등 역변환 문제는 그 계정을 복원하지 않으므로 차이다).
 5. 빠진 행, 남는 행, 값 차이, 자격 증명 차이, 외부 계정 차이, 갱신 시각 차이가 모두 0이다.
 6. 정방향 전체 재비교(`recompare`와 같은 판정)가 완료(일치)다.
@@ -620,11 +620,11 @@
 - `자격 증명 차이 e건, 외부 계정 차이 f건`
 - `사본 행 계정의 갱신 시각 차이 g건(따로 센다. 일치로 보지 않는다)`: 사본 행 계정은 대상 PROFILE의 출처 표식(`xferStatusOrigin`=`COPY`)으로 가려낸다. 역변환은 출처를 버리므로 대상 항목에서 직접 읽는다. 설계(G-9)가 이 차이의 판정 규칙을 아직 정하지 않았으므로 일치로 보지 않는다(운영 규칙은 결정 전)
 - `역변환 문제 {코드=건수}` 또는 `없음`
-- `되살리지 못하는 것: 마이크로초 보조 속성이 없는 시각은 초 단위로 읽힌다`
+- `되살리지 못하는 것: 이메일 대소문자 원문, 마이크로초 보조 속성이 없는 시각(초 단위로 읽힌다)`
 - `정방향 전체 재비교: 완료(일치) 또는 미완료`
 - `판정: 일치` 또는 `차이 있음 또는 판정 불가`
 
-**종료 코드.** 0 일치, 1 차이 또는 판정 불가(잠금, 체크포인트 없음, 읽는 동안 바뀜, 역변환 문제 포함), 2 쓰기 전 거절(운영 구분, 원천 확인, ARN), 3 오류(원천·저장소 예외는 출력하지 않는다).
+**종료 코드.** 0 일치, 1 차이 또는 판정 불가(잠금, 체크포인트 없음, 읽는 동안 바뀜, 역변환 문제 포함), 2 쓰기 전 거절(운영 구분, 원천 확인, ARN, 원천 구조·이력 확인 실패(PARTIAL 등)는 읽기 전에 멈춘다), 3 오류(원천·저장소 예외는 출력하지 않는다).
 
 **되살리지 못하는 것과 비교 한계.**
 
@@ -635,7 +635,7 @@
 
 **권한.** 대상은 두 표를 `scanAllItems`로 전부 읽는다(Scan). 진행 기록은 `GetItem`(잠금·체크포인트·실행 ID 색인)이다. 정방향 재비교(`recompare`)가 이미 같은 Scan과 GetItem을 쓴다. platform-infra `08f35e2b`(main.tf 83-155행)의 적재 역할은 세 표의 DescribeTable, 두 이관 표의 Scan·GetItem, 진행 기록의 GetItem(CHECKPOINT·LOCK·INDEX)을 가진다. 검수 기록은 이 권한으로 충분하다고 읽었다. 이 저장소에서는 그 설정을 열어 다시 확인하지 않았다(검수 6번 근거). 되돌리기 역할은 DeleteItem도 가지므로, 덜 위험한 쪽은 적재 역할이다. 새 AWS 권한은 추가하지 않았다.
 
-**시험.** `IdentityTransferOperatorDynamoLocalTest`: 적재 뒤 일치와 쓰기 0건, 값 하나 변경(버전) 차이 1건, 대상 행 삭제(빠진 행 1건), 원천 계정 삭제(남는 행 1건), 갱신 시각 어긋남(역변환 문제 `TIME_MISMATCH`), 체크포인트 없음, 잠금 보유, 읽는 동안 체크포인트 변경. 연습 시험(`rehearsalProcedureEndToEnd`) 9b단계. `ReverseComparisonTest`: 건수 규칙(같음, 값 차이, 갱신 시각만 차이, 빠진·남는 행, 이메일 대소문자). 변이 검사: 값 비교 끔, 체크포인트 판정 끔, 읽는 동안 바뀜 판정 끔, 운영 구분 거절 끔, 잠금 판정 끔은 각각 시험이 잡는다.
+**시험.** `IdentityTransferOperatorDynamoLocalTest`: 적재 뒤 일치와 쓰기 0건, 값 하나 변경(버전) 차이 1건, 대상 행 삭제(빠진 행 1건), 원천 계정 삭제(남는 행 1건), 갱신 시각 어긋남(역변환 문제 `TIME_MISMATCH`), 체크포인트 없음, 잠금 보유, 읽는 동안 체크포인트 변경. 연습 시험(`rehearsalProcedureEndToEnd`) 5단계(설계 11번). 버전만 바뀐 경우(같은 내용 재저장)와 읽는 동안 잠금을 잡았다 풀고 체크포인트를 저장한 경우는 "진행 기록이 바뀌었다". 사본 행 계정의 갱신 시각만 다르면 사본 행 차이 1건, 값 차이 0건, 일치 아님. `ReverseComparisonTest`: 건수 규칙(같음, 값 차이, 갱신 시각만 차이, 빠진·남는 행, 이메일 대소문자). 변이 검사: 값 비교 끔, 체크포인트 판정 끔, 읽는 동안 바뀜 판정 끔, 운영 구분 거절 끔, 잠금 판정 끔은 각각 시험이 잡는다.
 
 **NOT_RUN.** 실제 대상 표와 실제 원천을 쓴 M5는 NOT_RUN이다. 정방향 재비교 완료 조건의 변이 검사는 따로 하지 않았다. 역변환 대상 표 전체 읽기의 페이지 경계(대용량)는 NOT_RUN이다.
 
@@ -653,11 +653,11 @@
 |---|---|---|
 | 아무것도 쓰지 않음(원천 300계정) | `재비교 미완료: 원천 계정 300건`, 발견 항목마다 300건(`MISSING.ACCOUNT_STATUS/ID/-`, `MISSING.IDENTITY/ACCT#/CRED#`, `MISSING.IDENTITY/ACCT#/PROFILE`, `MISSING.IDENTITY/EMAIL#/OWNER`, `MISSING.IDENTITY/LOGIN#/OWNER`) | 1 |
 | 두 번째 쓰기에서 끊김(계정 1개 묶음이 먼저 쓰임) | 같은 다섯 코드, 각 299건 | 1 |
-| 사본 행 30개와 목록을 주고 두 번째 쓰기에서 끊김 | `재비교 미완료: 원천 계정 300건`, `MISSING.ACCOUNT_STATUS/ID/-=270`, `MISSING.IDENTITY/ACCT#/CRED#=299`, `MISSING.IDENTITY/ACCT#/PROFILE=299`, `MISSING.IDENTITY/EMAIL#/OWNER=299`, `MISSING.IDENTITY/LOGIN#/OWNER=299`. `DIFFERS.*`, `TARGET_ONLY`, `REJECTED`, `VERIFY` 계열 없음. 설계 기준(70행: PROFILE 1~299면 중단, DIFFERS.ACCOUNT_STATUS 30 이하 정상, 나머지는 비정상)과 맞는다 | 1 |
+| 사본 행 30개와 목록을 주고 두 번째 쓰기에서 끊김 | `재비교 미완료: 원천 계정 300건`, `MISSING.ACCOUNT_STATUS/ID/-=270`, `MISSING.IDENTITY/ACCT#/CRED#=299`, `MISSING.IDENTITY/ACCT#/PROFILE=299`, `MISSING.IDENTITY/EMAIL#/OWNER=299`, `MISSING.IDENTITY/LOGIN#/OWNER=299`(시험이 이 다섯 건을 정확히 단언하고, 그 밖의 발견 없음을 단언한다). `DIFFERS.*`, `TARGET_ONLY`, `REJECTED`, `VERIFY` 계열 없음. 설계 기준(harness-foundation-docs cde59620, 준비·백업 계획 절의 재비교 판정 기준: DIFFERS.ACCOUNT_STATUS는 0이 정상, 나머지 발견은 비정상)과 맞는다. 시험은 이 건수를 정확히 단언한다 | 1 |
 
 **회수 시각이 있는 사본 행(실제 결과, 목록과 함께 적재).** 사본 행 30개 중 0번은 `revokedAfter`만, 1번은 `mcpRevokedAfter`만, 2번은 둘 다, 나머지는 없음으로 두고 목록(`ACCOUNT_STATUS\t<계정>\t-`)을 주고 적재한다. `load`는 종료 0이고, 다섯 값(version·accountStatus·devAiAccess·revokedAfter·mcpRevokedAfter)과 나머지 속성이 적재 전과 같다. `recompare`는 종료 0(완료 일치), `reverse-compare`는 종료 0(판정 일치, 값 차이 0건), 전체 되돌리기 `rollback`은 종료 0이다. 되돌린 뒤 사본 행은 같은 값으로 남고 identity 항목은 0건이다. 목록 없이 적재하면 `load`는 `PRELOAD_CHECK_FAILED`로 종료 2(쓰기 0건)이고, 원인 사유는 `check`가 `STAGING_NOT_EMPTY`로 보인다. 회수 시각이 없는 사본 행도 같은 결과다. 이전 판의 "적재 전 점검이 회수 시각이 있는 행을 PRELOAD_CHECK_FAILED로 거절한다"는 틀린 결론이었다. 원인은 목록 없이 적재한 것이며 회수 시각과 무관하다(설계 4.3과 계약 3.6은 회수 시각을 비교하지 않는다).
 
-**구조 확인의 거절 종류.** 계획의 최소 권한(회원 표 3개와 이력 표, USAGE)만 가진 역할로 `check`를 돌리면 원천 구조 확인이 `PARTIAL`로 멈춘다. 종료 3(오류)이고 읽기 전에 멈춘다(사유: "원천 구조 또는 Migration 이력이 기대와 다르다(PARTIAL)"). 종료 2가 아니다. `load`도 같은 사유로 종료 3이다. 쓰기 0건.
+**구조 확인의 거절 종류.** 계획의 최소 권한(회원 표 3개와 이력 표, USAGE)만 가진 역할로 `check`를 돌리면 원천 구조 확인이 `PARTIAL`로 멈춘다. 이 판정은 원천을 여는 단계(`JdbcIdentitySource.open`, 읽기와 쓰기 전)에서 일어나므로 종료 2(쓰기 전 거절, 출력은 고정 사유 코드 `SOURCE_STRUCTURE_MISMATCH`만이다. 상태 이름 PARTIAL은 출력하지 않는다)다. `load`도 같은 코드로 종료 2다. 쓰기 0건. 접속이나 구조 조회 자체가 실패한 경우(`원천 구조 확인 실패`)는 종료 3으로 남긴다(접속 오류와 구분하지 않는 보수적 분류).
 
 **읽기 전용 역할(전체 권한).** `rehearsal-copies`(종료 0), 적재(종료 0, 사본 목록 사용), `reverse-compare`(종료 0, `판정: 일치`)가 모두 통과한다.
 

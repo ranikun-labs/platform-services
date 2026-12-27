@@ -13,6 +13,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Extern
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RefusalBeforeWrite;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
 import java.sql.Array;
 import java.sql.PreparedStatement;
@@ -72,7 +73,8 @@ public final class JdbcIdentitySource implements Source, AutoCloseable {
             throw new TransferException("원천 구조 확인 실패(" + IdentityTransferRunner.diagnosis(e) + "). 읽지 않는다");
         }
         if (!inspection.isExpected()) {
-            throw new TransferException("원천 구조 또는 Migration 이력이 기대와 다르다(" + inspection.state()
+            // 구조·이력 판정 불일치도 열기 단계에서 읽기 전에 멈춘다. 쓰기 0건이므로 종료 2(쓰기 전 거절)다.
+            throw new RefusalBeforeWrite("SOURCE_STRUCTURE_MISMATCH", "원천 구조 또는 Migration 이력이 기대와 다르다(" + inspection.state()
                     + "). 읽기 전에 멈춘다");
         }
         ReadOnlyJdbcConnection session;
