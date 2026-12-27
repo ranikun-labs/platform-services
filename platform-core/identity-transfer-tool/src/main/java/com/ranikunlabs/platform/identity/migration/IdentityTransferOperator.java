@@ -128,6 +128,11 @@ public final class IdentityTransferOperator {
 
         EmailIndexKeyer keyer();
 
+        /** 상태 테이블 쓰기 속도 상한(RPL-565 write pace). 운영·준비용 접점은 실제 시계를 쓴다. 시험은 끈 상태로 바꾼다. */
+        default StatusWritePacer pacer() {
+            return StatusWritePacer.realTime();
+        }
+
         /** 준비용 원천 접속 값(준비용 원천 만들기와 사본 행 넣기). 운영 접점은 환경 값에서 읽는다. */
         default RehearsalSourceGuard.Endpoint sourceEndpoint() {
             throw new Refused("준비용 원천 접속 값이 없다");
@@ -521,7 +526,7 @@ public final class IdentityTransferOperator {
                         throw new RefusalBeforeWrite("SYNTHETIC_COPIES_ON_RESUME",
                                 "체크포인트가 있는 재개에는 합성 사본 목록을 줄 수 없다");
                     }
-                    RunResult result = runner(keyer, source, dynamo, names, store).run(
+                    RunResult result = runner(keyer, source, dynamo, names, store, deps.pacer()).run(
                             Options.write(TOOL_VERSION, PreloadKind.STAGING, req.syntheticCopies()),
                             id -> out.println("실행 ID: " + id));
                     return report(result, out, "적재");
@@ -536,7 +541,7 @@ public final class IdentityTransferOperator {
                     List<MigratedItem> copies = copiesOf(store, req.runIds());
                     PreloadCheck check = new PreloadCheck(new PreloadCheckReport(false, 0L, 0L, 0L, 0L, 0L, 0L,
                             0L, 0L, 0L, 0L, 0L, 0L, 0L, List.of()), copies, true);
-                    WholeRollbackReport report = runner(keyer, source, dynamo, names, store)
+                    WholeRollbackReport report = runner(keyer, source, dynamo, names, store, deps.pacer())
                             .rollbackAllRuns(req.runIds(), check, source, IdentityTransferRunner.DEFAULT_PAGE_SIZE, true, false);
                     out.println("되돌리기 " + (report.complete() ? "완료" : "미완료") + ": 실행 " + report.runIdCount()
                             + "개, 지운 계정 " + report.rollback().accountsTargeted() + "건");
@@ -632,7 +637,7 @@ public final class IdentityTransferOperator {
             EmailIndexKeyer keyer = deps.keyer();
             Source source = deps.openSource();
             try {
-                PreloadCheck check = runner(keyer, source, dynamo, names, store).preloadCheck(kind, req.syntheticCopies());
+                PreloadCheck check = runner(keyer, source, dynamo, names, store, deps.pacer()).preloadCheck(kind, req.syntheticCopies());
                 boolean clear = check.report().clear();
                 List<String> reasons = check.report().reasons();
                 if (!clear) {
@@ -653,7 +658,7 @@ public final class IdentityTransferOperator {
             EmailIndexKeyer keyer = deps.keyer();
             Source source = deps.openSource();
             try {
-                RunResult result = runner(keyer, source, dynamo, names, store).run(Options.dryRun(TOOL_VERSION));
+                RunResult result = runner(keyer, source, dynamo, names, store, deps.pacer()).run(Options.dryRun(TOOL_VERSION));
                 boolean first = result.report().switchable();
                 j.println(first
                         ? "전환 판정: 4.4 첫 조건 통과(전체 재비교 recompare가 더 필요하다)"
@@ -716,9 +721,11 @@ public final class IdentityTransferOperator {
     }
 
     private static IdentityTransferRunner runner(EmailIndexKeyer keyer, Source source, DynamoDbClient dynamo, Names names,
-                                                 DynamoRunStore store) {
+                                                 DynamoRunStore store, StatusWritePacer pacer) {
         DynamoIdentityTransferTarget target = new DynamoIdentityTransferTarget(dynamo, names.identity(), names.accountStatus());
-        return new IdentityTransferRunner(keyer, source, target, store);
+        // 상태 테이블 쓰기·삭제 앞에만 속도 예약을 넣는다. 읽기와 결과는 그대로 위임한다(RPL-565 write pace).
+        IdentityTransferPorts.Target paced = new PacedIdentityTransferTarget(target, pacer);
+        return new IdentityTransferRunner(keyer, source, paced, store);
     }
 
     /** 실제 실행 접점. 자격 증명은 기본 체인을 쓰고, 접속 정보는 환경 변수에서 읽어 출력하지 않는다. */
@@ -823,8 +830,11 @@ public final class IdentityTransferOperator {
         }
         int written = 0;
         int same = 0;
+        StatusWritePacer pacer = deps.pacer();
         for (MigratedItem item : copies) {
             Map<String, AttributeValue> row = DynamoIdentityTransferTarget.statusRowOf(item);
+            // PutItem도 상태 테이블 쓰기다. 같은 간격을 쓴다(RPL-565 write pace).
+            pacer.reserve(1);
             try {
                 dynamo.putItem(PutItemRequest.builder().tableName(names.accountStatus()).item(row)
                         .conditionExpression("attribute_not_exists(#k)").expressionAttributeNames(Map.of("#k", "accountId"))

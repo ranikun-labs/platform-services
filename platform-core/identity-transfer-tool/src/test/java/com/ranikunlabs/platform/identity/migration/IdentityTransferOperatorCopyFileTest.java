@@ -38,6 +38,10 @@ class IdentityTransferOperatorCopyFileTest {
         }
 
         @Override
+        public StatusWritePacer pacer() {
+            return StatusWritePacer.unpaced();
+        }
+
         public EmailIndexKeyer keyer() {
             throw new AssertionError("키 접점이 호출됐다");
         }
@@ -194,6 +198,10 @@ class IdentityTransferOperatorCopyFileTest {
             }
 
             @Override
+            public StatusWritePacer pacer() {
+                return StatusWritePacer.unpaced();
+            }
+
             public EmailIndexKeyer keyer() {
                 throw new AssertionError();
             }

@@ -137,6 +137,10 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
 
         @Override
+        public StatusWritePacer pacer() {
+            return StatusWritePacer.unpaced();
+        }
+
         public EmailIndexKeyer keyer() {
             return TransferTestFixtures.KEYER;
         }
@@ -883,6 +887,10 @@ class IdentityTransferOperatorDynamoLocalTest {
             }
 
             @Override
+            public StatusWritePacer pacer() {
+                return StatusWritePacer.unpaced();
+            }
+
             public EmailIndexKeyer keyer() {
                 return real.keyer();
             }
@@ -969,6 +977,10 @@ class IdentityTransferOperatorDynamoLocalTest {
             }
 
             @Override
+            public StatusWritePacer pacer() {
+                return StatusWritePacer.unpaced();
+            }
+
             public EmailIndexKeyer keyer() {
                 keyerCalls.incrementAndGet();
                 return real.keyer();
@@ -1020,6 +1032,10 @@ class IdentityTransferOperatorDynamoLocalTest {
             }
 
             @Override
+            public StatusWritePacer pacer() {
+                return StatusWritePacer.unpaced();
+            }
+
             public EmailIndexKeyer keyer() {
                 return real.keyer();
             }
@@ -1288,6 +1304,10 @@ class IdentityTransferOperatorDynamoLocalTest {
             }
 
             @Override
+            public StatusWritePacer pacer() {
+                return StatusWritePacer.unpaced();
+            }
+
             public EmailIndexKeyer keyer() {
                 return TransferTestFixtures.KEYER;
             }
