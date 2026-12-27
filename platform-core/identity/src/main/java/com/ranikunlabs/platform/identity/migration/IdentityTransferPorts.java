@@ -159,25 +159,109 @@ public final class IdentityTransferPorts {
      * 잠금은 {@link #endRun}이나 {@link #releaseRunLock}으로만 풀린다. 자동 만료는 없다.
      */
     public interface RunStore extends CheckpointStore {
-        /** 쓰기 시작 전: 실행 잠금을 잡고, 적재 전 목록과 실행 기록을 저장한다. 잠금이 이미 있으면 거절한다. */
-        void beginRun(String runId, boolean firstRun, List<MigratedItem> preloadCopies);
+        /**
+         * 실행 하나의 저장 정보. 실행 id가 없으면 {@link #runInfo}가 null을 준다.
+         * {@code firstRunId}는 이 실행이 속한 이관의 첫 실행 id다. {@code copies}와 {@code listComplete}는 이 실행의 적재 전 목록이다.
+         * {@code rollbackGroup}은 함께 되돌린 실행 id 집합(정렬 후 쉼표로 이은 값)이고, 되돌린 적이 없으면 null이다.
+         */
+        record RunInfo(boolean firstRun, String firstRunId, List<MigratedItem> copies, boolean listComplete,
+                       String rollbackGroup) {
+        }
 
-        /** 정상 종료: 실행 기록에 결과를 남기고 잠금을 푼다. */
+        /** 되돌리기 판정. {@code refusal}이 null이면 {@code copies}(첫 실행 목록)를 쓸 수 있다. 아니면 사유 코드다. */
+        record FirstRunLookup(String refusal, List<MigratedItem> copies, String rollbackGroup) {
+        }
+
+        /** 실행 id 하나의 저장 정보. 없으면 null이다. */
+        RunInfo runInfo(String runId);
+
+        /** 색인에 기록된 모든 실행 id(정렬 안 됨). 체크포인트를 비운 뒤에도 남는다. */
+        List<String> indexedRunIds();
+
+        /** 쓰기 실행 또는 되돌리기가 잠금을 잡는다. 이미 잡혀 있으면 거절한다. 자동 만료는 없다. */
+        void acquireRunLock(String owner);
+
+        /** 쓰기 시작 전: 적재 전 목록, 실행 기록, 색인을 저장한다. 잠금은 호출자가 이미 잡고 있다. */
+        void beginRun(String runId, boolean firstRun, String firstRunId, List<MigratedItem> preloadCopies);
+
+        /** 정상 종료: 실행 기록에 종료 시각과 결과를 남기고 잠금을 푼다. */
         void endRun(String runId, Map<String, Long> runCounts);
 
-        /** 실행 중 예외로 멈춘 뒤 이 실행의 잠금을 푼다. 프로세스가 죽은 경우는 이 메서드가 호출되지 않는다(명시 운영 동작). */
-        void releaseRunLock(String runId);
+        /** 소유자가 일치할 때만 잠금을 푼다. 실행 중 예외나 되돌리기 종료에서 호출한다. */
+        void releaseRunLock(String owner);
 
-        /** 실행 ID 목록 중 한 실행만 첫 실행이고, 그 목록이 완성돼 있으면 돌려준다. 없거나 불완전하거나 되돌려진 실행이면 empty다. */
-        Optional<List<MigratedItem>> firstRunPreload(List<String> runIds);
+        /**
+         * 되돌리기 판정. 실행 id 집합이 저장된 첫 실행 목록을 쓸 수 있는지 정한다.
+         * 사유 코드: UNKNOWN_RUN_ID, TWO_FIRST_RUNS, MIXED_MIGRATIONS, NO_FIRST_RUN, LIST_INCOMPLETE,
+         * PARTIAL_SET(되돌린 집합의 일부), MIXED_SET(되돌린 것과 아닌 것이 섞임).
+         */
+        default FirstRunLookup lookupFirstRun(List<String> runIds) {
+            return decide(runIds, this::runInfo);
+        }
 
-        /** 되돌리기가 끝난 실행의 목록은 다시 쓰지 못하게 표시한다. */
-        void markRolledBack(List<String> runIds);
+        /** 함께 되돌린 실행 집합을 표시하고 되돌리기 결과 건수를 남긴다. 같은 집합으로 다시 표시해도 같은 결과다. */
+        void markRolledBack(List<String> runIds, Map<String, Long> rollbackCounts);
 
         /** 끝까지 읽었음을 끝 위치 초기화 저장 전에 표시한다. */
         void markReachedEnd(String runId);
 
         boolean reachedEnd(String runId);
+
+        /** 판정 규칙의 한 곳. 저장소 구현은 실행 정보만 주고, 판정은 이 메서드가 한다. */
+        static FirstRunLookup decide(List<String> runIds, java.util.function.Function<String, RunInfo> infoOf) {
+            if (runIds == null || runIds.isEmpty()) {
+                return new FirstRunLookup("EMPTY_SET", null, null);
+            }
+            java.util.Map<String, RunInfo> infos = new java.util.LinkedHashMap<>();
+            for (String id : runIds) {
+                RunInfo info = id == null ? null : infoOf.apply(id);
+                if (info == null) {
+                    return new FirstRunLookup("UNKNOWN_RUN_ID", null, null);
+                }
+                infos.put(id, info);
+            }
+            if (infos.values().stream().filter(RunInfo::firstRun).count() > 1) {
+                return new FirstRunLookup("TWO_FIRST_RUNS", null, null);
+            }
+            java.util.Set<String> firstIds = new java.util.HashSet<>();
+            for (RunInfo info : infos.values()) {
+                firstIds.add(info.firstRunId());
+            }
+            if (firstIds.size() != 1) {
+                return new FirstRunLookup("MIXED_MIGRATIONS", null, null);
+            }
+            String firstId = firstIds.iterator().next();
+            RunInfo first = infos.containsKey(firstId) ? infos.get(firstId) : infoOf.apply(firstId);
+            if (first == null) {
+                return new FirstRunLookup("UNKNOWN_RUN_ID", null, null);
+            }
+            if (!first.firstRun()) {
+                return new FirstRunLookup("NO_FIRST_RUN", null, null);
+            }
+            if (!first.listComplete()) {
+                return new FirstRunLookup("LIST_INCOMPLETE", null, null);
+            }
+            java.util.List<String> rolled = new java.util.ArrayList<>();
+            java.util.Set<String> groups = new java.util.HashSet<>();
+            for (java.util.Map.Entry<String, RunInfo> e : infos.entrySet()) {
+                if (e.getValue().rollbackGroup() != null) {
+                    rolled.add(e.getKey());
+                    groups.add(e.getValue().rollbackGroup());
+                }
+            }
+            if (rolled.isEmpty()) {
+                return new FirstRunLookup(null, first.copies(), null);
+            }
+            if (rolled.size() != infos.size() || groups.size() != 1) {
+                return new FirstRunLookup("MIXED_SET", null, null);
+            }
+            String group = groups.iterator().next();
+            java.util.Set<String> groupIds = new java.util.HashSet<>(java.util.Arrays.asList(group.split(",")));
+            if (!groupIds.equals(new java.util.HashSet<>(infos.keySet()))) {
+                return new FirstRunLookup(groupIds.containsAll(infos.keySet()) ? "PARTIAL_SET" : "MIXED_SET", null, null);
+            }
+            return new FirstRunLookup(null, first.copies(), group);
+        }
     }
 
     /** 사본 행 조건(또는 항목 부재 조건)이 어긋나 아무것도 쓰지 않았다. 실행기는 그 계정만 격리한다. */

@@ -11,7 +11,6 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapsh
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.VerificationReport;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Checkpoint;
-import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.CheckpointStore;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RunStore;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
@@ -283,6 +282,25 @@ public final class IdentityTransferRunner {
         Objects.requireNonNull(runIdListener, "runIdListener");
         Objects.requireNonNull(preloadListener, "preloadListener");
         boolean write = options.writeEnabled();
+        String runId = UUID.randomUUID().toString();
+        if (!write) {
+            return execute(options, runIdListener, preloadListener, runId, false);
+        }
+        // 잠금은 점검보다 먼저 잡고, 점검·체크포인트 읽기·기록·쓰기가 끝날 때까지 쥔다. 어디서든 실패하면 푼다.
+        guarded("실행 잠금 잡기", () -> {
+            checkpoints.acquireRunLock(runId);
+            return null;
+        });
+        try {
+            return execute(options, runIdListener, preloadListener, runId, true);
+        } catch (RuntimeException e) {
+            releaseRunLockAfterFailure(runId, e);
+            throw e;
+        }
+    }
+
+    private RunResult execute(Options options, Consumer<String> runIdListener, Consumer<PreloadCheck> preloadListener,
+                              String runId, boolean write) {
         PreloadCheck check = null;
         if (write) {
             // 쓰기 실행은 점검을 스스로 먼저 돌린다. 통과하지 못하면 실행 id·체크포인트·쓰기 모두 바뀌지 않는다.
@@ -301,6 +319,21 @@ public final class IdentityTransferRunner {
             throw new TransferException("원천 또는 대상 식별값이 비어 있어 쓰기를 거절한다");
         }
         Optional<Checkpoint> saved = write ? guarded("체크포인트 읽기", checkpoints::load) : Optional.empty();
+        if (write) {
+            if (check.firstRun() != saved.isEmpty()) {
+                throw new TransferException("첫 실행 표시와 체크포인트가 어긋나 쓰기 전에 멈춘다. 아무것도 쓰지 않았다");
+            }
+            if (saved.isPresent()) {
+                List<String> savedRuns = saved.get().runIds() == null ? List.of() : saved.get().runIds();
+                if (saved.get().runIds() != null && !check.firstRun() && savedRuns.isEmpty()) {
+                    throw new TransferException("체크포인트에 실행 id가 없어 재개를 거절한다");
+                }
+                RunStore.FirstRunLookup stale = guarded("되돌린 체크포인트 확인", () -> checkpoints.lookupFirstRun(savedRuns));
+                if (stale.refusal() == null && stale.rollbackGroup() != null) {
+                    throw new TransferException("되돌린 실행의 체크포인트가 남아 있어 이어 하지 않는다. 같은 되돌리기를 다시 실행해 체크포인트를 비운다");
+                }
+            }
+        }
         String cursor = "";
         long processed = 0L;
         Map<String, Long> cumulative = new TreeMap<>();
@@ -335,7 +368,7 @@ public final class IdentityTransferRunner {
             }
         }
         if (write && !cursor.isEmpty() && !priorRuns.isEmpty()
-                && checkpoints.reachedEnd(priorRuns.get(priorRuns.size() - 1))) {
+                && guarded("끝 도달 표시 읽기", () -> checkpoints.reachedEnd(priorRuns.get(priorRuns.size() - 1)))) {
             // 끝까지 읽었지만 끝 위치 초기화 저장이 실패한 실행이다. 0건을 읽고 완료로 보고하지 않도록 처음부터 다시 비교한다.
             cursor = "";
             processed = 0L;
@@ -347,19 +380,18 @@ public final class IdentityTransferRunner {
         List<AccountResult> results = new ArrayList<>();
         List<MigratedItem> created = new ArrayList<>();
         Set<String> plannedKeys = new HashSet<>();
-        String runId = UUID.randomUUID().toString();
         runIdListener.accept(runId);
         List<String> runIds = new ArrayList<>(priorRuns);
         runIds.add(runId);
         if (write) {
-            // 첫 쓰기 전에 적재 전 목록과 실행 기록을 저장한다(G-2). 하나라도 실패하면 아무것도 쓰지 않는다.
+            // 첫 쓰기 전에 적재 전 목록, 실행 기록, 실행 id 색인을 저장한다(G-2). 하나라도 실패하면 아무것도 쓰지 않는다.
             PreloadCheck toStore = check;
+            String firstId = toStore.firstRun() ? runId : priorRuns.get(0);
             guarded("실행 기록 저장", () -> {
-                checkpoints.beginRun(runId, toStore.firstRun(), toStore.preloadCopies());
+                checkpoints.beginRun(runId, toStore.firstRun(), firstId, toStore.preloadCopies());
                 return null;
             });
         }
-        try {
         if (write) {
             // 첫 쓰기 전에 실행 ID 목록을 저장한다. 저장에 실패하면 아무것도 쓰지 않는다.
             Checkpoint start = new Checkpoint(cursor, processed, options.toolVersion(), cumulative, sourceId, targetId,
@@ -429,11 +461,32 @@ public final class IdentityTransferRunner {
             });
         }
         return new RunResult(report, created, Optional.ofNullable(check));
-        } catch (RuntimeException e) {
-            if (write) {
-                releaseRunLockAfterFailure(runId, e);
+    }
+
+    /** 체크포인트가 없어도, 이 집합이 이미 함께 되돌려진 집합과 정확히 같으면 저장 기록만으로 같은 판정을 다시 낸다(설계 G-1). */
+    private boolean alreadyRolledExactly(List<String> runIds) {
+        RunStore.FirstRunLookup lookup = guarded("되돌린 집합 확인", () -> checkpoints.lookupFirstRun(runIds));
+        return lookup.refusal() == null && lookup.rollbackGroup() != null;
+    }
+
+    /** 적용하는 되돌리기는 실행 잠금을 잡고 끝나면 푼다. 판정만 하는 dry-run은 잡지 않는다. */
+    private <T> T withRollbackLock(boolean apply, java.util.function.Supplier<T> body) {
+        if (!apply) {
+            return body.get();
+        }
+        String owner = "rollback-" + UUID.randomUUID();
+        guarded("되돌리기 잠금 잡기", () -> {
+            checkpoints.acquireRunLock(owner);
+            return null;
+        });
+        try {
+            return body.get();
+        } finally {
+            try {
+                checkpoints.releaseRunLock(owner);
+            } catch (RuntimeException ignored) {
+                // 풀지 못하면 잠금이 남아 다음 쓰기와 되돌리기가 막힌다. 실패 쪽으로 닫힌다.
             }
-            throw e;
         }
     }
 
@@ -451,6 +504,10 @@ public final class IdentityTransferRunner {
      * {@code apply}가 false면 지우지 않고 대상만 센다. 적용하면 체크포인트 위치를 처음으로 되돌리고, 완료일 때만 실행 id를 뺀다.
      */
     public RollbackReport rollback(List<MigratedItem> created, boolean apply) {
+        return withRollbackLock(apply, () -> rollbackUnlocked(created, apply));
+    }
+
+    private RollbackReport rollbackUnlocked(List<MigratedItem> created, boolean apply) {
         RollbackReport report = rollbackAgainst(created, apply, null, null, null, true);
         if (apply && report.complete()) {
             boolean cleared = guarded("체크포인트 실행 id 제거", () -> removeRunsFromCheckpoint(runIdsOf(created)));
@@ -725,6 +782,11 @@ public final class IdentityTransferRunner {
      */
     public WholeRollbackReport rollbackAllRuns(List<String> runIds, PreloadCheck check,
                                                Source source, int pageSize, boolean apply, boolean allowOperatorList) {
+        return withRollbackLock(apply, () -> rollbackAllRunsUnlocked(runIds, check, source, pageSize, apply, allowOperatorList));
+    }
+
+    private WholeRollbackReport rollbackAllRunsUnlocked(List<String> runIds, PreloadCheck check,
+                                                        Source source, int pageSize, boolean apply, boolean allowOperatorList) {
         if (runIds == null || runIds.isEmpty() || runIds.stream().anyMatch(id -> id == null || id.isBlank())) {
             throw new IllegalArgumentException("실행 id 목록이 비었거나 빈 값을 담았다. 아무것도 지우지 않는다");
         }
@@ -733,10 +795,12 @@ public final class IdentityTransferRunner {
             throw new IllegalArgumentException("적재 전 목록이 체크포인트 없는 첫 실행에서 나왔고 점검을 통과한 것이 아니다. 아무것도 지우지 않는다");
         }
         if (apply) {
-            Optional<List<MigratedItem>> stored = guarded("저장된 첫 실행 목록 읽기",
-                    () -> checkpoints.firstRunPreload(runIds));
-            if (stored.isEmpty() || !stored.get().equals(check.preloadCopies())) {
-                throw new IllegalArgumentException("저장된 첫 실행 목록이 없거나 불완전하거나 다르다. 아무것도 지우지 않는다");
+            RunStore.FirstRunLookup lookup = guarded("되돌리기 판정 읽기", () -> checkpoints.lookupFirstRun(runIds));
+            if (lookup.refusal() != null) {
+                throw new IllegalArgumentException("되돌리기를 거절한다(" + lookup.refusal() + "). 아무것도 지우지 않는다");
+            }
+            if (!lookup.copies().equals(check.preloadCopies())) {
+                throw new IllegalArgumentException("적재 전 목록이 저장된 첫 실행 목록과 다르다. 아무것도 지우지 않는다");
             }
         }
         List<MigratedItem> preloadCopies = check.preloadCopies();
@@ -759,7 +823,7 @@ public final class IdentityTransferRunner {
                 if (!new TreeSet<>(saved.get().runIds()).equals(listed)) {
                     throw new IllegalArgumentException("실행 id 목록이 체크포인트에 저장된 목록과 다르다. 아무것도 지우지 않는다");
                 }
-            } else if (!allowOperatorList) {
+            } else if (!allowOperatorList && !alreadyRolledExactly(runIds)) {
                 throw new IllegalArgumentException("체크포인트 실행 id 목록이 없다. 운영자 목록은 명시 옵션일 때만 쓴다. 아무것도 지우지 않는다");
             }
         }
@@ -966,8 +1030,12 @@ public final class IdentityTransferRunner {
         boolean cleared = false;
         if (reasons.isEmpty()) {
             if (apply) {
+                Map<String, Long> result = new TreeMap<>();
+                result.put("accountsTargeted", (long) rollback.accountsTargeted());
+                result.put("itemsTargeted", (long) rollback.itemsTargeted());
+                result.put("accountsAlreadyAbsent", (long) rollback.accountsAlreadyAbsent());
                 guarded("되돌린 실행 표시", () -> {
-                    checkpoints.markRolledBack(runIds);
+                    checkpoints.markRolledBack(runIds, result);
                     return null;
                 });
             }
@@ -1009,6 +1077,10 @@ public final class IdentityTransferRunner {
      * </ul>
      */
     public RecoveryReport rollbackRun(String runId, Source source, int pageSize, boolean apply) {
+        return withRollbackLock(apply, () -> rollbackRunUnlocked(runId, source, pageSize, apply));
+    }
+
+    private RecoveryReport rollbackRunUnlocked(String runId, Source source, int pageSize, boolean apply) {
         if (runId == null || runId.isBlank()) {
             throw new IllegalArgumentException("실행 id가 비었다. 아무것도 지우지 않는다");
         }

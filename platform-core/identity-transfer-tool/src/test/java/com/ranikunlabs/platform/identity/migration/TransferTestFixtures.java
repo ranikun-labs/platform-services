@@ -12,6 +12,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Checkpoint;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.CheckpointStore;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RunStore;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RunStore.RunInfo;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Target;
@@ -302,36 +303,58 @@ final class TransferTestFixtures {
         boolean failLoad;
         boolean failClear;
         int clearCalls;
-        /** 실행 기록은 이 인스턴스가 가진다(시험용). */
         /** 실행 기록은 모든 인스턴스가 공유한다(실행 id는 UUID라 시험 사이에 겹치지 않는다). 지속 저장소를 흉내 낸다. */
         static final Records SHARED = new Records();
         final Records records = SHARED;
         boolean failBegin;
+        /** 색인 갱신을 실패시킨다(시험용). 실행 기록은 이미 저장된 뒤다. */
+        boolean failIndex;
 
-        /** 되돌리기 점검에 넣을 첫 실행 목록. 저장된 목록과 같은 값이어야 되돌리기가 진행된다. */
+        /** 되돌리기 점검에 넣을 첫 실행 목록. 판정이 거절하면 빈 목록이다. */
         static List<MigratedItem> storedFirstRunCopies(List<String> ids) {
-            return new MemoryCheckpoint().firstRunPreload(ids).orElse(List.of());
+            RunStore.FirstRunLookup lookup = new MemoryCheckpoint().lookupFirstRun(ids);
+            return lookup.refusal() == null ? lookup.copies() : List.of();
         }
 
         static final class Records {
-            final Map<String, Boolean> runFirst = new HashMap<>();
-            final Map<String, List<MigratedItem>> runList = new HashMap<>();
-            final Set<String> rolledBackRuns = new HashSet<>();
+            final Map<String, RunInfo> runs = new HashMap<>();
+            final Map<String, String> groups = new HashMap<>();
             final Set<String> reachedEndRuns = new HashSet<>();
+            final List<String> index = new ArrayList<>();
             String lockOwner;
         }
 
         @Override
-        public void beginRun(String runId, boolean firstRun, List<MigratedItem> preloadCopies) {
+        public RunInfo runInfo(String runId) {
+            RunInfo r = records.runs.get(runId);
+            return r == null ? null : new RunInfo(r.firstRun(), r.firstRunId(), r.copies(), true, records.groups.get(runId));
+        }
+
+        @Override
+        public List<String> indexedRunIds() {
+            return List.copyOf(records.index);
+        }
+
+        @Override
+        public void acquireRunLock(String owner) {
             if (records.lockOwner != null) {
                 throw new IllegalStateException("injected: run lock held");
             }
+            records.lockOwner = owner;
+        }
+
+        @Override
+        public void beginRun(String runId, boolean firstRun, String firstRunId, List<MigratedItem> preloadCopies) {
             if (failBegin) {
                 throw new IllegalStateException("injected run record failure");
             }
-            records.lockOwner = runId;
-            records.runFirst.put(runId, firstRun);
-            records.runList.put(runId, List.copyOf(preloadCopies));
+            records.runs.put(runId, new RunInfo(firstRun, firstRunId, List.copyOf(preloadCopies), true, null));
+            if (failIndex) {
+                throw new IllegalStateException("injected index failure");
+            }
+            if (!records.index.contains(runId)) {
+                records.index.add(runId);
+            }
         }
 
         @Override
@@ -340,23 +363,18 @@ final class TransferTestFixtures {
         }
 
         @Override
-        public void releaseRunLock(String runId) {
-            if (runId.equals(records.lockOwner)) {
+        public void releaseRunLock(String owner) {
+            if (owner.equals(records.lockOwner)) {
                 records.lockOwner = null;
             }
         }
 
         @Override
-        public Optional<List<MigratedItem>> firstRunPreload(List<String> runIds) {
-            List<String> firsts = runIds.stream()
-                    .filter(id -> records.runFirst.getOrDefault(id, false) && !records.rolledBackRuns.contains(id))
-                    .toList();
-            return firsts.size() == 1 ? Optional.of(records.runList.get(firsts.get(0))) : Optional.empty();
-        }
-
-        @Override
-        public void markRolledBack(List<String> runIds) {
-            records.rolledBackRuns.addAll(runIds);
+        public void markRolledBack(List<String> runIds, Map<String, Long> rollbackCounts) {
+            String group = String.join(",", runIds.stream().sorted().toList());
+            for (String id : runIds) {
+                records.groups.put(id, group);
+            }
         }
 
         @Override

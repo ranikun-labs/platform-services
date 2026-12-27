@@ -24,8 +24,8 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Migrat
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Checkpoint;
-import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.CheckpointStore;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RunStore;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RunStore.RunInfo;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Target;
@@ -1374,13 +1374,10 @@ class IdentityTransferRunnerTest {
     }
 
     /** 실행이 저장한 첫 실행 목록. 되돌리기는 저장된 목록과 같아야 하므로 목록 인자 대신 저장된 값을 넘긴다. 목록 불일치 거절은 전용 시험이 본다. */
+    /** 되돌리기 점검에 넣을 첫 실행 목록. 저장소 판정이 거절하면 빈 목록을 넣고, 되돌리기는 그 사유로 거절된다. */
     private static List<MigratedItem> storedCopies(List<String> ids) {
-        MemoryCheckpoint.Records records = MemoryCheckpoint.DURABLE.get("memory-target");
-        if (records == null) {
-            return List.of();
-        }
-        return ids.stream().filter(id -> records.runFirst.getOrDefault(id, false)).findFirst()
-                .map(records.runList::get).orElse(List.of());
+        RunStore.FirstRunLookup lookup = new MemoryCheckpoint().lookupFirstRun(ids);
+        return lookup.refusal() == null ? lookup.copies() : List.of();
     }
 
     private static IdentityTransferRunner.WholeRollbackReport wholeRollback(IdentityTransferRunner runner,
@@ -1658,6 +1655,121 @@ class IdentityTransferRunnerTest {
         }
     }
 
+    // ---- RPL-565 설계 G-1·G-2 보강(검수 MINOR-1~3): 판정 사유, 되돌리기·쓰기 잠금, 끝 위치 저장 실패 뒤 재실행 ----
+
+    @Test
+    void lookupRefusalReasonsAreDistinctAndRolledSetsPassOnlyWhenExact() {
+        MemoryCheckpoint s = new MemoryCheckpoint();
+        s.beginRun("a", true, "a", List.of());
+        s.beginRun("b", false, "a", List.of());
+        s.beginRun("c", true, "c", List.of());
+        s.beginRun("e", false, "e", List.of());
+        assertThat(s.lookupFirstRun(List.of("a", "b")).refusal()).isNull();
+        // 되돌리기 전에 [b]만 주면 거절하지 않는다. 되돌리기는 실행하고 판정은 거짓이다(설계 G-1).
+        assertThat(s.lookupFirstRun(List.of("b")).refusal()).isNull();
+        assertThat(s.lookupFirstRun(List.of("zz")).refusal()).isEqualTo("UNKNOWN_RUN_ID");
+        assertThat(s.lookupFirstRun(List.of("a", "zz")).refusal()).isEqualTo("UNKNOWN_RUN_ID");
+        assertThat(s.lookupFirstRun(List.of("b", "c")).refusal()).isEqualTo("MIXED_MIGRATIONS");
+        s.beginRun("d", true, "d", List.of());
+        assertThat(s.lookupFirstRun(List.of("a", "d")).refusal()).isEqualTo("TWO_FIRST_RUNS");
+        assertThat(s.lookupFirstRun(List.of("e")).refusal()).isEqualTo("NO_FIRST_RUN");
+
+        s.markRolledBack(List.of("a", "b"), Map.of());
+        assertThat(s.lookupFirstRun(List.of("a", "b")).refusal()).isNull();
+        assertThat(s.lookupFirstRun(List.of("a", "b")).rollbackGroup()).isEqualTo("a,b");
+        assertThat(s.lookupFirstRun(List.of("a")).refusal()).isEqualTo("PARTIAL_SET");
+        s.beginRun("f", false, "a", List.of());
+        assertThat(s.lookupFirstRun(List.of("a", "b", "f")).refusal()).isEqualTo("MIXED_SET");
+        assertThat(s.lookupFirstRun(List.of("a", "f")).refusal()).isEqualTo("MIXED_SET");
+    }
+
+    @Test
+    void rollbackRerunFinishesAfterInterruptionBetweenMarkAndClearAndWriteDoesNotResumeRolledCheckpoint() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        List<String> ids = new ArrayList<>();
+        runner(source, target, checkpoint).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()),
+                ids::add);
+        String runId = ids.get(0);
+
+        // 되돌림 표시까지 끝나고 체크포인트 비우기 전에 멈춘다.
+        checkpoint.failClear = true;
+        assertThatThrownBy(() -> wholeOperator(runner(source, target, checkpoint), List.of(runId), List.of(), source, true))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(target.store).isEmpty();
+        assertThat(checkpoint.saved).isNotNull();
+        checkpoint.failClear = false;
+
+        // 되돌린 실행의 체크포인트는 이어 하지 않는다. 쓰기 실행은 대상 쓰기 전에 멈춘다.
+        assertThatThrownBy(() -> runner(source, target, checkpoint)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())))
+                .isInstanceOf(RuntimeException.class).hasMessageContaining("되돌린");
+        assertThat(target.store).isEmpty();
+
+        // 같은 되돌리기를 다시 실행하면 끝까지 가고 체크포인트를 비운다. 삭제는 0건이다.
+        IdentityTransferRunner.WholeRollbackReport again =
+                wholeOperator(runner(source, target, checkpoint), List.of(runId), List.of(), source, true);
+        assertThat(again.complete()).isTrue();
+        assertThat(again.rollback().accountsTargeted()).isZero();
+        assertThat(checkpoint.saved).isNull();
+        assertThat(checkpoint.records.lockOwner).isNull();
+    }
+
+    @Test
+    void rollbackRefusedWhileWriteHoldsLockAndWriteRefusedWhileRollbackHoldsLock() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        List<String> ids = new ArrayList<>();
+        runner(source, target, checkpoint).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()),
+                ids::add);
+        int before = target.store.size();
+
+        // 쓰기 실행이 잠금을 쥐고 있을 때 적용 되돌리기는 아무것도 지우지 않고 거절한다.
+        checkpoint.acquireRunLock("run-held");
+        assertThatThrownBy(() -> wholeOperator(runner(source, target, checkpoint), ids, List.of(), source, true))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(target.store).hasSize(before);
+        // 점검만 하는 되돌리기는 잠금을 잡지 않는다.
+        assertThat(wholeOperator(runner(source, target, checkpoint), ids, List.of(), source, false).applied()).isFalse();
+        checkpoint.releaseRunLock("run-held");
+
+        // 되돌리기가 잠금을 쥐고 있을 때 쓰기 실행은 대상 쓰기 전에 멈춘다.
+        checkpoint.acquireRunLock("rollback-held");
+        assertThatThrownBy(() -> runner(source, target, checkpoint)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(target.store).hasSize(before);
+        checkpoint.releaseRunLock("rollback-held");
+
+        // 적용 되돌리기는 끝나면 잠금을 푼다.
+        assertThat(wholeOperator(runner(source, target, checkpoint), ids, List.of(), source, true).complete()).isTrue();
+        assertThat(checkpoint.records.lockOwner).isNull();
+    }
+
+    @Test
+    void rerunAfterEndPositionResetFailureReadsFromStartAndIsComplete() {
+        Snapshot source = sample();
+        MemoryCheckpoint probe = new MemoryCheckpoint();
+        runner(source, new MemoryTarget(), probe).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+        // 끝 위치 초기화 저장은 마지막 저장이다. 그 저장만 실패시킨다.
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.failSaveAt = probe.saveCalls;
+        assertThatThrownBy(() -> runner(source, target, checkpoint)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())))
+                .isInstanceOf(RuntimeException.class);
+        checkpoint.failSaveAt = -1;
+
+        // 끝 도달이 표시됐으므로 재실행은 처음부터 다시 읽고 실제로 계정을 처리한다. 0건을 완료로 읽지 않는다.
+        RunResult rerun = runner(source, target, checkpoint)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+        assertThat(rerun.report().readFromStart()).isTrue();
+        assertThat(rerun.report().processedThisRun()).isPositive();
+        assertThat(rerun.report().complete()).isTrue();
+    }
+
     static final class MemoryCheckpoint implements RunStore {
         Checkpoint saved;
         int saveCalls;
@@ -1668,12 +1780,12 @@ class IdentityTransferRunnerTest {
         int clearCalls;
         static final Map<String, Records> DURABLE = new HashMap<>();
 
-        /** 실행 기록(시작 여부, 목록, 잠금, 되돌림 표시)은 대상별로 한 벌이다. 운영의 내구 저장소를 흉내 낸다. */
+        /** 실행 기록(실행 정보, 되돌림 집합, 끝 도달, 색인, 잠금)은 대상별로 한 벌이다. 운영의 내구 저장소를 흉내 낸다. */
         static final class Records {
-            final Map<String, Boolean> runFirst = new HashMap<>();
-            final Map<String, List<MigratedItem>> runList = new HashMap<>();
-            final Set<String> rolledBackRuns = new HashSet<>();
+            final Map<String, RunInfo> runs = new HashMap<>();
+            final Map<String, String> groups = new HashMap<>();
             final Set<String> reachedEndRuns = new HashSet<>();
+            final List<String> index = new ArrayList<>();
             String lockOwner;
         }
 
@@ -1682,16 +1794,33 @@ class IdentityTransferRunnerTest {
         boolean failBegin;
 
         @Override
-        public void beginRun(String runId, boolean firstRun, List<MigratedItem> preloadCopies) {
+        public RunInfo runInfo(String runId) {
+            RunInfo r = records.runs.get(runId);
+            return r == null ? null : new RunInfo(r.firstRun(), r.firstRunId(), r.copies(), true, records.groups.get(runId));
+        }
+
+        @Override
+        public List<String> indexedRunIds() {
+            return List.copyOf(records.index);
+        }
+
+        @Override
+        public void acquireRunLock(String owner) {
             if (records.lockOwner != null) {
                 throw new IllegalStateException("injected: run lock held");
             }
+            records.lockOwner = owner;
+        }
+
+        @Override
+        public void beginRun(String runId, boolean firstRun, String firstRunId, List<MigratedItem> preloadCopies) {
             if (failBegin) {
                 throw new IllegalStateException("injected run record failure");
             }
-            records.lockOwner = runId;
-            records.runFirst.put(runId, firstRun);
-            records.runList.put(runId, List.copyOf(preloadCopies));
+            records.runs.put(runId, new RunInfo(firstRun, firstRunId, List.copyOf(preloadCopies), true, null));
+            if (!records.index.contains(runId)) {
+                records.index.add(runId);
+            }
         }
 
         @Override
@@ -1700,23 +1829,18 @@ class IdentityTransferRunnerTest {
         }
 
         @Override
-        public void releaseRunLock(String runId) {
-            if (runId.equals(records.lockOwner)) {
+        public void releaseRunLock(String owner) {
+            if (owner.equals(records.lockOwner)) {
                 records.lockOwner = null;
             }
         }
 
         @Override
-        public Optional<List<MigratedItem>> firstRunPreload(List<String> runIds) {
-            List<String> firsts = runIds.stream()
-                    .filter(id -> records.runFirst.getOrDefault(id, false) && !records.rolledBackRuns.contains(id))
-                    .toList();
-            return firsts.size() == 1 ? Optional.of(records.runList.get(firsts.get(0))) : Optional.empty();
-        }
-
-        @Override
-        public void markRolledBack(List<String> runIds) {
-            records.rolledBackRuns.addAll(runIds);
+        public void markRolledBack(List<String> runIds, Map<String, Long> rollbackCounts) {
+            String group = String.join(",", runIds.stream().sorted().toList());
+            for (String id : runIds) {
+                records.groups.put(id, group);
+            }
         }
 
         @Override
@@ -2238,15 +2362,16 @@ class IdentityTransferRunnerTest {
     }
 
     @Test
-    void g1_runMarkerOutsideTheListLeavesItsAccountsAndIsIncomplete() {
+    void g1_unknownRunIdIsRefusedBeforeAnyDeleteAndTheReasonIsNamed() {
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();
         runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
         int before = target.store.size();
 
-        // 저장된 첫 실행 목록이 없는 id는 거절한다. 아무것도 지우지 않는다.
+        // 실행 기록이 없는 id는 판정이 UNKNOWN_RUN_ID로 거절한다. 아무것도 지우지 않는다.
         assertThatThrownBy(() -> wholeRollback(runner(source, target, new MemoryCheckpoint()),
-                List.of("not-the-run"), List.of(), source, true)).isInstanceOf(IllegalArgumentException.class);
+                List.of("not-the-run"), List.of(), source, true)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("UNKNOWN_RUN_ID");
         assertThat(target.store).hasSize(before);
     }
 
@@ -2392,11 +2517,11 @@ class IdentityTransferRunnerTest {
         assertThat(wholeRollback(runner(source, target, new MemoryCheckpoint()), List.of(runId), List.of(), source, true)
                 .complete()).isTrue();
 
-        // 되돌리기가 끝난 실행의 목록은 다시 쓰지 못한다(NOTE G). 거절하고 아무것도 지우지 않는다.
-        int before = target.store.size();
-        assertThatThrownBy(() -> wholeRollback(runner(source, target, new MemoryCheckpoint()), List.of(runId), List.of(), source, true))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThat(target.store).hasSize(before);
+        IdentityTransferRunner.WholeRollbackReport again = wholeRollback(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(), source, true);
+
+        assertThat(again.complete()).isTrue();
+        assertThat(again.rollback().accountsTargeted()).isZero();
     }
 
     @Test
@@ -2683,11 +2808,11 @@ class IdentityTransferRunnerTest {
                 .isTrue();
         assertThat(checkpoint.saved).isNull();
 
-        // 되돌리기가 끝난 실행의 목록은 다시 쓰지 못한다(NOTE G). 거절하고 아무것도 지우지 않는다.
-        int before = target.store.size();
-        assertThatThrownBy(() -> wholeOperator(runner(source, target, new MemoryCheckpoint()), List.of(runId), List.of(), source, true))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThat(target.store).hasSize(before);
+        IdentityTransferRunner.WholeRollbackReport again = wholeOperator(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(), source, true);
+
+        assertThat(again.complete()).isTrue();
+        assertThat(again.rollback().accountsTargeted()).isZero();
     }
 
     @Test
@@ -2741,11 +2866,11 @@ class IdentityTransferRunnerTest {
         String second = runIdOf(runner(source, target, checkpoint).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())));
 
         IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(first), List.of(), source, true);
+                List.of(second), List.of(), source, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("MARKER_OUTSIDE_LIST");
-        assertThat(target.store.values().stream().anyMatch(i -> second.equals(i.attribute("xferRunId")))).isTrue();
+        assertThat(target.store.values().stream().anyMatch(i -> first.equals(i.attribute("xferRunId")))).isTrue();
     }
 
     // ---- RPL-565 PR 215 재검수 (커밋 A): MINOR-1~4, NOTE 3, 전용 시험 ----
