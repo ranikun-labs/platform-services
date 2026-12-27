@@ -980,7 +980,7 @@ class IdentityTransferDynamoLocalTest {
 
         // 전체 되돌리기: 목록으로 두 실행이 쓴 것을 모두 지우고, 원천 전체 확인과 판정을 한다.
         IdentityTransferRunner.WholeRollbackReport report = runner(new MemorySource(source), base, new MemoryCheckpoint())
-                .rollbackAllRuns(ids, List.of(), new MemorySource(source), 2, true);
+                .rollbackAllRuns(ids, List.of(), new MemorySource(source), 2, true, true);
 
         assertThat(report.complete()).isTrue();
         assertThat(report.reasons()).isEmpty();
@@ -988,7 +988,7 @@ class IdentityTransferDynamoLocalTest {
 
         // 같은 입력으로 다시 해도 같은 판정이다.
         IdentityTransferRunner.WholeRollbackReport again = runner(new MemorySource(source), base, new MemoryCheckpoint())
-                .rollbackAllRuns(ids, List.of(), new MemorySource(source), 2, true);
+                .rollbackAllRuns(ids, List.of(), new MemorySource(source), 2, true, true);
         assertThat(again.complete()).isTrue();
         assertThat(again.rollback().accountsTargeted()).isZero();
     }
@@ -1018,5 +1018,64 @@ class IdentityTransferDynamoLocalTest {
         assertThat(target.get(Table.ACCOUNT_STATUS, TransferTestFixtures.ANN.toString(), null)).isEmpty();
         assertThat(target.get(Table.ACCOUNT_STATUS, TransferTestFixtures.CAROL.toString(), null)).isEmpty();
         assertThat(target.get(Table.ACCOUNT_STATUS, TransferTestFixtures.BOB.toString(), null)).contains(kept);
+    }
+
+    @Test
+    void r2Major1RtRowOfCopyAccountLeftOnRealEngineIsIncompleteOnFirstAndSecondRun() {
+        Snapshot source = TransferTestFixtures.sample();
+        DynamoTransferTestTarget target = freshTarget();
+        MigratedItem planned = expectedStore(source).values().stream()
+                .filter(i -> i.table() == Table.ACCOUNT_STATUS && TransferTestFixtures.BOB.toString().equals(i.pk()))
+                .findFirst().orElseThrow();
+        Map<String, AttributeValue> copy = new HashMap<>();
+        planned.attributes().forEach((k, v) -> copy.put(k, v instanceof String str ? s(str) : n(((Number) v).longValue())));
+        copy.put("accountId", s(TransferTestFixtures.BOB.toString()));
+        putRaw(statusTableName(target), copy);
+        IdentityTransferRunner.RunResult run = runner(new MemorySource(source), target, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        String bob = TransferTestFixtures.BOB.toString();
+        // 되돌리기 중 로그인이 만든 것을 흉내 낸다: BOB 소속 RT# 항목이 계정 구역 밖에 남는다.
+        putRaw(target.identityTableName(), Map.of("pk", sv("RT#LEFT"), "sk", sv("RT"), "accountId", sv(bob)));
+
+        IdentityTransferRunner.WholeRollbackReport first = runner(new MemorySource(source), target, new MemoryCheckpoint())
+                .rollbackAllRuns(List.of(run.report().runId()), List.of(), new MemorySource(source), 2, true, true);
+        IdentityTransferRunner.WholeRollbackReport second = runner(new MemorySource(source), target, new MemoryCheckpoint())
+                .rollbackAllRuns(List.of(run.report().runId()), List.of(), new MemorySource(source), 2, true, true);
+
+        assertThat(first.complete()).isFalse();
+        assertThat(first.reasons()).contains("ACCOUNT_ITEMS_LEFT");
+        assertThat(second.complete()).isFalse();
+        assertThat(second.reasons()).contains("ACCOUNT_ITEMS_LEFT");
+        assertThat(target.get(Table.IDENTITY, "RT#LEFT", "RT")).isPresent();
+    }
+
+    @Test
+    void r2Note4RealR1ThenOnlyR2OnRealEngineIsIncompleteAndKeepsR1Items() {
+        Snapshot source = TransferTestFixtures.sample();
+        DynamoTransferTestTarget base = freshTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        int[] writes = {0};
+        DynamoDbClient hooked = instrument(new HashMap<>(), (request, real) -> {
+            if (++writes[0] == 2) {
+                throw SdkClientException.create("injected write failure");
+            }
+            return real.transactWriteItems(request);
+        }, null, null);
+        DynamoIdentityTransferTarget hookedTarget = new DynamoIdentityTransferTarget(hooked,
+                base.identityTableName(), base.statusTableName());
+        assertThatThrownBy(() -> new IdentityTransferRunner(TransferTestFixtures.KEYER, new MemorySource(source),
+                hookedTarget, checkpoint).run(Options.write(VERSION)))
+                .isInstanceOf(TransferException.class);
+        IdentityTransferRunner.RunResult resumed = runner(new MemorySource(source), base, checkpoint)
+                .run(Options.write(VERSION));
+        String second = resumed.report().runId();
+
+        IdentityTransferRunner.WholeRollbackReport report = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .rollbackAllRuns(List.of(second), List.of(), new MemorySource(source), 2, true, true);
+
+        assertThat(report.complete()).isFalse();
+        assertThat(report.reasons()).contains("MARKER_OUTSIDE_LIST");
+        assertThat(base.scanAccountGroups().values().stream().flatMap(List::stream)
+                .anyMatch(i -> i.attribute("xferRunId") != null)).isTrue();
     }
 }
