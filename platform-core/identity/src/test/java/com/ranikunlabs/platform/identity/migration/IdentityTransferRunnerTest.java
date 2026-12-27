@@ -1959,4 +1959,306 @@ class IdentityTransferRunnerTest {
         assertThat(IdentityTransferRunner.countLeftoverAccounts(groups, List.of(account.toString()),
                 Set.of(account.toString()))).isEqualTo(1);
     }
+
+    // ---- RPL-565 G-1: 이관 전체 되돌리기 (계약 3.10) ----
+
+    private static IdentityTransferRunner.WholeRollbackReport wholeRollback(IdentityTransferRunner runner,
+                                                                           List<String> ids, List<MigratedItem> copies,
+                                                                           Snapshot source, boolean apply) {
+        return runner.rollbackAllRuns(ids, copies, new MemorySource(source), 2, apply);
+    }
+
+    @Test
+    void g1_interruptedRunThenResumedRunThenWholeRollbackIsComplete() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        target.failWriteAt = 2;
+        assertThatThrownBy(() -> runner(source, target, checkpoint).run(Options.write(VERSION)))
+                .isInstanceOf(TransferException.class);
+        String first = checkpoint.saved.runIds().get(0);
+        target.failWriteAt = -1;
+        RunResult resumed = runner(source, target, checkpoint).run(Options.write(VERSION));
+        String second = runIdOf(resumed);
+        // 중단 뒤 목록은 앞 실행 id를 남기고, 이어 한 실행의 id를 뒤에 붙인다. 이 목록을 그대로 쓴다.
+        IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
+                List.of(first, second), List.of(), source, true);
+
+        assertThat(report.complete()).isTrue();
+        assertThat(report.reasons()).isEmpty();
+        assertThat(report.accountsWithMarker()).isEqualTo(3);
+        assertThat(target.store).isEmpty();
+    }
+
+    @Test
+    void g1_zeroMarkerRunInTheListCountsAsNormalAndWholeRollbackCompletesAndClearsCheckpoint() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String first = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        // 두 번째 실행은 모두 이미 같아서 표식을 남기지 않는다.
+        String second = runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)).report().runId();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.saved = new Checkpoint("", 0L, VERSION, Map.of(), "memory-source", target.targetIdentity(),
+                List.of(first, second));
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, checkpoint),
+                List.of(first, second), List.of(), source, true);
+
+        assertThat(report.complete()).isTrue();
+        assertThat(report.rollback().accountsTargeted()).isEqualTo(3);
+        assertThat(target.store).isEmpty();
+        assertThat(checkpoint.saved).isNull();
+    }
+
+    @Test
+    void g1_runMarkerOutsideTheListLeavesItsAccountsAndIsIncomplete() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        int before = target.store.size();
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
+                List.of("not-the-run"), List.of(), source, true);
+
+        assertThat(report.complete()).isFalse();
+        assertThat(report.reasons()).contains("MARKER_OUTSIDE_LIST");
+        assertThat(target.store).hasSize(before);
+    }
+
+    @Test
+    void g1_emptyOrBlankListIsRefusedBeforeAnyDelete() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        int before = target.store.size();
+        IdentityTransferRunner runner = runner(source, target, new MemoryCheckpoint());
+
+        assertThatThrownBy(() -> wholeRollback(runner, List.of(), List.of(), source, true))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> wholeRollback(runner, List.of(" "), List.of(), source, true))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> wholeRollback(runner, Arrays.asList(runId, null), List.of(), source, true))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(target.store).hasSize(before);
+        assertThat(target.deleteCalls).isZero();
+    }
+
+    @Test
+    void g1_statusRowOfAnotherRunIsNotDeletedAndIsIncomplete() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        MigratedItem annStatus = target.get(Table.ACCOUNT_STATUS, ANN.toString(), null).orElseThrow();
+        MigratedItem otherRun = annStatus.with("xferRunId", "other-run");
+        target.store.put(key(annStatus), otherRun);
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(), source, true);
+
+        assertThat(report.complete()).isFalse();
+        assertThat(report.reasons()).contains("MARKER_OUTSIDE_LIST");
+        assertThat(target.store.values()).contains(otherRun);
+    }
+
+    @Test
+    void g1_preloadedCopyRowRemainsAndWholeRollbackCompletes() {
+        Snapshot source = sample();
+        MigratedItem copy = plannedStatus(source, BOB).with("updatedAt", 1L).without("updatedAtMicros");
+        MemoryTarget target = new MemoryTarget();
+        target.store.put(key(copy), copy);
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(copy), source, true);
+
+        assertThat(report.complete()).isTrue();
+        assertThat(report.copyRowsExpected()).isEqualTo(1);
+        assertThat(report.copyRowsRemaining()).isEqualTo(1);
+        assertThat(target.store.values()).containsExactly(copy);
+    }
+
+    @Test
+    void g1_vanishedPreloadCopyIsIncompleteAndIsNotCreatedOrDeleted() {
+        Snapshot source = sample();
+        MigratedItem copy = plannedStatus(source, BOB).with("updatedAt", 1L).without("updatedAtMicros");
+        MemoryTarget target = new MemoryTarget();
+        target.store.put(key(copy), copy);
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        target.store.remove(key(copy));
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(copy), source, true);
+
+        assertThat(report.complete()).isFalse();
+        assertThat(report.reasons()).contains("COPY_MISSING_OR_CHANGED");
+        assertThat(target.get(Table.ACCOUNT_STATUS, BOB.toString(), null)).isEmpty();
+    }
+
+    @Test
+    void g1_changedPreloadCopyIsIncompleteAndKeptAsItIs() {
+        Snapshot source = sample();
+        MigratedItem copy = plannedStatus(source, BOB).with("updatedAt", 1L).without("updatedAtMicros");
+        MemoryTarget target = new MemoryTarget();
+        target.store.put(key(copy), copy);
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        MigratedItem runtimeChanged = copy.with("version", 42L);
+        target.store.put(key(copy), runtimeChanged);
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(copy), source, true);
+
+        assertThat(report.complete()).isFalse();
+        assertThat(report.reasons()).contains("COPY_MISSING_OR_CHANGED");
+        assertThat(target.get(Table.ACCOUNT_STATUS, BOB.toString(), null)).contains(runtimeChanged);
+    }
+
+    @Test
+    void g1_copyRowNotInThePreloadListIsIncomplete() {
+        Snapshot source = sample();
+        MigratedItem copy = plannedStatus(source, BOB).with("updatedAt", 1L).without("updatedAtMicros");
+        MemoryTarget target = new MemoryTarget();
+        target.store.put(key(copy), copy);
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(), source, true);
+
+        assertThat(report.complete()).isFalse();
+        assertThat(report.reasons()).contains("COPY_UNLISTED");
+    }
+
+    @Test
+    void g1_changedAccountIsSkippedAndIncomplete() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        MigratedItem bobStatus = target.get(Table.ACCOUNT_STATUS, BOB.toString(), null).orElseThrow();
+        target.store.put(key(bobStatus), bobStatus.with("version", 5L));
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(), source, true);
+
+        assertThat(report.complete()).isFalse();
+        assertThat(report.reasons()).contains("ROLLBACK_INCOMPLETE");
+        assertThat(report.rollback().accountsSkippedChanged()).isEqualTo(1);
+        assertThat(target.get(Table.ACCOUNT_STATUS, BOB.toString(), null)).contains(bobStatus.with("version", 5L));
+    }
+
+    @Test
+    void g1_dryRunNeverCompletesAndDeletesNothing() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        int before = target.store.size();
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(), source, false);
+
+        assertThat(report.complete()).isFalse();
+        assertThat(report.reasons()).contains("NOT_APPLIED");
+        assertThat(target.store).hasSize(before);
+    }
+
+    @Test
+    void g1_secondWholeRollbackGivesTheSameResultWithNothingLeftToDelete() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        assertThat(wholeRollback(runner(source, target, new MemoryCheckpoint()), List.of(runId), List.of(), source, true)
+                .complete()).isTrue();
+
+        IdentityTransferRunner.WholeRollbackReport again = wholeRollback(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(), source, true);
+
+        assertThat(again.complete()).isTrue();
+        assertThat(again.rollback().accountsTargeted()).isZero();
+    }
+
+    @Test
+    void g1_failureMidWayKeepsTheListAndRerunCompletes() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        checkpoint.saved = new Checkpoint("", 0L, VERSION, Map.of(), "memory-source", target.targetIdentity(),
+                List.of(runId));
+        target.failDeleteAt = 2;
+
+        assertThatThrownBy(() -> wholeRollback(runner(source, target, checkpoint), List.of(runId), List.of(), source, true))
+                .isInstanceOf(TransferException.class);
+        assertThat(checkpoint.saved).isNotNull();
+        assertThat(checkpoint.saved.runIds()).containsExactly(runId);
+
+        target.failDeleteAt = -1;
+        IdentityTransferRunner.WholeRollbackReport rerun = wholeRollback(runner(source, target, checkpoint),
+                List.of(runId), List.of(), source, true);
+        assertThat(rerun.complete()).isTrue();
+        assertThat(checkpoint.saved).isNull();
+    }
+
+    @Test
+    void g1_singleRunRollbackKeepsOtherRunIdsAndResetsThePosition() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String first = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        String second = runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)).report().runId();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.saved = new Checkpoint("", 0L, VERSION, Map.of(), "memory-source", target.targetIdentity(),
+                List.of(first, second));
+
+        runner(source, target, checkpoint).rollbackRun(first, new MemorySource(source), 2, true);
+
+        assertThat(checkpoint.saved).isNotNull();
+        assertThat(checkpoint.saved.runIds()).containsExactly(second);
+        assertThat(checkpoint.saved.lastAccountId()).isEmpty();
+        assertThat(checkpoint.saved.processed()).isZero();
+    }
+
+    @Test
+    void g1_singleRunRollbackOfTheLastRunClearsTheCheckpoint() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String only = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.saved = new Checkpoint("", 0L, VERSION, Map.of(), "memory-source", target.targetIdentity(),
+                List.of(only));
+
+        runner(source, target, checkpoint).rollbackRun(only, new MemorySource(source), 2, true);
+
+        assertThat(checkpoint.saved).isNull();
+    }
+
+    @Test
+    void g1_secondRollbackOfCopyAccountCountsAsAlreadyAbsentNotChanged() {
+        Snapshot source = sample();
+        MigratedItem copy = plannedStatus(source, BOB).with("updatedAt", 1L).without("updatedAtMicros");
+        MemoryTarget target = new MemoryTarget();
+        target.store.put(key(copy), copy);
+        RunResult result = runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        RollbackReport first = runner(source, target, new MemoryCheckpoint()).rollback(result.createdItems(), true);
+        assertThat(first.complete()).isTrue();
+
+        RollbackReport second = runner(source, target, new MemoryCheckpoint()).rollback(result.createdItems(), true);
+
+        assertThat(second.accountsSkippedChanged()).isZero();
+        assertThat(second.accountsAlreadyAbsent()).isEqualTo(3);
+        assertThat(target.store.values()).containsExactly(copy);
+    }
+
+    @Test
+    void g1_rollbackRunWithMixedCopyAndCreatedAccountsDeletesOnlyTheRunItemsAndKeepsTheCopy() {
+        Snapshot source = sample();
+        MigratedItem copy = plannedStatus(source, BOB).with("updatedAt", 1L).without("updatedAtMicros");
+        MemoryTarget target = new MemoryTarget();
+        target.store.put(key(copy), copy);
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+
+        IdentityTransferRunner.RecoveryReport report = runner(source, target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(source), 2, true);
+
+        assertThat(report.accountsWithMarker()).isEqualTo(3);
+        assertThat(report.rollback().accountsTargeted()).isEqualTo(3);
+        assertThat(report.fullyRolledBack()).isTrue();
+        assertThat(target.store.values()).containsExactly(copy);
+    }
 }

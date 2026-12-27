@@ -145,7 +145,6 @@ public final class IdentityTransferPorts {
         void clear();
     }
 
-    /** 실행 중단 예외. 메시지에는 고정 문구·검증 코드 이름·예외 클래스 이름만 담고(계정 UUID는 담지 않는다), 원인 예외는 연결하지 않는다. */
     /** 사본 행 조건(또는 항목 부재 조건)이 어긋나 아무것도 쓰지 않았다. 실행기는 그 계정만 격리한다. */
     public static final class WriteConditionFailed extends RuntimeException {
         public WriteConditionFailed(String message) {
@@ -153,6 +152,7 @@ public final class IdentityTransferPorts {
         }
     }
 
+    /** 실행 중단 예외. 메시지에는 고정 문구·검증 코드 이름·예외 클래스 이름만 담고(계정 UUID는 담지 않는다), 원인 예외는 연결하지 않는다. */
     public static final class TransferException extends RuntimeException {
         public TransferException(String message) {
             super(message);

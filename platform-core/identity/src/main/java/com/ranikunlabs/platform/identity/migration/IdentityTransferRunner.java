@@ -363,7 +363,7 @@ public final class IdentityTransferRunner {
      * {@code apply}가 false면 지우지 않고 대상만 센다. 적용하면 체크포인트를 비운다.
      */
     public RollbackReport rollback(List<MigratedItem> created, boolean apply) {
-        return rollbackAgainst(created, apply, null, null);
+        return rollbackAgainst(created, apply, null, null, runIdsOf(created));
     }
 
     /**
@@ -387,17 +387,21 @@ public final class IdentityTransferRunner {
      * 삭제 직전 확인은 어느 경우에도 {@link Target#deleteAccountGroupIfUnchanged}의 구역 재조회다.
      */
     private RollbackReport rollbackAgainst(List<MigratedItem> created, boolean apply,
-                                           Map<String, List<MigratedItem>> firstScan, Set<String> sourceAccountIds) {
+                                           Map<String, List<MigratedItem>> firstScan, Set<String> sourceAccountIds,
+                                           Set<String> rolledRunIds) {
         Objects.requireNonNull(created, "created");
         if (apply) {
             // 저장된 체크포인트가 다른 대상에 묶였으면 아무것도 지우지 않고 거절한다.
             rejectRollbackAgainstOtherTarget();
-            // 첫 삭제 전에 체크포인트를 비운다. 되돌리기 중간에 끊겨도 다음 쓰기 실행은 처음부터 다시 비교한다.
-            // 비우기가 실패하면 아무것도 지우지 않고 중단한다.
-            guarded("체크포인트 초기화", () -> {
-                checkpoints.clear();
-                return null;
-            });
+            // 첫 삭제 전에 체크포인트의 실행 id 목록에서 되돌린 실행만 뺀다. 남은 실행 id는 그대로 둔다.
+            // rolledRunIds가 null이면 여기서는 건드리지 않는다(전체 되돌리기는 판정 뒤에 비운다).
+            // 저장이 실패하면 아무것도 지우지 않고 중단한다.
+            if (rolledRunIds != null) {
+                guarded("체크포인트 초기화", () -> {
+                    dropRunsFromCheckpoint(rolledRunIds);
+                    return null;
+                });
+            }
         }
         Map<String, List<MigratedItem>> byAccount = new LinkedHashMap<>();
         for (MigratedItem item : created) {
@@ -423,6 +427,11 @@ public final class IdentityTransferRunner {
                 List<MigratedItem> current = groups.getOrDefault(accountId, List.of());
                 if (current.isEmpty()) {
                     // 이미 지워졌다(앞 되돌리기나 재실행). 지울 것이 없으므로 따로 센다.
+                    absent++;
+                    continue;
+                }
+                if (isCopyOnlyRemaining(current, expected)) {
+                    // 이관 항목은 이미 지워지고 원래 있던 사본 행만 남았다(앞 되돌리기 뒤 재실행). 사본 행은 지우지 않으므로 이미 없는 것이다.
                     absent++;
                     continue;
                 }
@@ -456,6 +465,46 @@ public final class IdentityTransferRunner {
         Set<String> checked = sourceAccountIds != null ? sourceAccountIds : byAccount.keySet();
         int leftover = apply ? leftoverAfterApply(deletedAccounts, checked) : 0;
         return new RollbackReport(apply, accountsTargeted, itemsTargeted, changed, revocation, apply, absent, leftover);
+    }
+
+    /** 되돌리기 뒤 사본 행만 남은 계정인가. 기대 묶음의 사본 조건과 세 값이 같을 때만 참이다. */
+    static boolean isCopyOnlyRemaining(List<MigratedItem> current, List<MigratedItem> expected) {
+        if (current.size() != 1 || !isCopyCheck(current.get(0))) {
+            return false;
+        }
+        Optional<MigratedItem> copy = expected.stream().filter(IdentityTransferRunner::isCopyCheck).findFirst();
+        return copy.isPresent() && copyRowMatches(copy.get(), current.get(0));
+    }
+
+    /** 이번 되돌리기가 만든 실행 id들(항목의 실행 표식). 표식이 없는 항목은 무시한다. */
+    static Set<String> runIdsOf(List<MigratedItem> items) {
+        Set<String> ids = new TreeSet<>();
+        for (MigratedItem item : items) {
+            if (item.attribute(RUN_ID_ATTR) instanceof String id) {
+                ids.add(id);
+            }
+        }
+        return ids;
+    }
+
+    /**
+     * 체크포인트 실행 id 목록에서 되돌린 실행 id만 뺀다. 남은 id가 없으면 체크포인트를 지운다.
+     * 남은 id가 있으면 위치(커서·처리 수·집계)를 처음으로 되돌리고 남은 id 목록만 저장한다. 다음 쓰기는 처음부터 다시 비교한다.
+     */
+    private void dropRunsFromCheckpoint(Set<String> rolledRunIds) {
+        Optional<Checkpoint> saved = checkpoints.load();
+        if (saved.isEmpty()) {
+            return;
+        }
+        Checkpoint current = saved.get();
+        List<String> rest = current.runIds() == null ? List.of()
+                : current.runIds().stream().filter(id -> !rolledRunIds.contains(id)).toList();
+        if (rest.isEmpty()) {
+            checkpoints.clear();
+            return;
+        }
+        checkpoints.save(new Checkpoint("", 0L, current.toolVersion(), Map.of(), current.sourceId(),
+                current.targetId(), rest));
     }
 
     /** 적용 뒤 확인 스캔. 지운 계정(과 원천 계정 전체)을 가리키는 항목이 남은 계정 수. 실패하면 완료로 보고하지 않는다. */
@@ -511,6 +560,171 @@ public final class IdentityTransferRunner {
         String cause = original instanceof TransferException ? original.getMessage() : diagnosis(original);
         return new TransferException("되돌리기 중단(" + cause + "): 이미 " + deletedAccounts.size()
                 + "개 계정을 지웠다. " + check + ". 완료로 보고하지 않는다. 재실행으로 상태를 다시 확인한다");
+    }
+
+    /**
+     * 이관 전체 되돌리기 판정 결과. {@code reasons}가 비어 있을 때만 완료다. 사유 코드는 계정 식별자 없이 종류만 담는다.
+     */
+    public record WholeRollbackReport(boolean applied, int runIdCount, int accountsWithMarker, int accountsNotInSource,
+                                      int accountsUnverifiable, int copyRowsExpected, int copyRowsRemaining,
+                                      boolean checkpointCleared, RollbackReport rollback, List<String> reasons) {
+        public WholeRollbackReport {
+            reasons = List.copyOf(reasons);
+        }
+
+        public boolean complete() {
+            return reasons.isEmpty();
+        }
+    }
+
+    /**
+     * 이관 전체 되돌리기 판정(계약 3.10). 실행 id 목록이 표식으로 남긴 계정을 원천 값으로 다시 만들어 되돌리고,
+     * 적용 뒤 목록 밖 표식, 사본 행 집합, 원천 읽기 완료를 확인한다. 사유가 하나도 없을 때만 완료이며, 그때만 체크포인트 목록을 비운다.
+     * 목록이 비었거나 빈 값을 담으면 예외이고 아무것도 지우지 않는다.
+     */
+    public WholeRollbackReport rollbackAllRuns(List<String> runIds, List<MigratedItem> preloadCopies,
+                                               Source source, int pageSize, boolean apply) {
+        if (runIds == null || runIds.isEmpty() || runIds.stream().anyMatch(id -> id == null || id.isBlank())) {
+            throw new IllegalArgumentException("실행 id 목록이 비었거나 빈 값을 담았다. 아무것도 지우지 않는다");
+        }
+        Objects.requireNonNull(preloadCopies, "preloadCopies");
+        Objects.requireNonNull(source, "source");
+        if (pageSize <= 0) {
+            throw new IllegalArgumentException("pageSize must be positive");
+        }
+        Set<String> listed = new TreeSet<>(runIds);
+        Map<String, MigratedItem> preload = new TreeMap<>();
+        for (MigratedItem copy : preloadCopies) {
+            String id = copy == null ? null : accountOf(copy);
+            if (id == null || !isCopyCheck(copy) || preload.put(id, copy) != null) {
+                throw new IllegalArgumentException("적재 전 사본 목록이 잘못됐다(계정 없음, 사본 행 아님, 중복). 아무것도 지우지 않는다");
+            }
+        }
+        // 1) 대상 계정 묶음을 한 번 읽는다. 목록 실행 표식이 붙은 계정과 그 실행 id를 모은다.
+        Map<String, List<MigratedItem>> groups = guarded("되돌리기 조회", target::scanAccountGroups);
+        Map<String, Set<String>> markers = new TreeMap<>();
+        int unverifiable = 0;
+        for (List<MigratedItem> group : groups.values()) {
+            for (MigratedItem item : group) {
+                if (item.attribute(RUN_ID_ATTR) instanceof String marker && listed.contains(marker)) {
+                    String owner = accountOf(item);
+                    if (owner == null) {
+                        unverifiable++;
+                        continue;
+                    }
+                    markers.computeIfAbsent(owner, k -> new TreeSet<>()).add(marker);
+                }
+            }
+        }
+        // 2) 원천을 끝까지 읽어 표식 계정의 기대 묶음을 다시 만든다. 원천 계정 전체는 잔여 확인에 쓴다.
+        Map<String, List<MigratedItem>> expectedByAccount = new TreeMap<>();
+        Set<String> sourceIds = new TreeSet<>();
+        Set<String> seen = new HashSet<>();
+        String cursor = "";
+        while (true) {
+            String from = cursor;
+            Snapshot page = guarded("원천 읽기", () -> source.readPage(from, pageSize));
+            validatePage(page, pageSize);
+            if (page.accounts().isEmpty()) {
+                break;
+            }
+            for (AccountRow account : page.accounts()) {
+                String id = account.id().toString();
+                if (id.compareTo(cursor) <= 0) {
+                    throw new TransferException("원천 정렬 위반: 계정 순서가 커서보다 뒤가 아니다");
+                }
+                cursor = id;
+                sourceIds.add(id);
+                if (!markers.containsKey(id)) {
+                    continue;
+                }
+                seen.add(id);
+                Set<String> ids = markers.get(id);
+                if (ids.size() != 1) {
+                    unverifiable++;
+                    continue;
+                }
+                String runId = ids.iterator().next();
+                Snapshot single = new Snapshot(List.of(account), credentialsOf(page, account.id()), externalsOf(page, account.id()));
+                ConversionResult conversion = converter.convert(single);
+                if (!conversion.issues().isEmpty() || !verifier.verify(single, conversion).passed()) {
+                    unverifiable++;
+                    continue;
+                }
+                String origin = originOf(groups.get(id), runId);
+                List<MigratedItem> group = origin == null ? null : withRunMarker(conversion.items(), runId, origin);
+                if (group == null) {
+                    unverifiable++;
+                    continue;
+                }
+                expectedByAccount.put(id, group);
+            }
+        }
+        int notInSource = markers.size() - seen.size();
+        // 3) 기존 되돌리기 비교·조건부 삭제로 지운다. 체크포인트는 판정 뒤에만 건드린다.
+        List<MigratedItem> expected = new ArrayList<>();
+        expectedByAccount.values().forEach(expected::addAll);
+        RollbackReport rollback = rollbackAgainst(expected, apply, groups, sourceIds, null);
+        // 4) 적용 뒤 대상을 다시 읽어 목록 밖 표식과 사본 행 집합을 본다.
+        Map<String, List<MigratedItem>> after = apply ? guarded("확인 스캔", target::scanAccountGroups) : groups;
+        int markerOutside = 0;
+        Set<String> remainingCopies = new TreeSet<>();
+        for (Map.Entry<String, List<MigratedItem>> group : after.entrySet()) {
+            boolean outside = false;
+            for (MigratedItem item : group.getValue()) {
+                Object marker = item.attribute(RUN_ID_ATTR);
+                if (marker != null && !(marker instanceof String s && listed.contains(s))) {
+                    outside = true;
+                }
+                if (isCopyCheck(item)) {
+                    remainingCopies.add(group.getKey());
+                }
+            }
+            if (outside) {
+                markerOutside++;
+            }
+        }
+        int copyMissingOrChanged = 0;
+        for (Map.Entry<String, MigratedItem> planned : preload.entrySet()) {
+            Optional<MigratedItem> now = after.getOrDefault(planned.getKey(), List.of()).stream()
+                    .filter(IdentityTransferRunner::isCopyCheck).findFirst();
+            if (now.isEmpty() || !copyRowMatches(planned.getValue(), now.get())) {
+                copyMissingOrChanged++;
+            }
+        }
+        int copyUnlisted = (int) remainingCopies.stream().filter(id -> !preload.containsKey(id)).count();
+        // 5) 사유가 하나라도 있으면 완료가 아니다. 목록은 그때 남긴다.
+        List<String> reasons = new ArrayList<>();
+        if (!apply) {
+            reasons.add("NOT_APPLIED");
+        } else if (!rollback.complete()) {
+            reasons.add("ROLLBACK_INCOMPLETE");
+        }
+        if (notInSource > 0) {
+            reasons.add("NOT_IN_SOURCE");
+        }
+        if (unverifiable > 0) {
+            reasons.add("UNVERIFIABLE");
+        }
+        if (markerOutside > 0) {
+            reasons.add("MARKER_OUTSIDE_LIST");
+        }
+        if (copyMissingOrChanged > 0) {
+            reasons.add("COPY_MISSING_OR_CHANGED");
+        }
+        if (copyUnlisted > 0) {
+            reasons.add("COPY_UNLISTED");
+        }
+        boolean cleared = false;
+        if (reasons.isEmpty()) {
+            guarded("체크포인트 초기화", () -> {
+                checkpoints.clear();
+                return null;
+            });
+            cleared = true;
+        }
+        return new WholeRollbackReport(apply, listed.size(), markers.size(), notInSource, unverifiable,
+                preload.size(), remainingCopies.size(), cleared, rollback, reasons);
     }
 
     /** 메모리 목록 없이 되돌리기. 복구 결과: 표식으로 찾은 계정 수, 원천에 없는 계정 수, 다시 만들 수 없는 계정 수, 되돌리기 결과. */
@@ -608,7 +822,7 @@ public final class IdentityTransferRunner {
         // 3) 기대 묶음이 있는 계정만 되돌리기에 넘긴다. 첫 스캔 결과와 원천 계정 전체를 그대로 쓴다.
         List<MigratedItem> expected = new ArrayList<>();
         expectedByAccount.values().forEach(expected::addAll);
-        RollbackReport rollback = rollbackAgainst(expected, apply, groups, sourceIds);
+        RollbackReport rollback = rollbackAgainst(expected, apply, groups, sourceIds, Set.of(runId));
         return new RecoveryReport(candidates.size(), notInSource, unverifiable, rollback);
     }
 
