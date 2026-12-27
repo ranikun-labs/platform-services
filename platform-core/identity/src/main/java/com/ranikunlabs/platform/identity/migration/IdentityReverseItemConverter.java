@@ -89,6 +89,8 @@ public final class IdentityReverseItemConverter {
         Map<String, MigratedItem> credentials = new TreeMap<>();
         Map<String, MigratedItem> statuses = new TreeMap<>();
         Map<String, MigratedItem> logins = new TreeMap<>();
+        Map<String, MigratedItem> entitlements = new TreeMap<>();
+        Map<String, Long> financeGranted = new TreeMap<>();
         Set<String> emailLockOwners = new HashSet<>();
         List<MigratedItem> externalOwners = new ArrayList<>();
         List<MigratedItem> backrefs = new ArrayList<>();
@@ -115,6 +117,11 @@ public final class IdentityReverseItemConverter {
                 String id = uuidOrReport(pk.substring(ACCT.length()), "accountId", issues);
                 if (id != null) {
                     credentials.putIfAbsent(id, item);
+                }
+            } else if (pk.startsWith(ACCT) && IdentityFinanceEntitlement.SK.equals(sk)) {
+                String id = uuidOrReport(pk.substring(ACCT.length()), "accountId", issues);
+                if (id != null) {
+                    entitlements.putIfAbsent(id, item);
                 }
             } else if (pk.startsWith(ACCT) && sk != null && sk.startsWith(EXT)) {
                 backrefs.add(item);
@@ -193,6 +200,25 @@ public final class IdentityReverseItemConverter {
                 }
             }
 
+            // Finance 자격: GRANTED만 외부 행으로 되돌린다. REVOKED는 되살리지 않고 계정을 제외한다(계약 §3.19).
+            MigratedItem entitlement = entitlements.get(id);
+            if (entitlement != null) {
+                String state = stringAttr(entitlement, IdentityFinanceEntitlement.STATE, id, own);
+                if (IdentityFinanceEntitlement.STATE_REVOKED.equals(state)) {
+                    own.add(Issue.of(Code.FINANCE_REVOKED_NOT_RESTORED, IdentityFinanceEntitlement.STATE, id));
+                } else if (state != null && !IdentityFinanceEntitlement.STATE_GRANTED.equals(state)) {
+                    own.add(Issue.of(Code.UNKNOWN_ENUM, IdentityFinanceEntitlement.STATE, id));
+                }
+                String source = stringAttr(entitlement, IdentityFinanceEntitlement.SOURCE_ATTRIBUTE, id, own);
+                if (source != null && !IdentityFinanceEntitlement.SOURCE.equals(source)) {
+                    own.add(Issue.of(Code.INVALID_VALUE, IdentityFinanceEntitlement.SOURCE_ATTRIBUTE, id));
+                }
+                Long grantedMicros = microsAttr(entitlement, IdentityFinanceEntitlement.GRANTED_AT, id, own);
+                if (grantedMicros != null && IdentityFinanceEntitlement.STATE_GRANTED.equals(state)) {
+                    financeGranted.put(id, grantedMicros);
+                }
+            }
+
             if (!own.isEmpty()) {
                 issues.addAll(own);
                 excluded.add(id);
@@ -260,6 +286,19 @@ public final class IdentityReverseItemConverter {
                 issues.add(Issue.of(Code.MISSING_ITEM, "EXT# owner", raw));
             } else {
                 issues.add(Issue.of(Code.ORPHAN_REFERENCE, "external_identities.account_id", raw));
+            }
+        }
+        // Finance 자격: 계정에 자격 항목이 있고 GRANTED면 원천 외부 행(provider = finance-reference)으로 되돌린다.
+        for (String id : entitlements.keySet()) {
+            if (!knownIds.contains(id) && !excluded.contains(id)) {
+                issues.add(Issue.of(Code.ORPHAN_REFERENCE, "finance_entitlement.account_id", id));
+            }
+        }
+        for (AccountRow account : accounts) {
+            Long micros = financeGranted.get(account.id().toString());
+            if (micros != null) {
+                externals.add(new ExternalRow(account.id(), IdentityFinanceEntitlement.PROVIDER,
+                        account.id().toString(), micros));
             }
         }
         externals.sort(Comparator.comparing((ExternalRow e) -> e.accountId().toString())

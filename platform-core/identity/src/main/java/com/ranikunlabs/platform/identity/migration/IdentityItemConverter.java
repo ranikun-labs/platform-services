@@ -2,6 +2,8 @@ package com.ranikunlabs.platform.identity.migration;
 
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
+import com.ranikunlabs.platform.identity.migration.IdentityFinanceEntitlement.RevocationSource;
+import com.ranikunlabs.platform.identity.migration.IdentityFinanceEntitlement.Verdict;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Code;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ConversionResult;
@@ -48,9 +50,16 @@ public final class IdentityItemConverter {
     static final Set<String> DEV_AI_ACCESS_VALUES = Set.of("GRANTED", "REVOKED");
 
     private final EmailIndexKeyer emailKeyer;
+    private final RevocationSource revocations;
 
+    /** 회수 판정은 모름으로 둔다. Finance 행이 있는 계정은 거부된다(계약 §3.19). */
     public IdentityItemConverter(EmailIndexKeyer emailKeyer) {
+        this(emailKeyer, IdentityFinanceEntitlement.UNKNOWN_SOURCE);
+    }
+
+    public IdentityItemConverter(EmailIndexKeyer emailKeyer, RevocationSource revocations) {
         this.emailKeyer = IdentityMigrationGuards.requireRuntimeKeyer(emailKeyer);
+        this.revocations = Objects.requireNonNull(revocations, "revocations");
     }
 
     public ConversionResult convert(Snapshot source) {
@@ -75,8 +84,18 @@ public final class IdentityItemConverter {
             }
         }
 
+        Map<UUID, List<ExternalRow>> financeRows = new HashMap<>();
+        for (ExternalRow external : source.externals()) {
+            if (IdentityFinanceEntitlement.isFinance(external)) {
+                financeRows.computeIfAbsent(external.accountId(), k -> new ArrayList<>()).add(external);
+            }
+        }
+
         for (AccountRow account : source.accounts()) {
+            List<ExternalRow> finance = financeRows.getOrDefault(account.id(), List.of());
+            Verdict verdict = finance.isEmpty() ? null : verdictOf(account.id());
             List<Issue> own = validateAccount(account, credentials.get(account.id()));
+            own.addAll(validateFinance(account.id(), finance, verdict));
             if (!own.isEmpty()) {
                 issues.addAll(own);
                 rejected.add(account.id());
@@ -84,6 +103,9 @@ public final class IdentityItemConverter {
             }
             String email = DevAiEmail.normalize(account.primaryEmail()).orElseThrow();
             items.addAll(accountItems(account, credentials.get(account.id()), email));
+            if (!finance.isEmpty()) {
+                items.add(financeItem(account.id(), finance.get(0), verdict));
+            }
             accepted.add(account.id());
         }
 
@@ -91,6 +113,10 @@ public final class IdentityItemConverter {
             UUID owner = external.accountId();
             if (!accountIds.contains(owner)) {
                 issues.add(Issue.of(Code.ORPHAN_REFERENCE, "external_identities.account_id", id(owner)));
+                continue;
+            }
+            if (IdentityFinanceEntitlement.isFinance(external)) {
+                // 자격 행은 계정 단계에서 판정하고 항목을 만든다. 외부 로그인 항목은 만들지 않는다.
                 continue;
             }
             if (rejected.contains(owner)) {
@@ -168,6 +194,44 @@ public final class IdentityItemConverter {
             out.add(Issue.of(Code.MISSING_VALUE, "provider_subject", id));
         }
         return out;
+    }
+
+    /** 판정 입력이 null을 돌려주면 모름으로 본다(fail-closed). */
+    private Verdict verdictOf(UUID accountId) {
+        Verdict verdict = revocations.verdictFor(accountId);
+        return verdict == null ? Verdict.UNKNOWN : verdict;
+    }
+
+    /**
+     * Finance 자격 행 하나를 판정한다. 행이 둘 이상이거나, 주소가 계정 UUID와 다르거나, 판정이 모름이면 계정을 거부한다.
+     * 계정 전체를 거부하는 이유: 자격만 빼고 옮기면 계정이 자격 없이 완성된 것처럼 보인다.
+     */
+    private static List<Issue> validateFinance(UUID accountId, List<ExternalRow> rows, Verdict verdict) {
+        List<Issue> out = new ArrayList<>();
+        if (rows.isEmpty()) {
+            return out;
+        }
+        String id = id(accountId);
+        if (rows.size() > 1) {
+            out.add(Issue.of(Code.FINANCE_DUPLICATE, "external_identities.provider", id));
+            return out;
+        }
+        if (!id.equals(rows.get(0).providerSubject())) {
+            out.add(Issue.of(Code.FINANCE_SUBJECT_MISMATCH, "provider_subject", id));
+        }
+        if (IdentityFinanceEntitlement.stateOf(verdict) == null) {
+            out.add(Issue.of(Code.FINANCE_REVOCATION_UNKNOWN, IdentityFinanceEntitlement.SK, id));
+        }
+        return out;
+    }
+
+    /** 자격 항목 하나. 계정 키 아래 정렬 키 {@code ENT#FINANCE_HARNESS}에 쓴다(회원 서비스 읽기 코드와 같다). */
+    private static MigratedItem financeItem(UUID accountId, ExternalRow row, Verdict verdict) {
+        return new MigratedItem(Table.IDENTITY, "ACCT#" + id(accountId), IdentityFinanceEntitlement.SK, Map.of(
+                IdentityFinanceEntitlement.STATE, IdentityFinanceEntitlement.stateOf(verdict),
+                IdentityFinanceEntitlement.GRANTED_AT, floorSeconds(row.createdAtMicros()),
+                IdentityFinanceEntitlement.GRANTED_AT_MICROS, row.createdAtMicros(),
+                IdentityFinanceEntitlement.SOURCE_ATTRIBUTE, IdentityFinanceEntitlement.SOURCE));
     }
 
     private List<MigratedItem> accountItems(AccountRow account, CredentialRow credential, String email) {
