@@ -41,8 +41,12 @@ import java.util.function.Supplier;
  *   <li>원천이 회수 상태인 계정은 대상 상태를 먼저 본다. 대상이 회수 상태가 아니면 "전환 차단"이고, 변환 이슈 코드는 사유에 함께 남긴다.</li>
  *   <li>원천 회수 계정은 회수 정보(revokedAfter, mcpRevokedAfter, REVOKE_PENDING#)를 모두 만들 수 있을 때만 쓴다.
  *       현재 변환기는 그 정보를 만들지 않으므로 새로 쓰지 않고 거절한다(추측 금지).</li>
- *   <li>되돌리기는 계정 단위다. 계정의 항목이 모두 이관 값과 같고, 추가 항목과 회수 표식이 없을 때만 그 계정을 전부 지운다.
- *       하나라도 어긋나면 그 계정은 하나도 지우지 않고 보고한다.</li>
+ *   <li>실행 기록: 새로 쓴 계정마다 {@code XFER#<계정>} 항목(실행 id, 쓴 상태 버전, 항목 수, 도구 버전)을 같은 쓰기 호출에 넣는다.
+ *       기록이 실패하면 계정 묶음도 써지지 않고 실행이 중단되므로, 기록 없이 이관 성공으로 답하지 않는다.
+ *       기록에는 계정 값(이메일·해시·subject·로그인 ID)을 담지 않는다.</li>
+ *   <li>되돌리기는 계정 단위다. 계정의 항목이 모두 이관 값과 같고(실행 기록 포함), 추가 항목과 회수 표식이 없을 때만 그 계정을 전부 지운다.
+ *       조회와 삭제 사이에 바뀌면 조건부 삭제가 막고, 그 계정은 건너뛰어 결과에 드러낸다. 이미 지워진 계정은 {@code accountsAlreadyAbsent}로 센다.
+ *       다른 실행의 기록이 붙은 계정은 실행 기록이 맞지 않아 건너뛴다.</li>
  *   <li>보고서는 이번 실행의 결과와 체크포인트에 누적된 결과를 나눠 보여준다. 완료 뒤 재실행이 빈 결과로 성공처럼 보이지 않게 한다.</li>
  *   <li>완료는 {@link Report#complete()}만 판정한다(fail-closed). 원천 총수를 모르거나, 실행 도중 총수가 바뀌었거나,
  *       종류별 읽기 개수 또는 계정 처리 개수가 총수와 다르면 완료가 아니다.</li>
@@ -51,8 +55,8 @@ import java.util.function.Supplier;
  *
  * <p>한계(이번 범위에서 하지 않은 것):
  * <ul>
- *   <li>영속 실행 기록이 없다. 되돌리기 목록({@link RunResult#createdItems})은 메모리에만 있으므로, 실행 중 예외가 나면 이 목록은 사라진다.
- *       그 뒤에는 되돌리기로 이 실행이 만든 항목을 찾을 수 없다.</li>
+ *   <li>되돌리기 목록({@link RunResult#createdItems})은 메모리에만 있다. 실행 기록은 대상에 남지만, 실행 기록을 훑어 목록을 다시 만드는
+ *       포트는 아직 없다. 실행 프로세스가 죽으면 되돌리기 목록을 잃고, 그 뒤에는 이 실행이 만든 계정을 자동으로 찾지 못한다.</li>
  *   <li>같은 이메일을 가진 두 계정 중 뒤의 계정만 불일치로 보고된다. 양쪽을 함께 보고하지 않는다.</li>
  *   <li>중단과 이어 하기 사이에 원천이 같은 수로 바뀌면 {@link Report#complete()}가 알아채지 못한다. 총수는 개수만 비교하고,
  *       이어 하기 실행은 앞 계정을 다시 읽지 않는다. 실제 연결 전에 원천 고정(스냅샷 시점 고정 또는 계정 단위 버전 확인)이 필요하다.</li>
@@ -67,6 +71,9 @@ public final class IdentityTransferRunner {
     private static final String REVOKED = "REVOKED";
     private static final String REVOKE_PENDING = "REVOKE_PENDING#";
     private static final String ACCT = "ACCT#";
+    /** 실행 기록(계정마다 하나). 계정 항목 묶음과 같은 쓰기 호출에서 원자적으로 쓴다. pk는 XFER#계정UUID, sk는 RUN#실행id다. */
+    static final String RUN_RECORD_PREFIX = "XFER#";
+    static final String RUN_RECORD_SK_PREFIX = "RUN#";
     private static final String REASON_REVOCATION_UNMAPPED = "REVOCATION_UNMAPPED";
     private static final String REASON_PLANNED_DUPLICATE = "PLANNED_DUPLICATE_KEY";
     private static final String REASON_SOURCE_ONLY_REVOKED = "SOURCE_ONLY_REVOKED";
@@ -190,7 +197,7 @@ public final class IdentityTransferRunner {
     /** 되돌리기 결과. 계정 단위로 적용·건너뜀을 나눠 보고한다. 적용하면 체크포인트를 비운다. */
     public record RollbackReport(boolean applied, int accountsTargeted, int itemsTargeted,
                                  int accountsSkippedChanged, int accountsSkippedRevocationMarked,
-                                 boolean checkpointCleared) {
+                                 boolean checkpointCleared, int accountsAlreadyAbsent) {
     }
 
     private final IdentityItemConverter converter;
@@ -231,6 +238,7 @@ public final class IdentityTransferRunner {
         List<AccountResult> results = new ArrayList<>();
         List<MigratedItem> created = new ArrayList<>();
         Set<String> plannedKeys = new HashSet<>();
+        String runId = UUID.randomUUID().toString();
         Map<String, Long> runCounts = new TreeMap<>();
         long processedThisRun = 0L;
         boolean reachedEnd = false;
@@ -247,7 +255,7 @@ public final class IdentityTransferRunner {
                 if (id.compareTo(cursor) <= 0) {
                     throw new TransferException("원천 정렬 위반: 계정 순서가 커서보다 뒤가 아니다");
                 }
-                AccountResult result = processAccount(account, page, options, plannedKeys, created);
+                AccountResult result = processAccount(account, page, options, runId, plannedKeys, created);
                 results.add(result);
                 processedThisRun++;
                 processed++;
@@ -300,10 +308,16 @@ public final class IdentityTransferRunner {
         int itemsTargeted = 0;
         int changed = 0;
         int revocation = 0;
+        int absent = 0;
         for (Map.Entry<String, List<MigratedItem>> entry : byAccount.entrySet()) {
             String accountId = entry.getKey();
             List<MigratedItem> expected = entry.getValue();
             List<MigratedItem> current = guarded("되돌리기 조회", () -> target.queryAccountItems(accountId));
+            if (current.isEmpty()) {
+                // 이미 지워졌다(앞 되돌리기나 재실행). 지울 것이 없으므로 따로 센다.
+                absent++;
+                continue;
+            }
             if (current.stream().anyMatch(i -> isRevocationMarked(i) || isPendingFor(i, accountId))) {
                 revocation++;
                 continue;
@@ -322,10 +336,10 @@ public final class IdentityTransferRunner {
             accountsTargeted++;
             itemsTargeted += expected.size();
         }
-        return new RollbackReport(apply, accountsTargeted, itemsTargeted, changed, revocation, apply);
+        return new RollbackReport(apply, accountsTargeted, itemsTargeted, changed, revocation, apply, absent);
     }
 
-    private AccountResult processAccount(AccountRow account, Snapshot page, Options options,
+    private AccountResult processAccount(AccountRow account, Snapshot page, Options options, String runId,
                                          Set<String> plannedKeys, List<MigratedItem> created) {
         UUID id = account.id();
         boolean sourceRevoked = REVOKED.equals(account.devAiAccess());
@@ -374,14 +388,22 @@ public final class IdentityTransferRunner {
                 plannedKeys.addAll(keys);
                 return new AccountResult(id, Outcome.WOULD_WRITE, List.of());
             }
+            int statusIndex = indexOfStatus(planned);
+            Object writtenVersion = statusIndex < 0 ? null : planned.get(statusIndex).attribute("version");
+            if (writtenVersion == null) {
+                return new AccountResult(id, Outcome.REJECTED, List.of("STATUS_VERSION_MISSING"));
+            }
+            // 실행 기록은 계정 묶음과 같은 쓰기 호출에 넣는다. 기록만 실패하거나 묶음만 써지는 일이 없다.
+            List<MigratedItem> group = new ArrayList<>(planned);
+            group.add(runRecord(id, runId, writtenVersion, planned.size(), options.toolVersion()));
             try {
-                target.writeAllIfAbsent(planned);
+                target.writeAllIfAbsent(group);
             } catch (RuntimeException e) {
                 // 응답이 유실됐을 수도 있다. 값이 섞일 수 있어 원인 예외는 연결하지 않는다. 재개하면 다시 비교한다.
                 throw new TransferException("쓰기 결과를 확인하지 못했다(계정 " + id + "). 재개하면 다시 비교한다");
             }
             plannedKeys.addAll(keys);
-            created.addAll(planned);
+            created.addAll(group);
             return new AccountResult(id, Outcome.WRITTEN, List.of());
         }
 
@@ -429,6 +451,20 @@ public final class IdentityTransferRunner {
         return status && pending;
     }
 
+    /** 계정마다 남기는 실행 기록. 버전·개수·도구 버전만 담고 계정 값(이메일·해시·subject·로그인 ID)은 담지 않는다. */
+    static MigratedItem runRecord(UUID id, String runId, Object writtenVersion, int itemCount, String toolVersion) {
+        Map<String, Object> attrs = new LinkedHashMap<>();
+        attrs.put("runId", runId);
+        attrs.put("writtenVersion", writtenVersion);
+        attrs.put("itemCount", (long) itemCount);
+        attrs.put("toolVersion", toolVersion);
+        return new MigratedItem(Table.IDENTITY, RUN_RECORD_PREFIX + id, RUN_RECORD_SK_PREFIX + runId, attrs);
+    }
+
+    static boolean isRunRecord(MigratedItem item) {
+        return item.pk() != null && item.pk().startsWith(RUN_RECORD_PREFIX);
+    }
+
     static boolean isRevocationMarked(MigratedItem item) {
         return item.has("revokedAfter") || item.has("mcpRevokedAfter") || REVOKED.equals(item.attribute("devAiAccess"))
                 || startsWith(item.pk(), REVOKE_PENDING) || startsWith(item.sk(), REVOKE_PENDING);
@@ -443,6 +479,9 @@ public final class IdentityTransferRunner {
     static String accountOf(MigratedItem item) {
         if (item.table() == Table.ACCOUNT_STATUS) {
             return item.pk();
+        }
+        if (isRunRecord(item)) {
+            return item.pk().substring(RUN_RECORD_PREFIX.length());
         }
         if (item.pk() != null && item.pk().startsWith(ACCT)) {
             return item.pk().substring(ACCT.length());

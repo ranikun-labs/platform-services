@@ -100,6 +100,10 @@ public final class IdentityReverseItemConverter {
                 }
                 continue;
             }
+            if (IdentityTransferRunner.isRunRecord(item)) {
+                // 이관 실행 기록은 계정 내용이 아니다. 역변환 대상에서 뺀다.
+                continue;
+            }
             if (item.table() != Table.IDENTITY) {
                 issues.add(Issue.of(Code.COUNT_MISMATCH, "unexpected_item"));
                 continue;

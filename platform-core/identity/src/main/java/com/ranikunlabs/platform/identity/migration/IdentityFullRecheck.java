@@ -33,8 +33,8 @@ import java.util.UUID;
  * <p>보고는 종류별 개수만 담는다. 계정 UUID·이메일·해시·외부 subject·속성 값은 보고하지 않는다.
  * 라벨은 테이블과 키 접두(예: {@code IDENTITY/ACCT#/PROFILE})만 쓴다.
  *
- * <p>한계: 대상에만 있는 계정(원천 목록에 없는 계정 UUID의 항목)은 대상 포트로 열거할 수 없어 세지 않는다
- * ({@link RecheckReport#LIMIT_TARGET_ONLY_ACCOUNTS}). 원천 목록에 있는 계정에 붙은 대상만 본다.
+ * <p>대상에만 있는 계정(원천에 없는 계정)은 {@link TargetReader#listAccountIds()}로 전부 열거해 {@code TARGET_ONLY_ACCOUNT}로 센다.
+ * 열거가 끊기면 예외이고 보고서를 내지 않는다(일치로 답하지 않는다). 실행 기록({@code XFER#} 항목)은 원천 내용이 아니므로 내용 비교에서 뺀다.
  * 원천 총수는 개수만 비교한다. 실행 시작과 끝의 총수 비교는 개수 변화만 잡는다.
  */
 public final class IdentityFullRecheck {
@@ -62,6 +62,7 @@ public final class IdentityFullRecheck {
         long credentials = 0L;
         long externals = 0L;
         String cursor = "";
+        Set<String> sourceIds = new HashSet<>();
         while (true) {
             String from = cursor;
             Snapshot page = IdentityTransferRunner.guarded("원천 읽기", () -> source.readPage(from, pageSize));
@@ -75,12 +76,20 @@ public final class IdentityFullRecheck {
                     throw new TransferException("원천 정렬 위반: 계정 순서가 커서보다 뒤가 아니다");
                 }
                 cursor = id;
+                sourceIds.add(id);
                 accounts++;
                 List<CredentialRow> ownCredentials = IdentityTransferRunner.credentialsOf(page, account.id());
                 List<ExternalRow> ownExternals = IdentityTransferRunner.externalsOf(page, account.id());
                 credentials += ownCredentials.size();
                 externals += ownExternals.size();
                 compareAccount(account, ownCredentials, ownExternals, findings);
+            }
+        }
+        // 대상 열거가 끊기면 여기서 예외다. 일부만 본 결과를 일치로 내지 않는다.
+        Set<String> targetIds = IdentityTransferRunner.guarded("대상 계정 열거", target::listAccountIds);
+        for (String id : targetIds) {
+            if (!sourceIds.contains(id)) {
+                increment(findings, "TARGET_ONLY_ACCOUNT");
             }
         }
         Optional<SourceTotals> declaredEnd = IdentityTransferRunner.guarded("원천 총수 읽기", source::declaredTotals);
@@ -122,6 +131,9 @@ public final class IdentityFullRecheck {
         }
         List<MigratedItem> owned = IdentityTransferRunner.guarded("대상 조회", () -> target.queryAccountItems(id.toString()));
         for (MigratedItem item : owned) {
+            if (IdentityTransferRunner.isRunRecord(item)) {
+                continue;
+            }
             if (!plannedKeys.contains(keyOf(item))) {
                 increment(findings, "TARGET_ONLY." + labelOf(item));
             }
@@ -152,9 +164,6 @@ public final class IdentityFullRecheck {
     public record RecheckReport(Optional<SourceTotals> declaredStart, Optional<SourceTotals> declaredEnd,
                                 long accountsRead, long credentialsRead, long externalsRead,
                                 Map<String, Long> findings) {
-
-        public static final String LIMIT_TARGET_ONLY_ACCOUNTS =
-                "대상에만 있는 계정(원천 목록에 없는 계정)은 대상 포트로 열거할 수 없어 세지 않는다";
 
         public RecheckReport {
             Objects.requireNonNull(declaredStart, "declaredStart");
