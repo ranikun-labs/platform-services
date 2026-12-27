@@ -993,14 +993,14 @@ public final class IdentityTransferOperator {
         return out;
     }
 
-    /** 원천 계정 전부를 읽는다. 커서가 줄지 않으면 예외다(끝없는 읽기 방지). */
-    /** 실행 표식 속성(계약 3.18). 표식이 있는 대상 전용 계정은 요약값이 고정 문자열이라 목록과 같을 수 없다. */
+    /** 실행 표식 속성(계약 3.18). 표식이 있는 대상 전용 계정은 요약값이 고정 문자열이라 목록에 들어갈 수 없다. */
     static final String RUN_MARK_ATTR = "xferRunId";
-    private static final String RUN_MARKED_DIGEST = "RUN_MARKED";
+    private static final String RUN_MARKED_DIGEST = IdentityFullRecheck.RUN_MARKED_DIGEST;
 
     /**
-     * 대상 전용 계정 하나의 요약값(계약 3.18). 계정 묶음을 표 이름·키·속성 순으로 정렬한 정규형을 만들고,
-     * 이메일 색인 키 함수(HMAC, 비밀 키 사용)에 도메인 접두를 붙여 넣는다. 값 자체는 목록에 남지 않는다.
+     * 대상 전용 계정 하나의 요약값(계약 3.18). 계정 묶음을 정규형으로 만든 뒤 HMAC 키 함수에 도메인 접두를 붙여 넣는다.
+     * 정규형은 모든 문자열을 길이 접두로 적고, 값의 종류(문자열·숫자·불리언·그 밖)도 앞에 붙인다.
+     * 그래서 구분자나 줄바꿈이 들어가도, 숫자와 같은 모양의 문자열이어도 서로 다른 항목이 같은 정규형이 되지 않는다.
      */
     static String targetOnlyDigest(EmailIndexKeyer keyer, List<MigratedItem> items) {
         for (MigratedItem item : items) {
@@ -1010,19 +1010,47 @@ public final class IdentityTransferOperator {
         }
         List<String> lines = new ArrayList<>();
         for (MigratedItem item : items) {
-            StringBuilder line = new StringBuilder(item.table().name()).append('|').append(item.pk()).append('|').append(item.sk());
-            new TreeMap<>(item.attributes()).forEach((name, value) -> line.append('|').append(name).append('=').append(value));
+            StringBuilder line = new StringBuilder();
+            line.append(encodeValue(item.table().name())).append(encodeValue(item.pk())).append(encodeValue(item.sk()));
+            Map<String, Object> attributes = new TreeMap<>(item.attributes());
+            line.append(attributes.size()).append('#');
+            attributes.forEach((name, value) -> line.append(encodeText(name)).append(encodeValue(value)));
             lines.add(line.toString());
         }
         Collections.sort(lines);
-        return keyer.indexKey("target-only-digest\u0000" + String.join("\n", lines));
+        StringBuilder canonical = new StringBuilder().append(lines.size()).append('#');
+        for (String line : lines) {
+            canonical.append(encodeText(line));
+        }
+        return keyer.indexKey("target-only-digest\u0000" + canonical);
+    }
+
+    private static String encodeText(String text) {
+        return text.length() + ":" + text;
+    }
+
+    /** 값의 종류를 앞에 붙인다. null은 Z다. 문자열 "1"과 숫자 1, 문자열 "true"와 불리언 true가 다른 값이 된다. */
+    private static String encodeValue(Object value) {
+        if (value == null) {
+            return "Z";
+        }
+        if (value instanceof String text) {
+            return "S" + encodeText(text);
+        }
+        if (value instanceof Boolean bool) {
+            return "B" + encodeText(bool.toString());
+        }
+        if (value instanceof Number number) {
+            return "N" + encodeText(number.toString());
+        }
+        return "O" + encodeText(String.valueOf(value));
     }
 
     static String targetId(Names names) {
         return names.identity() + "|" + names.accountStatus();
     }
 
-    /** 재비교에 쓸 저장된 목록. 없거나 깨졌거나 다른 대상의 것이면 null이다(재비교는 실패한다). */
+    /** 재비교에 쓸 저장된 목록. 없거나 깨졌거나 다른 대상의 것이면 null이다(재비교는 실패한다). 진행 기록 표가 없어도 null이다. */
     static Map<String, String> expectedTargetOnly(DynamoRunStore store, Names names) {
         try {
             return store.loadTargetOnlyList()
@@ -1030,17 +1058,17 @@ public final class IdentityTransferOperator {
                     .map(DynamoRunStore.TargetOnlyList::digests)
                     .orElse(null);
         } catch (software.amazon.awssdk.services.dynamodb.model.ResourceNotFoundException noTable) {
-            // 진행 기록 표가 없으면 목록도 없다. 재비교는 실패(미완료)로 끝나고 표를 만들지 않는다.
             return null;
         }
     }
 
     /**
      * 첫 적재 전에 대상 전용 계정 목록을 만들어 보호된 저장소에 쓴다(계약 3.18). 저장을 확인하지 못하면 적재를 시작하지 않는다.
+     * 표식이 붙은 대상 전용 계정이 있으면 목록을 쓰지 않고 쓰기 전에 거절한다.
      * 목록이 이미 있으면 다시 계산한 목록과 같을 때만 진행한다(앞 시도가 목록만 남기고 멈춘 경우).
      */
-    private static void saveTargetOnlyListBeforeLoad(Names names, DynamoDbClient dynamo, Deps deps, DynamoRunStore store,
-                                                     EmailIndexKeyer keyer) {
+    static void saveTargetOnlyListBeforeLoad(Names names, DynamoDbClient dynamo, Deps deps, DynamoRunStore store,
+                                             EmailIndexKeyer keyer) {
         DynamoIdentityTransferTarget target = new DynamoIdentityTransferTarget(dynamo, names.identity(), names.accountStatus());
         Map<String, List<MigratedItem>> groups = target.scanAccountGroups();
         Set<String> sourceIds = new HashSet<>();
@@ -1052,6 +1080,9 @@ public final class IdentityTransferOperator {
             if (!sourceIds.contains(id)) {
                 digests.put(id, targetOnlyDigest(keyer, groups.getOrDefault(id, List.of())));
             }
+        }
+        if (digests.containsValue(RUN_MARKED_DIGEST)) {
+            throw new RefusalBeforeWrite("TARGET_ONLY_RUN_MARKED", "실행 표식이 붙은 대상 전용 계정이 있다. 목록을 쓰지 않고 쓰기 전에 멈춘다");
         }
         String id = targetId(names);
         Optional<DynamoRunStore.TargetOnlyList> existing = store.loadTargetOnlyList();
@@ -1068,6 +1099,7 @@ public final class IdentityTransferOperator {
         }
     }
 
+    /** 원천 계정 전부를 읽는다. 커서가 줄지 않으면 예외다(끝없는 읽기 방지). */
     private static Snapshot readAllSource(Deps deps) {
         Source source = deps.openSource();
         try {

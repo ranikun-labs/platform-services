@@ -43,6 +43,9 @@ import java.util.UUID;
  */
 public final class IdentityFullRecheck {
 
+    /** 표식이 붙은 대상 전용 계정의 요약값. 저장된 목록에는 들어갈 수 없고, 재비교에서는 항상 실패다(계약 3.18). */
+    public static final String RUN_MARKED_DIGEST = "RUN_MARKED";
+
     private final IdentityItemConverter converter;
     private final IdentityMigrationVerifier verifier;
     private final Source source;
@@ -118,13 +121,18 @@ public final class IdentityFullRecheck {
             if (sourceIds.contains(id)) {
                 continue;
             }
+            String now = digester == null ? null : digester.apply(targetGroups.getOrDefault(id, List.of()));
+            seenTargetOnly.add(id);
+            // 표식이 붙은 대상 전용 계정은 목록에 같은 값이 있어도 항상 실패다(계약 3.18).
+            if (RUN_MARKED_DIGEST.equals(now)) {
+                increment(findings, "TARGET_ONLY_RUN_MARKED");
+                continue;
+            }
             String known = expectedTargetOnly == null ? null : expectedTargetOnly.get(id);
             if (known == null) {
                 increment(findings, "TARGET_ONLY_ACCOUNT");
                 continue;
             }
-            seenTargetOnly.add(id);
-            String now = digester.apply(targetGroups.getOrDefault(id, List.of()));
             if (!known.equals(now)) {
                 increment(findings, "TARGET_ONLY_CHANGED");
             }

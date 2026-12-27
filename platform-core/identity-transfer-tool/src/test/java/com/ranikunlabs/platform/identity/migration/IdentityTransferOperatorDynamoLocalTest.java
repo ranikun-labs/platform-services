@@ -2225,7 +2225,7 @@ class IdentityTransferOperatorDynamoLocalTest {
             try {
                 loadedStaging(pg, rehearsal, client);
                 client.deleteItem(software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest.builder()
-                        .tableName(names.runStore()).key(Map.of("pk", AttributeValue.builder().s("TONLY").build(),
+                        .tableName(names.runStore()).key(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(),
                                 "sk", AttributeValue.builder().s("HEAD").build())).build());
                 assertRecompareListMissing(pg, rehearsal);
             } finally {
@@ -2312,6 +2312,149 @@ class IdentityTransferOperatorDynamoLocalTest {
         assertThat(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(marked))).isEqualTo("RUN_MARKED");
     }
 
+    /** 계약 3.18 방어 1(저장 시): 표식이 붙은 대상 전용 계정이 있으면 목록을 쓰지 않고 쓰기 전에 거절한다. 이 검사를 끄면 실패한다. */
+    @Test
+    void aRunMarkedTargetOnlyAccountIsRefusedBeforeTheListIsWritten() throws Exception {
+        String rehearsal = "118";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                client.deleteItem(software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest.builder()
+                        .tableName(names.runStore()).key(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(),
+                                "sk", AttributeValue.builder().s("HEAD").build())).build());
+                String id = java.util.UUID.randomUUID().toString();
+                client.putItem(software.amazon.awssdk.services.dynamodb.model.PutItemRequest.builder().tableName(names.accountStatus())
+                        .item(Map.of("accountId", AttributeValue.builder().s(id).build(),
+                                "accountStatus", AttributeValue.builder().s("ACTIVE").build(),
+                                "version", AttributeValue.builder().n("1").build(),
+                                "xferRunId", AttributeValue.builder().s("run-118").build()))
+                        .build());
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                var deps = pgDeps(pg, client);
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> IdentityTransferOperator.saveTargetOnlyListBeforeLoad(
+                                names, client, deps, store, deps.keyer()))
+                        .isInstanceOf(IdentityTransferPorts.RefusalBeforeWrite.class)
+                        .hasMessageContaining("실행 표식");
+                assertThat(runStoreItem(names, "HEAD")).isEmpty();
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18: 앞 시도가 남긴 조각(다른 writeId)이 있어도 머리가 없으면 다음 저장과 재비교가 된다. */
+    @Test
+    void leftoverTargetOnlyChunksDoNotBlockTheNextSave() throws Exception {
+        String rehearsal = "119";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                client.deleteItem(software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest.builder()
+                        .tableName(names.runStore()).key(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(),
+                                "sk", AttributeValue.builder().s("HEAD").build())).build());
+                client.putItem(software.amazon.awssdk.services.dynamodb.model.PutItemRequest.builder().tableName(names.runStore())
+                        .item(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(),
+                                "sk", AttributeValue.builder().s("LIST#00000000-0000-4000-8000-0000000000aa#000000").build(),
+                                "entries", AttributeValue.builder().l(AttributeValue.builder()
+                                        .s("00000000-0000-4000-8000-000000000001|digest-old").build()).build()))
+                        .build());
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                store.saveTargetOnlyList(names.identity() + "|" + names.accountStatus(), Map.of());
+                assertThat(store.loadTargetOnlyList().orElseThrow().digests()).isEmpty();
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "recompare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18: 요약값 정규형은 구분자·줄바꿈·값 종류가 달라도 서로 같아지지 않는다. */
+    @Test
+    void theTargetOnlyDigestDoesNotCollideAcrossSeparatorsNewlinesOrValueTypes() {
+        var keyer = new com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer() {
+            @Override
+            public String indexKey(String normalizedEmail) {
+                return "k#" + normalizedEmail;
+            }
+        };
+        MigratedItem bar = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("x", "1|y=2"));
+        MigratedItem twoAttrs = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("x", "1", "y", "2"));
+        MigratedItem newline = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("x", "a\nb"));
+        MigratedItem split = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("x", "a"));
+        MigratedItem stringOne = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("n", "1"));
+        MigratedItem numberOne = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("n", 1));
+        MigratedItem stringTrue = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("n", "true"));
+        MigratedItem boolTrue = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("n", true));
+        assertThat(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(bar)))
+                .isNotEqualTo(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(twoAttrs)));
+        assertThat(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(newline)))
+                .isNotEqualTo(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(split)));
+        assertThat(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(stringOne)))
+                .isNotEqualTo(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(numberOne)));
+        assertThat(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(stringTrue)))
+                .isNotEqualTo(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(boolTrue)));
+    }
+
+    /** 계약 3.18: 적재 흐름이 실행 기록 표에 쓴 모든 파티션 키는 허용된 모양(CHECKPOINT, LOCK, INDEX, RUN#...) 안에 있다. 쓰기 뒤 표를 훑어 확인한다(요청을 가로채지는 않는다). */
+    @Test
+    void everyRunStorePartitionWrittenByTheLoadFlowIsAnAllowedShape() throws Exception {
+        String rehearsal = "120";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                var items = client.scan(software.amazon.awssdk.services.dynamodb.model.ScanRequest.builder()
+                        .tableName(names.runStore()).build()).items();
+                assertThat(items).isNotEmpty();
+                for (Map<String, AttributeValue> item : items) {
+                    assertThat(item.get("pk").s()).matches("CHECKPOINT|LOCK|INDEX|RUN#.+");
+                }
+                assertThat(items.stream().anyMatch(item -> item.get("pk").s().equals("RUN#TARGET_ONLY"))).isTrue();
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18: 저장 함수 수준에서 실제 저장과 재비교를 잇는다. 대상 전용 계정 하나를 저장하고, 원천이 적재된 상태에서 재비교가 맞아야 한다. */
+    @Test
+    void aSavedTargetOnlyListWithOneAccountMatchesTheRecheckOnTheLoadedState() throws Exception {
+        String rehearsal = "121";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                client.deleteItem(software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest.builder()
+                        .tableName(names.runStore()).key(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(),
+                                "sk", AttributeValue.builder().s("HEAD").build())).build());
+                addTargetOnlyStatusRow(names, java.util.UUID.randomUUID().toString());
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                var deps = pgDeps(pg, client);
+                IdentityTransferOperator.saveTargetOnlyListBeforeLoad(names, client, deps, store, deps.keyer());
+                assertThat(store.loadTargetOnlyList().orElseThrow().digests()).hasSize(1);
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "recompare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
     private static void addTargetOnlyStatusRow(IdentityTransferOperator.Names names, String id) {
         client.putItem(software.amazon.awssdk.services.dynamodb.model.PutItemRequest.builder().tableName(names.accountStatus())
                 .item(Map.of("accountId", AttributeValue.builder().s(id).build(),
@@ -2323,14 +2466,14 @@ class IdentityTransferOperatorDynamoLocalTest {
     private static Map<String, AttributeValue> runStoreItem(IdentityTransferOperator.Names names, String sk) {
         return client.getItem(software.amazon.awssdk.services.dynamodb.model.GetItemRequest.builder()
                 .tableName(names.runStore()).consistentRead(true)
-                .key(Map.of("pk", AttributeValue.builder().s("TONLY").build(), "sk", AttributeValue.builder().s(sk).build()))
+                .key(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(), "sk", AttributeValue.builder().s(sk).build()))
                 .build()).item();
     }
 
     private static void setTonlyHead(IdentityTransferOperator.Names names, String attr, AttributeValue value) {
         client.updateItem(software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest.builder()
                 .tableName(names.runStore())
-                .key(Map.of("pk", AttributeValue.builder().s("TONLY").build(), "sk", AttributeValue.builder().s("HEAD").build()))
+                .key(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(), "sk", AttributeValue.builder().s("HEAD").build()))
                 .updateExpression("SET #a = :v").expressionAttributeNames(Map.of("#a", attr))
                 .expressionAttributeValues(Map.of(":v", value)).build());
     }

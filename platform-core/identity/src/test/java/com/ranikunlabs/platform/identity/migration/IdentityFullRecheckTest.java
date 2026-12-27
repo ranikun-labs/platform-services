@@ -360,4 +360,16 @@ class IdentityFullRecheckTest {
         assertThat(report.findings()).containsExactly(Map.entry("TARGET_ONLY_LIST_MISSING", 1L));
         assertThat(report.complete()).isFalse();
     }
+
+    @Test
+    void aRunMarkedTargetOnlyAccountFailsEvenWhenTheListHoldsTheSameDigest() {
+        MemoryTarget target = withDaveOnly();
+
+        RecheckReport report = new IdentityFullRecheck(IdentityTransferRunnerTest.KEYER,
+                new MemorySource(IdentityTransferRunnerTest.sample()), target)
+                .run(100, Map.of(DAVE.toString(), IdentityFullRecheck.RUN_MARKED_DIGEST), items -> IdentityFullRecheck.RUN_MARKED_DIGEST);
+
+        assertThat(report.findings()).containsExactly(Map.entry("TARGET_ONLY_RUN_MARKED", 1L));
+        assertThat(report.complete()).isFalse();
+    }
 }
