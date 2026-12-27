@@ -6,6 +6,7 @@ import com.ranikunlabs.platform.identity.adapter.jdbc.SourceInspectionProfile;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.MigratedItem;
+import com.ranikunlabs.platform.identity.migration.IdentityFullRecheck;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RollbackCompletedUnlockFailed;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RunStore;
@@ -17,6 +18,8 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.Preloa
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.RunResult;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.WholeRollbackReport;
 import java.io.PrintStream;
+import java.net.URI;
+import java.util.Map;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -292,12 +295,29 @@ public final class IdentityTransferOperator {
             case STATUS -> {
                 return status(store, out);
             }
-            case CHECK, RECOMPARE -> {
+            case CHECK -> {
                 Source source = deps.openSource();
                 try {
                     RunResult result = runner(deps, source, dynamo, names, store)
                             .run(Options.dryRun(TOOL_VERSION));
                     return report(result, out, "점검");
+                } finally {
+                    close(source);
+                }
+            }
+            case RECOMPARE -> {
+                // 설계 4.4: 원천을 처음부터 끝까지 읽고 대상과 양방향으로 맞춘다. 체크포인트를 읽지도 쓰지도 않는다.
+                Source source = deps.openSource();
+                try {
+                    IdentityFullRecheck.RecheckReport recheck = new IdentityFullRecheck(deps.keyer(), source,
+                            new DynamoIdentityTransferTarget(dynamo, names.identity(), names.accountStatus()))
+                            .run(IdentityTransferRunner.DEFAULT_PAGE_SIZE);
+                    out.println("재비교 " + (recheck.complete() ? "완료(일치)" : "미완료") + ": 원천 계정 "
+                            + recheck.accountsRead() + "건, 발견 " + recheck.findingLines());
+                    if (!recheck.complete() && req.env() == Env.OPERATING) {
+                        out.println("주의: 회원 서비스가 쓰는 계정은 원천에 없어 이 재비교를 통과하지 못한다(G-5 한계, 계약 3.13).");
+                    }
+                    return recheck.complete() ? EXIT_COMPLETE : EXIT_INCOMPLETE;
                 } finally {
                     close(source);
                 }
@@ -383,18 +403,21 @@ public final class IdentityTransferOperator {
     }
 
     /** 실제 실행 접점. 자격 증명은 기본 체인을 쓰고, 접속 정보는 환경 변수에서 읽어 출력하지 않는다. */
-    public static Deps awsDeps() {
+    public static Deps awsDeps(Map<String, String> environment) {
         return new Deps() {
             @Override
             public DynamoDbClient dynamo(String region) {
-                return DynamoDbClient.builder().region(Region.of(region)).build();
+                // 엔드포인트를 빌더에 고정한다. AWS_ENDPOINT_URL, 프로필의 endpoint_url로 다른 주소에 보내지 못하게 한다(TrustedAwsEndpoints와 같은 방식).
+                return DynamoDbClient.builder().region(Region.of(region))
+                        .endpointOverride(URI.create("https://dynamodb." + region + ".amazonaws.com"))
+                        .build();
             }
 
             @Override
             public Source openSource() {
-                String url = env("IDENTITY_TRANSFER_SOURCE_JDBC_URL");
-                String user = env("IDENTITY_TRANSFER_SOURCE_USER");
-                String password = env("IDENTITY_TRANSFER_SOURCE_PASSWORD");
+                String url = env(environment, "IDENTITY_TRANSFER_SOURCE_JDBC_URL");
+                String user = env(environment, "IDENTITY_TRANSFER_SOURCE_USER");
+                String password = env(environment, "IDENTITY_TRANSFER_SOURCE_PASSWORD");
                 JdbcSourceConfiguration config = new JdbcSourceConfiguration("identity-source",
                         com.ranikunlabs.platform.identity.reconciliation.ReconciliationModel.SourceKind.TARGET_IDENTITY,
                         url, user, password.toCharArray());
@@ -403,8 +426,14 @@ public final class IdentityTransferOperator {
 
             @Override
             public EmailIndexKeyer keyer() {
-                String keyId = env("IDENTITY_TRANSFER_EMAIL_KEY_ID");
-                byte[] key = Base64.getDecoder().decode(env("IDENTITY_TRANSFER_EMAIL_KEY"));
+                String keyId = env(environment, "IDENTITY_TRANSFER_EMAIL_KEY_ID");
+                byte[] key;
+                try {
+                    key = Base64.getDecoder().decode(env(environment, "IDENTITY_TRANSFER_EMAIL_KEY"));
+                } catch (IllegalArgumentException invalid) {
+                    // 값은 예외에 담지 않는다. 형식이 틀렸다는 사실만 알린다.
+                    throw new Refused("이메일 키 값의 형식이 base64가 아니다");
+                }
                 EmailIndexKeyProvider provider = new EmailIndexKeyProvider() {
                     @Override
                     public String keyId() {
@@ -431,8 +460,8 @@ public final class IdentityTransferOperator {
         }
     }
 
-    private static String env(String name) {
-        String value = System.getenv(name);
+    private static String env(Map<String, String> environment, String name) {
+        String value = environment.get(name);
         if (value == null || value.isBlank()) {
             throw new Refused("환경 변수 " + name + " 가 없다");
         }
@@ -440,6 +469,6 @@ public final class IdentityTransferOperator {
     }
 
     public static void main(String[] args) {
-        System.exit(run(args, awsDeps(), System.out, System.err));
+        System.exit(run(args, awsDeps(System.getenv()), System.out, System.err));
     }
 }

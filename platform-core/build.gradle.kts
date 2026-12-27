@@ -110,9 +110,10 @@ val verifyModuleBoundaries by tasks.registering {
         check(platformCoreMainClasses.map { it.relativeTo(rootDir).invariantSeparatorsPath }.toSet() ==
                 setOf(
                     "app/src/main/java/com/ranikunlabs/platform/core/PlatformCoreApplication.java",
-                    "dev-ai-grant-cli/src/main/java/com/ranikunlabs/platform/devaigrant/DevAiGrantCli.java"
+                    "dev-ai-grant-cli/src/main/java/com/ranikunlabs/platform/devaigrant/DevAiGrantCli.java",
+                    "identity-transfer-tool/src/main/java/com/ranikunlabs/platform/identity/migration/IdentityTransferOperator.java"
                 )) {
-            "Platform Core must have exactly one service main in app and one operator CLI main; found $platformCoreMainClasses."
+            "Platform Core must have exactly one service main in app and only the registered operator mains (dev-ai-grant-cli, identity-transfer-tool); found $platformCoreMainClasses."
         }
     }
 }
