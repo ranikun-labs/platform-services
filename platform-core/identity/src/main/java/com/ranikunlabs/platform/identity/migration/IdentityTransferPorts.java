@@ -52,17 +52,14 @@ public final class IdentityTransferPorts {
         Optional<MigratedItem> get(Table table, String pk, String sk);
 
         /**
-         * 계정 소속 항목 전부. 계약: 키 종류와 무관하게 이 계정 것으로 판정되는 모든 항목을 돌려준다.
+         * 두 테이블을 끝까지 한 번씩 읽어 계정 UUID별 묶음을 돌려준다. 계정이 여럿이면 계정마다 조회하지 말고 이것을 한 번 쓴다.
+         * 계정 소속 항목 전부(묶음의 완전성 계약). 계약: 키 종류와 무관하게 이 계정 것으로 판정되는 모든 항목을 돌려준다.
          * 상태 항목은 실행 표식(xferRunId, xferWrittenVersion)을 포함한 모든 속성을 그대로 돌려준다.
          * 표식이 없으면 되돌리기는 그 계정을 건너뛴다(방어선. 실제 런타임 변경은 UpdateItem이라 표식을 남긴다).
          * 상태 항목(pk가 계정 UUID), ACCT# 키 항목(프로필·비밀번호 자격 증명·외부 계정 역참조),
          * 이메일 잠금 항목(pk가 EMAIL#&lt;HMAC&gt;, accountId 속성), LOGIN#&lt;로그인 ID&gt; 항목(accountId 속성),
          * accountId 속성을 가진 외부 계정 행(pk가 EXT#…), REVOKE_PENDING#&lt;계정 UUID&gt; 항목을 포함한다.
          * 외부 계정 행을 찾지 못하는 구현은 되돌리기를 적용하면 안 된다.
-         */
-
-        /**
-         * 두 테이블을 끝까지 한 번씩 읽어 계정 UUID별 묶음을 돌려준다. 계정이 여럿이면 계정마다 조회하지 말고 이것을 한 번 쓴다.
          * 계약: 키와 문자열 속성 어디에든 계정 UUID가 나오는 항목을 그 계정 묶음에 넣는다(EXT#·RT#처럼 키에 UUID가 없는 항목 포함).
          * 조회가 중간에 끊기면 예외다. 일부만 읽은 결과를 완전한 묶음처럼 돌려주면 안 된다.
          */
@@ -123,10 +120,6 @@ public final class IdentityTransferPorts {
     public static final class TransferException extends RuntimeException {
         public TransferException(String message) {
             super(message);
-        }
-
-        public TransferException(String message, Throwable cause) {
-            super(message, cause);
         }
     }
 }

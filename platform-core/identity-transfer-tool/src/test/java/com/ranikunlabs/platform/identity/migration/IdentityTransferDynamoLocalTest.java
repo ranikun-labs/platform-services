@@ -780,4 +780,68 @@ class IdentityTransferDynamoLocalTest {
         assertThat(DynamoIdentityTransferTarget.onlyConditionFailures(TransactionCanceledException.builder()
                 .message("x").cancellationReasons(List.of(reason("None"), reason("ConditionalCheckFailed"))).build())).isTrue();
     }
+
+    // ---- RPL-601 M1: 남은 항목 판정은 그 계정 자신의 상태 항목만 "상태 있음"으로 본다 ----
+
+    @Test
+    void leftoverOfADeletedAccountIsCountedEvenWhenAnotherAccountsStatusItemNamesItsUuid() {
+        Snapshot source = TransferTestFixtures.sample(); // ANN, BOB, CAROL
+        DynamoTransferTestTarget base = freshTarget();
+        IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        String bob = TransferTestFixtures.BOB.toString();
+        boolean[] leftover = {false};
+        DynamoDbClient hooked = instrument(new HashMap<>(), (request, real) -> {
+            if (deletesAccount(request, bob)) {
+                throw SdkClientException.create("injected delete failure");
+            }
+            TransactWriteItemsResponse response = real.transactWriteItems(request);
+            if (!leftover[0] && deletesAccount(request, annId())) {
+                leftover[0] = true;
+                putRaw(base.identityTableName(), Map.of("pk", sv("LEFTOVER#K"), "sk", sv("K"), "ref", sv(annId())));
+            }
+            return response;
+        }, null, null);
+        assertThatThrownBy(() -> new IdentityTransferRunner(TransferTestFixtures.KEYER, new MemorySource(source),
+                new DynamoIdentityTransferTarget(hooked, base.identityTableName(), base.statusTableName()),
+                new MemoryCheckpoint()).rollback(run.createdItems(), true))
+                .isInstanceOf(TransferException.class);
+        assertThat(leftover[0]).isTrue();
+        // BOB의 상태 항목 속성에 ANN의 UUID를 넣는다. BOB은 바뀐 것으로 건너뛰고, ANN 묶음에 BOB의 상태 항목이 섞인다.
+        client.updateItem(UpdateItemRequest.builder().tableName(base.statusTableName())
+                .key(Map.of("accountId", sv(bob)))
+                .updateExpression("SET peerRef = :a")
+                .expressionAttributeValues(Map.of(":a", sv(annId()))).build());
+        IdentityTransferRunner.RecoveryReport rerun = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .rollbackRun(run.report().runId(), new MemorySource(source), 2, true);
+        assertThat(rerun.rollback().accountsWithLeftoverItems()).isEqualTo(1);
+        assertThat(rerun.fullyRolledBack()).isFalse();
+    }
+
+    // ---- RPL-601 M2: 실제 삭제 경로에서 SDK 오류 문구에 든 값이 오류 메시지에 나오지 않는다 ----
+
+    @Test
+    void sdkErrorTextWithPersonalValuesDoesNotReachTheDeleteFailureMessage() {
+        Snapshot source = TransferTestFixtures.sample();
+        DynamoTransferTestTarget base = freshTarget();
+        IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        String leak = "email probe.person@example.test account " + annId() + " conn jdbc:postgresql://probe_user:probe_pw@db.example.test/identity";
+        DynamoDbClient hooked = instrument(new HashMap<>(), (request, real) -> {
+            if (deletesAccount(request, annId())) {
+                throw SdkClientException.create(leak);
+            }
+            return real.transactWriteItems(request);
+        }, null, null);
+        Throwable thrown = org.assertj.core.api.Assertions.catchThrowable(() -> new IdentityTransferRunner(
+                TransferTestFixtures.KEYER, new MemorySource(source), new DynamoIdentityTransferTarget(hooked,
+                base.identityTableName(), base.statusTableName()), new MemoryCheckpoint()).rollback(run.createdItems(), true));
+        assertThat(thrown).isInstanceOf(TransferException.class).hasMessageContaining("SdkClientException");
+        java.io.StringWriter sw = new java.io.StringWriter();
+        thrown.printStackTrace(new java.io.PrintWriter(sw));
+        assertThat(thrown.toString() + sw).doesNotContain("probe.person").doesNotContain(annId())
+                .doesNotContain("probe_pw");
+        assertThat(thrown.getCause()).isNull();
+        assertThat(thrown.getSuppressed()).isEmpty();
+    }
 }

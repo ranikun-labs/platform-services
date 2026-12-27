@@ -1,5 +1,19 @@
 package com.ranikunlabs.platform.identity.migration;
 
+import static org.mockito.Mockito.spy;
+
+import static org.mockito.Mockito.doThrow;
+
+import static org.mockito.Mockito.doCallRealMethod;
+
+import static org.mockito.ArgumentMatchers.anyString;
+
+import static org.mockito.ArgumentMatchers.anyList;
+
+import static org.mockito.ArgumentMatchers.anyInt;
+
+import static org.assertj.core.api.Assertions.catchThrowable;
+
 import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
@@ -1457,5 +1471,115 @@ class IdentityTransferRunnerTest {
             }
             saved = null;
         }
+    }
+
+    // ---- RPL-601 M2: 원래 예외는 원인으로 붙이지 않고, 메시지·스택·억제 예외에 값이 없어야 한다 ----
+
+    static final String LEAK_EMAIL = "probe.person@example.test";
+    static final String LEAK_CONN = "jdbc:postgresql://probe_user:probe_pw@db.example.test:5432/identity";
+
+    static String leakText() {
+        return "email " + LEAK_EMAIL + " account " + ANN + " conn " + LEAK_CONN;
+    }
+
+    /** 예외, 원인, 억제된 예외를 모두 따라가며 메시지와 스택 전체 문자열에 값이 없는지 본다. */
+    static void assertLeakFree(Throwable thrown) {
+        java.util.ArrayDeque<Throwable> queue = new java.util.ArrayDeque<>();
+        queue.add(thrown);
+        java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        while (!queue.isEmpty()) {
+            Throwable t = queue.poll();
+            if (!seen.add(t)) {
+                continue;
+            }
+            java.io.StringWriter sw = new java.io.StringWriter();
+            t.printStackTrace(new java.io.PrintWriter(sw));
+            String all = t + "\n" + sw;
+            assertThat(all).doesNotContain(LEAK_EMAIL).doesNotContain(ANN.toString())
+                    .doesNotContain(LEAK_CONN).doesNotContain("probe_pw");
+            if (t.getCause() != null) {
+                queue.add(t.getCause());
+            }
+            queue.addAll(java.util.Arrays.asList(t.getSuppressed()));
+        }
+        assertThat(thrown.getCause()).isNull();
+        assertThat(thrown.getSuppressed()).isEmpty();
+    }
+
+    @Test
+    void m2_sourceReadFailureKeepsNoValueAndNoCause() {
+        MemorySource src = spy(new MemorySource(sample()));
+        doThrow(new IllegalStateException(leakText())).when(src).readPage(anyString(), anyInt());
+        IdentityTransferRunner runner = new IdentityTransferRunner(KEYER, src, new MemoryTarget(), new MemoryCheckpoint());
+        Throwable thrown = catchThrowable(() -> runner.run(Options.write(VERSION)));
+        assertThat(thrown).isInstanceOf(TransferException.class).hasMessageContaining("IllegalStateException");
+        assertLeakFree(thrown);
+    }
+
+    @Test
+    void m2_rollbackRunSourceReadFailureKeepsNoValueAndNoCause() {
+        Snapshot s = sample();
+        MemoryTarget tgt = new MemoryTarget();
+        String runId = runIdOf(new IdentityTransferRunner(KEYER, new MemorySource(s), tgt, new MemoryCheckpoint())
+                .run(Options.write(VERSION)));
+        MemorySource src = spy(new MemorySource(s));
+        doThrow(new IllegalStateException(leakText())).when(src).readPage(anyString(), anyInt());
+        Throwable thrown = catchThrowable(() -> new IdentityTransferRunner(KEYER, src, tgt, new MemoryCheckpoint())
+                .rollbackRun(runId, src, 2, true));
+        assertThat(thrown).isInstanceOf(TransferException.class);
+        assertLeakFree(thrown);
+    }
+
+    @Test
+    void m2_writeFailureKeepsNoValueAndNoCause() {
+        MemoryTarget tgt = spy(new MemoryTarget());
+        doThrow(new IllegalStateException(leakText())).when(tgt).writeAllIfAbsent(anyList());
+        Throwable thrown = catchThrowable(() -> new IdentityTransferRunner(KEYER, new MemorySource(sample()), tgt,
+                new MemoryCheckpoint()).run(Options.write(VERSION)));
+        assertThat(thrown).isInstanceOf(TransferException.class);
+        assertLeakFree(thrown);
+    }
+
+    @Test
+    void m2_deleteFailureKeepsNoValueAndNoCause() {
+        Snapshot s = sample();
+        MemoryTarget tgt = new MemoryTarget();
+        IdentityTransferRunner.RunResult run = new IdentityTransferRunner(KEYER, new MemorySource(s), tgt,
+                new MemoryCheckpoint()).run(Options.write(VERSION));
+        MemoryTarget spyTarget = spy(tgt);
+        doThrow(new IllegalStateException(leakText())).when(spyTarget).deleteAccountGroupIfUnchanged(anyString(), anyList());
+        Throwable thrown = catchThrowable(() -> new IdentityTransferRunner(KEYER, new MemorySource(s), spyTarget,
+                new MemoryCheckpoint()).rollback(run.createdItems(), true));
+        assertThat(thrown).isInstanceOf(TransferException.class).hasMessageContaining("되돌리기 중단");
+        assertLeakFree(thrown);
+    }
+
+    @Test
+    void m2_deleteThenPostCheckScanFailureKeepsNoValueAndNoCause() {
+        Snapshot s = sample();
+        MemoryTarget tgt = new MemoryTarget();
+        IdentityTransferRunner.RunResult run = new IdentityTransferRunner(KEYER, new MemorySource(s), tgt,
+                new MemoryCheckpoint()).run(Options.write(VERSION));
+        MemoryTarget spyTarget = spy(tgt);
+        doThrow(new IllegalStateException(leakText())).when(spyTarget).deleteAccountGroupIfUnchanged(anyString(), anyList());
+        doCallRealMethod().doThrow(new IllegalStateException(leakText())).when(spyTarget).scanAccountGroups();
+        Throwable thrown = catchThrowable(() -> new IdentityTransferRunner(KEYER, new MemorySource(s), spyTarget,
+                new MemoryCheckpoint()).rollback(run.createdItems(), true));
+        assertThat(thrown).isInstanceOf(TransferException.class).hasMessageContaining("확인 실패(확인 스캔:");
+        assertLeakFree(thrown);
+    }
+
+    @Test
+    void m2_postApplyScanFailureKeepsNoValueAndNoCause() {
+        Snapshot s = sample();
+        MemoryTarget tgt = new MemoryTarget();
+        IdentityTransferRunner.RunResult run = new IdentityTransferRunner(KEYER, new MemorySource(s), tgt,
+                new MemoryCheckpoint()).run(Options.write(VERSION));
+        MemoryTarget spyTarget = spy(tgt);
+        doCallRealMethod().doThrow(new IllegalStateException(leakText())).when(spyTarget).scanAccountGroups();
+        Throwable thrown = catchThrowable(() -> new IdentityTransferRunner(KEYER, new MemorySource(s), spyTarget,
+                new MemoryCheckpoint()).rollback(run.createdItems(), true));
+        assertThat(thrown).isInstanceOf(TransferException.class).hasMessageContaining("되돌리기 뒤 확인 스캔 실패");
+        assertLeakFree(thrown);
     }
 }
