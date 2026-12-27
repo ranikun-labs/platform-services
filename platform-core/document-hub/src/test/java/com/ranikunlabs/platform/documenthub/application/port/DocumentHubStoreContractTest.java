@@ -134,7 +134,7 @@ public abstract class DocumentHubStoreContractTest {
     @Test
     void deletingDocumentFreesSpace() {
         Document document = document(category("메모").id(), "a", "b");
-        store().deleteDocument(account, document.id(), 1);
+        store().deleteDocument(account, document.id(), 1, NOW);
 
         assertThat(store().findDocument(account, document.id())).isEmpty();
         assertThat(store().findUsage(account)).isEqualTo(new StorageUsage(0, 0, 1, false));
@@ -151,7 +151,7 @@ public abstract class DocumentHubStoreContractTest {
 
         assertFails(VERSION_CONFLICT,
                 () -> store().updateDocument(update(document.id(), 1, contentChange("늦음"), LIMITS)));
-        assertFails(VERSION_CONFLICT, () -> store().deleteDocument(account, document.id(), 1));
+        assertFails(VERSION_CONFLICT, () -> store().deleteDocument(account, document.id(), 1, NOW));
         assertThat(store().findDocument(account, document.id()).orElseThrow().content()).isEqualTo("둘째");
 
         store().renameCategory(rename(category.id(), 1, "새 이름"));
@@ -186,7 +186,7 @@ public abstract class DocumentHubStoreContractTest {
 
         assertFails(CATEGORY_NOT_EMPTY, () -> store().deleteCategory(account, category.id(), 1));
         assertFails(CATEGORY_NOT_EMPTY, () -> store().deleteCategory(account, category.id(), 9));
-        store().deleteDocument(account, document.id(), 1);
+        store().deleteDocument(account, document.id(), 1, NOW);
         assertFails(VERSION_CONFLICT, () -> store().deleteCategory(account, category.id(), 9));
         store().deleteCategory(account, category.id(), 1);
         assertThat(store().findCategories(account)).isEmpty();
@@ -236,7 +236,7 @@ public abstract class DocumentHubStoreContractTest {
         store().updateDocument(update(document.id(), 3, contentChange("123456789"), lowered));
         assertFails(STORAGE_QUOTA_EXCEEDED,
                 () -> store().updateDocument(update(document.id(), 4, contentChange("1234567890"), lowered)));
-        store().deleteDocument(account, document.id(), 4);
+        store().deleteDocument(account, document.id(), 4, NOW);
         assertConsistent();
     }
 
@@ -293,7 +293,7 @@ public abstract class DocumentHubStoreContractTest {
     void replayAfterDeletionNeitherRevivesNorClaimsSuccess() {
         Category category = category("메모");
         Document document = store().createDocument(create(category.id(), "a", "b", "k", LIMITS)).value();
-        store().deleteDocument(account, document.id(), 1);
+        store().deleteDocument(account, document.id(), 1, NOW);
         assertFails(DOCUMENT_NOT_FOUND, () -> store().createDocument(create(category.id(), "a", "b", "k", LIMITS)));
 
         Category temporary = store().createCategory(create("임시", "k", LIMITS)).value();
@@ -328,7 +328,7 @@ public abstract class DocumentHubStoreContractTest {
         Category category = category("메모");
         Optional<Instant> until = Optional.of(NOW.plusSeconds(600));
         Document first = store().createDocument(create(category.id(), "a", "b", "k1", LIMITS, NOW, until)).value();
-        store().deleteDocument(account, first.id(), 1);
+        store().deleteDocument(account, first.id(), 1, NOW);
         assertThat(store().createDocument(create(category.id(), "a", "b", "k2", LIMITS, NOW, until)).replayed())
                 .isFalse();
         assertConsistent();
@@ -399,7 +399,7 @@ public abstract class DocumentHubStoreContractTest {
         assertThat(store().findUsage(stranger)).isEqualTo(StorageUsage.EMPTY);
         assertFails(DOCUMENT_NOT_FOUND, () -> store().updateDocument(
                 new UpdateDocumentCommand(stranger, document.id(), 1, change, LIMITS, NOW)));
-        assertFails(DOCUMENT_NOT_FOUND, () -> store().deleteDocument(stranger, document.id(), 1));
+        assertFails(DOCUMENT_NOT_FOUND, () -> store().deleteDocument(stranger, document.id(), 1, NOW));
         assertFails(CATEGORY_NOT_FOUND, () -> store().renameCategory(
                 new RenameCategoryCommand(stranger, category.id(), 1, DisplayText.categoryName("x"), NOW)));
         assertFails(CATEGORY_NOT_FOUND, () -> store().deleteCategory(stranger, category.id(), 1));
@@ -437,7 +437,7 @@ public abstract class DocumentHubStoreContractTest {
                 () -> store().updateDocument(update(document.id(), 9, contentChange("큰 내용"), storage(1))));
         assertFails(DOCUMENT_HUB_CLOSED,
                 () -> store().updateDocument(update(document.id(), 1, contentChange(""), LIMITS)));
-        assertFails(DOCUMENT_HUB_CLOSED, () -> store().deleteDocument(account, document.id(), 1));
+        assertFails(DOCUMENT_HUB_CLOSED, () -> store().deleteDocument(account, document.id(), 1, NOW));
         assertThat(store().findDocuments(account)).containsExactly(document);
         assertThat(store().findUsage(account).closed()).isTrue();
         assertConsistent();
@@ -613,7 +613,7 @@ public abstract class DocumentHubStoreContractTest {
                     case 6 -> store().updateDocument(update(documentId, version, contentChange(body), limits));
                     case 7 -> store().updateDocument(update(documentId, version, move(categoryId), limits));
                     case 8 -> store().updateDocument(update(documentId, version, titleChange("제목" + step), limits));
-                    default -> store().deleteDocument(account, documentId, version);
+                    default -> store().deleteDocument(account, documentId, version, NOW);
                 }
                 succeeded++;
             } catch (DocumentHubException expected) {

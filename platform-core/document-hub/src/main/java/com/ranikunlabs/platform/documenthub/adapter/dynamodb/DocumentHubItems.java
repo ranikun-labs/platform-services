@@ -14,6 +14,7 @@ import com.ranikunlabs.platform.documenthub.domain.StorageUsage;
 import com.ranikunlabs.platform.documenthub.domain.TitleNormalizer;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
@@ -64,15 +65,24 @@ final class DocumentHubItems {
 
     static final String CATEGORY_PREFIX = "CAT#";
     static final String DOCUMENT_PREFIX = "DOC#";
+    /** 이용자가 지운 문서의 표시. 제목과 본문을 담지 않는다(계약 §3.3, §10.1). */
+    static final String DELETED_PREFIX = "DEL#";
+    static final String DELETED_AT = "deletedAt";
 
     private static final String BODY_PREFIX = "BODY#";
     static final int CURRENT_SCHEMA_VERSION = 1;
+
+    /**
+     * 지움 표시를 두는 기간. 백업 보존 35일보다 길어야 복원 때 표시를 읽을 수 있다(계약 §10.1, DH-13).
+     * 값을 바꾸면 계약 §10.1과 복원 절차를 함께 고친다.
+     */
+    static final Duration DELETION_MARKER_RETENTION = Duration.ofDays(40);
 
     /** 구간이 끝난 뒤 요청 횟수를 더 두는 시간. 서버 시계가 조금 늦어도 세는 중에 지워지지 않게 한다. */
     private static final long REQUEST_COUNT_GRACE_SECONDS = 60;
 
     /** 항목의 {@code type} 값. 정렬 키의 앞부분과 같은 이름을 쓴다. */
-    enum Type { USAGE, CAT, CATNAME, DOC, BODY, IDEM, MCP_FP, RL }
+    enum Type { USAGE, CAT, CATNAME, DOC, BODY, IDEM, MCP_FP, DEL, RL }
 
     /** 멱등 키가 묶이는 동작. 같은 키라도 동작이 다르면 다른 기록이다. */
     enum Operation {
@@ -135,6 +145,10 @@ final class DocumentHubItems {
 
     static Map<String, AttributeValue> bodyKey(AccountId accountId, DocumentId documentId) {
         return key(accountId, BODY_PREFIX + documentId.value());
+    }
+
+    static Map<String, AttributeValue> deletionMarkerKey(AccountId accountId, DocumentId documentId) {
+        return key(accountId, DELETED_PREFIX + documentId.value());
     }
 
     static Map<String, AttributeValue> idempotencyKey(AccountId accountId, Operation operation, String keyHash) {
@@ -201,6 +215,17 @@ final class DocumentHubItems {
         item.put(SOURCE, s(document.source().name()));
         item.put(CREATED_AT, millis(document.createdAt()));
         item.put(UPDATED_AT, millis(document.updatedAt()));
+        return item;
+    }
+
+    /**
+     * 지움 표시. 속성은 이 목록뿐이다. 지운 시각은 서버가 정한 시각을 그대로 쓰고, {@code ttl}은 그 시각에 보존 기간을
+     * 더해 초로 올림한 값이다.
+     */
+    static Map<String, AttributeValue> deletionMarker(AccountId accountId, DocumentId documentId, Instant deletedAt) {
+        Map<String, AttributeValue> item = item(deletionMarkerKey(accountId, documentId), Type.DEL);
+        item.put(DELETED_AT, millis(deletedAt));
+        item.put(TTL, n(Math.ceilDiv(deletedAt.plus(DELETION_MARKER_RETENTION).toEpochMilli(), 1000L)));
         return item;
     }
 

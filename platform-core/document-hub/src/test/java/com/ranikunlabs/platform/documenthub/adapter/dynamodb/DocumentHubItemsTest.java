@@ -17,6 +17,7 @@ import com.ranikunlabs.platform.documenthub.domain.StorageUsage;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
@@ -99,6 +100,33 @@ class DocumentHubItemsTest {
         Map<String, AttributeValue> item = new HashMap<>(DocumentHubItems.document(ACCOUNT, DOCUMENT_ROW));
         item.put("titleNorm", s("older rule"));
         assertThat(DocumentHubItems.toDocument(item).document().title().normalized()).isEqualTo("older rule");
+    }
+
+    /** 지움 표시는 속성이 이 여섯 개뿐이다. 제목, 본문, 카테고리 이름을 넣으면 여기서 깨진다. */
+    @Test
+    void deletionMarkerHasOnlyTheContractAttributes() {
+        Instant deletedAt = Instant.ofEpochMilli(1_700_000_000_123L);
+        Map<String, AttributeValue> item = DocumentHubItems.deletionMarker(ACCOUNT, DOCUMENT_ID, deletedAt);
+        assertThat(item).isEqualTo(Map.of("pk", s(PK), "sk", s("DEL#" + DOCUMENT), "type", s("DEL"),
+                "schemaVersion", n(1), "deletedAt", n(1_700_000_000_123L),
+                "ttl", n(Math.ceilDiv(1_700_000_000_123L + 3_456_000_000L, 1000L))));
+        assertThat(item.keySet()).containsExactlyInAnyOrder("pk", "sk", "type", "schemaVersion", "deletedAt", "ttl");
+    }
+
+    /** ttl은 지운 시각 + 40일을 초로 올림한 값이다. 초 경계 앞뒤를 모두 본다. */
+    @Test
+    void deletionMarkerTtlRoundsUpFromTheDeletionPlusFortyDays() {
+        long fortyDaysMillis = 40L * 24 * 60 * 60 * 1000;
+        long exactSecond = 1_700_000_000_000L;
+        assertThat(DocumentHubItems.deletionMarker(ACCOUNT, DOCUMENT_ID, Instant.ofEpochMilli(exactSecond))
+                .get("ttl")).isEqualTo(n((exactSecond + fortyDaysMillis) / 1000));
+        for (long offset : new long[] {1, 999, 1000}) {
+            long deleted = exactSecond + offset;
+            long expected = Math.ceilDiv(deleted + fortyDaysMillis, 1000L);
+            assertThat(DocumentHubItems.deletionMarker(ACCOUNT, DOCUMENT_ID, Instant.ofEpochMilli(deleted))
+                    .get("ttl")).isEqualTo(n(expected));
+        }
+        assertThat(DocumentHubItems.DELETION_MARKER_RETENTION).isEqualTo(Duration.ofDays(40));
     }
 
     @Test

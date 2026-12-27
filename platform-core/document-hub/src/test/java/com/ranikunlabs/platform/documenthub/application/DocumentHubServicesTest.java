@@ -41,6 +41,7 @@ import static com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode.D
 import static com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode.INVALID_CURSOR;
 import static com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode.INVALID_REQUEST;
 import static com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode.TEMPORARILY_UNAVAILABLE;
+import static com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode.VERSION_CONFLICT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNullPointerException;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
@@ -56,6 +57,58 @@ class DocumentHubServicesTest {
     private final DocumentService documents = documents(UUID::randomUUID);
     private final SearchService search = new SearchService(store);
     private final UsageService usage = new UsageService(store, LIMITS);
+
+    // ---- 지움 표시(계약 §10.1)
+
+    @Test
+    void deletingLeavesOneMarkerWithTheServerTimeAndTheRepeatKeepsIt() {
+        CategoryId category = category("메모");
+        Document document = document(category, "지울 글");
+        clock.advance(Duration.ofSeconds(5));
+        Instant deletedAt = clock.instant();
+
+        documents.delete(account, document.id(), 1);
+
+        assertThat(store.deletionMarker(account, document.id())).contains(deletedAt);
+        clock.advance(Duration.ofMinutes(3));
+        // 다시 지우면 없는 문서로 답하고, 표시의 시각은 처음 값 그대로다.
+        assertFails(DOCUMENT_NOT_FOUND, () -> documents.delete(account, document.id(), 1));
+        assertThat(store.deletionMarker(account, document.id())).contains(deletedAt);
+    }
+
+    @Test
+    void deletingAnotherAccountsDocumentLeavesNoMarker() {
+        CategoryId category = category("메모");
+        Document document = document(category, "남의 글");
+        AccountId stranger = new AccountId(UUID.randomUUID());
+
+        assertFails(DOCUMENT_NOT_FOUND, () -> documents.delete(stranger, document.id(), 1));
+        assertThat(store.deletionMarker(stranger, document.id())).isEmpty();
+        assertThat(store.deletionMarker(account, document.id())).isEmpty();
+    }
+
+    @Test
+    void aFailedVersionCheckLeavesNoMarker() {
+        CategoryId category = category("메모");
+        Document document = document(category, "버전이 다른 글");
+
+        assertFails(VERSION_CONFLICT, () -> documents.delete(account, document.id(), 2));
+        assertThat(store.deletionMarker(account, document.id())).isEmpty();
+        assertThat(documents.get(account, document.id()).document().id()).isEqualTo(document.id());
+    }
+
+    @Test
+    void theMarkerIsInvisibleToUsageAndCategoryCounts() {
+        CategoryId category = category("메모");
+        Document document = document(category, "사라질 글");
+        documents.delete(account, document.id(), 1);
+
+        assertThat(usage.get(account)).isEqualTo(new UsageSummary(0, UsageState.EMPTY, 0, 1));
+        assertThat(categories.list(account)).singleElement().satisfies(found -> assertThat(found.documentCount())
+                .isZero());
+        assertThat(search.search(account, new Query(category, "사라질", null, null)).items()).isEmpty();
+        assertFails(DOCUMENT_NOT_FOUND, () -> documents.get(account, document.id()));
+    }
 
     // ---- 검색
 
