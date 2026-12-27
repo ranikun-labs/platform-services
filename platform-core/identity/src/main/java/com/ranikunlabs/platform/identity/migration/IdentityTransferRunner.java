@@ -41,9 +41,10 @@ import java.util.function.Supplier;
  *   <li>원천이 회수 상태인 계정은 대상 상태를 먼저 본다. 대상이 회수 상태가 아니면 "전환 차단"이고, 변환 이슈 코드는 사유에 함께 남긴다.</li>
  *   <li>원천 회수 계정은 회수 정보(revokedAfter, mcpRevokedAfter, REVOKE_PENDING#)를 모두 만들 수 있을 때만 쓴다.
  *       현재 변환기는 그 정보를 만들지 않으므로 새로 쓰지 않고 거절한다(추측 금지).</li>
- *   <li>실행 기록: 새로 쓴 계정마다 {@code XFER#<계정>} 항목(실행 id, 쓴 상태 버전, 항목 수, 도구 버전)을 같은 쓰기 호출에 넣는다.
- *       기록이 실패하면 계정 묶음도 써지지 않고 실행이 중단되므로, 기록 없이 이관 성공으로 답하지 않는다.
- *       기록에는 계정 값(이메일·해시·subject·로그인 ID)을 담지 않는다.</li>
+ *   <li>실행 표식: 새로 쓴 계정의 상태 항목에 실행 id({@code xferRunId})와 쓴 버전({@code xferWrittenVersion})을 속성으로 넣는다.
+ *       별도 항목을 만들지 않으므로 계정 삭제 도구가 모르는 행으로 보지 않고, 계정 삭제 때 함께 지워진다. 묶음 크기도 늘지 않는다.
+ *       표식에는 계정 값(이메일·해시·subject·로그인 ID)을 담지 않는다. 표식은 되돌리기 판정과 원자적 쓰기에만 쓴다.
+ *       계정 항목 묶음이 {@link #maxGroupItems}(기본 {@value #DEFAULT_MAX_GROUP_ITEMS})을 넘으면 그 계정은 쓰지 않고 {@code GROUP_TOO_LARGE}로 격리한다.</li>
  *   <li>되돌리기는 계정 단위다. 계정의 항목이 모두 이관 값과 같고(실행 기록 포함), 추가 항목과 회수 표식이 없을 때만 그 계정을 전부 지운다.
  *       조회와 삭제 사이에 바뀌면 조건부 삭제가 막고, 그 계정은 건너뛰어 결과에 드러낸다. 이미 지워진 계정은 {@code accountsAlreadyAbsent}로 센다.
  *       다른 실행의 기록이 붙은 계정은 실행 기록이 맞지 않아 건너뛴다.</li>
@@ -71,9 +72,12 @@ public final class IdentityTransferRunner {
     private static final String REVOKED = "REVOKED";
     private static final String REVOKE_PENDING = "REVOKE_PENDING#";
     private static final String ACCT = "ACCT#";
-    /** 실행 기록(계정마다 하나). 계정 항목 묶음과 같은 쓰기 호출에서 원자적으로 쓴다. pk는 XFER#계정UUID, sk는 RUN#실행id다. */
-    static final String RUN_RECORD_PREFIX = "XFER#";
-    static final String RUN_RECORD_SK_PREFIX = "RUN#";
+    /** 실행 표식 속성 이름. 상태 항목에만 붙는다. 런타임은 이름으로 읽으므로 모르는 속성을 무시한다. */
+    static final String RUN_ID_ATTR = "xferRunId";
+    static final String RUN_VERSION_ATTR = "xferWrittenVersion";
+    /** DynamoDB 한 트랜잭션의 최대 항목 수. 계정 묶음이 이보다 크면 그 계정은 쓰지 않는다. */
+    public static final int DEFAULT_MAX_GROUP_ITEMS = 100;
+    private static final String REASON_GROUP_TOO_LARGE = "GROUP_TOO_LARGE";
     private static final String REASON_REVOCATION_UNMAPPED = "REVOCATION_UNMAPPED";
     private static final String REASON_PLANNED_DUPLICATE = "PLANNED_DUPLICATE_KEY";
     private static final String REASON_SOURCE_ONLY_REVOKED = "SOURCE_ONLY_REVOKED";
@@ -205,14 +209,25 @@ public final class IdentityTransferRunner {
     private final Source source;
     private final Target target;
     private final CheckpointStore checkpoints;
+    private final int maxGroupItems;
 
     public IdentityTransferRunner(EmailIndexKeyer emailKeyer, Source source, Target target,
                                   CheckpointStore checkpoints) {
+        this(emailKeyer, source, target, checkpoints, DEFAULT_MAX_GROUP_ITEMS);
+    }
+
+    /** 묶음 상한을 바꾸는 생성자. 경계값 시험에만 쓴다. 운영 값은 {@link #DEFAULT_MAX_GROUP_ITEMS}다. */
+    IdentityTransferRunner(EmailIndexKeyer emailKeyer, Source source, Target target,
+                           CheckpointStore checkpoints, int maxGroupItems) {
         this.converter = new IdentityItemConverter(Objects.requireNonNull(emailKeyer, "emailKeyer"));
         this.verifier = new IdentityMigrationVerifier(emailKeyer);
         this.source = Objects.requireNonNull(source, "source");
         this.target = Objects.requireNonNull(target, "target");
         this.checkpoints = Objects.requireNonNull(checkpoints, "checkpoints");
+        if (maxGroupItems <= 0) {
+            throw new IllegalArgumentException("maxGroupItems must be positive");
+        }
+        this.maxGroupItems = maxGroupItems;
     }
 
     public RunResult run(Options options) {
@@ -378,6 +393,9 @@ public final class IdentityTransferRunner {
         long present = current.stream().filter(Optional::isPresent).count();
 
         if (present == 0) {
+            if (planned.size() > maxGroupItems) {
+                return new AccountResult(id, Outcome.REJECTED, List.of(REASON_GROUP_TOO_LARGE));
+            }
             if (sourceRevoked && !revocationComplete(planned)) {
                 return new AccountResult(id, Outcome.REJECTED, List.of(REASON_REVOCATION_UNMAPPED));
             }
@@ -393,9 +411,9 @@ public final class IdentityTransferRunner {
             if (writtenVersion == null) {
                 return new AccountResult(id, Outcome.REJECTED, List.of("STATUS_VERSION_MISSING"));
             }
-            // 실행 기록은 계정 묶음과 같은 쓰기 호출에 넣는다. 기록만 실패하거나 묶음만 써지는 일이 없다.
+            // 표식은 상태 항목에 함께 쓴다. 별도 항목이 없어서 묶음 크기가 늘지 않고 원자성도 그대로다.
             List<MigratedItem> group = new ArrayList<>(planned);
-            group.add(runRecord(id, runId, writtenVersion, planned.size(), options.toolVersion()));
+            group.set(statusIndex, planned.get(statusIndex).with(RUN_ID_ATTR, runId).with(RUN_VERSION_ATTR, writtenVersion));
             try {
                 target.writeAllIfAbsent(group);
             } catch (RuntimeException e) {
@@ -416,7 +434,8 @@ public final class IdentityTransferRunner {
         }
         boolean allEqual = present == planned.size();
         for (int i = 0; allEqual && i < planned.size(); i++) {
-            allEqual = current.get(i).isPresent() && current.get(i).get().equals(planned.get(i));
+            // 실행 표식은 내용이 아니므로 비교에서 뺀다. 표식이 없으면(런타임이 덮어씀) 같은 값이어도 아래 되돌리기에서 건너뛴다.
+            allEqual = current.get(i).isPresent() && withoutRunMarker(current.get(i).get()).equals(planned.get(i));
         }
         return new AccountResult(id, allEqual ? Outcome.ALREADY_LOADED : Outcome.MISMATCH, List.of());
     }
@@ -451,18 +470,9 @@ public final class IdentityTransferRunner {
         return status && pending;
     }
 
-    /** 계정마다 남기는 실행 기록. 버전·개수·도구 버전만 담고 계정 값(이메일·해시·subject·로그인 ID)은 담지 않는다. */
-    static MigratedItem runRecord(UUID id, String runId, Object writtenVersion, int itemCount, String toolVersion) {
-        Map<String, Object> attrs = new LinkedHashMap<>();
-        attrs.put("runId", runId);
-        attrs.put("writtenVersion", writtenVersion);
-        attrs.put("itemCount", (long) itemCount);
-        attrs.put("toolVersion", toolVersion);
-        return new MigratedItem(Table.IDENTITY, RUN_RECORD_PREFIX + id, RUN_RECORD_SK_PREFIX + runId, attrs);
-    }
-
-    static boolean isRunRecord(MigratedItem item) {
-        return item.pk() != null && item.pk().startsWith(RUN_RECORD_PREFIX);
+    /** 실행 표식을 뺀 항목. 내용 비교(이미 같음, 재비교)에 쓴다. */
+    static MigratedItem withoutRunMarker(MigratedItem item) {
+        return item.without(RUN_ID_ATTR).without(RUN_VERSION_ATTR);
     }
 
     static boolean isRevocationMarked(MigratedItem item) {
@@ -479,9 +489,6 @@ public final class IdentityTransferRunner {
     static String accountOf(MigratedItem item) {
         if (item.table() == Table.ACCOUNT_STATUS) {
             return item.pk();
-        }
-        if (isRunRecord(item)) {
-            return item.pk().substring(RUN_RECORD_PREFIX.length());
         }
         if (item.pk() != null && item.pk().startsWith(ACCT)) {
             return item.pk().substring(ACCT.length());

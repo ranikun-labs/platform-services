@@ -34,7 +34,9 @@ import java.util.UUID;
  * 라벨은 테이블과 키 접두(예: {@code IDENTITY/ACCT#/PROFILE})만 쓴다.
  *
  * <p>대상에만 있는 계정(원천에 없는 계정)은 {@link TargetReader#listAccountIds()}로 전부 열거해 {@code TARGET_ONLY_ACCOUNT}로 센다.
- * 열거가 끊기면 예외이고 보고서를 내지 않는다(일치로 답하지 않는다). 실행 기록({@code XFER#} 항목)은 원천 내용이 아니므로 내용 비교에서 뺀다.
+ * 열거가 끊기면 예외이고 보고서를 내지 않는다(일치로 답하지 않는다). 실행 표식({@code xferRunId} 등)은 원천 내용이 아니므로 내용 비교에서 뺀다.
+ * 재비교는 쓰기를 멈춘 상태에서만 판정한다. 상태·ACCT# 항목이 없는 고아 항목(예: 계정 없는 잠금 항목)은 찾지 못한다.
+ * 그래서 {@link RecheckReport#complete()}가 참이어도 고아 항목이 없다는 증명이 아니다.
  * 원천 총수는 개수만 비교한다. 실행 시작과 끝의 총수 비교는 개수 변화만 잡는다.
  */
 public final class IdentityFullRecheck {
@@ -125,15 +127,12 @@ public final class IdentityFullRecheck {
                     () -> target.get(item.table(), item.pk(), item.sk()));
             if (current.isEmpty()) {
                 increment(findings, "MISSING." + labelOf(item));
-            } else if (!current.get().equals(item)) {
+            } else if (!IdentityTransferRunner.withoutRunMarker(current.get()).equals(item)) {
                 increment(findings, "DIFFERS." + labelOf(item));
             }
         }
         List<MigratedItem> owned = IdentityTransferRunner.guarded("대상 조회", () -> target.queryAccountItems(id.toString()));
         for (MigratedItem item : owned) {
-            if (IdentityTransferRunner.isRunRecord(item)) {
-                continue;
-            }
             if (!plannedKeys.contains(keyOf(item))) {
                 increment(findings, "TARGET_ONLY." + labelOf(item));
             }

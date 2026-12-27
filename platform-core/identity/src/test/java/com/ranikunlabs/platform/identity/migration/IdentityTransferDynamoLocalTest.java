@@ -27,6 +27,7 @@ import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
 
 import java.net.ServerSocket;
@@ -107,7 +108,7 @@ class IdentityTransferDynamoLocalTest {
         MemoryTarget clean = new MemoryTarget();
         new IdentityTransferRunner(IdentityTransferRunnerTest.KEYER, new MemorySource(source), clean,
                 new MemoryCheckpoint()).run(Options.write(VERSION));
-        return IdentityTransferRunnerTest.withoutRunRecords(clean.store);
+        return IdentityTransferRunnerTest.withoutRunMarkers(clean.store);
     }
 
     @Test
@@ -118,7 +119,7 @@ class IdentityTransferDynamoLocalTest {
         RunResult first = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
         assertThat(first.report().count(Outcome.WRITTEN)).isEqualTo(3);
         assertThat(first.report().complete()).isTrue();
-        assertThat(IdentityTransferRunnerTest.withoutRunRecords(target.snapshot())).isEqualTo(expectedStore(source));
+        assertThat(IdentityTransferRunnerTest.withoutRunMarkers(target.snapshot())).isEqualTo(expectedStore(source));
         Map<String, MigratedItem> afterFirst = target.snapshot();
 
         RunResult rerun = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
@@ -126,7 +127,7 @@ class IdentityTransferDynamoLocalTest {
         assertThat(rerun.report().count(Outcome.ALREADY_LOADED)).isEqualTo(3);
         assertThat(rerun.report().complete()).isTrue();
         assertThat(target.snapshot()).isEqualTo(afterFirst);
-        assertThat(target.snapshot()).hasSize(20);
+        assertThat(target.snapshot()).hasSize(17);
     }
 
     @Test
@@ -145,7 +146,7 @@ class IdentityTransferDynamoLocalTest {
         assertThat(resumed.report().resumed()).isTrue();
         assertThat(resumed.report().readFromStart()).isFalse();
         assertThat(resumed.report().complete()).isTrue();
-        assertThat(IdentityTransferRunnerTest.withoutRunRecords(target.snapshot())).isEqualTo(expectedStore(source));
+        assertThat(IdentityTransferRunnerTest.withoutRunMarkers(target.snapshot())).isEqualTo(expectedStore(source));
     }
 
     @Test
@@ -157,12 +158,12 @@ class IdentityTransferDynamoLocalTest {
 
         IdentityTransferRunner.RollbackReport applied = r.rollback(written.createdItems(), true);
         assertThat(applied.accountsTargeted()).isEqualTo(3);
-        assertThat(applied.itemsTargeted()).isEqualTo(20);
+        assertThat(applied.itemsTargeted()).isEqualTo(17);
         assertThat(target.snapshot()).isEmpty();
 
         RunResult again = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
         assertThat(again.report().count(Outcome.WRITTEN)).isEqualTo(3);
-        assertThat(IdentityTransferRunnerTest.withoutRunRecords(target.snapshot())).isEqualTo(expectedStore(source));
+        assertThat(IdentityTransferRunnerTest.withoutRunMarkers(target.snapshot())).isEqualTo(expectedStore(source));
     }
 
     @Test
@@ -220,6 +221,28 @@ class IdentityTransferDynamoLocalTest {
         Map<String, MigratedItem> after = target.snapshot();
         assertThat(after).containsKey("ACCOUNT_STATUS|" + IdentityTransferRunnerTest.ANN + "|null");
         assertThat(after.get("ACCOUNT_STATUS|" + IdentityTransferRunnerTest.ANN + "|null").attribute("version")).isEqualTo(7L);
+    }
+
+    @Test
+    void rollbackRefusesWhenRevocationAttributeAppearsBetweenCheckAndDeleteOnRealEngine() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        DynamoTransferTestTarget target = freshTarget();
+        IdentityTransferRunner r = runner(new MemorySource(source), target, new MemoryCheckpoint());
+        RunResult written = r.run(Options.write(VERSION));
+        // 조회 뒤 삭제 직전에 ANN 상태에 회수 속성이 붙는다(런타임 회수 경로). 조건식이 삭제를 막아야 한다.
+        target.beforeDeleteTransact = () -> {
+            client.updateItem(UpdateItemRequest.builder().tableName(statusTableName(target))
+                    .key(Map.of("accountId", s(IdentityTransferRunnerTest.ANN.toString())))
+                    .updateExpression("SET revokedAfter = :v")
+                    .expressionAttributeValues(Map.of(":v", n(1_700_000_400L))).build());
+            target.beforeDeleteTransact = () -> { };
+        };
+
+        IdentityTransferRunner.RollbackReport applied = r.rollback(written.createdItems(), true);
+
+        assertThat(applied.accountsSkippedChanged()).isEqualTo(1);
+        assertThat(applied.accountsTargeted()).isEqualTo(2);
+        assertThat(target.snapshot()).containsKey("ACCOUNT_STATUS|" + IdentityTransferRunnerTest.ANN + "|null");
     }
 
     private static RecheckReport recheck(Snapshot source, DynamoTransferTestTarget target) {
