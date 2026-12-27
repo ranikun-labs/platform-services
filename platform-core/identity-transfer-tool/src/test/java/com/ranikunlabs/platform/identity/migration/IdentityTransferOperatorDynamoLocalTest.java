@@ -8,6 +8,7 @@ import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferOperator.Deps;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.InvocationTargetException;
@@ -16,7 +17,9 @@ import java.net.ServerSocket;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import java.util.function.Predicate;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -302,5 +305,145 @@ class IdentityTransferOperatorDynamoLocalTest {
         assertThat(run(deps, out, err, args)).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
         assertThat(deps.sourceCalls.get()).isZero();
         assertThat(err.toString()).contains("ARN");
+    }
+
+    /** 쓰기 메서드를 셈하는 클라이언트. 재비교는 쓰기가 0건이어야 한다. */
+    static DynamoDbClient writeCountingClient(AtomicInteger writes) {
+        return (DynamoDbClient) Proxy.newProxyInstance(IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
+                new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
+                    String name = method.getName();
+                    if (name.equals("transactWriteItems") || name.equals("putItem") || name.equals("updateItem")
+                            || name.equals("deleteItem") || name.equals("batchWriteItem")) {
+                        writes.incrementAndGet();
+                    }
+                    try {
+                        return method.invoke(client, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+    }
+
+    /** 재비교: 적재 뒤 일치하면 0, 항목 하나를 바꾸면 1로 끝나고, 쓰기는 0건이다(설계 4.4, G-6). */
+    @Test
+    void recompareIsReadOnlyAndExitsOneAfterOneItemChanges() {
+        String rehearsal = "44";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        IdentityTransferOperator.Names names = IdentityTransferOperator.namesFor(IdentityTransferOperator.Env.STAGING, rehearsal);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isZero();
+
+        AtomicInteger writes = new AtomicInteger();
+        out.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), writeCountingClient(writes)), out, err,
+                split(rehearsal, "recompare"))).as(err.toString() + out).isZero();
+        assertThat(writes.get()).isZero();
+        assertThat(out.toString()).contains("재비교 완료(일치)");
+
+        client.updateItem(software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest.builder()
+                .tableName(names.accountStatus())
+                .key(java.util.Map.of("accountId", AttributeValue.builder().s(TransferTestFixtures.ANN.toString()).build()))
+                .updateExpression("SET accountStatus = :v")
+                .expressionAttributeValues(java.util.Map.of(":v", AttributeValue.builder().s("CHANGED").build()))
+                .build());
+        out.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "recompare"))).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+        assertThat(out.toString()).contains("재비교 미완료");
+    }
+
+    /** 옮길 수 없는 원천 계정이 있으면 적재는 미완료(종료 1)로 끝난다. */
+    @Test
+    void loadWithAnUnconvertibleSourceAccountExitsOne() {
+        String rehearsal = "45";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot base = TransferTestFixtures.sample();
+        List<IdentityMigrationModel.ExternalRow> externals = new ArrayList<>(base.externals());
+        externals.add(new IdentityMigrationModel.ExternalRow(TransferTestFixtures.ANN, "finance-reference", "synthetic-sub-x", 1L));
+        Snapshot broken = new Snapshot(base.accounts(), base.credentials(), externals);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(broken), client), out, err,
+                split(rehearsal, "load", "--confirm-write"));
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+        assertThat(out.toString()).contains("적재 미완료");
+    }
+
+    /** 되돌리기가 완료되지 않으면(원천에 없는 계정의 표식을 확인하지 못함) 종료 1이다. */
+    @Test
+    void rollbackThatDoesNotCompleteExitsOne() {
+        String rehearsal = "46";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isZero();
+        List<String> ids = runIdsFrom(out.toString());
+
+        Snapshot reduced = new Snapshot(source.accounts().stream()
+                .filter(a -> !a.id().equals(TransferTestFixtures.CAROL)).toList(),
+                source.credentials(), source.externals());
+        out.reset();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(reduced), client), out, err,
+                split(rehearsal, "rollback", "--run-ids", String.join(",", ids), "--confirm-rollback"));
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+        assertThat(out.toString()).contains("되돌리기 미완료");
+    }
+
+    /** 비밀값은 출력과 예외에 나오지 않는다. 형식이 틀린 키 값도 값을 되풀이하지 않는다. */
+    @Test
+    void secretValuesNeverReachOutputOrErrors() {
+        String rehearsal = "47";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        String sentinelPassword = "SENTINEL-PASSWORD-7d1f";
+        String sentinelUrl = "jdbc:postgresql://127.0.0.1:1/sentinel-db";
+        java.util.Map<String, String> env = new java.util.HashMap<>();
+        env.put("IDENTITY_TRANSFER_SOURCE_JDBC_URL", sentinelUrl);
+        env.put("IDENTITY_TRANSFER_SOURCE_USER", "sentinel-user");
+        env.put("IDENTITY_TRANSFER_SOURCE_PASSWORD", sentinelPassword);
+        env.put("IDENTITY_TRANSFER_EMAIL_KEY_ID", "sentinel-key-id");
+        env.put("IDENTITY_TRANSFER_EMAIL_KEY", "SENTINEL-NOT-BASE64!!");
+        IdentityTransferOperator.Deps real = IdentityTransferOperator.awsDeps(env);
+        IdentityTransferOperator.Deps deps = new IdentityTransferOperator.Deps() {
+            @Override
+            public DynamoDbClient dynamo(String region) {
+                return client;
+            }
+
+            @Override
+            public Source openSource() {
+                return real.openSource();
+            }
+
+            @Override
+            public com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer keyer() {
+                return real.keyer();
+            }
+        };
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = run(deps, out, err, split(rehearsal, "check"));
+        assertThat(code).isNotEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
+        String all = out.toString() + err.toString();
+        assertThat(all).doesNotContain("SENTINEL").doesNotContain("sentinel-db").doesNotContain("127.0.0.1");
+    }
+
+    /** 엔드포인트는 빌더에 고정한다. 환경 변수로 다른 주소를 줘도 DynamoDB 클라이언트는 고정 주소를 쓴다. */
+    @Test
+    void dynamoEndpointIsPinnedAgainstEnvironmentOverrides() {
+        IdentityTransferOperator.Deps deps = IdentityTransferOperator.awsDeps(java.util.Map.of(
+                "AWS_ENDPOINT_URL", "http://127.0.0.1:1", "AWS_ENDPOINT_URL_DYNAMODB", "http://127.0.0.1:1"));
+        try (DynamoDbClient pinned = deps.dynamo(REGION)) {
+            assertThat(pinned.serviceClientConfiguration().endpointOverride())
+                    .isEqualTo(Optional.of(URI.create("https://dynamodb." + REGION + ".amazonaws.com")));
+        }
     }
 }
