@@ -535,6 +535,65 @@ SDK가 이 취소를 자동 재시도하는지는 `TransactionCanceledException`
 - 스캔이 SDK 재시도를 소진하면 실행이 멈춘다(fail closed). 재실행으로 이어 간다.
 - 실제 DynamoDB의 용량 동작(온디맨드 확장과 burst)은 로컬 시험으로 확인할 수 없다. 로컬 DynamoDB는 용량 제한이 없다.
 
+### 3.19 Finance 이용 자격 이관 (RPL-565 G-7)
+
+- 상태: 구현(기본 판정 "모름"으로 거부). 실제 회수 목록 읽기는 미구현이며 O-28 결정 뒤에 넣는다. 원천·운영 시험은 NOT_RUN.
+- 근거 정본: 항목 모양은 회원 서비스 코드가 정본이다. `DynamoFinanceEntitlementGrantAdapter.java`(부여 항목: `state`·`grantedAt`·`source`), `DynamoFinanceEnrollmentAdapter.java`(읽기: `state`가 정확히 `GRANTED`일 때만 참), `DynamoFinanceConsentAdapter.java`(상태 전환). 부록 R.2는 이 저장소에 없고 인증 계약 쪽 문서다. 이 절은 부록 R.2의 O-19 결정(`ACCT#<id>` / `ENT#FINANCE_HARNESS`)을 따르되, 항목 속성은 위 코드를 따른다.
+- 원천: `external_identities`의 `provider = 'finance-reference'` 행. 이 행은 외부 로그인 계정이 아니라 Finance 이용 자격이다.
+
+**항목 모양 (코드 기준)**
+
+| 속성 | 값 | 근거 |
+| --- | --- | --- |
+| pk | `ACCT#<계정 UUID>` | 읽기 코드 `DynamoFinanceEnrollmentAdapter` |
+| sk | `ENT#FINANCE_HARNESS` | 읽기 코드 `ENTITLEMENT_SK` |
+| state | `GRANTED` 또는 `REVOKED` | 읽기 코드는 `GRANTED`만 참으로 본다 |
+| grantedAt | 원천 `created_at`의 floor(epoch 초), Number | 부여 코드의 `grantedAt`과 같은 형식. 원천에 부여 시각이 없어 생성 시각을 쓴다(추정) |
+| grantedAtMicros | 원천 `created_at` 마이크로초, Number | 시각 정밀도 규칙(§2.1)과 같다. 역변환이 이 값을 읽는다 |
+| source | `finance-reference` | 부여 코드가 `operator`를 쓰고, 이전 행은 `finance-reference`로 구분한다(`DynamoFinanceEntitlementGrantAdapter.GRANT_SOURCE` 주석) |
+
+- 원천 행의 `provider_subject`는 계정 UUID 문자열과 같아야 한다. 값이 다르면 옮기지 않는다.
+
+**판정 입력 (회수 목록)**
+
+- 입력은 인터페이스 `IdentityFinanceEntitlement.RevocationSource`로만 받는다. 답은 세 가지다.
+  - `REVOKED`: 회수됨 → 항목 `state = REVOKED`로 쓴다.
+  - `NOT_REVOKED`: 회수 아님 → 항목 `state = GRANTED`로 쓴다.
+  - `UNKNOWN`: 모름 → 그 계정을 쓰지 않고 `FINANCE_REVOCATION_UNKNOWN`으로 거부한다.
+- 기본 구현(생성자를 바꾸지 않은 호출)은 모든 계정에 `UNKNOWN`을 돌려준다. 실행 명령도 기본값이 `UNKNOWN`이다. 그래서 회수 목록 없이 `GRANTED`로 옮기는 경로가 없다.
+- 전체 결과는 거부가 하나라도 있으면 미완료다(`complete()`가 거짓).
+
+**사유 코드 (이 절이 추가한 것)**
+
+| 코드 | 뜻 | 처리 |
+| --- | --- | --- |
+| `FINANCE_REVOCATION_UNKNOWN` | 회수 판정이 `UNKNOWN`이다 | 계정 전체 거부(쓰기 0건) |
+| `FINANCE_SUBJECT_MISMATCH` | `provider_subject`가 계정 UUID와 다르다 | 계정 전체 격리(쓰기 0건) |
+| `FINANCE_DUPLICATE` | 한 계정에 `finance-reference` 행이 둘 이상이다 | 계정 전체 격리. 어느 행이 맞는지 정할 근거가 없어 안전한 쪽으로 멈춘다 |
+| `FINANCE_REVOKED_NOT_RESTORED` | 역변환에서 `state = REVOKED` 항목을 만났다 | 역변환에서 계정 제외. 회수된 자격을 되살리지 않는다 |
+
+- 알 수 없는 다른 provider는 지금처럼 `UNKNOWN_ENUM`으로 거부한다.
+
+**규칙**
+
+1. `GRANTED` 판정은 회수 목록을 읽은 결과가 `NOT_REVOKED`일 때만 쓴다.
+2. 되돌리기는 이관이 쓴 항목만 지운다. 기대 값과 다른 항목(회원 서비스가 `state`를 바꾼 경우 포함)이 있으면 그 계정을 건너뛴다. 이는 기존 조건부 삭제(§3.5)가 모든 기대 속성을 비교하므로 자동으로 성립한다.
+3. 역변환은 `REVOKED` 자격을 `external_identities`로 복원하지 않는다. `GRANTED`만 `finance-reference` 외부 행으로 되돌린다.
+4. 검증기는 수락된 계정의 자격 항목을 다시 판정한다. 판정 `UNKNOWN`이면 실패, `state`가 판정과 다르면 실패다.
+5. 트랜잭션 항목 수: 자격 항목은 계정 묶음에 1개 더해진다. 묶음 상한(§3.13, 기본 100)은 기존처럼 묶음 전체 항목 수로 본다.
+
+**운영 적재 전에 할 일 (O-28 뒤)**
+
+- O-28(회수 목록의 위치, 완전성 확인 방법, 조회 방법)이 정해지면 `IdentityFinanceEntitlement.RevocationSource` 구현을 넣는다. 목록을 완전하게 읽지 못하면 `UNKNOWN`을 돌려준다.
+- 목록이 완전한지 확인하는 방법이 없으면 `UNKNOWN`으로 둔다. "빈 목록을 회수 없음으로 볼지"는 O-28의 결정 사항이며, 이 절은 추측하지 않는다.
+- 회원 서비스 읽기 시험(`FinanceEntitlementReadShapeTest`, 로컬 DynamoDB 인메모리)은 이관 항목을 `DynamoFinanceEnrollmentAdapter`로 읽어 GRANTED는 참, REVOKED는 거짓임을 확인한다. 운영 테이블에서는 NOT_RUN이다.
+
+**한계**
+
+- 회수 목록이 없으므로 `GRANTED`로 옮긴 계정은 0건이다. 실제 Finance 자격이 있는 계정은 전부 거부된다.
+- `grantedAt`은 원천 `created_at`이다. 실제 부여 시각이 아니다.
+- 역변환에서 `REVOKED` 계정은 제외되므로 재비교가 완료되지 않는다. 회수 자격이 있는 계정은 이관 완료로 볼 수 없다.
+
 ## 4. M2 시험 목록과 통과 기준
 
 | 번호 | 시험 | 통과 기준 | 상태 |

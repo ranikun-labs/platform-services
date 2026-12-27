@@ -253,8 +253,17 @@ public final class IdentityTransferRunner {
     /** 묶음 상한을 바꾸는 생성자. 경계값 시험에만 쓴다. 운영 값은 {@link #DEFAULT_MAX_GROUP_ITEMS}다. */
     IdentityTransferRunner(EmailIndexKeyer emailKeyer, Source source, Target target,
                            RunStore checkpoints, int maxGroupItems) {
-        this.converter = new IdentityItemConverter(Objects.requireNonNull(emailKeyer, "emailKeyer"));
-        this.verifier = new IdentityMigrationVerifier(emailKeyer);
+        this(emailKeyer, source, target, checkpoints, maxGroupItems, IdentityFinanceEntitlement.UNKNOWN_SOURCE);
+    }
+
+    /**
+     * Finance 자격의 회수 판정을 주입하는 생성자(RPL-565 G-7). 운영 실행 명령은 판정을 주입하지 않으므로 기본 "모름"이다.
+     * 회수 목록을 읽는 구현이 생기기 전까지 Finance 행이 있는 계정은 거부된다(계약 §3.19).
+     */
+    IdentityTransferRunner(EmailIndexKeyer emailKeyer, Source source, Target target,
+                           RunStore checkpoints, int maxGroupItems, IdentityFinanceEntitlement.RevocationSource revocations) {
+        this.converter = new IdentityItemConverter(Objects.requireNonNull(emailKeyer, "emailKeyer"), revocations);
+        this.verifier = new IdentityMigrationVerifier(emailKeyer, revocations);
         this.source = Objects.requireNonNull(source, "source");
         this.target = Objects.requireNonNull(target, "target");
         this.checkpoints = Objects.requireNonNull(checkpoints, "checkpoints");

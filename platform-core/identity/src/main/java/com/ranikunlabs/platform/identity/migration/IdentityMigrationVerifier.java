@@ -2,6 +2,8 @@ package com.ranikunlabs.platform.identity.migration;
 
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
+import com.ranikunlabs.platform.identity.migration.IdentityFinanceEntitlement.RevocationSource;
+import com.ranikunlabs.platform.identity.migration.IdentityFinanceEntitlement.Verdict;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Code;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ConversionResult;
@@ -37,9 +39,16 @@ import java.util.UUID;
 public final class IdentityMigrationVerifier {
 
     private final EmailIndexKeyer emailKeyer;
+    private final RevocationSource revocations;
 
+    /** 회수 판정은 모름으로 둔다. 수락된 Finance 계정은 검증에서 실패한다(계약 §3.19). */
     public IdentityMigrationVerifier(EmailIndexKeyer emailKeyer) {
+        this(emailKeyer, IdentityFinanceEntitlement.UNKNOWN_SOURCE);
+    }
+
+    public IdentityMigrationVerifier(EmailIndexKeyer emailKeyer, RevocationSource revocations) {
         this.emailKeyer = IdentityMigrationGuards.requireRuntimeKeyer(emailKeyer);
+        this.revocations = Objects.requireNonNull(revocations, "revocations");
     }
 
     public VerificationReport verify(Snapshot source, ConversionResult result) {
@@ -96,9 +105,30 @@ public final class IdentityMigrationVerifier {
             checkAccount(account, credentials.get(account.id()), byKey, emailLocksByAccount, out);
         }
 
+        Map<UUID, Integer> financeCount = new HashMap<>();
+        for (ExternalRow external : source.externals()) {
+            if (IdentityFinanceEntitlement.isFinance(external) && result.acceptedAccountIds().contains(external.accountId())) {
+                financeCount.merge(external.accountId(), 1, Integer::sum);
+            }
+        }
+        for (Map.Entry<UUID, Integer> entry : financeCount.entrySet()) {
+            if (entry.getValue() > 1) {
+                out.add(Issue.of(Code.FINANCE_DUPLICATE, "external_identities.provider", entry.getKey().toString()));
+            }
+        }
+
         int usableExternal = 0;
+        int financeItems = 0;
         for (ExternalRow external : source.externals()) {
             if (!result.acceptedAccountIds().contains(external.accountId())) {
+                continue;
+            }
+            if (IdentityFinanceEntitlement.isFinance(external)) {
+                // Finance 자격은 외부 로그인 항목이 아니다. 회수 판정과 항목 상태를 다시 맞춰 본다.
+                financeItems++;
+                if (financeCount.getOrDefault(external.accountId(), 0) == 1) {
+                    checkFinance(external, byKey, out);
+                }
                 continue;
             }
             // 수락 계정의 외부 계정은 검증기가 provider·subject를 다시 판정한다(변환기 판정을 그대로 믿지 않는다).
@@ -114,8 +144,35 @@ public final class IdentityMigrationVerifier {
             checkExternal(external, byKey, out);
         }
 
-        checkCounts(result, acceptedCount, usableExternal, out);
+        checkCounts(result, acceptedCount, usableExternal, financeItems, out);
         return new VerificationReport(out);
+    }
+
+    /**
+     * Finance 자격 한 건을 다시 판정한다. 판정이 모름이면 실패, 항목 상태가 판정과 다르면 실패다.
+     * 판정은 주입된 {@link RevocationSource}가 낸다. 변환기의 결과를 그대로 믿지 않는다.
+     */
+    private void checkFinance(ExternalRow external, Map<String, List<MigratedItem>> byKey, List<Issue> out) {
+        String owner = external.accountId().toString();
+        if (!owner.equals(external.providerSubject())) {
+            out.add(Issue.of(Code.FINANCE_SUBJECT_MISMATCH, "provider_subject", owner));
+        }
+        Verdict verdict = revocations.verdictFor(external.accountId());
+        String expectedState = IdentityFinanceEntitlement.stateOf(verdict == null ? Verdict.UNKNOWN : verdict);
+        if (expectedState == null) {
+            out.add(Issue.of(Code.FINANCE_REVOCATION_UNKNOWN, IdentityFinanceEntitlement.SK, owner));
+            return;
+        }
+        MigratedItem item = find(byKey, Table.IDENTITY, "ACCT#" + owner, IdentityFinanceEntitlement.SK);
+        if (item == null) {
+            out.add(Issue.of(Code.MISSING_ITEM, "ENT#", owner));
+            return;
+        }
+        checkEquals(out, owner, item, IdentityFinanceEntitlement.STATE, expectedState);
+        checkEquals(out, owner, item, IdentityFinanceEntitlement.SOURCE_ATTRIBUTE, IdentityFinanceEntitlement.SOURCE);
+        long micros = external.createdAtMicros();
+        checkEquals(out, owner, item, IdentityFinanceEntitlement.GRANTED_AT, IdentityItemConverter.floorSeconds(micros));
+        checkEquals(out, owner, item, IdentityFinanceEntitlement.GRANTED_AT_MICROS, micros);
     }
 
     private void checkAccount(AccountRow account, CredentialRow credential, Map<String, List<MigratedItem>> byKey,
@@ -219,10 +276,12 @@ public final class IdentityMigrationVerifier {
         }
     }
 
-    private static void checkCounts(ConversionResult result, int acceptedCount, int usableExternal, List<Issue> out) {
+    private static void checkCounts(ConversionResult result, int acceptedCount, int usableExternal, int financeItems,
+                                    List<Issue> out) {
         long identityItems = result.items().stream().filter(i -> i.table() == Table.IDENTITY).count();
         long statusItems = result.items().stream().filter(i -> i.table() == Table.ACCOUNT_STATUS).count();
-        if (identityItems != 4L * acceptedCount + 2L * usableExternal) {
+        // Finance 자격은 계정당 항목 1개다(외부 로그인의 정방향·역참조 2개와 다르다).
+        if (identityItems != 4L * acceptedCount + 2L * usableExternal + financeItems) {
             out.add(Issue.of(Code.COUNT_MISMATCH, "identity", new String[0]));
         }
         if (statusItems != acceptedCount) {

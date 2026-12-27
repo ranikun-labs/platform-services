@@ -244,6 +244,55 @@ class IdentityTransferDynamoLocalTest {
     }
 
     @Test
+    void rollbackSkipsFinanceEntitlementChangedByMemberServiceAndDoesNotReviveIt() {
+        Snapshot base = TransferTestFixtures.sample();
+        List<ExternalRow> rows = new java.util.ArrayList<>(base.externals());
+        rows.add(new ExternalRow(TransferTestFixtures.ANN, IdentityFinanceEntitlement.PROVIDER,
+                TransferTestFixtures.ANN.toString(), 1_700_000_300_500_000L));
+        Snapshot source = new Snapshot(base.accounts(), base.credentials(), rows);
+        DynamoTransferTestTarget target = freshTarget();
+        IdentityTransferRunner r = new IdentityTransferRunner(TransferTestFixtures.KEYER, new MemorySource(source), target,
+                new MemoryCheckpoint(), IdentityTransferRunner.DEFAULT_MAX_GROUP_ITEMS, id -> IdentityFinanceEntitlement.Verdict.NOT_REVOKED);
+        RunResult written = r.run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+        String entitlementKey = "IDENTITY|ACCT#" + TransferTestFixtures.ANN + "|ENT#FINANCE_HARNESS";
+        assertThat(target.snapshot()).containsKey(entitlementKey);
+        // 회원 서비스가 조회와 삭제 사이에 자격을 회수로 바꾼다. 되돌리기는 이 계정을 건너뛰고 REVOKED를 되살리지 않는다.
+        target.beforeDeleteTransact = () -> {
+            client.putItem(PutItemRequest.builder().tableName(identityTableName(target)).item(Map.of(
+                    "pk", s("ACCT#" + TransferTestFixtures.ANN), "sk", s("ENT#FINANCE_HARNESS"),
+                    "state", s("REVOKED"), "grantedAt", n(1_700_000_300L),
+                    "grantedAtMicros", n(1_700_000_300_500_000L), "source", s("finance-reference"))).build());
+            target.beforeDeleteTransact = () -> { };
+        };
+
+        IdentityTransferRunner.RollbackReport applied = r.rollback(written.createdItems(), true);
+
+        assertThat(applied.accountsSkippedChanged()).isEqualTo(1);
+        assertThat(target.snapshot().get(entitlementKey).attribute("state")).isEqualTo("REVOKED");
+    }
+
+    @Test
+    void financeRowWithoutRevocationListIsRejectedWithReasonAndItsAccountWritesNothing() {
+        Snapshot base = TransferTestFixtures.sample();
+        List<ExternalRow> rows = new java.util.ArrayList<>(base.externals());
+        rows.add(new ExternalRow(TransferTestFixtures.ANN, IdentityFinanceEntitlement.PROVIDER,
+                TransferTestFixtures.ANN.toString(), 1_700_000_300_500_000L));
+        Snapshot source = new Snapshot(base.accounts(), base.credentials(), rows);
+        DynamoTransferTestTarget target = freshTarget();
+        IdentityTransferRunner r = runner(new MemorySource(source), target, new MemoryCheckpoint());
+
+        RunResult result = r.run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+
+        assertThat(result.report().complete()).isFalse();
+        assertThat(result.report().results()).anySatisfy(a -> {
+            assertThat(a.accountId()).isEqualTo(TransferTestFixtures.ANN);
+            // 같은 계정의 google 외부 행은 기존 규칙대로 REJECTED_PARENT가 붙는다.
+            assertThat(a.reasons()).contains("FINANCE_REVOCATION_UNKNOWN");
+        });
+        assertThat(target.snapshot().keySet()).noneMatch(k -> k.contains("ENT#FINANCE_HARNESS"));
+    }
+
+    @Test
     void rollbackRefusesWhenRevocationAttributeAppearsBetweenCheckAndDeleteOnRealEngine() {
         Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget target = freshTarget();

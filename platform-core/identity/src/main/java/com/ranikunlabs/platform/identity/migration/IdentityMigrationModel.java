@@ -127,7 +127,15 @@ public final class IdentityMigrationModel {
         /** 외부 계정 정방향과 역참조의 accountId가 다르다. */
         EXT_BACKREF_MISMATCH,
         /** 테이블별 항목 수가 원천에서 기대한 수와 다르다. */
-        COUNT_MISMATCH
+        COUNT_MISMATCH,
+        /** Finance 자격의 회수 판정이 모름이다. 회수 목록이 없으면 GRANTED로 옮기지 않는다(계약 §3.19). */
+        FINANCE_REVOCATION_UNKNOWN,
+        /** Finance 자격 행의 provider_subject가 계정 UUID와 다르다. */
+        FINANCE_SUBJECT_MISMATCH,
+        /** 한 계정에 Finance 자격 행이 둘 이상이다. */
+        FINANCE_DUPLICATE,
+        /** 역변환에서 회수된 Finance 자격을 만났다. 되살리지 않고 계정을 제외한다. */
+        FINANCE_REVOKED_NOT_RESTORED
     }
 
     /**
