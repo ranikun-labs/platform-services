@@ -1,12 +1,19 @@
 // Operator-only DynamoDB transfer target for the identity migration (RPL-601). This module is not composed by the app
-// module, has no application plugin, no mainClass, no bootJar, and no Spring Bean. The service artifact therefore
-// does not contain DynamoIdentityTransferTarget, whose Scan, Query and Delete calls the identity Lambda role must not
-// have. Table names and the client are injected by the caller. Run it only from an operator session.
-// JdbcIdentitySource (RPL-565) reads the PostgreSQL source read-only; it takes its configuration from the caller.
-// No entry point, no connection defaults, no real database address.
+// module and has no bootJar and no Spring Bean, so the service artifact does not contain DynamoIdentityTransferTarget,
+// whose Scan, Query and Delete calls the identity Lambda role must not have.
+// It has one operator entry point, IdentityTransferOperator (run only from an operator session). It runs through the
+// installDist start script, which passes the Java exit code through (a JavaExec task would report failure as 1).
+// Run method and results: docs/contracts/identity-postgres-dynamodb-migration-contract.md section 3.13.
+// JdbcIdentitySource (RPL-565) reads the PostgreSQL source read-only; the operator takes its configuration from the
+// environment at run time. No connection defaults and no real database address are kept in this build.
 plugins {
     `java-library`
+    application
     alias(libs.plugins.spring.dependency.management)
+}
+
+application {
+    mainClass.set("com.ranikunlabs.platform.identity.migration.IdentityTransferOperator")
 }
 
 java {

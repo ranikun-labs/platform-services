@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  운영자 도구의 로그 설정. 설정이 없으면 logback 기본값(루트 DEBUG)이라 AWS SDK의 요청 로그가 콘솔로 나올 수 있다.
+  요청 내용(속성 값, 키, 계정 번호)이 로그로 새지 않도록 WARN 이상만 남긴다(계약 3.13, NOTE 4).
+  이 파일은 도구 모듈 jar에만 들어가며 서비스 이미지에는 들어가지 않는다.
+-->
+<configuration>
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%level %logger{0} - %msg%n</pattern>
+        </encoder>
+    </appender>
+    <root level="WARN">
+        <appender-ref ref="CONSOLE"/>
+    </root>
+</configuration>
