@@ -372,4 +372,28 @@ class IdentityFullRecheckTest {
         assertThat(report.findings()).containsExactly(Map.entry("TARGET_ONLY_RUN_MARKED", 1L));
         assertThat(report.complete()).isFalse();
     }
+
+    @Test
+    void recheckFindsAFinanceChangeWhenTheRevocationListChangedAfterTheRun() {
+        IdentityMigrationModel.Snapshot base = IdentityTransferRunnerTest.sample();
+        java.util.List<IdentityMigrationModel.ExternalRow> rows = new java.util.ArrayList<>(base.externals());
+        rows.add(new IdentityMigrationModel.ExternalRow(ANN, IdentityFinanceEntitlement.PROVIDER, ANN.toString(), 1_700_000_300_500_000L));
+        IdentityMigrationModel.Snapshot source = new IdentityMigrationModel.Snapshot(base.accounts(), base.credentials(), rows);
+        MemoryTarget target = new MemoryTarget();
+        new IdentityTransferRunner(IdentityTransferRunnerTest.KEYER, new MemorySource(source), target, new IdentityTransferRunnerTest.MemoryCheckpoint(),
+                IdentityTransferRunner.DEFAULT_MAX_GROUP_ITEMS,
+                () -> IdentityFinanceEntitlement.RevocationList.complete(java.util.Map.of()))
+                .run(IdentityTransferRunner.Options.write("identity-transfer-runner/1",
+                        IdentityTransferRunner.PreloadKind.OPERATING, java.util.List.of()));
+
+        // 실행이 끝난 뒤 목록이 바뀌었다(ANN 회수). 재비교는 GRANTED 항목과 다른 판정을 차이로 잡아야 한다.
+        RecheckReport changed = new IdentityFullRecheck(IdentityTransferRunnerTest.KEYER, new MemorySource(source), target,
+                () -> IdentityFinanceEntitlement.RevocationList.complete(java.util.Map.of(ANN, 1_700_000_400L))).run(100);
+        assertThat(changed.complete()).isFalse();
+
+        // 같은 목록이면 같은 항목으로 완료한다.
+        RecheckReport same = new IdentityFullRecheck(IdentityTransferRunnerTest.KEYER, new MemorySource(source), target,
+                () -> IdentityFinanceEntitlement.RevocationList.complete(java.util.Map.of())).run(100);
+        assertThat(same.complete()).isTrue();
+    }
 }

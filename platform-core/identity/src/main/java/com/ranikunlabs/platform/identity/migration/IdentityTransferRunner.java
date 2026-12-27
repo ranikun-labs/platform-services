@@ -262,8 +262,11 @@ public final class IdentityTransferRunner {
      */
     IdentityTransferRunner(EmailIndexKeyer emailKeyer, Source source, Target target,
                            RunStore checkpoints, int maxGroupItems, IdentityFinanceEntitlement.RevocationSource revocations) {
-        this.converter = new IdentityItemConverter(Objects.requireNonNull(emailKeyer, "emailKeyer"), revocations);
-        this.verifier = new IdentityMigrationVerifier(emailKeyer, revocations);
+        // 실행 하나는 목록을 한 번만 읽는다(IdentityFinanceEntitlement.once).
+        IdentityFinanceEntitlement.RevocationSource once = IdentityFinanceEntitlement.once(
+                Objects.requireNonNull(revocations, "revocations"));
+        this.converter = new IdentityItemConverter(Objects.requireNonNull(emailKeyer, "emailKeyer"), once);
+        this.verifier = new IdentityMigrationVerifier(emailKeyer, once);
         this.source = Objects.requireNonNull(source, "source");
         this.target = Objects.requireNonNull(target, "target");
         this.checkpoints = Objects.requireNonNull(checkpoints, "checkpoints");

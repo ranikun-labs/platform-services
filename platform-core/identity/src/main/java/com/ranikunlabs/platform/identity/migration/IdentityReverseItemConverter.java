@@ -46,10 +46,11 @@ public final class IdentityReverseItemConverter {
     private static final String LOGIN = "LOGIN#";
 
     /** 복원 결과. 문제가 하나라도 있으면 {@link #passed()}는 거짓이고, 문제 계정의 데이터는 snapshot에 없다. */
-    public record ReverseResult(Snapshot snapshot, List<Issue> issues) {
+    public record ReverseResult(Snapshot snapshot, List<Issue> issues, Set<UUID> revokedFinance) {
         public ReverseResult {
             Objects.requireNonNull(snapshot, "snapshot");
             issues = List.copyOf(issues);
+            revokedFinance = Set.copyOf(Objects.requireNonNull(revokedFinance, "revokedFinance"));
         }
 
         public boolean passed() {
@@ -91,6 +92,7 @@ public final class IdentityReverseItemConverter {
         Map<String, MigratedItem> logins = new TreeMap<>();
         Map<String, MigratedItem> entitlements = new TreeMap<>();
         Map<String, Long> financeGranted = new TreeMap<>();
+        Map<String, Long> financeRevoked = new TreeMap<>();
         Set<String> emailLockOwners = new HashSet<>();
         List<MigratedItem> externalOwners = new ArrayList<>();
         List<MigratedItem> backrefs = new ArrayList<>();
@@ -200,22 +202,32 @@ public final class IdentityReverseItemConverter {
                 }
             }
 
-            // Finance 자격: GRANTED만 외부 행으로 되돌린다. REVOKED는 되살리지 않고 계정을 제외한다(계약 §3.19).
+            // Finance 자격(명세 §1.2b 절차 2): GRANTED는 외부 행으로 되돌린다. REVOKED는 외부 행을 만들지 않고
+            // 회수 계정으로 따로 보고한다. 자격을 되살리지 않는다. 형식이 틀리면 실패하고 계정을 제외한다.
             MigratedItem entitlement = entitlements.get(id);
             if (entitlement != null) {
                 String state = stringAttr(entitlement, IdentityFinanceEntitlement.STATE, id, own);
-                if (IdentityFinanceEntitlement.STATE_REVOKED.equals(state)) {
-                    own.add(Issue.of(Code.FINANCE_REVOKED_NOT_RESTORED, IdentityFinanceEntitlement.STATE, id));
-                } else if (state != null && !IdentityFinanceEntitlement.STATE_GRANTED.equals(state)) {
-                    own.add(Issue.of(Code.UNKNOWN_ENUM, IdentityFinanceEntitlement.STATE, id));
-                }
+                Long grantedMicros = microsAttr(entitlement, IdentityFinanceEntitlement.GRANTED_AT, id, own);
                 String source = stringAttr(entitlement, IdentityFinanceEntitlement.SOURCE_ATTRIBUTE, id, own);
                 if (source != null && !IdentityFinanceEntitlement.SOURCE.equals(source)) {
                     own.add(Issue.of(Code.INVALID_VALUE, IdentityFinanceEntitlement.SOURCE_ATTRIBUTE, id));
                 }
-                Long grantedMicros = microsAttr(entitlement, IdentityFinanceEntitlement.GRANTED_AT, id, own);
-                if (grantedMicros != null && IdentityFinanceEntitlement.STATE_GRANTED.equals(state)) {
-                    financeGranted.put(id, grantedMicros);
+                if (state == null) {
+                    // 값 없음은 위에서 이미 보고했다.
+                } else if (IdentityFinanceEntitlement.STATE_GRANTED.equals(state)) {
+                    if (entitlement.has(IdentityFinanceEntitlement.REVOKED_AT)) {
+                        own.add(Issue.of(Code.INVALID_VALUE, IdentityFinanceEntitlement.REVOKED_AT, id));
+                    }
+                    if (grantedMicros != null) {
+                        financeGranted.put(id, grantedMicros);
+                    }
+                } else if (IdentityFinanceEntitlement.STATE_REVOKED.equals(state)) {
+                    Long revokedAt = longAttr(entitlement, IdentityFinanceEntitlement.REVOKED_AT, id, own);
+                    if (revokedAt != null) {
+                        financeRevoked.put(id, revokedAt);
+                    }
+                } else {
+                    own.add(Issue.of(Code.UNKNOWN_ENUM, IdentityFinanceEntitlement.STATE, id));
                 }
             }
 
@@ -294,18 +306,22 @@ public final class IdentityReverseItemConverter {
                 issues.add(Issue.of(Code.ORPHAN_REFERENCE, "finance_entitlement.account_id", id));
             }
         }
+        Set<UUID> revokedFinance = new HashSet<>();
         for (AccountRow account : accounts) {
             Long micros = financeGranted.get(account.id().toString());
             if (micros != null) {
                 externals.add(new ExternalRow(account.id(), IdentityFinanceEntitlement.PROVIDER,
                         account.id().toString(), micros));
             }
+            if (financeRevoked.containsKey(account.id().toString())) {
+                revokedFinance.add(account.id());
+            }
         }
         externals.sort(Comparator.comparing((ExternalRow e) -> e.accountId().toString())
                 .thenComparing(ExternalRow::provider)
                 .thenComparing(ExternalRow::providerSubject));
 
-        return new ReverseResult(new Snapshot(accounts, creds, externals), issues);
+        return new ReverseResult(new Snapshot(accounts, creds, externals), issues, revokedFinance);
     }
 
     private static boolean loginOwnedBy(Map<String, MigratedItem> logins, String loginId, String id) {

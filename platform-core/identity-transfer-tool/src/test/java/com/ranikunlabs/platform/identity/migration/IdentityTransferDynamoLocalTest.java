@@ -229,8 +229,7 @@ class IdentityTransferDynamoLocalTest {
                     "accountStatus", s("SUSPENDED"),
                     "version", n(7L),
                     "updatedAt", n(1_700_000_100L),
-                    "updatedAtMicros", n(1_700_000_100_000_000L),
-                    "devAiAccess", s("GRANTED"))).build());
+                    "updatedAtMicros", n(1_700_000_100_000_000L))).build());
             target.beforeDeleteTransact = () -> { };
         };
 
@@ -252,7 +251,8 @@ class IdentityTransferDynamoLocalTest {
         Snapshot source = new Snapshot(base.accounts(), base.credentials(), rows);
         DynamoTransferTestTarget target = freshTarget();
         IdentityTransferRunner r = new IdentityTransferRunner(TransferTestFixtures.KEYER, new MemorySource(source), target,
-                new MemoryCheckpoint(), IdentityTransferRunner.DEFAULT_MAX_GROUP_ITEMS, id -> IdentityFinanceEntitlement.Verdict.NOT_REVOKED);
+                new MemoryCheckpoint(), IdentityTransferRunner.DEFAULT_MAX_GROUP_ITEMS,
+                () -> IdentityFinanceEntitlement.RevocationList.complete(Map.of()));
         RunResult written = r.run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
         String entitlementKey = "IDENTITY|ACCT#" + TransferTestFixtures.ANN + "|ENT#FINANCE_HARNESS";
         assertThat(target.snapshot()).containsKey(entitlementKey);
@@ -260,7 +260,7 @@ class IdentityTransferDynamoLocalTest {
         target.beforeDeleteTransact = () -> {
             client.putItem(PutItemRequest.builder().tableName(identityTableName(target)).item(Map.of(
                     "pk", s("ACCT#" + TransferTestFixtures.ANN), "sk", s("ENT#FINANCE_HARNESS"),
-                    "state", s("REVOKED"), "grantedAt", n(1_700_000_300L),
+                    "state", s("REVOKED"), "revokedAt", n(1_700_000_400L), "grantedAt", n(1_700_000_300L),
                     "grantedAtMicros", n(1_700_000_300_500_000L), "source", s("finance-reference"))).build());
             target.beforeDeleteTransact = () -> { };
         };

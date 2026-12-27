@@ -93,4 +93,34 @@ class ReverseComparisonTest {
                         Map.of(IdentityTransferRunner.ORIGIN_ATTR, IdentityTransferRunner.ORIGIN_COPY)));
         assertThat(IdentityTransferOperator.copyOriginAccounts(items)).containsExactly(copy);
     }
+
+    @Test
+    void financeRowOfARevokedAccountIsCountedApartAndIsNeverAMatch() {
+        UUID a = UUID.fromString("11111111-1111-4111-8111-111111111111");
+        Snapshot source = new Snapshot(List.of(row(a, "ACTIVE", 1, 5)), List.of(),
+                List.of(new IdentityMigrationModel.ExternalRow(a, "finance-reference", a.toString(), 5L)));
+        Snapshot target = new Snapshot(List.of(row(a, "ACTIVE", 1, 5)), List.of(), List.of());
+
+        ReverseComparison.Counts c = ReverseComparison.compare(source, target, Set.of(), Set.of(a));
+
+        // 회수로 빠진 자격은 누락으로도 일치로도 세지 않는다. 따로 세고, 세면 일치가 아니다.
+        assertThat(c.revokedFinanceOmitted()).isEqualTo(1);
+        assertThat(c.externalDiffs()).isZero();
+        assertThat(c.missing()).isZero();
+        assertThat(c.clean()).isFalse();
+    }
+
+    @Test
+    void financeRowOfAGrantedAccountThatIsMissingStillCountsAsExternalDifference() {
+        UUID a = UUID.fromString("11111111-1111-4111-8111-111111111111");
+        Snapshot source = new Snapshot(List.of(row(a, "ACTIVE", 1, 5)), List.of(),
+                List.of(new IdentityMigrationModel.ExternalRow(a, "finance-reference", a.toString(), 5L)));
+        Snapshot target = new Snapshot(List.of(row(a, "ACTIVE", 1, 5)), List.of(), List.of());
+
+        ReverseComparison.Counts c = ReverseComparison.compare(source, target, Set.of(), Set.of());
+
+        assertThat(c.revokedFinanceOmitted()).isZero();
+        assertThat(c.externalDiffs()).isEqualTo(1);
+        assertThat(c.clean()).isFalse();
+    }
 }

@@ -128,9 +128,10 @@ class FinanceEntitlementReadShapeTest {
                         1_700_000_100_000_000L, 0L, null)),
                 java.util.List.of(new CredentialRow(id, "ann-login-" + state.toLowerCase(), "$2a$SYNTHETIC-HASH-ANN", 0L)),
                 java.util.List.of(new ExternalRow(id, IdentityFinanceEntitlement.PROVIDER, id.toString(), 1_700_000_300_500_000L)));
-        IdentityItemConverter converter = new IdentityItemConverter(KEYER,
-                account -> "GRANTED".equals(state) ? IdentityFinanceEntitlement.Verdict.NOT_REVOKED
-                        : IdentityFinanceEntitlement.Verdict.REVOKED);
+        IdentityFinanceEntitlement.RevocationList list = "GRANTED".equals(state)
+                ? IdentityFinanceEntitlement.RevocationList.complete(Map.of())
+                : IdentityFinanceEntitlement.RevocationList.complete(Map.of(id, 1_700_000_400L));
+        IdentityItemConverter converter = new IdentityItemConverter(KEYER, () -> list);
         ConversionResult result = converter.convert(source);
         assertThat(result.issues()).isEmpty();
         writeIdentityItems(result);

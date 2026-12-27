@@ -2,6 +2,8 @@ package com.ranikunlabs.platform.identity.migration;
 
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
+import com.ranikunlabs.platform.identity.migration.IdentityFinanceEntitlement.Answer;
+import com.ranikunlabs.platform.identity.migration.IdentityFinanceEntitlement.RevocationList;
 import com.ranikunlabs.platform.identity.migration.IdentityFinanceEntitlement.RevocationSource;
 import com.ranikunlabs.platform.identity.migration.IdentityFinanceEntitlement.Verdict;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
@@ -117,6 +119,8 @@ public final class IdentityMigrationVerifier {
             }
         }
 
+        // 회수 목록은 이 검증 호출에서 한 번만 읽는다.
+        RevocationList list = financeCount.isEmpty() ? null : revocations.read();
         int usableExternal = 0;
         int financeItems = 0;
         for (ExternalRow external : source.externals()) {
@@ -127,7 +131,7 @@ public final class IdentityMigrationVerifier {
                 // Finance 자격은 외부 로그인 항목이 아니다. 회수 판정과 항목 상태를 다시 맞춰 본다.
                 financeItems++;
                 if (financeCount.getOrDefault(external.accountId(), 0) == 1) {
-                    checkFinance(external, byKey, out);
+                    checkFinance(external, list, byKey, out);
                 }
                 continue;
             }
@@ -152,13 +156,14 @@ public final class IdentityMigrationVerifier {
      * Finance 자격 한 건을 다시 판정한다. 판정이 모름이면 실패, 항목 상태가 판정과 다르면 실패다.
      * 판정은 주입된 {@link RevocationSource}가 낸다. 변환기의 결과를 그대로 믿지 않는다.
      */
-    private void checkFinance(ExternalRow external, Map<String, List<MigratedItem>> byKey, List<Issue> out) {
+    private static void checkFinance(ExternalRow external, RevocationList list, Map<String, List<MigratedItem>> byKey,
+                                     List<Issue> out) {
         String owner = external.accountId().toString();
         if (!owner.equals(external.providerSubject())) {
             out.add(Issue.of(Code.FINANCE_SUBJECT_MISMATCH, "provider_subject", owner));
         }
-        Verdict verdict = revocations.verdictFor(external.accountId());
-        String expectedState = IdentityFinanceEntitlement.stateOf(verdict == null ? Verdict.UNKNOWN : verdict);
+        Answer answer = list.answerFor(external.accountId());
+        String expectedState = IdentityFinanceEntitlement.stateOf(answer.verdict());
         if (expectedState == null) {
             out.add(Issue.of(Code.FINANCE_REVOCATION_UNKNOWN, IdentityFinanceEntitlement.SK, owner));
             return;
@@ -173,6 +178,13 @@ public final class IdentityMigrationVerifier {
         long micros = external.createdAtMicros();
         checkEquals(out, owner, item, IdentityFinanceEntitlement.GRANTED_AT, IdentityItemConverter.floorSeconds(micros));
         checkEquals(out, owner, item, IdentityFinanceEntitlement.GRANTED_AT_MICROS, micros);
+        if (answer.verdict() == Verdict.REVOKED) {
+            // 회수된 자격은 목록의 회수 시각을 가져야 한다. 시각 없는 REVOKED는 실패다.
+            checkEquals(out, owner, item, IdentityFinanceEntitlement.REVOKED_AT, answer.revokedAtEpochSeconds());
+        } else if (item.has(IdentityFinanceEntitlement.REVOKED_AT)) {
+            // 회수되지 않은 자격에 회수 시각이 있으면 실패다.
+            out.add(Issue.of(Code.ATTRIBUTE_MISMATCH, IdentityFinanceEntitlement.REVOKED_AT, owner));
+        }
     }
 
     private void checkAccount(AccountRow account, CredentialRow credential, Map<String, List<MigratedItem>> byKey,
