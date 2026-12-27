@@ -525,3 +525,31 @@
 - 실행 절차(NOTE 6): `JAVA_OPTS`와 `IDENTITY_TRANSFER_TOOL_OPTS`를 비운 상태로 실행한다. 시작 스크립트가 이 값을 그대로 넘기므로 로그 설정이나 JVM 옵션으로 점검과 쓰기 거절을 우회할 수 없어야 한다.
 - 처리되지 않은 Error(NOTE 7): `runGuarded`가 모든 `Throwable`을 종료 3으로 바꾼다. 출력에는 예외 종류 이름만 쓴다(메시지와 내용은 쓰지 않는다). 시험 `unexpectedErrorExitsThreeWithoutItsMessage`.
 - 스캔 횟수(3.8과 맞춤): 되돌리기 드라이런의 계정 묶음 읽기는 `scanAccountGroups` 1회다. 테이블 두 개를 각각 끝까지 스캔한다(스캔 2회, 시험 T16). 적용은 삭제 전 묶음 읽기 1회와 삭제 뒤 확인 읽기 1회가 더해진다.
+
+### 3.14 준비용 합성 원천과 사본 행 (RPL-565 연습 준비)
+
+운영 도구 배포물에 들어가지 않는 시험 소스 전용 도구(`RehearsalSourcePrep`)다. 새 진입점, 새 라이브러리가 없다. 실제 회원 값, 실제 이메일 키, 실제 원천 주소를 쓰지 않는다.
+
+**무엇을 하나.** 준비용 로컬 PostgreSQL 원천(DB 이름 `identity_rehearsal_src`)에 Migration V1~V6을 끝까지 적용하고 합성 계정 300개(예약 도메인 `.test` 이메일, 가짜 해시, 결정적 UUID)와 계정별 비밀번호 행을 넣는다. 스테이징 계정 상태 표에 사본 행 30개를 넣고 키 목록 파일(`ACCOUNT_STATUS\t<UUID>\t-`)을 쓴다. 사본 행의 세 값(version·accountStatus·devAiAccess)은 원천 계정과 같게 만든다. 일부 행에는 회수 시각(숫자)을 넣는다.
+
+**어떻게 쓰나.** 별도 명령은 없다. 연습 절차 3~9, 11~12를 한 번에 수행하는 시험이 이 도구를 쓴다.
+
+```
+RPL565_PG_URL=jdbc:postgresql://127.0.0.1:<포트>/postgres RPL565_PG_USER=<로컬 사용자> RPL565_PG_PASSWORD=<로컬 비밀번호> \
+  /opt/gradle/bin/gradle --no-daemon -p <worktree>/platform-core :identity-transfer-tool:test --tests '*rehearsalProcedureEndToEnd*'
+```
+
+시험은 (3) 마이그레이션과 합성 데이터, (4) 상태·점검(적재 가능, 종료 0), (5) 사본 행과 키 파일, (6) 사본 목록과 함께 적재하고 두 번째 쓰기에서 끊기(종료 3, 실행 ID 1개), (7) 끊긴 프로세스의 잠금을 같은 실행 ID로 다시 잡고 `unlock`(종료 0), (8) 사본 목록 없이 이어 적재(종료 0, 새 실행 ID), (9) `check`(첫 조건 통과)·`recompare`(완료(일치)), (11) 두 실행 함께 되돌리기(종료 0), (12) 도구 밖에서 확인(identity 0건, 사본 행 30개, 다섯 값 그대로)을 확인한다. 시험 끝에 원천 DB를 지운다.
+
+**거절 조건(접속·쓰기 전).** 모두 `IllegalStateException`이고 실행을 멈춘다.
+
+| 조건 | 결과 |
+|---|---|
+| 환경이 `stg`가 아님(`op` 포함) | 거절. 접속하지 않는다 |
+| 원천 주소가 `localhost`·`127.0.0.1`·`[::1]`의 단일 호스트가 아님, 자격 증명이나 쿼리가 있음 | 거절. 접속하지 않는다 |
+| DB 이름이 `identity_rehearsal_src`가 아님 | 거절. 접속하지 않는다 |
+| 원천 DB에 `identity` 스키마가 이미 있음(빈 DB만 쓴다) | 거절. 쓰지 않는다 |
+| 사본 표 이름이 `dev-identity-stg-<번호>-account-status` 형식이 아님 | 거절. 쓰지 않는다 |
+| 사본 목록의 형식 오류(3.13 규칙) | 거절. 시험 도구 입력 검사 |
+
+**한계.** 시험 소스 전용이라 운영 배포물과 운영 실행에는 쓰이지 않는다. 실제 원천 연결 시험과 역변환(M5)은 NOT_RUN이다. 로컬 PostgreSQL 버전은 `postgres:16`이고 운영 Aurora 버전과 같은지는 UNKNOWN이다.
