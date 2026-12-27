@@ -36,7 +36,6 @@ final class DynamoTransferTestTarget implements Target {
 
     private static final String ACCT = "ACCT#";
     private static final String REVOKE_PENDING = "REVOKE_PENDING#";
-    private static final String LEDGER = "XFER#";
 
     private final DynamoDbClient client;
     private final String identityTable;
@@ -109,12 +108,11 @@ final class DynamoTransferTestTarget implements Target {
         Map<String, AttributeValue> values = Map.of(
                 ":acct", s(ACCT + accountId),
                 ":id", s(accountId),
-                ":pend", s(REVOKE_PENDING + accountId),
-                ":xfer", s(LEDGER + accountId));
+                ":pend", s(REVOKE_PENDING + accountId));
         Map<String, AttributeValue> startKey = null;
         do {
             ScanRequest.Builder scan = ScanRequest.builder().tableName(identityTable)
-                    .filterExpression("begins_with(#pk, :acct) OR #acc = :id OR begins_with(#pk, :pend) OR begins_with(#sk, :pend) OR #pk = :xfer")
+                    .filterExpression("begins_with(#pk, :acct) OR #acc = :id OR begins_with(#pk, :pend) OR begins_with(#sk, :pend)")
                     .expressionAttributeNames(Map.of("#pk", "pk", "#sk", "sk", "#acc", "accountId"))
                     .expressionAttributeValues(values)
                     .consistentRead(true);
@@ -180,6 +178,17 @@ final class DynamoTransferTestTarget implements Target {
                 vals.put(":v" + i, av(attr.getValue()));
                 conds.add("#a" + i + " = :v" + i);
                 i++;
+            }
+            if (item.table() == Table.ACCOUNT_STATUS) {
+                // 기대하지 않은 회수 관련 속성이 조회 뒤에 생겼으면 지우지 않는다(조건식으로 막는다).
+                int j = 0;
+                for (String name : List.of("revokedAfter", "mcpRevokedAfter", "devAiAccess", "withdrawnAt")) {
+                    if (!item.attributes().containsKey(name)) {
+                        names.put("#r" + j, name);
+                        conds.add("attribute_not_exists(#r" + j + ")");
+                        j++;
+                    }
+                }
             }
             Delete.Builder delete = Delete.builder().tableName(table).key(key)
                     .conditionExpression(String.join(" AND ", conds)).expressionAttributeNames(names);

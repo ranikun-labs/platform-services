@@ -318,6 +318,19 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(self.verify(me, plan)[0], tool.OK)
         self.assert_no_personal_data(me, self.other)
 
+    def test_erases_account_whose_status_row_carries_migration_run_marker(self):
+        # RPL-601: 이관 실행 표식은 상태 항목의 속성이다. 별도 행이 없으므로 이 계정은 정상으로 지워져야 한다.
+        me = self.add(Person("me", tokens=45))
+        status = self.db.get_item(TableName=T["status"], Key={"accountId": {"S": me.id}})["Item"]
+        self.db.put_item(TableName=T["status"], Item={
+            **status, "xferRunId": {"S": str(uuid.uuid4())}, "xferWrittenVersion": {"N": status["version"]["N"]}})
+        before = self.dump()
+        plan = self.make_plan(me)
+        code, lines = self.run_tool(me, *self.execute_args(plan))
+        self.assertEqual((code, lines[0]["step"], lines[1]["remaining"], self.left(lines[1])), (tool.OK, "execute", 0, 0), lines)
+        self.assert_erased(me, before)
+        self.assertEqual(self.verify(me, plan)[0], tool.OK)
+
     def test_erases_unverified_account_without_revoke(self):
         me = self.add(Person("me", verified=False))
         before = self.dump()

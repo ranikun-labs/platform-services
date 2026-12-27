@@ -101,20 +101,17 @@ class IdentityTransferRunnerTest {
         return new IdentityTransferRunner(KEYER, new MemorySource(source), target, checkpoint);
     }
 
-    /** 깨끗한 한 번 실행 뒤의 내용. 실행 기록은 실행마다 달라 뺀다(실행 기록은 rr1 등에서 따로 본다). */
+    /** 깨끗한 한 번 실행 뒤의 내용. 실행 표식은 실행마다 달라 뺀다(표식은 rr1에서 따로 본다). */
     static Map<String, MigratedItem> cleanRunStore(Snapshot source) {
         MemoryTarget clean = new MemoryTarget();
         runner(source, clean, new MemoryCheckpoint()).run(Options.write(VERSION));
-        return withoutRunRecords(clean.store);
+        return withoutRunMarkers(clean.store);
     }
 
-    static Map<String, MigratedItem> withoutRunRecords(Map<String, MigratedItem> store) {
+    /** 실행 표식 속성만 뺀 내용. 실행마다 표식 값이 달라서 내용 비교에서 뺀다. */
+    static Map<String, MigratedItem> withoutRunMarkers(Map<String, MigratedItem> store) {
         Map<String, MigratedItem> out = new LinkedHashMap<>();
-        store.forEach((k, v) -> {
-            if (!IdentityTransferRunner.isRunRecord(v)) {
-                out.put(k, v);
-            }
-        });
+        store.forEach((k, v) -> out.put(k, IdentityTransferRunner.withoutRunMarker(v)));
         return out;
     }
 
@@ -216,7 +213,7 @@ class IdentityTransferRunnerTest {
 
         assertThat(target.writeCalls).isEqualTo(firstWrites);
         assertThat(target.store).isEqualTo(firstStore);
-        assertThat(target.store).hasSize(20);
+        assertThat(target.store).hasSize(17);
         // 완료 뒤 재실행은 이번 실행에서 0건을 읽지만, 누적 결과는 남아 있고 전환 가능으로 보지 않는다.
         assertThat(rerun.report().processedThisRun()).isZero();
         assertThat(rerun.report().results()).isEmpty();
@@ -450,7 +447,7 @@ class IdentityTransferRunnerTest {
         assertThat(resumed.report().readFromStart()).isFalse();
         assertThat(resumed.report().processedThisRun()).isEqualTo(2L);
         assertThat(resumed.report().cumulative(Outcome.WRITTEN)).isEqualTo(3L);
-        assertThat(withoutRunRecords(target.store)).isEqualTo(cleanRunStore(source));
+        assertThat(withoutRunMarkers(target.store)).isEqualTo(cleanRunStore(source));
     }
 
     @Test
@@ -505,7 +502,7 @@ class IdentityTransferRunnerTest {
 
         assertThat(outcomeOf(rerun, ANN)).isEqualTo(Outcome.ALREADY_LOADED);
         assertThat(target.writeCalls - writesBeforeRerun).isEqualTo(2);
-        assertThat(withoutRunRecords(target.store)).isEqualTo(cleanRunStore(source));
+        assertThat(withoutRunMarkers(target.store)).isEqualTo(cleanRunStore(source));
     }
 
     @Test
@@ -524,7 +521,7 @@ class IdentityTransferRunnerTest {
         target.failAfterWriteAt = -1;
         RunResult rerun = runner(source, target, checkpoint).run(Options.write(VERSION));
         assertThat(outcomeOf(rerun, ANN)).isEqualTo(Outcome.ALREADY_LOADED);
-        assertThat(withoutRunRecords(target.store)).isEqualTo(cleanRunStore(source));
+        assertThat(withoutRunMarkers(target.store)).isEqualTo(cleanRunStore(source));
     }
 
     @Test
@@ -537,7 +534,7 @@ class IdentityTransferRunnerTest {
                     .run(new Options(true, VERSION, size));
             assertThat(result.report().processedThisRun()).isEqualTo(3L);
             assertThat(result.report().cumulative(Outcome.WRITTEN)).isEqualTo(3L);
-            assertThat(withoutRunRecords(target.store)).isEqualTo(cleanRunStore(source));
+            assertThat(withoutRunMarkers(target.store)).isEqualTo(cleanRunStore(source));
         }
     }
 
@@ -607,7 +604,7 @@ class IdentityTransferRunnerTest {
 
         long identity = target.store.values().stream().filter(i -> i.table() == Table.IDENTITY).count();
         long status = target.store.values().stream().filter(i -> i.table() == Table.ACCOUNT_STATUS).count();
-        assertThat(identity).isEqualTo(4L * 3 + 2L * 1 + 3L);
+        assertThat(identity).isEqualTo(4L * 3 + 2L * 1);
         assertThat(status).isEqualTo(3L);
         assertThat(result.report().count(Outcome.WRITTEN)).isEqualTo(3);
     }
@@ -651,7 +648,7 @@ class IdentityTransferRunnerTest {
         IdentityTransferRunner r = runner(source, target, checkpoint);
         RollbackReport dry = r.rollback(run.createdItems(), false);
         assertThat(dry.accountsTargeted()).isEqualTo(1);
-        assertThat(dry.itemsTargeted()).isEqualTo(8);
+        assertThat(dry.itemsTargeted()).isEqualTo(7);
         assertThat(dry.accountsSkippedChanged()).isEqualTo(1);
         assertThat(dry.accountsSkippedRevocationMarked()).isEqualTo(1);
         assertThat(dry.checkpointCleared()).isFalse();
@@ -659,14 +656,14 @@ class IdentityTransferRunnerTest {
 
         RollbackReport applied = r.rollback(run.createdItems(), true);
         assertThat(applied.accountsTargeted()).isEqualTo(1);
-        assertThat(applied.itemsTargeted()).isEqualTo(8);
+        assertThat(applied.itemsTargeted()).isEqualTo(7);
         assertThat(applied.checkpointCleared()).isTrue();
         assertThat(checkpoint.saved).isNull();
         // ANN 전체(실행 기록 포함 8개)만 지워지고, 변경되거나 회수 표식이 있는 BOB·CAROL 계정은 하나도 지워지지 않는다.
-        assertThat(target.store.values()).hasSize(12);
+        assertThat(target.store.values()).hasSize(10);
         assertThat(target.store.values()).contains(bobStatus.with("version", 5L), carolStatus.with("revokedAfter", 1_700_000_400L));
-        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, BOB.toString()))).hasSize(6);
-        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, CAROL.toString()))).hasSize(6);
+        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, BOB.toString()))).hasSize(5);
+        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, CAROL.toString()))).hasSize(5);
     }
 
     @Test
@@ -681,7 +678,7 @@ class IdentityTransferRunnerTest {
 
         assertThat(applied.accountsSkippedChanged()).isEqualTo(1);
         assertThat(applied.accountsTargeted()).isEqualTo(2);
-        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, ANN.toString()))).hasSize(8);
+        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, ANN.toString()))).hasSize(7);
     }
 
     @Test
@@ -699,8 +696,8 @@ class IdentityTransferRunnerTest {
         assertThat(applied.accountsSkippedChanged()).isEqualTo(1);
         assertThat(applied.accountsSkippedRevocationMarked()).isEqualTo(1);
         assertThat(applied.accountsTargeted()).isEqualTo(1);
-        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, ANN.toString()))).hasSize(9);
-        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, BOB.toString()))).hasSize(7);
+        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, ANN.toString()))).hasSize(8);
+        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, BOB.toString()))).hasSize(6);
     }
 
     @Test
@@ -713,13 +710,13 @@ class IdentityTransferRunnerTest {
 
         RollbackReport applied = r.rollback(first.createdItems(), true);
         assertThat(applied.accountsTargeted()).isEqualTo(3);
-        assertThat(applied.itemsTargeted()).isEqualTo(20);
+        assertThat(applied.itemsTargeted()).isEqualTo(17);
         assertThat(target.store).isEmpty();
 
         RunResult again = runner(source, target, checkpoint).run(Options.write(VERSION));
         assertThat(again.report().count(Outcome.WRITTEN)).isEqualTo(3);
         assertThat(again.report().cumulative(Outcome.WRITTEN)).isEqualTo(3L);
-        assertThat(withoutRunRecords(target.store)).isEqualTo(cleanRunStore(source));
+        assertThat(withoutRunMarkers(target.store)).isEqualTo(cleanRunStore(source));
     }
 
     @Test
@@ -742,7 +739,7 @@ class IdentityTransferRunnerTest {
         assertThat(outcomeOf(again, ANN)).isEqualTo(Outcome.WRITTEN);
         assertThat(outcomeOf(again, BOB)).isEqualTo(Outcome.ALREADY_LOADED);
         assertThat(outcomeOf(again, CAROL)).isEqualTo(Outcome.ALREADY_LOADED);
-        assertThat(withoutRunRecords(target.store)).isEqualTo(cleanRunStore(source));
+        assertThat(withoutRunMarkers(target.store)).isEqualTo(cleanRunStore(source));
     }
 
     @Test
@@ -761,7 +758,7 @@ class IdentityTransferRunnerTest {
         RunResult again = runner(source, target, checkpoint).run(Options.write(VERSION));
         assertThat(outcomeOf(again, ANN)).isEqualTo(Outcome.WRITTEN);
         assertThat(outcomeOf(again, BOB)).isEqualTo(Outcome.ALREADY_LOADED);
-        assertThat(withoutRunRecords(target.store)).isEqualTo(cleanRunStore(source));
+        assertThat(withoutRunMarkers(target.store)).isEqualTo(cleanRunStore(source));
     }
 
     @Test
@@ -785,22 +782,22 @@ class IdentityTransferRunnerTest {
     }
 
     @Test
-    void rr1_everyCreatedAccountCarriesItsRunRecordWrittenInTheSameTransaction() {
+    void rr1_everyCreatedAccountCarriesRunMarkerOnItsStatusItemAndNoSeparateRecord() {
         MemoryTarget target = new MemoryTarget();
         RunResult run = runner(sample(), target, new MemoryCheckpoint()).run(Options.write(VERSION));
 
-        List<MigratedItem> ledgers = run.createdItems().stream().filter(i -> i.pk().startsWith("XFER#")).toList();
-        assertThat(ledgers).hasSize(3);
-        String runId = String.valueOf(ledgers.get(0).attribute("runId"));
-        for (MigratedItem ledger : ledgers) {
-            assertThat(ledger.attribute("runId")).isEqualTo(runId);
-            UUID id = UUID.fromString(ledger.pk().substring("XFER#".length()));
-            long statusVersion = (Long) target.get(Table.ACCOUNT_STATUS, id.toString(), null).orElseThrow().attribute("version");
-            assertThat(ledger.attribute("writtenVersion")).isEqualTo(statusVersion);
-            assertThat(target.store).containsKey(key(ledger));
+        List<MigratedItem> statuses = run.createdItems().stream().filter(i -> i.table() == Table.ACCOUNT_STATUS).toList();
+        assertThat(statuses).hasSize(3);
+        String runId = String.valueOf(statuses.get(0).attribute("xferRunId"));
+        for (MigratedItem status : statuses) {
+            assertThat(status.attribute("xferRunId")).isEqualTo(runId);
+            assertThat(status.attribute("xferWrittenVersion")).isEqualTo(status.attribute("version"));
+            assertThat(target.store).containsKey(key(status));
         }
-        // 기록 사유 문자열에도 계정 값이 들어가지 않는다.
-        assertThat(ledgers.toString()).doesNotContain(ANN_EMAIL).doesNotContain(ANN_LOGIN);
+        // 별도 실행 기록 항목은 만들지 않는다(묶음 크기가 늘지 않는다).
+        assertThat(target.store.values().stream().filter(i -> i.pk().startsWith("XFER#"))).isEmpty();
+        assertThat(target.store).hasSize(17);
+        assertThat(statuses.toString()).doesNotContain(ANN_EMAIL);
     }
 
     @Test
@@ -831,24 +828,67 @@ class IdentityTransferRunnerTest {
         assertThat(applied.accountsSkippedChanged()).isEqualTo(1);
         assertThat(applied.accountsTargeted()).isEqualTo(2);
         assertThat(target.store.values()).contains(annStatus.with("version", 7L));
-        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, ANN.toString()))).hasSize(8);
+        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, ANN.toString()))).hasSize(7);
     }
 
     @Test
-    void rr4_rollbackNeverDeletesAccountWhoseRunRecordNamesAnotherRun() {
+    void rr4_rollbackNeverDeletesAccountWhoseRunMarkerNamesAnotherRun() {
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();
         IdentityTransferRunner r = runner(source, target, new MemoryCheckpoint());
         RunResult run = r.run(Options.write(VERSION));
-        MigratedItem ledger = run.createdItems().stream().filter(i -> i.pk().equals("XFER#" + ANN)).findFirst().orElseThrow();
-        // ANN의 실행 기록을 다른 실행 것으로 바꾼다(다른 실행이 만든 계정이라는 뜻).
-        target.store.put(key(ledger), ledger.with("runId", "other-run"));
+        MigratedItem annStatus = target.get(Table.ACCOUNT_STATUS, ANN.toString(), null).orElseThrow();
+        // ANN의 실행 표식을 다른 실행 것으로 바꾼다(다른 실행이 만든 계정이라는 뜻).
+        target.store.put(key(annStatus), annStatus.with("xferRunId", "other-run"));
 
         RollbackReport applied = r.rollback(run.createdItems(), true);
 
         assertThat(applied.accountsSkippedChanged()).isEqualTo(1);
         assertThat(applied.accountsTargeted()).isEqualTo(2);
-        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, ANN.toString()))).hasSize(8);
+        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, ANN.toString()))).hasSize(7);
+    }
+
+    @Test
+    void rr8_groupLimitIsolatesOnlyTheAccountOverTheLimit() {
+        Snapshot source = sample();
+        RunResult clean = runner(source, new MemoryTarget(), new MemoryCheckpoint()).run(Options.write(VERSION));
+        int annSize = (int) clean.createdItems().stream()
+                .filter(i -> IdentityTransferRunner.accountOf(i).equals(ANN.toString())).count();
+        assertThat(IdentityTransferRunner.DEFAULT_MAX_GROUP_ITEMS).isEqualTo(100);
+
+        // 경계: 묶음 항목 수가 상한과 같으면 쓴다.
+        MemoryTarget atLimit = new MemoryTarget();
+        RunResult ok = new IdentityTransferRunner(KEYER, new MemorySource(source), atLimit, new MemoryCheckpoint(), annSize)
+                .run(Options.write(VERSION));
+        assertThat(outcomeOf(ok, ANN)).isEqualTo(Outcome.WRITTEN);
+
+        // 상한을 한 칸 넘으면 그 계정만 격리하고 한 항목도 쓰지 않는다.
+        MemoryTarget over = new MemoryTarget();
+        RunResult limited = new IdentityTransferRunner(KEYER, new MemorySource(source), over, new MemoryCheckpoint(), annSize - 1)
+                .run(Options.write(VERSION));
+        assertThat(outcomeOf(limited, ANN)).isEqualTo(Outcome.REJECTED);
+        assertThat(reasonsOf(limited, ANN)).containsExactly("GROUP_TOO_LARGE");
+        assertThat(over.store.values().stream().noneMatch(i -> MemoryTarget.owns(i, ANN.toString()))).isTrue();
+    }
+
+    @Test
+    void rr9_overwriteByRuntimeRemovesMarkerAndRollbackSkipsThatAccount() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        IdentityTransferRunner r = runner(source, target, new MemoryCheckpoint());
+        RunResult run = r.run(Options.write(VERSION));
+        MigratedItem annStatus = target.get(Table.ACCOUNT_STATUS, ANN.toString(), null).orElseThrow();
+        // 런타임이 상태 항목을 통째로 다시 쓰면 표식이 사라진다. 되돌리기는 그 계정을 건너뛰어야 한다.
+        target.store.put(key(annStatus), withoutRunMarkerForTest(annStatus));
+
+        RollbackReport applied = r.rollback(run.createdItems(), true);
+
+        assertThat(applied.accountsSkippedChanged()).isEqualTo(1);
+        assertThat(applied.accountsTargeted()).isEqualTo(2);
+    }
+
+    private static MigratedItem withoutRunMarkerForTest(MigratedItem item) {
+        return IdentityTransferRunner.withoutRunMarker(item);
     }
 
     @Test
@@ -1032,7 +1072,6 @@ class IdentityTransferRunnerTest {
 
         static boolean owns(MigratedItem item, String accountId) {
             return Objects.equals(item.pk(), accountId)
-                    || Objects.equals(item.pk(), "XFER#" + accountId)
                     || (item.pk() != null && item.pk().startsWith("ACCT#" + accountId))
                     || accountId.equals(String.valueOf(item.attribute("accountId")))
                     || IdentityTransferRunner.isPendingFor(item, accountId);
