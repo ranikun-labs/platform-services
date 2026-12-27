@@ -847,7 +847,6 @@ class IdentityTransferDynamoLocalTest {
 
     // ---- RPL-565 T12: 원천 PostgreSQL(읽기 전용) -> DynamoDB Local -> 되돌리기 왕복 ----
 
-    @Test
     /** 왕복 뒤 기대 이메일(리터럴). BOB 원천 "  Bob@Example.TEST "는 적재 때 정규화되어 "bob@example.test"가 된다. */
     private static String expectedEmailAfterRoundTrip(UUID id) {
         return switch (id.toString()) {
