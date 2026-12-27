@@ -118,10 +118,17 @@ class IdentityTransferOperatorDynamoLocalTest {
         final AtomicInteger sourceCalls = new AtomicInteger();
         final Source source;
         final DynamoDbClient clientOverride;
+        StatusWritePacer pacerOverride;
 
         TestDeps(Source source, DynamoDbClient clientOverride) {
             this.source = source;
             this.clientOverride = clientOverride;
+        }
+
+        /** 연결 시험용: 쓰기 속도 예약기를 바꾼다. 기본은 끈 예약기다. */
+        TestDeps withPacer(StatusWritePacer pacer) {
+            this.pacerOverride = pacer;
+            return this;
         }
 
         @Override
@@ -138,7 +145,7 @@ class IdentityTransferOperatorDynamoLocalTest {
 
         @Override
         public StatusWritePacer pacer() {
-            return StatusWritePacer.unpaced();
+            return pacerOverride != null ? pacerOverride : StatusWritePacer.unpaced();
         }
 
         public EmailIndexKeyer keyer() {
@@ -2581,6 +2588,88 @@ class IdentityTransferOperatorDynamoLocalTest {
                 return "k#" + normalizedEmail;
             }
         };
+    }
+
+    /** 계약 3.17(다): 기본 간격은 125ms(2 WCU ÷ 16 WCU/s)다. */
+    @Test
+    void theDefaultStatusWriteIntervalIs125Milliseconds() {
+        assertThat(StatusWritePacer.INTERVAL_NANOS).isEqualTo(125_000_000L);
+    }
+
+    /**
+     * 계약 3.17(다): 쓰기 실행(load)은 상태 테이블 쓰기 슬롯을 간격 단위로 예약한다. 예약기를 끈 연결로 바꾸면 이 시험이 실패한다.
+     * 시계와 대기를 가짜로 바꿔 대기 시간이 모두 간격의 배수인지 본다.
+     */
+    @Test
+    void loadReservesStatusWriteSlotsAtTheInterval() throws Exception {
+        String rehearsal = "125";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        long[] now = {0L};
+        List<Long> pauses = new ArrayList<>();
+        StatusWritePacer pacer = new StatusWritePacer(() -> now[0], nanos -> {
+            pauses.add(nanos);
+            now[0] += nanos;
+        }, StatusWritePacer.INTERVAL_NANOS);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(TransferTestFixtures.sample()), client).withPacer(pacer),
+                out, err, split(rehearsal, "load", "--confirm-write"))).as(err.toString() + out).isZero();
+        assertThat(pauses).isNotEmpty();
+        assertThat(pauses).allMatch(p -> p > 0 && p % StatusWritePacer.INTERVAL_NANOS == 0);
+    }
+
+    /** 계약 3.17(다): 되돌리기도 상태 테이블 쓰기 슬롯을 간격 단위로 예약한다. 예약기를 끈 연결로 바꾸면 이 시험이 실패한다. */
+    @Test
+    void rollbackReservesStatusWriteSlotsAtTheInterval() throws Exception {
+        String rehearsal = "126";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).as(err.toString() + out).isZero();
+        List<String> ids = runIdsFrom(out.toString());
+        long[] now = {0L};
+        List<Long> pauses = new ArrayList<>();
+        StatusWritePacer pacer = new StatusWritePacer(() -> now[0], nanos -> {
+            pauses.add(nanos);
+            now[0] += nanos;
+        }, StatusWritePacer.INTERVAL_NANOS);
+        out.reset();
+        err.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client).withPacer(pacer), out, err,
+                split(rehearsal, "rollback", "--run-ids", ids.get(0), "--confirm-rollback"))).as(err.toString() + out).isZero();
+        assertThat(pauses).isNotEmpty();
+        assertThat(pauses).allMatch(p -> p > 0 && p % StatusWritePacer.INTERVAL_NANOS == 0);
+    }
+
+    /** 계약 3.17(바): 되돌린 뒤 같은 연습 번호로 다시 적재하면 재비교가 일치한다(사본 목록 없는 왕복). */
+    @Test
+    void rollbackThenLoadAgainAndRecompareMatches() throws Exception {
+        String rehearsal = "124";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).as(err.toString() + out).isZero();
+        List<String> ids = runIdsFrom(out.toString());
+        assertThat(ids).hasSize(1);
+        out.reset();
+        err.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "rollback", "--run-ids", ids.get(0), "--confirm-rollback"))).as(err.toString() + out).isZero();
+        out.reset();
+        err.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).as(err.toString() + out).isZero();
+        out.reset();
+        err.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "recompare"))).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
     }
 
     private static void addTargetOnlyStatusRow(IdentityTransferOperator.Names names, String id) {
