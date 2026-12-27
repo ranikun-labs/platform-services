@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from dev_release_status import classify, migration_blocked  # noqa: E402
+from dev_release_status import classify, gate_flags, migration_blocked  # noqa: E402
 
 # The state labels are the contract the run summary shows. They are pinned here as literals on purpose.
 DEPLOYED = "배포됨"
@@ -129,6 +129,57 @@ def check_pure_cases():
     expect("plan false core is skipped", classify("core", "false", "skipped", "", never("m"), never("s")), SKIPPED)
 
 
+def check_gate_flags():
+    """Only blocked or unverified states fail the run. Every other state keeps the run green."""
+    cases = [
+        # (gateway state, core state, expected flags) where the flag names are the gate outputs.
+        ("배포됨 (live)", "배포됨 (live)", dict(core_blocked=False, core_unknown=False, gateway_unknown=False)),
+        ("건너뜀", "건너뜀", dict(core_blocked=False, core_unknown=False, gateway_unknown=False)),
+        ("실패", "실패", dict(core_blocked=False, core_unknown=False, gateway_unknown=False)),
+        ("배포됨 (dormant)", "막힘", dict(core_blocked=True, core_unknown=False, gateway_unknown=False)),
+        ("확인 안 됨", "배포됨 (live)", dict(core_blocked=False, core_unknown=False, gateway_unknown=True)),
+        ("배포됨 (live)", "확인 안 됨", dict(core_blocked=False, core_unknown=True, gateway_unknown=False)),
+        ("확인 안 됨", "막힘", dict(core_blocked=True, core_unknown=False, gateway_unknown=True)),
+        ("건너뜀", "확인 안 됨", dict(core_blocked=False, core_unknown=True, gateway_unknown=False)),
+    ]
+    for gateway_state, core_state, want in cases:
+        got = gate_flags(gateway_state, core_state)
+        if got != want:
+            failures.append(f"gate flags for gateway={gateway_state!r} core={core_state!r}: want {want}, got {got}")
+
+    # Shared-workflow skip that is a real reason stays green: newer commit (checked), manual publish-only,
+    # service not selected by a manual run, and no plan. Unknown skip reasons are unknown (checked above).
+    green_skips = [
+        classify("core", "true", "success", "skipped", const(False), const(True)),
+        classify("gateway", "true", "success", "skipped", never("m"), const(True)),
+        classify("core", "true", "success", "", never("m"), never("s"), test_result="success",
+                 event="workflow_dispatch", deploy_requested=False),
+        classify("gateway", "true", "skipped", "", never("m"), never("s"), test_result="skipped",
+                 event="workflow_dispatch", deploy_requested=True),
+        classify("core", "false", "skipped", "", never("m"), never("s")),
+    ]
+    all_green = dict(core_blocked=False, core_unknown=False, gateway_unknown=False)
+    for state, reason in green_skips:
+        if state != SKIPPED:
+            failures.append(f"expected a skipped state for a green skip, got {state!r} ({reason})")
+        if gate_flags(state, state) != all_green:
+            failures.append(f"a green skip must not fail the run: {reason}")
+
+    # Unknown states the release job can end in: cancelled, a skipped release with a cancelled test, an unknown
+    # deploy_mode, a superseded check that failed (shown as unknown), and a push with no deploy_mode.
+    unknown_cases = [
+        classify("core", "true", "cancelled", "", never("m"), never("s")),
+        classify("gateway", "true", "skipped", "", never("m"), never("s"), test_result="cancelled"),
+        classify("core", "true", "success", "weird", never("m"), never("s")),
+        classify("core", "true", "success", "skipped", const(False), const(False)),
+        classify("core", "true", "success", "", never("m"), never("s"), test_result="success", event="push",
+                 deploy_requested=True),
+    ]
+    for state_reason in unknown_cases:
+        if state_reason[0] != UNKNOWN:
+            failures.append(f"expected an unknown state, got {state_reason}")
+
+
 def git(repo, *args):
     result = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, check=False)
     if result.returncode != 0:
@@ -182,6 +233,7 @@ def check_migration_gate():
 
 def main():
     check_pure_cases()
+    check_gate_flags()
     check_migration_gate()
     if failures:
         for message in failures:
