@@ -85,6 +85,11 @@ public final class DynamoRunStore implements RunStore {
         this.chunkSize = chunkSize;
     }
 
+    /** 마지막 load()가 읽은 체크포인트 버전(없으면 0). 같은 내용으로 다시 저장돼도 버전은 오른다. */
+    public long loadedVersion() {
+        return loadedVersion;
+    }
+
     @Override
     public Optional<Checkpoint> load() {
         Map<String, AttributeValue> item = get(CHECKPOINT_PK, CHECKPOINT_SK);

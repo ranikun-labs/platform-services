@@ -21,6 +21,8 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
+import java.util.regex.Pattern;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
@@ -2033,6 +2035,122 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
     }
 
+    /** 역변환 비교를 실행하되 원천을 처음 읽을 때 hook을 한 번 실행한다(읽기 도중 진행 기록 변화 시험용). */
+    private static int reverseCompareWithHookAtFirstRead(PostgresSourceFixture pg, String rehearsal, Runnable hook,
+                                                         ByteArrayOutputStream out, ByteArrayOutputStream err) throws Exception {
+        Deps base = pgDeps(pg, client);
+        Deps hooked = (Deps) Proxy.newProxyInstance(IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
+                new Class<?>[] {Deps.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("openSource")) {
+                        return hookedOnceAtFirstRead((Source) method.invoke(base, args), hook);
+                    }
+                    try {
+                        return method.invoke(base, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        return run(hooked, out, err, split(rehearsal, "reverse-compare"));
+    }
+
+    /** MINOR-1(a): 내용은 같고 체크포인트 버전만 바뀌어도(같은 내용을 다시 저장) 진행 기록이 바뀐 것으로 보고 일치로 답하지 않는다. */
+    @Test
+    void reverseCompareDoesNotMatchWhenOnlyTheCheckpointVersionChanges() throws Exception {
+        String rehearsal = "111";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                int code = reverseCompareWithHookAtFirstRead(pg, rehearsal,
+                        () -> store.save(store.load().orElseThrow()), out, err);
+                assertThat(code).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("진행 기록이 바뀌었다").doesNotContain("판정: 일치");
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /**
+     * MINOR-1(b): 읽는 동안 잠금을 잡았다 풀고 체크포인트를 다시 저장하면(실행 한 번의 모양) 버전이 올라 감지한다.
+     * 한계: 잠금만 잡았다 풀고 체크포인트 버전을 바꾸지 않으면 두 시점 사이에서 보이지 않는다(계약 3.15에 적었다).
+     */
+    @Test
+    void reverseCompareDoesNotMatchWhenALockIsTakenAndReleasedWhileReading() throws Exception {
+        String rehearsal = "108";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                int code = reverseCompareWithHookAtFirstRead(pg, rehearsal, () -> {
+                    store.acquireRunLock("run-during-compare");
+                    store.releaseRunLock("run-during-compare");
+                    store.save(store.load().orElseThrow());
+                }, out, err);
+                assertThat(code).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("진행 기록이 바뀌었다").doesNotContain("판정: 일치");
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /**
+     * NOTE-1: 출처 표식이 사본 행(COPY)인 계정의 갱신 시각만 다르면 사본 행 차이 1건, 일반 값 차이 0건, 일치 아님.
+     * 출처 분류를 빼면(명령이 모든 계정을 일반으로 세면) 값 차이가 1건이 되어 이 시험이 실패해야 한다.
+     */
+    @Test
+    void anUpdatedAtChangeOnlyOnACopyOriginAccountIsCountedApartAndIsNotAMatch(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        String rehearsal = "107";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            createSourceWithRehearsalCommand(pg, rehearsal);
+            try {
+                java.nio.file.Path keyFile = dir.resolve("updated-at-copies.tsv");
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", keyFile.toString()))).as(err.toString() + out).isZero();
+                List<String> ids = keyIdsOf(keyFile);
+                out.reset();
+                err.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "load", "--confirm-write",
+                        "--synthetic-copies", keyFile.toString()))).as("load " + err + out).isZero();
+                // 사본 행 계정 하나의 계정 상태 행 갱신 시각만 바꾼다(역변환은 이 행의 updatedAt을 읽는다).
+                // 마이크로초 보조 속성을 우선 읽으므로 두 속성을 함께 맞춘다(초 속성 = 마이크로초의 내림). 다른 값은 그대로다.
+                client.updateItem(UpdateItemRequest.builder().tableName(names.accountStatus())
+                        .key(Map.of("accountId", AttributeValue.builder().s(ids.get(0)).build()))
+                        .updateExpression("SET #u = :u, #m = :m")
+                        .expressionAttributeNames(Map.of("#u", "updatedAt", "#m", "updatedAtMicros"))
+                        .expressionAttributeValues(Map.of(
+                                ":u", AttributeValue.builder().n("1700000999").build(),
+                                ":m", AttributeValue.builder().n("1700000999123456").build())).build());
+                out.reset();
+                err.reset();
+                int code = run(pgDeps(pg, client), out, err, split(rehearsal, "reverse-compare"));
+                String text = out.toString();
+                assertThat(code).as("역변환 비교 " + err + text).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(text).contains("사본 행 계정의 갱신 시각 차이 1건").contains("값 차이 0건").contains("판정: 차이 있음");
+                assertThat(text).doesNotContain("판정: 일치").doesNotContain(ids.get(0));
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
     /** 잠금이 잡혀 있으면(진행 중이거나 끊긴 실행) 일치로 답하지 않는다. */
     @Test
     void reverseCompareDoesNotMatchWhileALockIsHeld() throws Exception {
@@ -2098,15 +2216,16 @@ class IdentityTransferOperatorDynamoLocalTest {
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 ByteArrayOutputStream err = new ByteArrayOutputStream();
                 int code = run(reader, out, err, split(rehearsal, "check"));
-                // 실제 결과: 구조 확인이 PARTIAL로 멈춘다. 종료 3(오류)이며 읽기 전에 멈춘다. 종료 2가 아니다.
-                assertThat(code).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
-                assertThat(err.toString()).contains("(PARTIAL)").contains("읽기 전에 멈춘다");
+                // 구조 확인이 PARTIAL로 열기 단계에서 멈춘다. 읽기 전, 쓰기 전이므로 종료 2(쓰기 전 거절)다.
+                assertThat(code).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+                assertThat(err.toString()).contains("SOURCE_STRUCTURE_MISMATCH").contains("쓰기 전, 아무것도 쓰지 않음");
+                assertThat(err.toString()).doesNotContain("PARTIAL");
                 assertThat(err.toString() + out).doesNotContain(READER_PASSWORD);
                 out.reset();
                 err.reset();
                 int loadCode = run(reader, out, err, split(rehearsal, "load", "--confirm-write"));
-                assertThat(loadCode).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
-                assertThat(err.toString()).contains("(PARTIAL)");
+                assertThat(loadCode).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+                assertThat(err.toString()).contains("SOURCE_STRUCTURE_MISMATCH");
                 assertThat(stagingCount(stagingNames(rehearsal))).isZero();
             } finally {
                 dropSourceDatabase(pg);
@@ -2218,6 +2337,7 @@ class IdentityTransferOperatorDynamoLocalTest {
                 String loadedOut = out.toString();
                 for (String id : ids) {
                     Map<String, AttributeValue> now = rowOf(names, id);
+                    assertThat(now).as("행 전체 속성 보존 " + id).isEqualTo(planted.get(id));
                     for (String attr : List.of("version", "accountStatus", "devAiAccess", "revokedAfter", "mcpRevokedAfter")) {
                         assertThat(now.get(attr)).as("값 보존 " + attr).isEqualTo(planted.get(id).get(attr));
                     }
@@ -2237,6 +2357,7 @@ class IdentityTransferOperatorDynamoLocalTest {
                 assertThat(stagingCount(names)).as("되돌린 뒤 identity 0건, 사본 행만 남는다").isEqualTo(RehearsalSourcePrep.COPY_ACCOUNTS);
                 for (String id : ids) {
                     Map<String, AttributeValue> now = rowOf(names, id);
+                    assertThat(now).as("행 전체 속성 보존 " + id).isEqualTo(planted.get(id));
                     for (String attr : List.of("version", "accountStatus", "devAiAccess", "revokedAfter", "mcpRevokedAfter")) {
                         assertThat(now.get(attr)).as("되돌린 뒤 값 보존 " + attr).isEqualTo(planted.get(id).get(attr));
                     }
@@ -2297,8 +2418,8 @@ class IdentityTransferOperatorDynamoLocalTest {
 
     /**
      * 실제 연습 모양: 사본 행 30개와 목록을 주고 두 번째 쓰기에서 끊은 뒤 재비교의 발견 목록을 단언한다.
-     * 문서 기준(준비·백업 계획 70행, 118행): MISSING.IDENTITY/ACCT#/PROFILE 1~299면 중단, 300이면 쓴 계정 없음,
-     * DIFFERS.ACCOUNT_STATUS는 30 이하가 정상, DIFFERS.IDENTITY·TARGET_ONLY·REJECTED·VERIFY 계열은 비정상.
+     * 문서 기준(harness-foundation-docs cde59620의 준비·백업 계획, '재비교 판정 기준' 절): DIFFERS.ACCOUNT_STATUS는 0이 정상,
+     * DIFFERS.IDENTITY·TARGET_ONLY·REJECTED·VERIFY 계열은 비정상. 이 시험은 정확한 건수 전체를 단언한다.
      */
     @Test
     void recompareAfterAListedLoadIsKilledReportsTheDocumentedCodeCounts(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
@@ -2335,11 +2456,20 @@ class IdentityTransferOperatorDynamoLocalTest {
                 String mid = out.toString();
                 assertThat(code).as("재비교 출력 " + mid).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
                 assertThat(mid).contains("재비교 미완료");
-                int profileMissing = codeCount(mid, "MISSING.IDENTITY/ACCT#/PROFILE");
-                assertThat(profileMissing).as("MISSING.IDENTITY/ACCT#/PROFILE 1~299 이면 중단: " + mid)
-                        .isBetween(1, 299);
-                int copyDiffers = codeCount(mid, "DIFFERS.ACCOUNT_STATUS");
-                assertThat(copyDiffers).as("DIFFERS.ACCOUNT_STATUS 30 이하: " + mid).isBetween(0, RehearsalSourcePrep.COPY_ACCOUNTS);
+                // 정확한 건수 전체: 대상 상태 행 270개, 나머지 네 발견 각 299개, 그 밖의 발견 없음.
+                Map<String, Integer> found = new TreeMap<>();
+                java.util.regex.Matcher codes = Pattern.compile(
+                        "((?:MISSING|DIFFERS|TARGET_ONLY|REJECTED|VERIFY|EMAIL|LOGIN)\\S*?)=(\\d+)").matcher(mid);
+                while (codes.find()) {
+                    found.merge(codes.group(1), Integer.parseInt(codes.group(2)), Integer::sum);
+                }
+                assertThat(found).as("발견 건수 전체: " + mid).isEqualTo(new TreeMap<>(Map.of(
+                        "MISSING.ACCOUNT_STATUS/ID/-", 270,
+                        "MISSING.IDENTITY/ACCT#/CRED#", 299,
+                        "MISSING.IDENTITY/ACCT#/PROFILE", 299,
+                        "MISSING.IDENTITY/EMAIL#/OWNER", 299,
+                        "MISSING.IDENTITY/LOGIN#/OWNER", 299)));
+                assertThat(codeCount(mid, "DIFFERS.ACCOUNT_STATUS")).as("DIFFERS.ACCOUNT_STATUS는 0이 정상: " + mid).isZero();
                 for (String bad : List.of("DIFFERS.IDENTITY", "TARGET_ONLY", "REJECTED", "VERIFY")) {
                     assertThat(mid).as("비정상 발견 " + bad + ": " + mid).doesNotContain(bad);
                 }
