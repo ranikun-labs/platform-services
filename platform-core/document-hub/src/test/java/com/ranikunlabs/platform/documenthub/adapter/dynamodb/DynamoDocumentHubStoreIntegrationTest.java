@@ -365,6 +365,10 @@ class DynamoDocumentHubStoreIntegrationTest {
         });
         assertFails(DOCUMENT_NOT_FOUND, () -> store.deleteDocument(account, document.id(), 2, NOW));
         assertThat(store.findUsage(account)).isEqualTo(new StorageUsage(0, 0, 1, false));
+        // 응답을 잃어 다시 보내도 표시는 정확히 한 개이고 시각은 처음 반영된 삭제의 시각이다.
+        assertThat(markers(account)).hasSize(1);
+        assertThat(LocalDocumentHubTable.get(DocumentHubItems.deletionMarkerKey(account, document.id())))
+                .isEqualTo(DocumentHubItems.deletionMarker(account, document.id(), NOW));
         assertConsistent();
     }
 
@@ -506,6 +510,26 @@ class DynamoDocumentHubStoreIntegrationTest {
         assertFails(TEMPORARILY_UNAVAILABLE, () -> store.findDocument(account, document.id()));
         store.deleteDocument(account, document.id(), 1, NOW);
         assertThat(store.findUsage(account)).isEqualTo(new StorageUsage(0, 0, 1, false));
+        assertThat(LocalDocumentHubTable.get(DocumentHubItems.deletionMarkerKey(account, document.id())))
+                .isEqualTo(DocumentHubItems.deletionMarker(account, document.id(), NOW));
+        assertConsistent();
+    }
+
+    /**
+     * 복구 과정 등으로 같은 번호의 표시가 남아 있고 문서는 살아 있을 때. 삭제는 성공하고 표시 시각은 새 시각으로 바뀐다.
+     * 문서가 살아 있는 상태는 이 시험에서만 만든다. 불변식 검사는 삭제 뒤에만 한다.
+     */
+    @Test
+    void staleMarkerDoesNotBlockDeletionAndTakesTheNewTime() {
+        Document document = document("b");
+        Instant older = NOW.minusSeconds(3600);
+        LocalDocumentHubTable.put(DocumentHubItems.deletionMarker(account, document.id(), older));
+
+        store.deleteDocument(account, document.id(), 1, NOW);
+
+        assertThat(LocalDocumentHubTable.get(DocumentHubItems.deletionMarkerKey(account, document.id())))
+                .isEqualTo(DocumentHubItems.deletionMarker(account, document.id(), NOW));
+        assertThat(markers(account)).hasSize(1);
         assertConsistent();
     }
 
@@ -758,6 +782,8 @@ class DynamoDocumentHubStoreIntegrationTest {
                     bytes += size;
                 }
                 case "BODY" -> bodies++;
+                // 지움 표시가 있으면 같은 번호의 문서 정보와 본문은 없어야 한다(같은 거래의 결과).
+                case "DEL" -> assertThat(items).doesNotContainKeys("DOC#" + key[1], "BODY#" + key[1]);
                 case "CATNAME" -> names++;
                 case "CAT" -> {
                     categories++;

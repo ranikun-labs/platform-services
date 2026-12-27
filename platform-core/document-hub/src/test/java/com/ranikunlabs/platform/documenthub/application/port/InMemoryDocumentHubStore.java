@@ -184,9 +184,8 @@ public final class InMemoryDocumentHubStore implements DocumentHubStore {
             account.documents.remove(documentId);
             account.contents.remove(documentId);
             // 시험용 흉내. 실제 표시에는 제목과 본문이 없지만 여기서는 시각만 기록한다.
-            if (account.deletionMarkers.putIfAbsent(documentId, deletedAt) != null) {
-                throw new DuplicateIdException();
-            }
+            // 실제 저장소와 같게, 남아 있던 표시는 조건 없이 새 시각으로 덮는다.
+            account.deletionMarkers.put(documentId, deletedAt);
         }
     }
 
@@ -195,6 +194,14 @@ public final class InMemoryDocumentHubStore implements DocumentHubStore {
         Account account = account(accountId);
         synchronized (account) {
             return Optional.ofNullable(account.deletionMarkers.get(documentId));
+        }
+    }
+
+    /** 이전 실행이 남긴 것처럼 살아 있는 문서 옆에 표시를 미리 둔다. 시험 전용이며 포트에는 없다. */
+    public void seedDeletionMarker(AccountId accountId, DocumentId documentId, Instant deletedAt) {
+        Account account = account(accountId);
+        synchronized (account) {
+            account.deletionMarkers.put(documentId, deletedAt);
         }
     }
 

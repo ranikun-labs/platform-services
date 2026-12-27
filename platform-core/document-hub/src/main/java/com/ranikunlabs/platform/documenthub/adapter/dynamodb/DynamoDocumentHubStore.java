@@ -330,7 +330,7 @@ public final class DynamoDocumentHubStore implements DocumentHubStore {
                 writes.documentIsDeleted(documentId, expectedVersion),
                 writes.categoryLosesDocument(document.categoryId()),
                 writes.bodyIsDeleted(documentId),
-                writes.deletionMarkerIsAdded(documentId, deletedAt)))) {
+                writes.deletionMarkerIsWritten(documentId, deletedAt)))) {
             case COMMITTED -> {
                 return;
             }
