@@ -153,6 +153,33 @@ public final class IdentityTransferPorts {
         void clear();
     }
 
+    /**
+     * 실행 기록과 적재 전 목록까지 저장하는 저장소(G-2). 체크포인트 저장을 포함한다. 쓰기 실행은 이 저장소 없이 시작하지 않는다.
+     * {@link #beginRun}은 첫 쓰기 전에 성공해야 하고, 실패하면 대상에 아무것도 쓰지 않는다.
+     * 잠금은 {@link #endRun}이나 {@link #releaseRunLock}으로만 풀린다. 자동 만료는 없다.
+     */
+    public interface RunStore extends CheckpointStore {
+        /** 쓰기 시작 전: 실행 잠금을 잡고, 적재 전 목록과 실행 기록을 저장한다. 잠금이 이미 있으면 거절한다. */
+        void beginRun(String runId, boolean firstRun, List<MigratedItem> preloadCopies);
+
+        /** 정상 종료: 실행 기록에 결과를 남기고 잠금을 푼다. */
+        void endRun(String runId, Map<String, Long> runCounts);
+
+        /** 실행 중 예외로 멈춘 뒤 이 실행의 잠금을 푼다. 프로세스가 죽은 경우는 이 메서드가 호출되지 않는다(명시 운영 동작). */
+        void releaseRunLock(String runId);
+
+        /** 실행 ID 목록 중 한 실행만 첫 실행이고, 그 목록이 완성돼 있으면 돌려준다. 없거나 불완전하거나 되돌려진 실행이면 empty다. */
+        Optional<List<MigratedItem>> firstRunPreload(List<String> runIds);
+
+        /** 되돌리기가 끝난 실행의 목록은 다시 쓰지 못하게 표시한다. */
+        void markRolledBack(List<String> runIds);
+
+        /** 끝까지 읽었음을 끝 위치 초기화 저장 전에 표시한다. */
+        void markReachedEnd(String runId);
+
+        boolean reachedEnd(String runId);
+    }
+
     /** 사본 행 조건(또는 항목 부재 조건)이 어긋나 아무것도 쓰지 않았다. 실행기는 그 계정만 격리한다. */
     public static final class WriteConditionFailed extends RuntimeException {
         public WriteConditionFailed(String message) {

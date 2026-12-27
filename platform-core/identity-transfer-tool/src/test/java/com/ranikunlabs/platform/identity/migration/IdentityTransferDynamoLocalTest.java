@@ -988,17 +988,19 @@ class IdentityTransferDynamoLocalTest {
 
         // 전체 되돌리기: 목록으로 두 실행이 쓴 것을 모두 지우고, 원천 전체 확인과 판정을 한다.
         IdentityTransferRunner.WholeRollbackReport report = runner(new MemorySource(source), base, new MemoryCheckpoint())
-                .rollbackAllRuns(ids, firstRunCheck(List.of()), new MemorySource(source), 2, true, true);
+                .rollbackAllRuns(ids, firstRunCheck(MemoryCheckpoint.storedFirstRunCopies(ids)), new MemorySource(source), 2, true, true);
 
         assertThat(report.complete()).isTrue();
         assertThat(report.reasons()).isEmpty();
         assertThat(base.scanAccountGroups()).isEmpty();
 
         // 같은 입력으로 다시 해도 같은 판정이다.
-        IdentityTransferRunner.WholeRollbackReport again = runner(new MemorySource(source), base, new MemoryCheckpoint())
-                .rollbackAllRuns(ids, firstRunCheck(List.of()), new MemorySource(source), 2, true, true);
-        assertThat(again.complete()).isTrue();
-        assertThat(again.rollback().accountsTargeted()).isZero();
+        // 되돌림이 끝난 목록은 다시 쓰지 못한다(NOTE G). 거절하고 아무것도 지우지 않는다.
+        int before = base.scanAccountGroups().size();
+        assertThatThrownBy(() -> runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .rollbackAllRuns(ids, firstRunCheck(List.of()), new MemorySource(source), 2, true, true))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(base.scanAccountGroups()).hasSize(before);
     }
 
     @Test
@@ -1046,9 +1048,9 @@ class IdentityTransferDynamoLocalTest {
         putRaw(target.identityTableName(), Map.of("pk", sv("RT#LEFT"), "sk", sv("RT"), "accountId", sv(bob)));
 
         IdentityTransferRunner.WholeRollbackReport first = runner(new MemorySource(source), target, new MemoryCheckpoint())
-                .rollbackAllRuns(List.of(run.report().runId()), firstRunCheck(List.of()), new MemorySource(source), 2, true, true);
+                .rollbackAllRuns(List.of(run.report().runId()), firstRunCheck(MemoryCheckpoint.storedFirstRunCopies(List.of(run.report().runId()))), new MemorySource(source), 2, true, true);
         IdentityTransferRunner.WholeRollbackReport second = runner(new MemorySource(source), target, new MemoryCheckpoint())
-                .rollbackAllRuns(List.of(run.report().runId()), firstRunCheck(List.of()), new MemorySource(source), 2, true, true);
+                .rollbackAllRuns(List.of(run.report().runId()), firstRunCheck(MemoryCheckpoint.storedFirstRunCopies(List.of(run.report().runId()))), new MemorySource(source), 2, true, true);
 
         assertThat(first.complete()).isFalse();
         assertThat(first.reasons()).contains("ACCOUNT_ITEMS_LEFT");
@@ -1074,12 +1076,14 @@ class IdentityTransferDynamoLocalTest {
         assertThatThrownBy(() -> new IdentityTransferRunner(TransferTestFixtures.KEYER, new MemorySource(source),
                 hookedTarget, checkpoint).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())))
                 .isInstanceOf(TransferException.class);
+        String first = checkpoint.saved.runIds().get(0);
         IdentityTransferRunner.RunResult resumed = runner(new MemorySource(source), base, checkpoint)
                 .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
         String second = resumed.report().runId();
 
+        // 첫 실행 목록을 저장한 것은 첫 실행이므로 되돌리기 목록에 첫 실행 id를 넣는다. 두 번째 실행 표지는 남는다.
         IdentityTransferRunner.WholeRollbackReport report = runner(new MemorySource(source), base, new MemoryCheckpoint())
-                .rollbackAllRuns(List.of(second), firstRunCheck(List.of()), new MemorySource(source), 2, true, true);
+                .rollbackAllRuns(List.of(first), firstRunCheck(MemoryCheckpoint.storedFirstRunCopies(List.of(first))), new MemorySource(source), 2, true, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("MARKER_OUTSIDE_LIST");
@@ -1099,7 +1103,7 @@ class IdentityTransferDynamoLocalTest {
                 "createdAt", sv("1")));
 
         IdentityTransferRunner.WholeRollbackReport report = runner(new MemorySource(source), base, new MemoryCheckpoint())
-                .rollbackAllRuns(List.of(runId), firstRunCheck(List.of()), new MemorySource(source), 2, true, true);
+                .rollbackAllRuns(List.of(runId), firstRunCheck(MemoryCheckpoint.storedFirstRunCopies(List.of(runId))), new MemorySource(source), 2, true, true);
 
         assertThat(report.reasons()).doesNotContain("UNKNOWN_OWNER_ITEM");
         assertThat(report.complete()).isTrue();

@@ -126,7 +126,7 @@
 - 단일 실행 되돌리기(적용)는 삭제 전에 체크포인트 위치(커서·처리 수·집계)를 처음으로 되돌린다. 실행 ID 목록은 그대로 둔다. 실행 ID는 그 실행이 완료로 판정(`RollbackReport.complete()`, `RecoveryReport.fullyRolledBack()`)될 때만 목록에서 뺀다. 목록이 비면 체크포인트를 지운다. 다음 쓰기는 처음부터 다시 비교한다.
 - 전체 되돌리기(3.10)는 판정이 참일 때만 목록을 비운다. 판정이 거짓이면 목록을 남긴다.
 - 한계(대상 식별): 대상 식별값은 표 이름과 리전만 본다. 다른 AWS 계정이나 DynamoDB Local이 같은 이름과 리전을 쓰면 구분하지 못한다. 실제 저장소를 붙이기 전에 `DescribeTable`의 `TableArn`으로 막아야 한다. 이 방식은 `dynamodb:DescribeTable` 권한이 필요하므로 운영 세션 티켓 대상이다.
-- 한계(동시 실행): 저장 포트에는 조건부 쓰기(CAS)가 없다. 두 쓰기 실행이 동시에 돌면 나중 저장이 목록을 덮어써 실행 ID 하나를 잃을 수 있다. G-2 저장소는 조건부 쓰기나 잠금으로 설계한다. G-1의 "목록에 없는 표식은 거짓" 규칙 때문에 결과는 실패 쪽으로 닫힌다.
+- 한계(동시 실행): 저장 포트에는 조건부 쓰기(CAS)가 없다. 두 쓰기 실행이 동시에 돌면 나중 저장이 목록을 덮어써 실행 ID 하나를 잃을 수 있다. G-2 저장소(3.12)는 체크포인트 조건부 쓰기와 실행 잠금으로 막는다. G-1의 "목록에 없는 표식은 거짓" 규칙 때문에 결과는 실패 쪽으로 닫힌다.
 - 한계(응답 유실): 시작 저장이 실제로 됐는데 예외가 났다면, 표식이 0건인 실행 ID가 목록에 남는다. G-1은 "목록에 있고 표식 0건"을 정상으로 처리해야 한다.
 - 한계(같은 주소·DB 이름, 다른 서버): 주소와 DB 이름이 같으면 서버가 바뀌어도(DNS 전환, 복원본) 원천 식별값이 같아 구분하지 못한다. 실제 저장소를 붙이기 전에 서버 식별값(`pg_control_system().system_identifier` 또는 `inet_server_addr()`·`inet_server_port()`, 권한이 있을 때)을 식별값에 더한다.
 - 한계(환경 변수, 2026-12-27 실측): pgjdbc 42.7.13의 `DriverManager.getConnection(url, user, password)` 경로에서는 `PGSERVICE`·`PGSERVICEFILE` 환경 변수와 같은 이름의 자바 시스템 속성, `PGHOST`·`PGPORT`·`PGDATABASE` 환경 변수가 연결 대상을 바꾸지 않았다. 주소의 호스트·포트·DB가 그대로 쓰였고, 포트를 뺀 주소는 기본 5432로 연결됐다(스텁 서버가 받은 시작 패킷으로 확인, 인증 전 단계까지). 이 실측은 이 경로에 한정된다. 인증 뒤 동작과 다른 pgjdbc 경로는 확인하지 않았다. 그래서 주소 쿼리 허용 목록이 이 경로의 입력 통제다.
@@ -288,7 +288,7 @@
 
 **원천 변환 실패.** 변환이 안 되거나 검증이 실패하는 원천 계정은 건수(`sourceUnconvertible`)로만 보고하고 점검을 멈추지 않는다. 이는 기존 REJECTED 처리와 같다. 그 계정은 쓰이지 않고 완료는 거짓이 된다(설계 5.2의 4번: 건너뛴 계정이 있으면 미완료). 설계 4.2의 "하나라도 어긋나면"은 4.2에 적힌 세 검사(겹침·사본·표식)를 가리킨다고 읽었다. 변환 실패까지 적재를 막을지는 설계가 정하지 않았다. 확정이 필요하면 Owner 결정이다.
 
-**아직 없는 것.** 사본 행과 원천 계정 번호 외의 대상 전체 대조(4.4의 전체 재비교)는 이 절의 범위가 아니다. 점검 결과를 저장하는 것(G-2)과 실행 명령(G-6)도 아니다.
+**아직 없는 것.** 사본 행과 원천 계정 번호 외의 대상 전체 대조(4.4의 전체 재비교)는 이 절의 범위가 아니다. 점검 결과 목록의 저장은 3.12(G-2)에서 다루고, 실행 명령(G-6)은 아니다.
 
 **보고 건수(사유가 아니다, 읽기용).**
 - `keylessItems`: 계정 번호가 없는 대상 항목 수(RL#, MAILLIMIT# 등 원천 밖 서비스 항목). 막지 않는다.
@@ -306,7 +306,76 @@
 **한계와 이관 대상.**
 - 역방향(MINOR-1): 운영(OPERATING) 점검을 준비용 테이블에 주면 준비용 0건 검사를 하지 않으므로 막지 않는다. 이 한계는 G-6(실행 명령)에서 막는다. `m1_operatingCheckIsNotBlockedByStagingLeftoverUntilG6AndCountsKeylessItems`가 이 한계를 고정한다.
 - 사본 비교(NOTE 4): 합성 사본 행 제외는 키만 비교한다. 종류와 내용은 보지 않는다.
-- 끝 위치 초기화 저장(NOTE 5): 저장이 실패하면 실행은 예외로 멈춘다. 다음 실행이 0건을 읽어 완료로 나오는 예전 동작은 그대로 남는다. 저장 실패 복구는 실행 기록 저장소(G-2) 범위라 이번에 고치지 않았다.
+- 끝 위치 초기화 저장(NOTE 5, G-2로 해결): 끝 도달 표시를 먼저 저장하고, 그 뒤 끝 위치를 비운다. 표시나 초기화 저장이 실패하면 실행은 예외로 멈춘다. 다음 실행은 직전 실행에 끝 도달 표시가 있으면 처음부터 다시 읽는다(0건을 완료로 읽지 않는다). 3.12 참고.
+
+### 3.12 실행 기록 저장소 (RPL-565 G-2)
+
+**목적.** 중단·재개·되돌리기가 "어느 실행이 무엇을 썼는지"와 "첫 실행의 적재 전 목록"을 잃지 않게 한다. 실행 기록은 체크포인트와 따로 저장하며, 이관 대상 두 테이블(identity, account-status)과 다른 전용 테이블 하나를 쓴다.
+
+**구현 위치.** 포트는 `IdentityTransferPorts.RunStore`(`CheckpointStore` 확장)다. 어댑터는 `identity-transfer-tool`의 `DynamoRunStore`뿐이다. 테이블 생성, IAM, Terraform은 이 변경에 없다. 테이블 준비는 운영 세션에서 따로 한다.
+
+**테이블 구조(실행 기록 테이블 하나, 키 pk(S) 해시 · sk(S) 범위).**
+
+| pk | sk | 내용 |
+| --- | --- | --- |
+| `CHECKPOINT` | `CURSOR` | 체크포인트(마지막 계정, 처리 수, 도구 버전, 건수, 원천·대상 식별자, 실행 id 목록). `ver`는 저장마다 1 오르고, 읽은 `ver`일 때만 쓴다(조건부 쓰기). |
+| `LOCK` | `RUN` | 실행 잠금(소유 실행 id). 자동 만료가 없다. 정상 종료나 실행 중 예외에서만 풀리고, 죽은 프로세스의 잠금은 `releaseRunLock(실행 id)`로 명시 해제한다. |
+| `RUN#<실행 id>` | `RECORD` | 실행 기록(첫 실행 여부, 목록 조각 수, 사본 수, 되돌림 표시, 끝 도달 표시, 종료 건수). |
+| `RUN#<실행 id>` | `LIST#<6자리 번호>` | 적재 전 목록 조각. 조각당 기본 100건(생성자 인자로만 바꿀 수 있다). |
+
+**최소 권한(실행 기록 테이블에만 필요).** GetItem(강한 일관성), PutItem(조건부), UpdateItem(조건부), DeleteItem(`CHECKPOINT`·`LOCK`만), Query(`RUN#<id>` 아래 `LIST#` 접두사, 강한 일관성). Scan, BatchWrite, CreateTable, UpdateTable, DeleteTable은 실행 중에 필요 없다. 이관 대상 두 테이블에는 권한을 새로 주지 않는다.
+
+**보호 데이터.**
+- 저장하는 값은 계정 번호와 다섯 값(`version`, `accountStatus`, `devAiAccess`, `revokedAfter`, `mcpRevokedAfter`)뿐이다. 이메일, 해시, 로그인 ID, 외부 식별자는 저장하지 않는다(시험 `storedListHoldsOnlyAccountIdAndFiveValues`).
+- 예외 메시지와 로그에는 종류(한글 고정 문구)만 담는다. 계정 내용은 넣지 않는다.
+- 400KB 항목 한도: 조각을 100건으로 나눈다. 실제 최대 크기 계정 값으로 측정하지는 않았다(NOT_RUN, 아래 한계).
+
+**쓰기 순서와 실패 규칙.**
+- 첫 대상 쓰기 전에 잠금, 목록 조각들, 실행 기록 순서로 저장한다. 하나라도 실패하면 예외로 멈추고 대상 쓰기는 0건이다. 실패 시 잠금은 푼다.
+- 실행 기록(`RECORD`)은 목록 조각 뒤에 쓴다. 조각이 중간에 끊기면 기록이 없으므로 목록은 완전하다고 읽히지 않는다.
+- 목록이 완전하다는 판정은 `RECORD`의 조각 수와 사본 수가 실제 조각과 맞을 때만 한다.
+
+**되돌리기 묶기(NOTE G 포함).**
+- 되돌리기는 호출자가 넘긴 목록을 믿지 않는다. 실행 id로 저장된 첫 실행 목록을 읽고, 점검 결과의 목록과 같을 때만 지운다. 없거나 다르면 아무것도 지우지 않는다.
+- 되돌림이 끝난 실행에는 되돌림 표시를 남긴다. 표시된 실행이나 첫 실행이 아닌 실행의 목록으로는 다시 되돌리지 않는다(거절).
+- 되돌리기가 끝나면 체크포인트를 지운다. 실행 기록과 목록은 남는다.
+
+**동시 실행.**
+- 실행 잠금은 조건부 쓰기다. 두 번째 쓰기 실행은 대상 쓰기 전에 멈춘다.
+- 체크포인트 저장은 읽은 `ver`를 조건으로 쓴다. 그 사이 바뀌었으면 저장을 거절한다.
+- 잠금 해제는 `endRun` 또는 `releaseRunLock(실행 id)`뿐이다. 실행 id가 맞을 때만 푼다. 자동 만료는 없다.
+
+**응답 유실.**
+- 실행 기록과 잠금 쓰기는 응답이 유실되면 강한 일관성 읽기로 `writeId`를 확인한다. 있으면 저장된 것으로 보고 진행한다. 없으면 멈춘다. 같은 내용을 다시 쓰지 않는다.
+- 목록 조각 쓰기는 읽기 확인을 하지 않는다. 응답이 유실되면 실행이 멈추고, 기록이 없으므로 그 조각은 읽히지 않는다.
+
+**끝 도달 표시(NOTE 5).** 끝 위치를 비우기 전에 `reachedEnd`를 저장한다. 다음 실행은 직전 실행에 이 표시가 있으면 처음부터 다시 읽는다. 0건을 완료로 읽지 않는다.
+
+**테이블 확인.** 실행 기록 테이블 이름이 identity 또는 status 테이블과 같으면 어댑터 생성을 거절한다.
+
+**시험 기준표(G-2 다섯 행, 추가 행 포함).** 구현 후 각 규칙을 끈 임시 변경(mutation)으로 시험이 실패하는지 확인했다.
+
+| 기준 | 시험 | 통과 | 규칙을 끈 변경 |
+| --- | --- | --- | --- |
+| 1. 왕복: 중단 → 새 어댑터·새 Runner로 재개 → 전체 되돌리기 | `interruptResumeThenFullRollbackWithNewAdapterAndRunner` | PASS | 해당 없음(왕복 자체는 새 규칙이 아님). 되돌리기 묶기는 M8로 확인. |
+| 2. 실행 기록 저장 실패는 대상 쓰기 0건 | `runRecordSaveFailureWritesNothingToTarget` | PASS | M1 FAIL |
+| 3. 적재 전 목록 일부 저장은 완전하지 않음, 대상 쓰기 0건 | `partialListSaveIsNotReadAsCompleteAndWritesNothingToTarget` | PASS | M7 FAIL |
+| 4. 동시 실행 2개: 두 번째는 대상 쓰기 전에 멈춤, 잠금 명시 해제 | `secondConcurrentRunStopsBeforeAnyWriteAndLockIsReleasedExplicitly` | PASS | M2 FAIL |
+| 4b. 체크포인트 조건부 저장 | `checkpointSaveRefusedWhenChangedAfterRead` | PASS | M3 FAIL |
+| 5. 응답 유실: 저장됐으면 다시 쓰지 않고 성공, 안 됐으면 멈춤 | `lostResponseWithStoredRecordReadsBackAndDoesNotRewrite`, `lostResponseWithoutStoredRecordStopsWithoutRewrite` | PASS | M4 FAIL(첫 시험), M1 FAIL(둘째 시험) |
+| 추가: 되돌림은 저장된 첫 실행 목록과 같을 때만, 되돌림 뒤에는 거절 | `completeListReadsBackAndIsRefusedAfterRollbackMarker`; Runner `g1_secondWholeRollback…`, `r2_minor2_rerun…`, `g1_runMarkerOutsideTheList…` | PASS | M8(Runner) FAIL 3건 |
+| 추가: 실행 기록 테이블이 대상 테이블과 같으면 거절 | `refusesRunTableEqualToATargetTable` | PASS | M5 FAIL |
+| 추가: 저장 내용은 계정 번호와 다섯 값뿐 | `storedListHoldsOnlyAccountIdAndFiveValues` | PASS | M6 FAIL |
+| 추가: 체크포인트 지우기는 실행 기록과 목록을 남김 | `clearKeepsRunRecordsAndPreloadList` | PASS | NOT_RUN(끄기 변경 미실시) |
+| 추가: 끝 도달 표시 뒤 재실행은 0건 완료로 읽지 않음(NOTE 5) | 전용 시험 없음 | NOT_RUN | NOT_RUN(시험 미작성) |
+
+**한계.**
+- DynamoDB Local로만 시험했다. 실제 AWS와 실제 계정 데이터로는 시험하지 않았다(NOT_RUN).
+- 400KB 한도는 실제 최대 크기 값으로 측정하지 않았다(NOT_RUN).
+- 잠금 해제 운영 명령은 아직 없다. 죽은 프로세스의 잠금은 `releaseRunLock`을 직접 불러야 풀린다. 명령은 G-6 범위다.
+- NOTE 5 재실행 시험은 아직 없다(NOT_RUN). 구현만 있다.
+- 되돌림이 끝난 목록은 실행 기록 테이블에 남는다. 보존 기간과 정리 정책은 정하지 않았다.
+- 원천 계정 범위 목록(G-5)은 이 변경 범위가 아니다.
 
 ## 4. M2 시험 목록과 통과 기준
 

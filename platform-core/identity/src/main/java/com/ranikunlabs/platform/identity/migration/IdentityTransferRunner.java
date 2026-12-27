@@ -12,6 +12,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.VerificationReport;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Checkpoint;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.CheckpointStore;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RunStore;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Target;
@@ -239,17 +240,17 @@ public final class IdentityTransferRunner {
     private final IdentityMigrationVerifier verifier;
     private final Source source;
     private final Target target;
-    private final CheckpointStore checkpoints;
+    private final RunStore checkpoints;
     private final int maxGroupItems;
 
     public IdentityTransferRunner(EmailIndexKeyer emailKeyer, Source source, Target target,
-                                  CheckpointStore checkpoints) {
+                                  RunStore checkpoints) {
         this(emailKeyer, source, target, checkpoints, DEFAULT_MAX_GROUP_ITEMS);
     }
 
     /** 묶음 상한을 바꾸는 생성자. 경계값 시험에만 쓴다. 운영 값은 {@link #DEFAULT_MAX_GROUP_ITEMS}다. */
     IdentityTransferRunner(EmailIndexKeyer emailKeyer, Source source, Target target,
-                           CheckpointStore checkpoints, int maxGroupItems) {
+                           RunStore checkpoints, int maxGroupItems) {
         this.converter = new IdentityItemConverter(Objects.requireNonNull(emailKeyer, "emailKeyer"));
         this.verifier = new IdentityMigrationVerifier(emailKeyer);
         this.source = Objects.requireNonNull(source, "source");
@@ -333,6 +334,13 @@ public final class IdentityTransferRunner {
                 processed = 0L;
             }
         }
+        if (write && !cursor.isEmpty() && !priorRuns.isEmpty()
+                && checkpoints.reachedEnd(priorRuns.get(priorRuns.size() - 1))) {
+            // 끝까지 읽었지만 끝 위치 초기화 저장이 실패한 실행이다. 0건을 읽고 완료로 보고하지 않도록 처음부터 다시 비교한다.
+            cursor = "";
+            processed = 0L;
+            cumulative.clear();
+        }
         boolean readFromStart = cursor.isEmpty();
         Optional<SourceTotals> declaredStart = guarded("원천 총수 읽기", source::declaredTotals);
 
@@ -343,6 +351,15 @@ public final class IdentityTransferRunner {
         runIdListener.accept(runId);
         List<String> runIds = new ArrayList<>(priorRuns);
         runIds.add(runId);
+        if (write) {
+            // 첫 쓰기 전에 적재 전 목록과 실행 기록을 저장한다(G-2). 하나라도 실패하면 아무것도 쓰지 않는다.
+            PreloadCheck toStore = check;
+            guarded("실행 기록 저장", () -> {
+                checkpoints.beginRun(runId, toStore.firstRun(), toStore.preloadCopies());
+                return null;
+            });
+        }
+        try {
         if (write) {
             // 첫 쓰기 전에 실행 ID 목록을 저장한다. 저장에 실패하면 아무것도 쓰지 않는다.
             Checkpoint start = new Checkpoint(cursor, processed, options.toolVersion(), cumulative, sourceId, targetId,
@@ -392,6 +409,10 @@ public final class IdentityTransferRunner {
         if (write && reachedEnd) {
             // 끝까지 읽었으면 다음 쓰기 실행은 처음부터 다시 비교한다. 끝 커서를 남기면 0건을 읽고 완료로 보고한다.
             // 실행 id 목록은 남긴다.
+            guarded("끝 도달 표시", () -> {
+                checkpoints.markReachedEnd(runId);
+                return null;
+            });
             long endProcessed = processed;
             guarded("체크포인트 끝 표시 초기화", () -> {
                 checkpoints.save(new Checkpoint("", endProcessed, options.toolVersion(), cumulative, sourceId, targetId, runIds));
@@ -401,7 +422,27 @@ public final class IdentityTransferRunner {
         Optional<SourceTotals> declaredEnd = guarded("원천 총수 읽기", source::declaredTotals);
         Report report = new Report(runId, !write, saved.isPresent(), readFromStart, reachedEnd, processedThisRun,
                 runCounts, cumulative, results, declaredStart, declaredEnd);
+        if (write) {
+            guarded("실행 기록 종료", () -> {
+                checkpoints.endRun(runId, runCounts);
+                return null;
+            });
+        }
         return new RunResult(report, created, Optional.ofNullable(check));
+        } catch (RuntimeException e) {
+            if (write) {
+                releaseRunLockAfterFailure(runId, e);
+            }
+            throw e;
+        }
+    }
+
+    private void releaseRunLockAfterFailure(String runId, RuntimeException failure) {
+        try {
+            checkpoints.releaseRunLock(runId);
+        } catch (RuntimeException suppressed) {
+            failure.addSuppressed(suppressed);
+        }
     }
 
     /**
@@ -691,6 +732,13 @@ public final class IdentityTransferRunner {
         if (!check.firstRun() || !check.report().clear()) {
             throw new IllegalArgumentException("적재 전 목록이 체크포인트 없는 첫 실행에서 나왔고 점검을 통과한 것이 아니다. 아무것도 지우지 않는다");
         }
+        if (apply) {
+            Optional<List<MigratedItem>> stored = guarded("저장된 첫 실행 목록 읽기",
+                    () -> checkpoints.firstRunPreload(runIds));
+            if (stored.isEmpty() || !stored.get().equals(check.preloadCopies())) {
+                throw new IllegalArgumentException("저장된 첫 실행 목록이 없거나 불완전하거나 다르다. 아무것도 지우지 않는다");
+            }
+        }
         List<MigratedItem> preloadCopies = check.preloadCopies();
         Objects.requireNonNull(source, "source");
         if (pageSize <= 0) {
@@ -917,6 +965,12 @@ public final class IdentityTransferRunner {
         }
         boolean cleared = false;
         if (reasons.isEmpty()) {
+            if (apply) {
+                guarded("되돌린 실행 표시", () -> {
+                    checkpoints.markRolledBack(runIds);
+                    return null;
+                });
+            }
             guarded("체크포인트 초기화", () -> {
                 checkpoints.clear();
                 return null;

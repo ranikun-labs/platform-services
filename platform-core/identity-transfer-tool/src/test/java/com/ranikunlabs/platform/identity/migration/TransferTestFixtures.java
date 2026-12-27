@@ -11,6 +11,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapsh
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Checkpoint;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.CheckpointStore;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RunStore;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Target;
@@ -22,6 +23,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.RunRes
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -292,7 +294,7 @@ final class TransferTestFixtures {
         }
     }
 
-    static final class MemoryCheckpoint implements CheckpointStore {
+    static final class MemoryCheckpoint implements RunStore {
         Checkpoint saved;
         int saveCalls;
         int loadCalls;
@@ -300,6 +302,72 @@ final class TransferTestFixtures {
         boolean failLoad;
         boolean failClear;
         int clearCalls;
+        /** 실행 기록은 이 인스턴스가 가진다(시험용). */
+        /** 실행 기록은 모든 인스턴스가 공유한다(실행 id는 UUID라 시험 사이에 겹치지 않는다). 지속 저장소를 흉내 낸다. */
+        static final Records SHARED = new Records();
+        final Records records = SHARED;
+        boolean failBegin;
+
+        /** 되돌리기 점검에 넣을 첫 실행 목록. 저장된 목록과 같은 값이어야 되돌리기가 진행된다. */
+        static List<MigratedItem> storedFirstRunCopies(List<String> ids) {
+            return new MemoryCheckpoint().firstRunPreload(ids).orElse(List.of());
+        }
+
+        static final class Records {
+            final Map<String, Boolean> runFirst = new HashMap<>();
+            final Map<String, List<MigratedItem>> runList = new HashMap<>();
+            final Set<String> rolledBackRuns = new HashSet<>();
+            final Set<String> reachedEndRuns = new HashSet<>();
+            String lockOwner;
+        }
+
+        @Override
+        public void beginRun(String runId, boolean firstRun, List<MigratedItem> preloadCopies) {
+            if (records.lockOwner != null) {
+                throw new IllegalStateException("injected: run lock held");
+            }
+            if (failBegin) {
+                throw new IllegalStateException("injected run record failure");
+            }
+            records.lockOwner = runId;
+            records.runFirst.put(runId, firstRun);
+            records.runList.put(runId, List.copyOf(preloadCopies));
+        }
+
+        @Override
+        public void endRun(String runId, Map<String, Long> runCounts) {
+            releaseRunLock(runId);
+        }
+
+        @Override
+        public void releaseRunLock(String runId) {
+            if (runId.equals(records.lockOwner)) {
+                records.lockOwner = null;
+            }
+        }
+
+        @Override
+        public Optional<List<MigratedItem>> firstRunPreload(List<String> runIds) {
+            List<String> firsts = runIds.stream()
+                    .filter(id -> records.runFirst.getOrDefault(id, false) && !records.rolledBackRuns.contains(id))
+                    .toList();
+            return firsts.size() == 1 ? Optional.of(records.runList.get(firsts.get(0))) : Optional.empty();
+        }
+
+        @Override
+        public void markRolledBack(List<String> runIds) {
+            records.rolledBackRuns.addAll(runIds);
+        }
+
+        @Override
+        public void markReachedEnd(String runId) {
+            records.reachedEndRuns.add(runId);
+        }
+
+        @Override
+        public boolean reachedEnd(String runId) {
+            return records.reachedEndRuns.contains(runId);
+        }
 
         @Override
         public Optional<Checkpoint> load() {
