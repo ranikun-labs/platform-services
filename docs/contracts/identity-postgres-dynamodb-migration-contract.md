@@ -176,6 +176,20 @@
 - 응답 유실: 쓰기·삭제가 DynamoDB에 적용된 뒤 응답만 잃으면 실행은 멈춘다(결과 미확인). 재실행은 이미 적용된 묶음을 쓰기는 "이미 같음", 삭제는 "이미 없음"으로 센다. DynamoDB Local 시험은 응답 유실을 시험 훅으로 만든다.
 - 전체 되돌리기: 이관 전체를 되돌리려면 이관이 받은 모든 실행 번호로 각각 되돌려야 한다. 실행 한 번의 `RecoveryReport.fullyRolledBack()`은 그 실행의 표식 계정만 본다. 재실행 때는 이미 지운 계정이 표식 계정 수에 들어가지 않으므로, 실행 번호별 보고서를 모아서 판단해야 한다.
 
+### 3.9 PostgreSQL 원천 읽기 (RPL-565)
+
+- 구현: `identity-transfer-tool`의 `JdbcIdentitySource`(운영자 전용 모듈, 서비스 산출물에 없다). 진입점, 접속 설정, DB 주소는 없다. 호출자가 설정과 프로파일을 넘긴다.
+- 재사용: `JdbcSourceInspector.inspect`(구조·Migration 이력 확인), `ReadOnlyJdbcConnection`(세션 열기·닫기). 추가한 것은 `openRepeatableRead`(첫 문장에서 REPEATABLE READ, READ ONLY로 트랜잭션을 연다)와 `prepareSelect`(SELECT 문만 받는다)뿐이다.
+- 읽기 전용은 두 겹이다. 코드는 쓰기 문을 세션 입구에서 거절한다. DB는 읽기 전용 트랜잭션이 쓰기를 거부한다(시험: `transaction_read_only`가 on, UPDATE 거절).
+- 스냅샷: 전 페이지를 같은 트랜잭션에서 읽는다. 읽는 도중 다른 세션의 변경과 새 계정은 보이지 않는다(시험 `snapshotDoesNotShowChangesMadeByOthersWhileReadingAndTotalsStayTheSame`).
+- 페이지: 계정 UUID 순서(`ORDER BY id`, `WHERE id > ?`). 자격 증명과 외부 계정 행은 그 페이지 계정의 것만 읽는다(`= ANY(?)`). 페이지 경계는 크기 1·2·3·10으로 시험한다.
+- 구조 거절: 열기 전에 구조와 이력을 확인하고, 기대와 다르면 행을 한 줄도 읽지 않고 예외다(시험: V1~V5만 적용된 DB).
+- 끊김: 읽기 중 세션이 끊기면 그 세션은 손상 표시가 되고, 이후 호출은 모두 예외다. 끊긴 뒤 이어 읽지 않는다(시험 `brokenSnapshotStopsReadingAndNeverContinuesAndNeverLeaksConnectionText`).
+- 오류 보고: 원래 예외는 원인으로 붙이지 않는다. 메시지에는 예외 클래스 이름과 SQLState만 남긴다. 접속 URL과 비밀번호는 메시지에 없다.
+- 원천 프로파일: 시험은 `SourceInspectionProfile.canonicalTarget()`(identity 스키마, 체크인 Migration V1~V6)을 쓴다. 실제 원본이 어느 프로파일과 맞는지는 Owner 확인이 필요하다(platform-legacy, carelog-legacy 중 하나일 수 있다). 프로파일을 코드에 고정하지 않았다.
+- 시험 환경: T12 왕복은 Testcontainers PostgreSQL 16을 쓴다. 환경 변수 `RPL565_PG_URL`을 주면 그 서버를 쓴다. 합성 데이터만 넣는다.
+- 한계: 원천에 없는 계정의 고아 항목은 여전히 찾지 못한다(3.8). 읽기 전용 DB 역할의 권한 부여는 운영 설정 대상이며 이 코드가 만들지 않는다.
+
 ## 4. M2 시험 목록과 통과 기준
 
 | 번호 | 시험 | 통과 기준 | 상태 |
@@ -197,9 +211,9 @@
 | T15b | 메모리 목록 없이 되돌리기: DynamoDB Local (RPL-601) | `IdentityTransferDynamoLocalTest`. 표식 계정을 목록 페이지가 나뉘어도 전부 찾는다(스캔 1건씩). 실제 대상 시험은 NOT_RUN. 상태: 통과. | RPL-601 |
 | T16 | 계정 묶음 읽기, 취소 원인, 멱등 토큰, 응답 유실 (RPL-601 강화) | DynamoDB Local. (a) 되돌리기 드라이런의 scan 2회, query 0회. (b) 키에 계정 UUID가 없고 속성에만 있는 항목이 있으면 그 계정은 "바뀜"으로 남는다. (c) 취소 원인이 조건 실패뿐일 때만 "바뀜", 취소 원인 목록이 비었거나 전부 None이면 그 밖의 원인과 같이 멈춤. (d) 토큰은 32자, 계정 UUID 원문 없음. (e) 계정 UUID 두 개를 가진 항목은 두 계정 묶음에 모두 들어간다. (f) 쓰기·삭제 응답 유실 뒤 재실행은 "이미 같음"·"이미 없음"으로 센다. 실제 DynamoDB의 토큰 중복 제거는 NOT_RUN. 상태: 통과. | RPL-601 |
 | T17 | ACCT# 구역 재조회와 확인 스캔 (RPL-601 강화 2) | DynamoDB Local. (a) 스캔 뒤 ACCT# 구역에 새 항목이 생기면 그 계정은 "바뀜"으로 건너뛰고 아무것도 지우지 않는다. (b) 스캔 뒤 키에 계정이 없는 항목이 생기면 삭제는 막지 못하고, 끝난 뒤 확인 스캔이 찾아 `accountsWithLeftoverItems`로 보고하며 완료로 보지 않는다. (c) 적용 뒤 확인 스캔이 실패하면 예외로 끝나고 "이미 지운 계정 수"를 메시지에 적는다. (d) 스캔 횟수는 계정 3개와 10개에서 같다(4회). (e) 앞 되돌리기가 A를 지운 뒤 A의 UUID만 가진 항목 K를 남기고 B 삭제에서 멈추면, 재실행은 A가 원천에 있으므로 K를 잡아 완료로 보지 않는다(`rerunAfterPartialRollback…`). (f) 실행 표식 계정이 0건이어도 원천 계정에 상태 항목 없이 남은 항목이 있으면 그 수를 메시지에 적고 예외로 끝난다(`zeroMarker…`). (a)·(b)는 수정 전 e009679c, (e)·(f)는 수정 전 031f81dd에서 실패를 확인했다. 상태: 통과(DynamoDB Local). | RPL-601 |
-| T12 | PostgreSQL 포함 왕복 | Testcontainers로 PostgreSQL → DynamoDB → PostgreSQL 값이 같다 | NOT_RUN (Docker 없음) |
+| T12 | PostgreSQL 포함 왕복 (RPL-565) | `IdentityTransferDynamoLocalTest.roundTripFromPostgresSourceThroughDynamoLocalAndRollback`: 합성 PostgreSQL 16 원천 → 읽기 전용 스냅샷 → DynamoDB Local 쓰기 → 되돌리기로 0개. 원천 읽기 시험(`JdbcIdentitySourceIntegrationTest`)은 페이지·스냅샷·쓰기 거절·구조 거절·끊김을 포함한다. 상태: 일회용 로컬 PostgreSQL 16.16에서 통과. Docker 기반 실행은 CI 확인 대상. 실제 원본 DB 시험은 NOT_RUN. |
 
-통과 기준: T1~T11, T13, T14, T15a, T15b, T16, T17은 모두 통과해야 한다. T12는 Docker가 있는 환경에서 돌리기 전까지 NOT_RUN으로 남는다. T13·T14의 "확인 범위 밖" 항목은 쓰기 동결(3.7)이 있어야 전환 판정에 쓸 수 있다.
+통과 기준: T1~T11, T13, T14, T15a, T15b, T16, T17은 모두 통과해야 한다. T12는 Docker 또는 `RPL565_PG_URL` 서버가 있는 환경에서 돌린다. 둘 다 없으면 NOT_RUN이다. T13·T14의 "확인 범위 밖" 항목은 쓰기 동결(3.7)이 있어야 전환 판정에 쓸 수 있다.
 
 ## 5. 이 문서의 한계
 

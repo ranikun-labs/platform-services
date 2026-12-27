@@ -2,6 +2,7 @@ package com.ranikunlabs.platform.identity.adapter.jdbc;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
@@ -24,6 +25,28 @@ public final class ReadOnlyJdbcConnection implements AutoCloseable {
     }
 
     public static ReadOnlyJdbcConnection open(JdbcSourceConfiguration source) throws SQLException {
+        return open(source, "SET TRANSACTION READ ONLY");
+    }
+
+    /**
+     * 전체를 한 스냅샷으로 읽는 세션. 첫 문장이 트랜잭션을 열므로 격리 수준을 먼저 정한다. 읽는 도중 원천이 바뀌어도
+     * 이 트랜잭션은 시작 시점의 모습을 계속 본다.
+     */
+    public static ReadOnlyJdbcConnection openRepeatableRead(JdbcSourceConfiguration source) throws SQLException {
+        return open(source, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    }
+
+    /**
+     * SELECT 문만 준비한다. 쓰기 문은 여기서 거절한다. 읽기 전용 트랜잭션이 DB 쪽에서도 쓰기를 막는다.
+     */
+    public PreparedStatement prepareSelect(String sql) throws SQLException {
+        if (sql == null || !sql.stripLeading().regionMatches(true, 0, "SELECT ", 0, 7)) {
+            throw new IllegalArgumentException("only SELECT statements may run on the read-only session");
+        }
+        return connection.prepareStatement(sql);
+    }
+
+    private static ReadOnlyJdbcConnection open(JdbcSourceConfiguration source, String transactionSql) throws SQLException {
         char[] password = source.passwordCopy();
         Connection connection = null;
         try {
@@ -32,7 +55,7 @@ public final class ReadOnlyJdbcConnection implements AutoCloseable {
             connection.setReadOnly(true);
             connection.setAutoCommit(false);
             try (Statement statement = connection.createStatement()) {
-                statement.execute("SET TRANSACTION READ ONLY");
+                statement.execute(transactionSql);
             }
             return new ReadOnlyJdbcConnection(connection, source.logicalName());
         } catch (SQLException failure) {
