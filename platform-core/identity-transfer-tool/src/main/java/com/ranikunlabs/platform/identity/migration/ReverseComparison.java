@@ -28,7 +28,7 @@ public final class ReverseComparison {
 
     /** 비교 결과 건수. {@link #fieldDiffs}의 키는 사람이 읽는 항목 이름이다. */
     public record Counts(int sourceAccounts, int targetAccounts, int missing, int extra,
-                         Map<String, Integer> fieldDiffs, int updatedAtDiffs, int credentialDiffs, int externalDiffs) {
+                         Map<String, Integer> fieldDiffs, int copyUpdatedAtDiffs, int credentialDiffs, int externalDiffs) {
         public Counts {
             fieldDiffs = Map.copyOf(fieldDiffs);
         }
@@ -39,12 +39,16 @@ public final class ReverseComparison {
 
         /** 빠진 행·남는 행·값·자격 증명·외부 계정·갱신 시각 차이가 모두 0이면 참이다. */
         public boolean clean() {
-            return missing == 0 && extra == 0 && fieldDiffTotal() == 0 && updatedAtDiffs == 0
+            return missing == 0 && extra == 0 && fieldDiffTotal() == 0 && copyUpdatedAtDiffs == 0
                     && credentialDiffs == 0 && externalDiffs == 0;
         }
     }
 
-    public static Counts compare(Snapshot source, Snapshot target) {
+    /**
+     * @param copyAccounts 사본 행 계정(대상 PROFILE의 출처 표식이 COPY인 계정). 이 계정의 갱신 시각 차이는 따로 센다.
+     *                     그 밖의 계정의 갱신 시각 차이는 일반 값 차이("갱신 시각")로 센다.
+     */
+    public static Counts compare(Snapshot source, Snapshot target, Set<UUID> copyAccounts) {
         Map<UUID, AccountRow> src = new HashMap<>();
         for (AccountRow a : source.accounts()) {
             src.put(a.id(), a);
@@ -56,10 +60,10 @@ public final class ReverseComparison {
         int missing = 0;
         int extra = 0;
         Map<String, Integer> fields = new LinkedHashMap<>();
-        for (String name : List.of("상태", "이메일", "생성 시각", "버전", "개발 AI 접근")) {
+        for (String name : List.of("상태", "이메일", "생성 시각", "버전", "개발 AI 접근", "갱신 시각")) {
             fields.put(name, 0);
         }
-        int updatedAt = 0;
+        int copyUpdated = 0;
         for (Map.Entry<UUID, AccountRow> e : src.entrySet()) {
             AccountRow s = e.getValue();
             AccountRow t = tgt.get(e.getKey());
@@ -73,7 +77,11 @@ public final class ReverseComparison {
             bump(fields, "버전", s.version() != t.version());
             bump(fields, "개발 AI 접근", !Objects.equals(s.devAiAccess(), t.devAiAccess()));
             if (s.updatedAtMicros() != t.updatedAtMicros()) {
-                updatedAt++;
+                if (copyAccounts.contains(e.getKey())) {
+                    copyUpdated++;
+                } else {
+                    bump(fields, "갱신 시각", true);
+                }
             }
         }
         for (UUID id : tgt.keySet()) {
@@ -83,7 +91,7 @@ public final class ReverseComparison {
         }
         int credentialDiffs = credentialDiffs(source.credentials(), target.credentials());
         int externalDiffs = externalDiffs(source.externals(), target.externals());
-        return new Counts(src.size(), tgt.size(), missing, extra, fields, updatedAt, credentialDiffs, externalDiffs);
+        return new Counts(src.size(), tgt.size(), missing, extra, fields, copyUpdated, credentialDiffs, externalDiffs);
     }
 
     private static void bump(Map<String, Integer> fields, String name, boolean differs) {
