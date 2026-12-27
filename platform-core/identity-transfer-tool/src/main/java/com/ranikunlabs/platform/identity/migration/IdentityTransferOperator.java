@@ -28,6 +28,18 @@ import java.io.PrintStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.LinkOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Comparator;
+import java.util.EnumSet;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ConversionResult;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.ArrayList;
@@ -86,7 +98,7 @@ public final class IdentityTransferOperator {
 
     public enum Env { STAGING, OPERATING }
 
-    public enum Command { CHECK, RECOMPARE, STATUS, LOAD, ROLLBACK, UNLOCK }
+    public enum Command { CHECK, RECOMPARE, STATUS, LOAD, ROLLBACK, UNLOCK, REHEARSAL_SOURCE, REHEARSAL_COPIES }
 
     /** 구분과 리허설 번호에서 만든 테이블 이름. 사용자가 이름을 직접 넣지 않는다. */
     public record Names(String identity, String accountStatus, String runStore) {
@@ -95,7 +107,8 @@ public final class IdentityTransferOperator {
     /** 명령 인자 파싱 결과. {@code syntheticCopies}는 준비용 첫 적재에서만 채운다(계약 3.13). */
     public record Request(Env env, String rehearsal, String awsAccount, String region, Command command,
                           List<String> runIds, String owner, boolean confirmWrite, boolean confirmRollback,
-                          boolean confirmProcessEnded, List<MigratedItem> syntheticCopies) {
+                          boolean confirmProcessEnded, List<MigratedItem> syntheticCopies,
+                          boolean confirmRehearsal, String outPath) {
     }
 
     /** 실행 전 거절. 종료 코드 2로 끝난다. 쓰기는 하지 않았다(일부 거절은 읽기 뒤에 난다). 메시지는 고정 문구만 쓴다. */
@@ -112,6 +125,15 @@ public final class IdentityTransferOperator {
         Source openSource();
 
         EmailIndexKeyer keyer();
+
+        /** 준비용 원천 접속 값(준비용 원천 만들기와 사본 행 넣기). 운영 접점은 환경 값에서 읽는다. */
+        default RehearsalSourceGuard.Endpoint sourceEndpoint() {
+            throw new Refused("준비용 원천 접속 값이 없다");
+        }
+
+        /** 준비용 적재와 사본 행 넣기 전의 원천 서버 확인(계약 3.14). 기본은 아무것도 하지 않는다. */
+        default void verifySourceServer() {
+        }
 
         /** 실제 ARN의 리전 부분. 운영 접점은 요청한 리전을 그대로 쓴다. 시험 접점만 로컬 서버의 표기를 맞춘다. */
         default String arnRegion(String region) {
@@ -143,8 +165,9 @@ public final class IdentityTransferOperator {
         java.util.Map<String, String> values = new java.util.HashMap<>();
         Set<String> flags = new HashSet<>();
         Set<String> valueOptions = Set.of("--env", "--rehearsal", "--aws-account", "--region", "--run-ids", "--owner",
-                "--synthetic-copies");
-        Set<String> flagOptions = Set.of("--confirm-write", "--confirm-rollback", "--confirm-process-ended");
+                "--synthetic-copies", "--out");
+        Set<String> flagOptions = Set.of("--confirm-write", "--confirm-rollback", "--confirm-process-ended",
+                "--confirm-rehearsal");
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
             if (a.startsWith("--")) {
@@ -192,6 +215,23 @@ public final class IdentityTransferOperator {
             throw new Refused("리전(--region, 예: ap-northeast-2)이 필요하다");
         }
 
+        boolean rehearsalCommand = command == Command.REHEARSAL_SOURCE || command == Command.REHEARSAL_COPIES;
+        if (rehearsalCommand && e != Env.STAGING) {
+            throw new Refused("준비용 동작(rehearsal-source, rehearsal-copies)은 stg에서만 쓴다. 운영 구분은 거절한다");
+        }
+        if (rehearsalCommand && !flags.contains("--confirm-rehearsal")) {
+            throw new Refused("준비용 동작은 --confirm-rehearsal 확인 인자가 필요하다");
+        }
+        if (!rehearsalCommand && flags.contains("--confirm-rehearsal")) {
+            throw new Refused("--confirm-rehearsal 은 준비용 동작에서만 쓴다");
+        }
+        String outPath = values.get("--out");
+        if (command == Command.REHEARSAL_COPIES && (outPath == null || outPath.isBlank())) {
+            throw new Refused("rehearsal-copies는 목록 파일 경로(--out)가 필요하다");
+        }
+        if (command != Command.REHEARSAL_COPIES && outPath != null) {
+            throw new Refused("--out 은 rehearsal-copies에서만 쓴다");
+        }
         List<String> runIds = List.of();
         String owner = values.get("--owner");
         boolean writeCommand = command == Command.LOAD || command == Command.ROLLBACK || command == Command.UNLOCK;
@@ -248,7 +288,8 @@ public final class IdentityTransferOperator {
         }
         return new Request(e, rehearsal, account, region, command, runIds, owner,
                 flags.contains("--confirm-write"), flags.contains("--confirm-rollback"),
-                flags.contains("--confirm-process-ended"), copies);
+                flags.contains("--confirm-process-ended"), copies, flags.contains("--confirm-rehearsal"),
+                outPath == null ? null : Path.of(outPath).toAbsolutePath().normalize().toString());
     }
 
     /**
@@ -335,7 +376,9 @@ public final class IdentityTransferOperator {
             case "load" -> Command.LOAD;
             case "rollback" -> Command.ROLLBACK;
             case "unlock" -> Command.UNLOCK;
-            default -> throw new Refused("알 수 없는 명령이다(check, recompare, status, load, rollback, unlock)");
+            case "rehearsal-source" -> Command.REHEARSAL_SOURCE;
+            case "rehearsal-copies" -> Command.REHEARSAL_COPIES;
+            default -> throw new Refused("알 수 없는 명령이다(check, recompare, status, load, rollback, unlock, rehearsal-source, rehearsal-copies)");
         };
     }
 
@@ -351,11 +394,15 @@ public final class IdentityTransferOperator {
             return EXIT_REFUSED;
         }
         // 점검은 판정 줄을 첫 줄로 쓰므로 이름 줄은 execute에서 쓴다.
-        if (req.command() != Command.CHECK) {
+        if (req.command() != Command.CHECK && req.command() != Command.REHEARSAL_SOURCE) {
             out.println("테이블 이름: " + names.identity() + " / " + names.accountStatus() + " / " + names.runStore());
         }
         // 클라이언트는 여기서 닫지 않는다. 한 번 실행하고 끝나는 프로세스가 종료와 함께 정리하고, 시험 클라이언트는 호출자가 쥔다.
         try {
+            if (req.command() == Command.REHEARSAL_SOURCE) {
+                // 준비용 원천은 원천 DB에만 쓴다. 대상 DynamoDB 표는 열지 않는다.
+                return rehearsalSource(deps, out);
+            }
             DynamoDbClient dynamo = deps.dynamo(req.region());
             verifyTables(dynamo, names, req, deps);
             return execute(req, names, dynamo, deps, out, err);
@@ -452,6 +499,10 @@ public final class IdentityTransferOperator {
                 }
             }
             case LOAD -> {
+                if (req.env() == Env.STAGING) {
+                    // 계약 3.14: 준비용 적재의 원천도 쓰기 전에 같은 서버 확인을 거친다(준비용 표에 실제 회원 값이 들어가지 않게).
+                    deps.verifySourceServer();
+                }
                 EmailIndexKeyer keyer = deps.keyer();
                 Source source = deps.openSource();
                 try {
@@ -524,6 +575,9 @@ public final class IdentityTransferOperator {
                         + ", 잡은 시각 " + after.acquiredAt() + "). 풀지 않는다");
                 err.println("거절: 지금 잠금은 다른 실행의 것이다. 풀지 않는다. 그 실행이 끝났는지 확인한 뒤 상태 보기로 다시 본다");
                 return EXIT_LOCK_HELD_BY_OTHER;
+            }
+            case REHEARSAL_COPIES -> {
+                return rehearsalCopies(req, names, dynamo, deps, out);
             }
             default -> throw new Refused("알 수 없는 명령이다");
         }
@@ -680,6 +734,17 @@ public final class IdentityTransferOperator {
             }
 
             @Override
+            public RehearsalSourceGuard.Endpoint sourceEndpoint() {
+                return RehearsalSourceGuard.endpoint(env(environment, "IDENTITY_TRANSFER_SOURCE_JDBC_URL"),
+                        env(environment, "IDENTITY_TRANSFER_SOURCE_USER"), env(environment, "IDENTITY_TRANSFER_SOURCE_PASSWORD"));
+            }
+
+            @Override
+            public void verifySourceServer() {
+                RehearsalSourceGuard.verifyServer(sourceEndpoint(), false);
+            }
+
+            @Override
             public EmailIndexKeyer keyer() {
                 String keyId = env(environment, "IDENTITY_TRANSFER_EMAIL_KEY_ID");
                 byte[] key;
@@ -703,6 +768,118 @@ public final class IdentityTransferOperator {
                 return new HmacEmailIndexKeyer(provider);
             }
         };
+    }
+
+    /** 준비용 원천 만들기(계약 3.14). 원천 DB에만 쓴다. 원천 DB 자체는 만들거나 지우지 않는다. */
+    private static int rehearsalSource(Deps deps, PrintStream out) {
+        RehearsalSourcePrep.createSynthetic(deps.sourceEndpoint());
+        out.println("준비용 원천 만들기 완료: 계정 " + RehearsalSourcePrep.ACCOUNTS
+                + "개(예약 도메인, 가짜 해시). 사본 행은 rehearsal-copies로 넣는다");
+        return EXIT_COMPLETE;
+    }
+
+    /**
+     * 준비용 사본 행 넣기(계약 3.14). 원천 계정 앞 {@value RehearsalSourcePrep#COPY_ACCOUNTS}개의 변환 결과를
+     * 준비용 계정 상태 표에 조건부로 넣고, 목록 파일을 새로 쓴다. 같은 값의 행이 이미 있으면 넣은 것으로 보고 건너뛴다.
+     */
+    private static int rehearsalCopies(Request req, Names names, DynamoDbClient dynamo, Deps deps, PrintStream out) {
+        Path target = Path.of(req.outPath());
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            throw new Refused("--out 파일이 이미 있다. 덮어쓰지 않는다");
+        }
+        DynamoRunStore store = new DynamoRunStore(dynamo, names.runStore(), names.identity(), names.accountStatus());
+        if (store.load().isPresent()) {
+            throw new Refused("체크포인트가 있다. 사본 행은 첫 적재 전에만 넣는다");
+        }
+        if (store.lockHolder() != null) {
+            throw new Refused("잠금이 잡혀 있다. 사본 행을 넣지 않는다");
+        }
+        deps.verifySourceServer();
+        List<MigratedItem> copies;
+        Source source = deps.openSource();
+        try {
+            Snapshot page = source.readPage("", RehearsalSourcePrep.COPY_ACCOUNTS);
+            ConversionResult conversion = new IdentityItemConverter(deps.keyer()).convert(page);
+            if (!conversion.issues().isEmpty()) {
+                throw new Refused("사본 대상 계정의 변환에 문제가 있다. 아무것도 넣지 않았다");
+            }
+            copies = conversion.items().stream().filter(i -> i.table() == Table.ACCOUNT_STATUS)
+                    .sorted(Comparator.comparing(MigratedItem::pk)).toList();
+            if (copies.size() != RehearsalSourcePrep.COPY_ACCOUNTS) {
+                throw new Refused("사본 대상 계정 수가 맞지 않는다");
+            }
+        } finally {
+            close(source);
+        }
+        int written = 0;
+        int same = 0;
+        for (MigratedItem item : copies) {
+            Map<String, AttributeValue> row = DynamoIdentityTransferTarget.statusRowOf(item);
+            try {
+                dynamo.putItem(PutItemRequest.builder().tableName(names.accountStatus()).item(row)
+                        .conditionExpression("attribute_not_exists(#k)").expressionAttributeNames(Map.of("#k", "accountId"))
+                        .build());
+                written++;
+            } catch (ConditionalCheckFailedException exists) {
+                Map<String, AttributeValue> now = dynamo.getItem(GetItemRequest.builder().tableName(names.accountStatus())
+                        .key(Map.of("accountId", row.get("accountId"))).consistentRead(true).build()).item();
+                if (!sameCopyValues(row, now)) {
+                    String msg = "같은 계정의 상태 행이 다른 값으로 있다. 덮어쓰지 않았다";
+                    if (written == 0 && same == 0) {
+                        throw new Refused(msg);
+                    }
+                    throw new TransferException(msg + ". 이 실행이 넣은 " + written + "건은 남는다. 같은 값이면 다시 실행해 이어 간다");
+                }
+                same++;
+            }
+        }
+        StringBuilder keys = new StringBuilder();
+        for (MigratedItem item : copies) {
+            keys.append("ACCOUNT_STATUS\t").append(item.pk()).append("\t-\n");
+        }
+        writeKeyFileNoOverwrite(target, keys.toString());
+        out.println("사본 행: 새로 넣은 " + written + "건, 이미 같은 값인 " + same + "건");
+        out.println("목록 파일: 줄 " + copies.size() + "개, 권한은 본인만 읽기·쓰기");
+        return EXIT_COMPLETE;
+    }
+
+    /** 사본 행의 다섯 값이 같은지. 되돌리기와 같은 다섯 값(DynamoRunStore의 COPY_VALUES)만 본다. */
+    private static boolean sameCopyValues(Map<String, AttributeValue> want, Map<String, AttributeValue> now) {
+        if (now == null) {
+            return false;
+        }
+        for (String name : List.of("version", "accountStatus", "devAiAccess", "revokedAfter", "mcpRevokedAfter")) {
+            if (!Objects.equals(want.get(name), now.get(name))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 목록 파일을 새로 쓴다. 임시 파일(본인만 읽기·쓰기)을 쓴 뒤 하드 링크로 이름을 붙인다. 링크는 대상이 있으면 실패하므로 덮어쓰지 않는다.
+     */
+    private static void writeKeyFileNoOverwrite(Path target, String text) {
+        Path dir = target.toAbsolutePath().getParent();
+        Path tmp = null;
+        try {
+            tmp = Files.createTempFile(dir, ".rehearsal-copies-", ".tmp",
+                    PosixFilePermissions.asFileAttribute(EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)));
+            Files.writeString(tmp, text, StandardCharsets.UTF_8);
+            Files.createLink(target, tmp);
+        } catch (FileAlreadyExistsException exists) {
+            throw new TransferException("목록 파일이 그 사이 생겼다. 덮어쓰지 않았다. 사본 행은 이미 넣었다");
+        } catch (IOException | UnsupportedOperationException failed) {
+            throw new TransferException("목록 파일을 쓰지 못했다. 사본 행은 이미 넣었다. 같은 명령을 다시 실행하면 같은 값은 건너뛴다");
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // 임시 파일 정리 실패는 결과를 바꾸지 않는다. 목록 파일은 이미 이름을 얻었거나 쓰이지 않았다.
+                }
+            }
+        }
     }
 
     private static void close(Source source) {

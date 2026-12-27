@@ -80,6 +80,10 @@ final class PostgresSourceFixture implements AutoCloseable {
         return name;
     }
 
+    String user() {
+        return user;
+    }
+
     String password() {
         return password;
     }
