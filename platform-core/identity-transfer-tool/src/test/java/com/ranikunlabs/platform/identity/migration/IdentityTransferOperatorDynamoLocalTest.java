@@ -397,6 +397,214 @@ class IdentityTransferOperatorDynamoLocalTest {
         assertThat(out.toString()).contains("되돌리기 미완료");
     }
 
+    /** 쓰기 메서드 호출을 세는 접점. 점검이 쓰지 않는다는 것을 확인할 때 쓴다. */
+    static DynamoDbClient writeCounting(AtomicInteger writes) {
+        return (DynamoDbClient) Proxy.newProxyInstance(IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
+                new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
+                    String n = method.getName();
+                    if (n.equals("putItem") || n.equals("updateItem") || n.equals("deleteItem")
+                            || n.equals("transactWriteItems") || n.equals("batchWriteItem")) {
+                        writes.incrementAndGet();
+                    }
+                    try {
+                        return method.invoke(client, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+    }
+
+    private static long itemCount(String table) {
+        return client.scan(software.amazon.awssdk.services.dynamodb.model.ScanRequest.builder().tableName(table).build()).count();
+    }
+
+    /** 테이블의 첫 항목을 직접 지운다(시험 준비용, 명령 밖의 쓰기). */
+    private static void deleteFirstItem(String table, String... keyNames) {
+        java.util.Map<String, AttributeValue> item = client.scan(
+                software.amazon.awssdk.services.dynamodb.model.ScanRequest.builder().tableName(table).build()).items().get(0);
+        java.util.Map<String, AttributeValue> key = new java.util.HashMap<>();
+        for (String k : keyNames) {
+            key.put(k, item.get(k));
+        }
+        client.deleteItem(DeleteItemRequest.builder().tableName(table).key(key).build());
+    }
+
+    private static IdentityTransferOperator.Names stagingNames(String rehearsal) {
+        return IdentityTransferOperator.namesFor(IdentityTransferOperator.Env.STAGING, rehearsal);
+    }
+
+    /** 설계 4.4: 적재를 마치면 체크포인트가 끝 위치로 남고, 점검은 전환 판정으로 들어가 쓰지 않고 1·0을 낸다. */
+    @Test
+    void checkAfterAFullLoadIsSwitchableAndWritesNothing() {
+        String rehearsal = "60";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isZero();
+        AtomicInteger writes = new AtomicInteger();
+        out.reset();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(source), writeCounting(writes)), out, err,
+                split(rehearsal, "check"));
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
+        assertThat(out.toString().split("\n")[0]).startsWith("판정: 전환 가능 여부(체크포인트 있음");
+        assertThat(out.toString()).contains("전환 판정: 전환 가능");
+        assertThat(writes.get()).isZero();
+    }
+
+    /** 적재 중단 뒤에는 체크포인트의 읽기 위치가 처음이 아니라 전환 불가(1)다. 쓰기는 0건이다. */
+    @Test
+    void checkAfterAnInterruptedLoadIsNotSwitchable() {
+        String rehearsal = "61";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), failingWriteClient(2)), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
+        AtomicInteger writes = new AtomicInteger();
+        out.reset();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(source), writeCounting(writes)), out, err,
+                split(rehearsal, "check"));
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+        assertThat(out.toString()).contains("전환 판정: 전환 불가");
+        assertThat(writes.get()).isZero();
+    }
+
+    /** 적재를 마친 뒤 대상 항목을 하나 지우면 전환 불가(1)다. 두 테이블 각각에서 확인한다. 쓰기는 0건이다. */
+    @Test
+    void checkAfterADamagedItemIsNotSwitchable() {
+        for (String rehearsal : List.of("62", "63")) {
+            createStagingIdentityTables(rehearsal);
+            createRunTable(rehearsal);
+            Snapshot source = TransferTestFixtures.sample();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            ByteArrayOutputStream err = new ByteArrayOutputStream();
+            assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                    split(rehearsal, "load", "--confirm-write"))).isZero();
+            IdentityTransferOperator.Names names = stagingNames(rehearsal);
+            if (rehearsal.equals("62")) {
+                deleteFirstItem(names.identity(), "pk", "sk");
+            } else {
+                deleteFirstItem(names.accountStatus(), "accountId");
+            }
+            AtomicInteger writes = new AtomicInteger();
+            out.reset();
+            int code = run(new TestDeps(new TransferTestFixtures.MemorySource(source), writeCounting(writes)), out, err,
+                    split(rehearsal, "check"));
+            assertThat(code).as(rehearsal + ": " + err + out).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+            assertThat(out.toString()).contains("전환 판정: 전환 불가");
+            assertThat(writes.get()).isZero();
+        }
+    }
+
+    /** 되돌리기를 끝낸 뒤의 점검은 체크포인트가 지워졌으므로 적재 전 검사로 판정하고 0(적재 가능)을 낸다. 쓰기는 0건이다. */
+    @Test
+    void checkAfterARollbackJudgesPreLoadAndWritesNothing() {
+        String rehearsal = "64";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isZero();
+        List<String> ids = runIdsFrom(out.toString());
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "rollback", "--run-ids", String.join(",", ids), "--confirm-rollback"))).isZero();
+        AtomicInteger writes = new AtomicInteger();
+        out.reset();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(source), writeCounting(writes)), out, err,
+                split(rehearsal, "check"));
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
+        assertThat(out.toString().split("\n")[0]).startsWith("판정: 적재 전 검사(체크포인트 없음");
+        assertThat(out.toString()).contains("적재 전 검사 결과: 적재 가능");
+        assertThat(writes.get()).isZero();
+    }
+
+    /**
+     * 되돌리기 거절 세 종류는 모두 종료 2이고, 사유 코드를 출력하며, 아무것도 지우지 않고, 잠금을 남기지 않는다.
+     * 체크포인트에는 두 실행(중단 뒤 재개)이 있다. 모르는 id, 일부 id, 체크포인트와 다른 집합을 쓴다.
+     */
+    @Test
+    void rollbackRefusalsExitTwoWithReasonCodesWithoutDeletingOrLocking() {
+        String rehearsal = "65";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        IdentityTransferPorts.RunStore lockStore = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), failingWriteClient(2)), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
+        List<String> first = runIdsFrom(out.toString());
+        out.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isZero();
+        List<String> resumed = runIdsFrom(out.toString());
+        assertThat(first).hasSize(1);
+        assertThat(resumed).hasSize(1);
+
+        long identityBefore = itemCount(names.identity());
+        long accountBefore = itemCount(names.accountStatus());
+        String[][] cases = {
+                {"unknown", first.get(0) + ",no-such-run"},
+                {"partial", first.get(0)},
+                {"other-set", resumed.get(0)},
+        };
+        String[] codes = {"UNKNOWN_RUN_ID", "RUN_LIST_MISMATCH", "RUN_LIST_MISMATCH"};
+        for (int i = 0; i < cases.length; i++) {
+            out.reset();
+            err.reset();
+            int code = run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                    split(rehearsal, "rollback", "--run-ids", cases[i][1], "--confirm-rollback"));
+            assertThat(code).as(cases[i][0] + ": " + err + out).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+            assertThat(err.toString()).as(cases[i][0]).contains(codes[i]);
+            assertThat(itemCount(names.identity())).as(cases[i][0]).isEqualTo(identityBefore);
+            assertThat(itemCount(names.accountStatus())).as(cases[i][0]).isEqualTo(accountBefore);
+            assertThat(lockStore.lockHolder()).as(cases[i][0]).isNull();
+        }
+    }
+
+    /** 쓰기가 시작된 뒤의 실패는 종료 3이다. 적재 중 두 번째 쓰기 실패, 되돌리기 중 두 번째 삭제 실패를 본다. */
+    @Test
+    void failureAfterWritesStartedExitsThree() {
+        String loadRehearsal = "66";
+        createStagingIdentityTables(loadRehearsal);
+        createRunTable(loadRehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), failingWriteClient(2)), out, err,
+                split(loadRehearsal, "load", "--confirm-write"))).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
+        assertThat(err.toString()).startsWith("오류: ");
+        assertThat(itemCount(stagingNames(loadRehearsal).identity())).isPositive();
+
+        String rollbackRehearsal = "67";
+        createStagingIdentityTables(rollbackRehearsal);
+        createRunTable(rollbackRehearsal);
+        out.reset();
+        err.reset();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rollbackRehearsal, "load", "--confirm-write"))).isZero();
+        List<String> ids = runIdsFrom(out.toString());
+        IdentityTransferOperator.Names names = stagingNames(rollbackRehearsal);
+        long before = itemCount(names.identity());
+        out.reset();
+        err.reset();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(source), failingWriteClient(2)), out, err,
+                split(rollbackRehearsal, "rollback", "--run-ids", String.join(",", ids), "--confirm-rollback"));
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
+        assertThat(err.toString()).startsWith("오류: ");
+        assertThat(itemCount(names.identity())).isLessThan(before).isPositive();
+        IdentityTransferPorts.RunStore lockStore = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+        assertThat(lockStore.lockHolder()).isNull();
+    }
+
     /** 원천 접점과 키 접점을 실제로 지나가게 하고, 출력과 예외에 연결 문자열·비밀번호·키 값이 없는지 본다(MINOR-3). */
     @Test
     void secretValuesNeverReachOutputOrErrors() {
