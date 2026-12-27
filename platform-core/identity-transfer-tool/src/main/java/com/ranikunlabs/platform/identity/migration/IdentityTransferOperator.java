@@ -533,9 +533,13 @@ public final class IdentityTransferOperator {
                         PreloadCheck pre = runner(keyer, source, dynamo, names, store, deps.pacer())
                                 .preloadCheck(PreloadKind.STAGING, req.syntheticCopies());
                         if (!pre.report().clear()) {
+                            // 사유 코드만 낸다(계정 식별자와 값은 없다). check와 같은 사유를 보여 준다.
+                            err.println("적재 전 점검 사유: " + String.join(", ", pre.report().reasons()));
                             throw new RefusalBeforeWrite("PRELOAD_CHECK_FAILED", "적재 전 점검 실패: " + String.join(", ", pre.report().reasons()));
                         }
-                        saveTargetOnlyListBeforeLoad(names, dynamo, deps, store, keyer);
+                        Map<String, String> digests = targetOnlyDigests(names, dynamo, deps, keyer);
+                        refuseStagingTargetOnly(digests);
+                        writeTargetOnlyList(names, store, digests);
                     }
                     RunResult result = runner(keyer, source, dynamo, names, store, deps.pacer()).run(
                             Options.write(TOOL_VERSION, PreloadKind.STAGING, req.syntheticCopies()),
@@ -993,8 +997,9 @@ public final class IdentityTransferOperator {
         return out;
     }
 
-    /** 실행 표식 속성(계약 3.18). 표식이 있는 대상 전용 계정은 요약값이 고정 문자열이라 목록에 들어갈 수 없다. */
-    static final String RUN_MARK_ATTR = "xferRunId";
+    /** 실행 표식 속성 세 개(계약 3.18). 하나라도 있으면 실행이 쓴 계정이다. 실행기의 상수를 그대로 쓴다. */
+    static final List<String> RUN_MARK_ATTRS = List.of(IdentityTransferRunner.RUN_ID_ATTR,
+            IdentityTransferRunner.RUN_VERSION_ATTR, IdentityTransferRunner.ORIGIN_ATTR);
     private static final String RUN_MARKED_DIGEST = IdentityFullRecheck.RUN_MARKED_DIGEST;
 
     /**
@@ -1004,7 +1009,7 @@ public final class IdentityTransferOperator {
      */
     static String targetOnlyDigest(EmailIndexKeyer keyer, List<MigratedItem> items) {
         for (MigratedItem item : items) {
-            if (item.attribute(RUN_MARK_ATTR) != null) {
+            if (RUN_MARK_ATTRS.stream().anyMatch(attr -> item.attribute(attr) != null)) {
                 return RUN_MARKED_DIGEST;
             }
         }
@@ -1063,12 +1068,9 @@ public final class IdentityTransferOperator {
     }
 
     /**
-     * 첫 적재 전에 대상 전용 계정 목록을 만들어 보호된 저장소에 쓴다(계약 3.18). 저장을 확인하지 못하면 적재를 시작하지 않는다.
-     * 표식이 붙은 대상 전용 계정이 있으면 목록을 쓰지 않고 쓰기 전에 거절한다.
-     * 목록이 이미 있으면 다시 계산한 목록과 같을 때만 진행한다(앞 시도가 목록만 남기고 멈춘 경우).
+     * 첫 적재 전 대상 전용 계정 요약값을 계산한다(계약 3.18). 표식이 붙은 계정이 있으면 쓰기 전에 거절한다(방어 1).
      */
-    static void saveTargetOnlyListBeforeLoad(Names names, DynamoDbClient dynamo, Deps deps, DynamoRunStore store,
-                                             EmailIndexKeyer keyer) {
+    static Map<String, String> targetOnlyDigests(Names names, DynamoDbClient dynamo, Deps deps, EmailIndexKeyer keyer) {
         DynamoIdentityTransferTarget target = new DynamoIdentityTransferTarget(dynamo, names.identity(), names.accountStatus());
         Map<String, List<MigratedItem>> groups = target.scanAccountGroups();
         Set<String> sourceIds = new HashSet<>();
@@ -1084,6 +1086,28 @@ public final class IdentityTransferOperator {
         if (digests.containsValue(RUN_MARKED_DIGEST)) {
             throw new RefusalBeforeWrite("TARGET_ONLY_RUN_MARKED", "실행 표식이 붙은 대상 전용 계정이 있다. 목록을 쓰지 않고 쓰기 전에 멈춘다");
         }
+        return digests;
+    }
+
+    /**
+     * 준비용 첫 적재는 대상 전용 계정이 없어야 한다(계약 3.18, MAJOR-1 (a)). 있으면 목록을 쓰지 않고 쓰기 전에 거절한다.
+     * 저장 함수 자체는 이 검사를 하지 않는다(저장 함수 수준 시험은 목록을 그대로 쓴다).
+     */
+    static void refuseStagingTargetOnly(Map<String, String> digests) {
+        if (!digests.isEmpty()) {
+            throw new RefusalBeforeWrite("TARGET_ONLY_IN_STAGING",
+                    "준비용 첫 적재인데 대상 전용 계정이 있다. 목록을 쓰지 않고 쓰기 전에 멈춘다");
+        }
+    }
+
+    /** 시험과 저장 함수 수준용: 계산한 요약값을 목록으로 저장하고 확인한다(계약 3.18). */
+    static void saveTargetOnlyListBeforeLoad(Names names, DynamoDbClient dynamo, Deps deps, DynamoRunStore store,
+                                             EmailIndexKeyer keyer) {
+        writeTargetOnlyList(names, store, targetOnlyDigests(names, dynamo, deps, keyer));
+    }
+
+    /** 목록을 쓰고 다시 읽어 확인한다. 이미 있으면 같은지만 본다. 같지 않으면 쓰지 않고 거절한다(계약 3.18). */
+    static void writeTargetOnlyList(Names names, DynamoRunStore store, Map<String, String> digests) {
         String id = targetId(names);
         Optional<DynamoRunStore.TargetOnlyList> existing = store.loadTargetOnlyList();
         if (existing.isPresent()) {
