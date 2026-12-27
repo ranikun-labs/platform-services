@@ -6,7 +6,6 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Objects;
-import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -31,10 +30,15 @@ public final class JdbcSourceConfiguration {
 
     /**
      * 주소 쿼리에서 허용하는 이름(소문자로 비교). pgjdbc는 쿼리의 PGHOST·PGDBNAME·PGPORT·service 같은 이름으로
-     * 접속 대상을 바꾼다(RPL-565 확인: pgjdbc 42.7.5 parseURL은 PGDBNAME·PGHOST를 경로 값보다 우선해 담는다).
+     * 접속 대상을 바꾼다(RPL-565 확인: pgjdbc 42.7.13 parseURL은 PGDBNAME·PGHOST를 경로 값보다 우선해 담는다.
+     * 같은 결과를 42.7.5에서도 확인했다).
      * 여기에는 실제로 쓰는 이름만 두고, 접속 대상을 바꾸지 않는 것만 허용한다.
+     * sslrootcert는 인증서 파일 경로만 받는다. sslmode 값은 제한하지 않는다. 실제 원본에는 verify-full을 써야 한다(계약 3.2a).
      */
-    private static final Set<String> ALLOWED_QUERY_NAMES = Set.of("applicationname", "sslmode");
+    private static final Set<String> ALLOWED_QUERY_NAMES = Set.of("applicationname", "sslmode", "sslrootcert");
+
+    /** 쿼리 문자는 허용 이름과 인증서 경로에 필요한 것만 받는다. 세미콜론·물음표·공백·퍼센트·샵은 거절한다. */
+    private static final Pattern QUERY_CHARS = Pattern.compile("[A-Za-z0-9._=&/-]*");
 
     /** 호스트(이름 또는 괄호 IPv6)와 DB 이름이 모두 있어야 한다. 쉼표(여러 호스트)와 쿼리로만 지정한 접속 대상은 없다. */
     private static final Pattern TARGET_SHAPE = Pattern.compile(
@@ -130,7 +134,7 @@ public final class JdbcSourceConfiguration {
         if (query == null || query.isEmpty()) {
             return;
         }
-        if (query.indexOf('%') >= 0) {
+        if (!QUERY_CHARS.matcher(query).matches()) {
             throw rejected;
         }
         for (String pair : query.split("&", -1)) {

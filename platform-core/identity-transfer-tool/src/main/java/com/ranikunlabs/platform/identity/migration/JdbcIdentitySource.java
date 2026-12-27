@@ -85,7 +85,9 @@ public final class JdbcIdentitySource implements Source, AutoCloseable {
         String database;
         try (PreparedStatement statement = session.prepareSelect("SELECT current_database()");
              ResultSet result = statement.executeQuery()) {
-            result.next();
+            if (!result.next()) {
+                throw new SQLException("current_database() 결과가 없다");
+            }
             database = result.getString(1);
         } catch (SQLException e) {
             try {

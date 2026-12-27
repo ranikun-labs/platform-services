@@ -29,6 +29,12 @@ class JdbcSourceConfigurationUrlTest {
                 "jdbc:postgresql://localhost/?ApplicationName=x",
                 "jdbc:postgresql://h1,h2/db",
                 "jdbc:postgresql://localhost/db;x",
+                "jdbc:postgresql://localhost/source?sslmode=require;PGDBNAME=other",
+                "jdbc:postgresql://localhost/source?sslmode=require?PGDBNAME=other",
+                "jdbc:postgresql://localhost/source?sslmode=require%20",
+                "jdbc:postgresql://localhost/source?sslmode=require#x",
+                "jdbc:postgresql://localhost/source?ApplicationName=a b",
+                "jdbc:postgresql://localhost/source?loggerLevel=OFF",
         };
         for (String url : rejected) {
             assertThatThrownBy(() -> config(url))
@@ -44,6 +50,15 @@ class JdbcSourceConfigurationUrlTest {
         assertThat(config("jdbc:postgresql://127.0.0.1:54329/postgres?ApplicationName=rpl565-probe").jdbcUrl())
                 .contains("ApplicationName=");
         assertThat(config("jdbc:postgresql://[::1]:5432/db").jdbcUrl()).isEqualTo("jdbc:postgresql://[::1]:5432/db");
+    }
+
+    @Test
+    void acceptsSslRootCertPathOnlyAndSslModeIsNotValueChecked() {
+        assertThat(config("jdbc:postgresql://host/db?sslmode=verify-full&sslrootcert=/opt/ca/root.crt").jdbcUrl())
+                .contains("sslrootcert=/opt/ca/root.crt");
+        assertThat(config("jdbc:postgresql://host/db?SSLROOTCERT=/opt/ca/root.crt").jdbcUrl())
+                .contains("SSLROOTCERT=");
+        assertThat(config("jdbc:postgresql://host/db?sslmode=require").jdbcUrl()).endsWith("?sslmode=require");
     }
 
     @Test

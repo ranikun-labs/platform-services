@@ -345,7 +345,7 @@ class JdbcSourceInspectorIntegrationTest {
         return new JdbcSourceConfiguration(
                 name,
                 sourceKind,
-                POSTGRES.getJdbcUrl(),
+                "jdbc:postgresql://" + POSTGRES.getHost() + ":" + POSTGRES.getMappedPort(5432) + "/" + POSTGRES.getDatabaseName(),
                 POSTGRES.getUsername(),
                 POSTGRES.getPassword().toCharArray());
     }
