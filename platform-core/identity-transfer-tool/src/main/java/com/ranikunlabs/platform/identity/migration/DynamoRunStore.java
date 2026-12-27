@@ -322,6 +322,98 @@ public final class DynamoRunStore implements RunStore {
         return Optional.of(List.copyOf(copies));
     }
 
+    /** 대상 전용 계정 목록 머리(계약 3.17). 목록을 읽을 때 이 항목이 있어야 목록이 있는 것이다. */
+    private static final String TONLY_PK = "TONLY";
+    private static final String TONLY_HEAD_SK = "HEAD";
+    private static final String TONLY_LIST_PREFIX = "LIST#";
+
+    /** 대상 전용 계정 목록: 계정 번호와 요약값만 담는다(회원 값은 없다). */
+    public record TargetOnlyList(String targetId, Map<String, String> digests) {
+        public TargetOnlyList {
+            digests = Map.copyOf(digests);
+        }
+    }
+
+    /**
+     * 대상 전용 계정 목록을 쓴다. 조각을 먼저 쓰고 머리 항목을 마지막에 쓴다. 머리가 이미 있으면 덮어쓰지 않고 실패한다.
+     */
+    public void saveTargetOnlyList(String targetId, Map<String, String> digests) {
+        if (!get(TONLY_PK, TONLY_HEAD_SK).isEmpty()) {
+            throw new IllegalStateException("대상 전용 계정 목록이 이미 있다. 덮어쓰지 않는다");
+        }
+        List<Map.Entry<String, String>> entries = new ArrayList<>(new TreeMap<>(digests).entrySet());
+        List<List<Map.Entry<String, String>>> chunks = partition(entries, chunkSize);
+        for (int i = 0; i < chunks.size(); i++) {
+            Map<String, AttributeValue> chunk = new HashMap<>(key(TONLY_PK, TONLY_LIST_PREFIX + pad(i)));
+            chunk.put("entries", AttributeValue.builder().l(chunks.get(i).stream()
+                    .map(e -> s(e.getKey() + "|" + e.getValue())).toList()).build());
+            client.putItem(PutItemRequest.builder().tableName(table).item(chunk).build());
+        }
+        Map<String, AttributeValue> head = new HashMap<>(key(TONLY_PK, TONLY_HEAD_SK));
+        head.put("targetId", s(targetId));
+        head.put("count", n(entries.size()));
+        head.put("chunks", n(chunks.size()));
+        head.put(WRITE_ID, s(UUID.randomUUID().toString()));
+        try {
+            client.putItem(PutItemRequest.builder().tableName(table).item(head)
+                    .conditionExpression("attribute_not_exists(#pk)").expressionAttributeNames(Map.of("#pk", PK)).build());
+        } catch (ConditionalCheckFailedException exists) {
+            throw new IllegalStateException("대상 전용 계정 목록이 이미 있다. 덮어쓰지 않는다", exists);
+        }
+    }
+
+    /**
+     * 대상 전용 계정 목록을 읽는다. 머리가 없거나, 조각 수·건수가 머리와 다르거나, 형식이 틀리거나, 계정 번호가 중복되면 empty다.
+     * empty는 "목록이 없다"로 다룬다(재비교는 실패한다).
+     */
+    public Optional<TargetOnlyList> loadTargetOnlyList() {
+        Map<String, AttributeValue> head = get(TONLY_PK, TONLY_HEAD_SK);
+        if (head.isEmpty()) {
+            return Optional.empty();
+        }
+        List<Map<String, AttributeValue>> chunks = new ArrayList<>();
+        Map<String, AttributeValue> startKey = null;
+        do {
+            QueryRequest.Builder query = QueryRequest.builder().tableName(table).consistentRead(true)
+                    .keyConditionExpression("#pk = :pk AND begins_with(#sk, :prefix)")
+                    .expressionAttributeNames(Map.of("#pk", PK, "#sk", SK))
+                    .expressionAttributeValues(Map.of(":pk", s(TONLY_PK), ":prefix", s(TONLY_LIST_PREFIX)));
+            if (startKey != null) {
+                query.exclusiveStartKey(startKey);
+            }
+            var page = client.query(query.build());
+            chunks.addAll(page.items());
+            startKey = page.hasLastEvaluatedKey() ? page.lastEvaluatedKey() : null;
+        } while (startKey != null);
+        chunks.sort((a, b) -> string(a, SK).compareTo(string(b, SK)));
+        if (chunks.size() != number(head, "chunks")) {
+            return Optional.empty();
+        }
+        Map<String, String> digests = new TreeMap<>();
+        long seen = 0L;
+        for (Map<String, AttributeValue> chunk : chunks) {
+            AttributeValue list = chunk.get("entries");
+            if (list == null || !list.hasL()) {
+                return Optional.empty();
+            }
+            for (AttributeValue entry : list.l()) {
+                String text = entry.s();
+                int bar = text == null ? -1 : text.indexOf('|');
+                if (bar <= 0 || bar == text.length() - 1) {
+                    return Optional.empty();
+                }
+                if (digests.putIfAbsent(text.substring(0, bar), text.substring(bar + 1)) != null) {
+                    return Optional.empty();
+                }
+                seen++;
+            }
+        }
+        if (seen != number(head, "count") || digests.size() != seen) {
+            return Optional.empty();
+        }
+        return Optional.of(new TargetOnlyList(string(head, "targetId"), digests));
+    }
+
     private Map<String, AttributeValue> get(String pk, String sk) {
         Map<String, AttributeValue> item = client.getItem(GetItemRequest.builder().tableName(table)
                 .key(key(pk, sk)).consistentRead(true).build()).item();
