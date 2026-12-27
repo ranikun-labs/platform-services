@@ -1609,4 +1609,20 @@ class IdentityTransferRunnerTest {
         // 원천 계정 목록에 있어도 묶음이 없으면 잔여가 아니다.
         assertThat(IdentityTransferRunner.countLeftoverAccounts(Map.of(), List.of(a), Set.of(a))).isZero();
     }
+
+    // ---- RPL-565 A2/빠진 행: 필수 자격 증명 행이 없는 계정은 조용히 넘기지 않고 거절로 보고하며 항목을 쓰지 않는다 ----
+
+    @Test
+    void accountWithoutRequiredCredentialRowIsRejectedWithReasonAndNothingOfItIsWritten() {
+        Snapshot base = sample();
+        Snapshot source = new Snapshot(base.accounts(),
+                base.credentials().stream().filter(c -> !c.accountId().equals(BOB)).toList(), base.externals());
+        IdentityTransferRunner.RunResult run = runner(source, new MemoryTarget(), new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        IdentityTransferRunner.AccountResult bob = run.report().results().stream()
+                .filter(r -> r.accountId().equals(BOB)).findFirst().orElseThrow();
+        assertThat(bob.outcome()).isEqualTo(IdentityTransferRunner.Outcome.REJECTED);
+        assertThat(bob.reasons()).anyMatch(r -> r.contains("MISSING_VALUE"));
+        assertThat(run.createdItems()).noneMatch(i -> BOB.toString().equals(i.pk()) || ("ACCT#" + BOB).equals(i.pk()));
+    }
 }

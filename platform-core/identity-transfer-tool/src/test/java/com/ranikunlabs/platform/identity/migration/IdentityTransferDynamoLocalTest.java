@@ -844,4 +844,26 @@ class IdentityTransferDynamoLocalTest {
         assertThat(thrown.getCause()).isNull();
         assertThat(thrown.getSuppressed()).isEmpty();
     }
+
+    // ---- RPL-565 T12: 원천 PostgreSQL(읽기 전용) -> DynamoDB Local -> 되돌리기 왕복 ----
+
+    @Test
+    void roundTripFromPostgresSourceThroughDynamoLocalAndRollback() throws Exception {
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            pg.createDatabase("source_roundtrip");
+            pg.migrate("source_roundtrip", null);
+            pg.seed("source_roundtrip", TransferTestFixtures.sample());
+            DynamoTransferTestTarget base = freshTarget();
+            try (JdbcIdentitySource source = JdbcIdentitySource.open(pg.config("source_roundtrip"), pg.profile())) {
+                RunResult run = new IdentityTransferRunner(TransferTestFixtures.KEYER, source, base,
+                        new MemoryCheckpoint()).run(Options.write(VERSION));
+                assertThat(base.snapshot()).hasSize(17);
+                IdentityTransferRunner.RollbackReport rolled = new IdentityTransferRunner(TransferTestFixtures.KEYER,
+                        source, base, new MemoryCheckpoint()).rollback(run.createdItems(), true);
+                assertThat(rolled.accountsTargeted()).isEqualTo(3);
+                assertThat(rolled.complete()).isTrue();
+                assertThat(base.snapshot()).isEmpty();
+            }
+        }
+    }
 }
