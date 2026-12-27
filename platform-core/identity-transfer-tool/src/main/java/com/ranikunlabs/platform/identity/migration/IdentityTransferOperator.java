@@ -848,6 +848,10 @@ public final class IdentityTransferOperator {
         if (now == null) {
             return false;
         }
+        // 이관 실행 표식(xferRunId)이 있는 행은 이관이 쓴 행이다. 같은 값이어도 사본 행으로 세지 않는다(다른 값과 같이 거절).
+        if (now.containsKey("xferRunId")) {
+            return false;
+        }
         for (String name : List.of("version", "accountStatus", "devAiAccess", "revokedAfter", "mcpRevokedAfter")) {
             if (!Objects.equals(want.get(name), now.get(name))) {
                 return false;

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.amazonaws.services.dynamodbv2.local.main.ServerRunner;
 import com.amazonaws.services.dynamodbv2.local.server.DynamoDBProxyServer;
+import com.ranikunlabs.platform.identity.adapter.persistence.IdentityDatabaseSchema;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.MigratedItem;
@@ -1256,6 +1257,11 @@ class IdentityTransferOperatorDynamoLocalTest {
 
     /** 원천 DB를 명령에 연결하는 접점. 실행마다 새 원천 연결을 연다(운영 실행과 같은 방식). */
     static Deps pgDeps(PostgresSourceFixture pg, DynamoDbClient dynamo) {
+        return pgDeps(pg, dynamo, pg.user(), pg.password().toCharArray());
+    }
+
+    /** 원천 접속 사용자를 고르는 형태. 읽기 전용 역할 시험이 쓴다. */
+    static Deps pgDeps(PostgresSourceFixture pg, DynamoDbClient dynamo, String sourceUser, char[] sourcePassword) {
         return new Deps() {
             @Override
             public DynamoDbClient dynamo(String region) {
@@ -1269,7 +1275,13 @@ class IdentityTransferOperatorDynamoLocalTest {
 
             @Override
             public Source openSource() {
-                return JdbcIdentitySource.open(pg.config(RehearsalSourceGuard.SOURCE_DB), pg.profile());
+                return JdbcIdentitySource.open(sourceConfig(), pg.profile());
+            }
+
+            private com.ranikunlabs.platform.identity.adapter.jdbc.JdbcSourceConfiguration sourceConfig() {
+                return new com.ranikunlabs.platform.identity.adapter.jdbc.JdbcSourceConfiguration("probe-source",
+                        com.ranikunlabs.platform.identity.reconciliation.ReconciliationModel.SourceKind.TARGET_IDENTITY,
+                        pg.url(RehearsalSourceGuard.SOURCE_DB), sourceUser, sourcePassword.clone());
             }
 
             @Override
@@ -1279,8 +1291,8 @@ class IdentityTransferOperatorDynamoLocalTest {
 
             @Override
             public RehearsalSourceGuard.Endpoint sourceEndpoint() {
-                return new RehearsalSourceGuard.Endpoint(pg.url(RehearsalSourceGuard.SOURCE_DB), pg.user(),
-                        pg.password().toCharArray());
+                return new RehearsalSourceGuard.Endpoint(pg.url(RehearsalSourceGuard.SOURCE_DB), sourceUser,
+                        sourcePassword.clone());
             }
 
             @Override
@@ -1288,6 +1300,41 @@ class IdentityTransferOperatorDynamoLocalTest {
                 RehearsalSourceGuard.verifyServer(sourceEndpoint(), false);
             }
         };
+    }
+
+    static final String READER_ROLE = "rr565_reader_test";
+    static final String READER_PASSWORD = "rr565-reader-test-only";
+
+    /** 이름이 고정된 시험용 읽기 전용 역할에 identity 스키마의 SELECT·USAGE만 준다. 권한 목록은 인자로 받는다. */
+    static void grantReader(PostgresSourceFixture pg, List<String> selectTables) throws java.sql.SQLException {
+        try (java.sql.Connection admin = pg.admin(RehearsalSourceGuard.SOURCE_DB); java.sql.Statement st = admin.createStatement()) {
+            st.execute("DROP OWNED BY " + READER_ROLE + " CASCADE");
+            st.execute("REVOKE ALL ON SCHEMA identity FROM " + READER_ROLE);
+            for (String t : IdentityDatabaseSchema.TABLES) {
+                st.execute("REVOKE ALL ON identity." + t + " FROM " + READER_ROLE);
+            }
+            st.execute("REVOKE ALL ON identity.flyway_schema_history FROM " + READER_ROLE);
+            st.execute("GRANT USAGE ON SCHEMA identity TO " + READER_ROLE);
+            for (String t : selectTables) {
+                st.execute("GRANT SELECT ON identity." + t + " TO " + READER_ROLE);
+            }
+        }
+    }
+
+    static void createReaderRole(PostgresSourceFixture pg) throws java.sql.SQLException {
+        try (java.sql.Connection admin = pg.admin("postgres"); java.sql.Statement st = admin.createStatement()) {
+            st.execute("DROP ROLE IF EXISTS " + READER_ROLE);
+            st.execute("CREATE ROLE " + READER_ROLE + " LOGIN PASSWORD '" + READER_PASSWORD + "'");
+        }
+        try (java.sql.Connection admin = pg.admin(RehearsalSourceGuard.SOURCE_DB); java.sql.Statement st = admin.createStatement()) {
+            st.execute("GRANT CONNECT ON DATABASE " + RehearsalSourceGuard.SOURCE_DB + " TO " + READER_ROLE);
+        }
+    }
+
+    static void dropReaderRole(PostgresSourceFixture pg) throws java.sql.SQLException {
+        try (java.sql.Connection admin = pg.admin("postgres"); java.sql.Statement st = admin.createStatement()) {
+            st.execute("DROP ROLE IF EXISTS " + READER_ROLE);
+        }
     }
 
     /** 원천 계정 앞 COPY_ACCOUNTS개의 기대 사본 행. 같은 변환기로 독립적으로 만든다. */
@@ -1699,6 +1746,74 @@ class IdentityTransferOperatorDynamoLocalTest {
                 assertThat(stagingStatusCount(names)).isZero();
             } finally {
                 dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 이관이 쓴 행(xferRunId 표식)은 같은 값이어도 사본 행으로 세지 않는다. 거절하고 덮어쓰지 않는다. */
+    @Test
+    void copiesRefuseARowWrittenByTransferEvenWhenValuesMatch(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        String rehearsal = "86";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        Map.Entry<String, Map<String, AttributeValue>> first = expectedCopies().entrySet().iterator().next();
+        Map<String, AttributeValue> marked = new java.util.HashMap<>(first.getValue());
+        marked.put("xferRunId", AttributeValue.builder().s("run-from-load").build());
+        client.putItem(software.amazon.awssdk.services.dynamodb.model.PutItemRequest.builder()
+                .tableName(names.accountStatus()).item(marked).build());
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            createSourceWithRehearsalCommand(pg, rehearsal);
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                java.nio.file.Path file = dir.resolve("marked.tsv");
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", file.toString()))).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+                assertThat(err.toString()).contains("다른 값으로 있다");
+                assertThat(stagingStatusCount(names)).isEqualTo(1);
+                assertThat(java.nio.file.Files.exists(file)).isFalse();
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /**
+     * 읽기 전용 역할(identity 스키마 USAGE, 표 7개와 이력 표 SELECT)로 check·load·recompare가 통과하는지 보고,
+     * 표 3개만 주면 구조 확인이 거절되는지 본다.
+     */
+    @Test
+    void readOnlyRoleRunsCheckLoadAndRecompareButThreeTablesAreRefused() throws Exception {
+        String rehearsal = "88";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            createSourceWithRehearsalCommand(pg, rehearsal);
+            try {
+                createReaderRole(pg);
+                List<String> seven = IdentityDatabaseSchema.TABLES;
+                List<String> all = new java.util.ArrayList<>(seven);
+                all.add("flyway_schema_history");
+                grantReader(pg, all);
+                Deps reader = pgDeps(pg, client, READER_ROLE, READER_PASSWORD.toCharArray());
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(reader, out, err, split(rehearsal, "check"))).as(err.toString() + out).isZero();
+                assertThat(run(reader, out, err, split(rehearsal, "load", "--confirm-write"))).as(err.toString() + out).isZero();
+                assertThat(run(reader, out, err, split(rehearsal, "recompare"))).as(err.toString() + out).isZero();
+
+                // 표 3개만 준 역할: 구조 확인이 거절해야 한다(쓰기 0건)
+                grantReader(pg, List.of("refresh_token", "product_clients", "flyway_schema_history"));
+                out.reset();
+                err.reset();
+                int code = run(reader, out, err, split(rehearsal, "check"));
+                assertThat(code).as("표 3개 역할의 check 종료 코드(" + err + out + ")").isNotZero();
+                assertThat(err.toString() + out).doesNotContain(READER_PASSWORD);
+            } finally {
+                dropSourceDatabase(pg);
+                dropReaderRole(pg);
             }
         }
     }
