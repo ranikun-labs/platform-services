@@ -17,9 +17,11 @@ import java.net.ServerSocket;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
 import java.util.function.Predicate;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -1234,6 +1236,123 @@ class IdentityTransferOperatorDynamoLocalTest {
         try (DynamoDbClient pinned = deps.dynamo(REGION)) {
             assertThat(pinned.serviceClientConfiguration().endpointOverride())
                     .isEqualTo(Optional.of(URI.create("https://dynamodb." + REGION + ".amazonaws.com")));
+        }
+    }
+
+    /** 원천 DB를 명령에 연결하는 접점. 실행마다 새 원천 연결을 연다(운영 실행과 같은 방식). */
+    static Deps pgDeps(PostgresSourceFixture pg, DynamoDbClient dynamo) {
+        return new Deps() {
+            @Override
+            public DynamoDbClient dynamo(String region) {
+                return dynamo;
+            }
+
+            @Override
+            public String arnRegion(String region) {
+                return LOCAL_ARN_REGION;
+            }
+
+            @Override
+            public Source openSource() {
+                return JdbcIdentitySource.open(pg.config(RehearsalSourcePrep.SOURCE_DB), pg.profile());
+            }
+
+            @Override
+            public EmailIndexKeyer keyer() {
+                return TransferTestFixtures.KEYER;
+            }
+        };
+    }
+
+    /**
+     * 연습 절차 3~9, 11~12를 명령과 준비 도구로만 수행한다(설계 6단계). 6단계는 중간에 끊는다.
+     * 되돌리기 뒤에는 사본 행 수가 같고 다섯 값이 넣은 값과 같아야 한다.
+     */
+    @Test
+    void rehearsalProcedureEndToEnd(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        String rehearsal = "80";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try (java.sql.Connection admin = pg.admin("postgres"); java.sql.Statement s = admin.createStatement()) {
+                s.execute("CREATE DATABASE " + RehearsalSourcePrep.SOURCE_DB);
+            }
+            try {
+                // 3: 원천 Migration과 합성 데이터
+                RehearsalSourcePrep.seedSource(pg, "stg", RehearsalSourcePrep.SOURCE_DB);
+                assertThat(RehearsalSourcePrep.countAccounts(pg, RehearsalSourcePrep.SOURCE_DB)).isEqualTo(RehearsalSourcePrep.ACCOUNTS);
+
+                // 4: 상태와 점검. 진행 기록·잠금 없음, 적재 가능, 종료 0
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "status"))).as(err.toString()).isZero();
+                assertThat(out.toString()).contains("실행 ID 0개").contains("체크포인트: 없음").contains("잠금: 없음");
+                out.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "check"))).as(err.toString() + out).isZero();
+                assertThat(out.toString()).contains("적재 전 검사 결과: 적재 가능");
+
+                // 5: 사본 행과 키 목록 파일
+                java.nio.file.Path keyFile = dir.resolve("copies.tsv");
+                Map<String, Map<String, AttributeValue>> inserted =
+                        RehearsalSourcePrep.writeCopyRows(client, names.accountStatus(), keyFile,
+                        RehearsalSourcePrep.synthetic());
+                assertThat(java.nio.file.Files.readAllLines(keyFile)).hasSize(RehearsalSourcePrep.COPY_ACCOUNTS);
+
+                // 6: 사본 목록과 함께 적재하고 두 번째 쓰기에서 끊는다. 실행 ID가 나오고 종료는 3이다.
+                out.reset();
+                err.reset();
+                assertThat(run(pgDeps(pg, failingWriteClient(2)), out, err,
+                        split(rehearsal, "load", "--confirm-write", "--synthetic-copies", keyFile.toString())))
+                        .as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
+                List<String> firstRun = runIdsFrom(out.toString());
+                assertThat(firstRun).hasSize(1);
+
+                // 7: 프로세스가 끝난 것을 확인하고 잠금을 푼다. 예외로 끝난 실행은 스스로 잠금을 풀므로, 끊긴 프로세스가 남긴 잠금을
+                // 같은 실행 ID로 다시 잡아 둔다(실제 강제 종료는 잠금을 남긴다).
+                new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus()).acquireRunLock(firstRun.get(0));
+                out.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "unlock", "--owner", firstRun.get(0),
+                        "--confirm-process-ended"))).as(err.toString()).isZero();
+
+                // 8: 사본 목록 없이 이어서 적재한다. 새 실행 ID다
+                out.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "load", "--confirm-write")))
+                        .as(err.toString() + out).isZero();
+                List<String> secondRun = runIdsFrom(out.toString());
+                assertThat(secondRun).hasSize(1);
+                assertThat(secondRun.get(0)).isNotEqualTo(firstRun.get(0));
+
+                // 9: 점검과 전체 재비교. 둘 다 종료 0
+                out.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "check"))).as(err.toString() + out).isZero();
+                assertThat(out.toString()).contains("전환 판정: 4.4 첫 조건 통과");
+                out.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "recompare"))).as(err.toString() + out).isZero();
+                assertThat(out.toString()).contains("재비교 완료(일치)");
+
+                // 11: 두 실행을 함께 되돌린다
+                out.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rollback",
+                        "--run-ids", firstRun.get(0) + "," + secondRun.get(0), "--confirm-rollback")))
+                        .as(err.toString() + out).isZero();
+                assertThat(out.toString()).contains("되돌리기 완료");
+
+                // 12: 도구 밖에서 세기. identity는 0건, 사본 행은 수가 같고 다섯 값이 넣은 값 그대로다
+                assertThat(client.scan(ScanRequest.builder().tableName(names.identity()).build()).count()).isZero();
+                List<Map<String, AttributeValue>> copies = client.scan(ScanRequest.builder()
+                        .tableName(names.accountStatus()).build()).items();
+                assertThat(copies).hasSize(RehearsalSourcePrep.COPY_ACCOUNTS);
+                for (Map<String, AttributeValue> row : copies) {
+                    Map<String, AttributeValue> want = inserted.get(row.get("accountId").s());
+                    assertThat(want).as("사본 행 키").isNotNull();
+                    for (String attr : List.of("version", "accountStatus", "devAiAccess", "revokedAfter", "mcpRevokedAfter")) {
+                        assertThat(row.get(attr)).as(attr).isEqualTo(want.get(attr));
+                    }
+                }
+            } finally {
+                RehearsalSourcePrepTest.dropSourceDatabase(pg);
+            }
         }
     }
 }
