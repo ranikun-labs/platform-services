@@ -239,9 +239,9 @@
 ### 3.10 전체 되돌리기 (RPL-565 G-1, PR 215 반영)
 
 - 설계 근거: 계획 문서 5.2, 5.3, 10.2 G-1(harness-foundation-docs 4574a8ce)을 기준으로 맞췄다. 이 저장소에서 설계 원문을 직접 대조하지는 않았다(NOT_RUN, 설계 문서 저장소는 이 워크트리에 없다). 설계보다 엄격하게 정한 부분은 아래 "엄격하게 정한 부분"에 적는다.
-- 진입점: `IdentityTransferRunner.rollbackAllRuns(runIds, preloadCopies, source, pageSize, apply, allowOperatorList)`.
+- 진입점: `IdentityTransferRunner.rollbackAllRuns(runIds, check, source, pageSize, apply, allowOperatorList)`. 둘째 인자는 `PreloadCheck`다(적재 전 목록과 `firstRun` 표식을 가진다).
 - 입력 (a) 실행 ID 목록: 체크포인트의 `runIds`와 같아야 한다. 적용할 때 다르면 아무것도 지우지 않고 예외다. 체크포인트 목록이 없으면 운영자 목록을 쓸 수 있는데, `allowOperatorList`가 참일 때만 허용한다(명시적 선택). 목록이 비었거나 빈 값을 담으면 예외다.
-- 입력 (b) 적재 전 사본 목록: 쓰기 전에 기록한 사본 행 전체다. 비교는 다섯 값(`version`, `accountStatus`, `devAiAccess`, `revokedAfter`, `mcpRevokedAfter`)이다. 사본 목록은 비어도 된다. 적재 때 쓰는 세 값 비교(3.6)는 바꾸지 않는다.
+- 입력 (b) 적재 전 점검 결과(`PreloadCheck`): 체크포인트가 없던 첫 실행에서 나왔고(`firstRun`) 점검을 통과한 것(`report().clear()`)만 받는다. 아니면 아무것도 지우기 전에 거절한다. 목록은 쓰기 전에 기록한 사본 행 전체다. 비교는 다섯 값(`version`, `accountStatus`, `devAiAccess`, `revokedAfter`, `mcpRevokedAfter`)이다. 사본 목록은 비어도 된다. 적재 때 쓰는 세 값 비교(3.6)는 바꾸지 않는다.
 - 동작: (1) 대상 계정 묶음을 한 번 읽는다. (2) 목록 실행 표식이 붙은 계정마다 원천 값으로 기대 묶음을 만든다. 원천 계정 전체를 끝까지 읽고 변환한다. (3) 적용이면 첫 삭제 전에 체크포인트 위치를 처음으로 되돌려 저장한다(실패하면 아무것도 지우지 않는다). 그다음 3.5·3.6의 비교와 조건부 삭제로 지운다. (4) 적용 뒤 대상을 한 번 더 읽고, 강한 일관성 GetItem으로 원천에서 다시 만든 identity 키를 확인한다. (5) 판정한다.
 - 완료 판정: 아래 사유 코드가 하나도 없을 때만 완료다. 사유 코드는 계정 식별자 없이 종류만 보고한다.
   - `ROLLBACK_INCOMPLETE`: 적용됐고, 바뀐 계정·회수 표식 계정 건너뛰기·잔여 항목 중 하나라도 있다.
@@ -256,10 +256,57 @@
   - `COPY_UNLISTED`: 원천 계정에 적재 전 목록에 없던 사본 행이 남았다. 원천 밖 계정의 행은 판정에 영향이 없다.
   - `NOT_APPLIED`: dry-run이다.
 - 체크포인트: 판정이 참이고 적용했을 때만 실행 ID 목록을 비운다. 판정이 거짓이면 목록은 남기고, 위치는 처음으로 되돌린 상태로 둔다. 그래서 다음 쓰기 실행은 처음부터 다시 비교한다. 적용 중 실패하면 목록을 남긴다.
+- 한계(NOTE G): 완료된 되돌리기는 체크포인트를 지운다. 그 뒤 옛 목록은 `firstRun`이 참이라 다시 받아들여질 수 있다. 대부분은 `COPY_MISSING_OR_CHANGED`나 `COPY_UNLISTED`로 실패하는 쪽으로 닫힌다. 실행 ID와 묶는 일은 G-2 범위다.
 - 0건: 목록의 실행이 표식을 하나도 안 남겼어도 정상이다(0건 실행). 같은 입력을 두 번 실행하면 두 번째는 대상 0건이고, 같은 판정을 낸다.
 - 보고: 개수와 사유 코드, 그리고 실행 ID별 결과(표식 계정 수, 삭제 수, 건너뜀 수, 이미 없음 수)를 담는다. 계정 식별자·이메일·회원 번호는 담지 않는다.
 - 엄격하게 정한 부분(설계보다 엄격): 설계는 회수 시각이 낮아지거나 없어진 경우를 거짓으로 적었다. 이 계약은 다섯 값 중 달라진 것이 있으면(높아진 경우 포함) 거짓으로 둔다. 회수 뒤에 시각이 늘어난 것도 사본 행이 바뀐 것이므로 완료로 보고하지 않는다.
 - 한계: 원천에 없는 계정의 고아 항목은 여전히 찾지 못한다(3.8). 사본 목록은 호출자가 준 값이고 적재 전 기록과 묶이지 않는다. 판정에만 쓰고 삭제에는 쓰지 않는다. 출처 기록은 실행 기록 저장소(G-2)에서 묶는다. 쓰기 동결(3.7) 구간에서만 돌린다. 런타임이 이관 뒤 만든 표식 없는 상태 행은 `COPY_UNLISTED`로 보여 완료가 아니다. 실행 진행 저장소(G-2)와 실행 명령(G-6)은 이번 범위 밖이다. IAM과 Terraform은 바꾸지 않는다.
+
+### 3.11 적재 전 점검 (RPL-565 G-4)
+
+**진입점.** `IdentityTransferRunner.preloadCheck(kind, syntheticCopies)`는 읽기 전용이다. 결과는 `PreloadCheckReport`(건수와 사유 코드)와 `preloadCopies`(적재 전 사본 목록, 다섯 값)로 나뉜다. 보고서와 목록은 toString에 계정 번호를 싣지 않는다. 목록은 저장하지 않는다(저장은 G-2).
+
+**쓰기 실행은 점검을 스스로 먼저 돌린다.** `run(options)`에서 쓰기 실행(`Options.write`)은 실행 id를 알리기 전, 체크포인트를 읽고 저장하기 전, 대상에 쓰기 전에 점검한다. 사유가 하나라도 있으면 `TransferException`으로 멈춘다. 이때 쓰기 0건, 체크포인트 변경 0건, 실행 id 목록 변경 0건이다. 점검을 건너뛰는 선택지는 없다.
+
+**준비용과 운영은 호출자가 명시한다.** `PreloadKind`는 `STAGING`(준비용)과 `OPERATING`(운영)뿐이다. 쓰기 실행은 kind가 없으면 만들 수 없다(기본값 없음). 준비용이라고 주면 0건 검사가 적용되므로, 운영 테이블에 잘못 주어도 멈춘다. 점검 실행(`Options.dryRun`)은 kind가 없고 준비용 0건 검사를 하지 않는다. 운영 점검 결과는 `preloadCheck(...)`로 따로 받는다.
+
+**규칙(설계 4.1, 4.2, 4.3, 10.2 G-4).**
+- 준비용 0건 검사: kind가 `STAGING`이고 체크포인트가 없는 첫 실행에서만 한다. 두 테이블 전체에서 합성 사본 행(테이블·키 기준)을 뺀 나머지가 0건이어야 한다. 계정 번호가 없는 항목도 센다(`STAGING_NOT_EMPTY`).
+- 실행 표식(`xferRunId`): 체크포인트의 실행 id 목록에 있으면 정상이다. 목록 밖 표식이 있으면 멈춘다(`RUN_MARKER_PRESENT`).
+- `XFER#` 항목: 있으면 멈춘다. 계정 번호 유무와 무관하다(`XFER_ITEM_PRESENT`).
+- 키 겹침(4.2의 1번): 원천에서 만들 `identity` 키가 대상에 있고, 그 항목이 목록의 표식 소속이 아니면 멈춘다(`IDENTITY_KEY_OVERLAP`).
+- 원천 계정 번호가 나오는 다른 `identity` 항목(4.2의 1번): 원천 키 밖의 항목이 원천 계정 소속인데 목록 소속이 아니면 멈춘다(`SOURCE_ACCOUNT_ITEM`).
+- 같은 이메일을 포함한 원천 내부 키 중복: 변환된 계정들 사이에 같은 키가 두 번 생기면 멈춘다(`SOURCE_DUPLICATE_KEY`). 이메일 잠금 키가 같아지는 경우도 여기서 잡힌다.
+- 사본 행 세 값 비교(4.3): 표식 없는 사본 행이 원천 계정과 `version`·`accountStatus`·`devAiAccess` 중 하나라도 다르면 멈춘다(`COPY_ROW_MISMATCH`). 같으면 identity만 쓰는 경로로 간다(기존 `copyRowLoad`).
+- 적재 전 사본 목록(4.3): 원천 계정의 사본 행(표식 없음)을 다섯 값(`version`, `accountStatus`, `devAiAccess`, `revokedAfter`, `mcpRevokedAfter`)으로 담는다. 대상에만 있는 계정은 담지 않는다(3.11 참고). 이 목록을 `PreloadCheck`에 실어 `rollbackAllRuns`에 그대로 넣는다. 시험 `g4MixedCopyAndNoCopyAccountsCheckLoadAndWholeRollbackCompleteOnRealEngine`가 이 왕복을 확인한다.
+
+**이어 하기와 점검 실행.** 준비용 0건 검사는 하지 않는다. 표식 검사는 목록 안 표식을 정상으로 본다. 목록에 있는 표식의 항목과 같은 계정의 잠금·로그인·자격 행은 이미 옮긴 것이므로 겹침으로 보지 않는다. 이 규칙은 설계 4.1의 "이어 하기와 점검 실행에는 적용하지 않는다"와 4.2의 "이미 쓴 항목이 있는 것이 정상이다"에서 끌어낸 것이다. 설계가 직접 규정한 문장이 아니므로 근거로 적는다. 체크포인트가 끝까지 읽힌 뒤 처음부터 다시 비교하는 실행도 같은 규칙을 쓴다(목록 안 표식은 정상).
+
+**계정 소속 판정(키 소속).** `accountOf`는 다음 항목을 계정에 붙인다. `ACCT#<id>`(PROFILE, CRED#, LOGINFAIL, EXT#, AUDIT#, EMAILCODE, CONSENT_TERMS# 등), `REVOKE_PENDING#<id>`, `GSESS#<id>`(세션 항목), 그리고 `accountId` 속성이 있는 항목(EMAIL#·LOGIN# 잠금 항목, RT#, GSESS_TOKEN#, EXT 역참조). 계정 번호가 없는 항목(RL#, MAILLIMIT# 등)은 소속이 없으므로 운영 점검을 막지 않는다. GSIGNUP# 재동의 대기 행은 `accountId`를 가지므로 계정 소속이다(소비한 뒤에도 TTL까지 남는다). 원천 계정의 재동의 대기 행은 `SOURCE_ACCOUNT_ITEM`으로 운영 적재를 막는다.
+
+**읽기와 쓰기 사이의 변경.** 점검은 두 테이블을 강한 일관성 읽기(`consistentRead`)로 끝까지 읽는다. 읽기가 실패하면 예외로 멈추며 통과로 보지 않는다. 점검과 실제 쓰기 사이에 바뀐 항목은 기존 조건부 쓰기(`attribute_not_exists`, 기대 값 비교)가 막는다. 점검은 그 사이의 변경을 막지 못하므로 쓰기 동결이 필요하다는 3.7을 따른다.
+
+**원천 변환 실패.** 변환이 안 되거나 검증이 실패하는 원천 계정은 건수(`sourceUnconvertible`)로만 보고하고 점검을 멈추지 않는다. 이는 기존 REJECTED 처리와 같다. 그 계정은 쓰이지 않고 완료는 거짓이 된다(설계 5.2의 4번: 건너뛴 계정이 있으면 미완료). 설계 4.2의 "하나라도 어긋나면"은 4.2에 적힌 세 검사(겹침·사본·표식)를 가리킨다고 읽었다. 변환 실패까지 적재를 막을지는 설계가 정하지 않았다. 확정이 필요하면 Owner 결정이다.
+
+**아직 없는 것.** 사본 행과 원천 계정 번호 외의 대상 전체 대조(4.4의 전체 재비교)는 이 절의 범위가 아니다. 점검 결과를 저장하는 것(G-2)과 실행 명령(G-6)도 아니다.
+
+**보고 건수(사유가 아니다, 읽기용).**
+- `keylessItems`: 계정 번호가 없는 대상 항목 수(RL#, MAILLIMIT# 등 원천 밖 서비스 항목). 막지 않는다.
+- `targetOnlyAccounts`: 원천에 없고 대상에만 있는 계정 수. 상태 행만 있는 계정과 identity 항목만 있는 계정을 모두 센다.
+
+**적재 전 목록(MINOR-2, MINOR-3).**
+- 목록은 원천 계정의 사본 행만 담는다. 변환이 안 되는 원천 계정의 사본 행도 든다.
+- 대상에만 있는 계정은 목록에 넣지 않는다. 되돌리기가 남의 계정 변화를 막는 사유가 되지 않게 하기 위해서다.
+- 한계(MINOR-C): 설계 4.3과 G-5는 대상 전용 계정의 계정 단위 목록을 요구한다. 지금은 건수(`targetOnlyAccounts`)만 센다. 계정 단위 목록은 G-5에서 `PreloadCheck`에 추가하며, 운영 적재 전에 반드시 필요하다.
+- 목록은 `PreloadCheck.firstRun()`이 참일 때만 되돌리기에 넘어간다(체크포인트가 없던 첫 실행에서 나온 목록). 아니면 되돌리기는 아무것도 지우기 전에 거절한다.
+- 쓰기 실행은 첫 쓰기 전에 목록을 호출자에게 넘긴다(`run(options, runIdListener, preloadListener)`). 넘기다 실패하면 체크포인트도 쓰기도 일어나지 않는다. 실행 결과(`RunResult.preload`)에도 같은 목록이 든다.
+
+**원천 총수(MINOR-4).** 점검이 원천을 끝까지 읽은 계정·자격 증명·외부 계정 행 수가 점검 시작과 끝의 원천 총수와 같아야 한다. 같지 않거나, 총수를 알 수 없거나, 점검 도중 총수가 바뀌면 `SOURCE_INCOMPLETE`로 막는다.
+
+**한계와 이관 대상.**
+- 역방향(MINOR-1): 운영(OPERATING) 점검을 준비용 테이블에 주면 준비용 0건 검사를 하지 않으므로 막지 않는다. 이 한계는 G-6(실행 명령)에서 막는다. `m1_operatingCheckIsNotBlockedByStagingLeftoverUntilG6AndCountsKeylessItems`가 이 한계를 고정한다.
+- 사본 비교(NOTE 4): 합성 사본 행 제외는 키만 비교한다. 종류와 내용은 보지 않는다.
+- 끝 위치 초기화 저장(NOTE 5): 저장이 실패하면 실행은 예외로 멈춘다. 다음 실행이 0건을 읽어 완료로 나오는 예전 동작은 그대로 남는다. 저장 실패 복구는 실행 기록 저장소(G-2) 범위라 이번에 고치지 않았다.
 
 ## 4. M2 시험 목록과 통과 기준
 
@@ -285,51 +332,6 @@
 | T12 | PostgreSQL 포함 왕복 (RPL-565) | `IdentityTransferDynamoLocalTest.roundTripFromPostgresSourceThroughDynamoLocalAndRollback`: 합성 PostgreSQL 16 원천 → 읽기 전용 스냅샷 → DynamoDB Local 쓰기 → 되돌리기. 통과 기준: 적재 보고서 `complete()`이 참이고 모든 결과가 `WRITTEN`이다. 역변환 결과가 원천과 필드 단위로 같다(이메일은 정규화 값). 되돌리기 뒤 `complete()`가 참이고 대상이 비어 있다. 원천 읽기 시험(`JdbcIdentitySourceIntegrationTest`)은 페이지·스냅샷·필드 값·쓰기 거절(SQLState 25006)·구조 거절·끊김을 포함한다. 상태: 일회용 로컬 PostgreSQL 16.16에서 전체 `identity-transfer-tool` 시험 38개 통과(실패 0, 건너뜀 0). CI: 작업 161051888990(`Test PR source (core)`, HEAD `c665490e`)이 성공했고, 로그에 `:identity-transfer-tool:test` 실행과 `BUILD SUCCESSFUL`이 있다. 로그에는 개별 시험 이름이 없어 Testcontainers 시험 각각의 실행은 이 로그로 확인하지 못했다. 실제 원본 DB 시험은 NOT_RUN. |
 
 통과 기준: T1~T11, T13, T14, T15a, T15b, T16, T17은 모두 통과해야 한다. T12는 Docker 또는 `RPL565_PG_URL` 서버가 있는 환경에서 돌린다. 둘 다 없으면 NOT_RUN이다. T13·T14의 "확인 범위 밖" 항목은 쓰기 동결(3.7)이 있어야 전환 판정에 쓸 수 있다.
-
-### 3.11 적재 전 점검 (RPL-565 G-4)
-
-**진입점.** `IdentityTransferRunner.preloadCheck(kind, syntheticCopies)`는 읽기 전용이다. 결과는 `PreloadCheckReport`(건수와 사유 코드)와 `preloadCopies`(적재 전 사본 목록, 다섯 값)로 나뉜다. 보고서와 목록은 toString에 계정 번호를 싣지 않는다. 목록은 저장하지 않는다(저장은 G-2).
-
-**쓰기 실행은 점검을 스스로 먼저 돌린다.** `run(options)`에서 쓰기 실행(`Options.write`)은 실행 id를 알리기 전, 체크포인트를 읽고 저장하기 전, 대상에 쓰기 전에 점검한다. 사유가 하나라도 있으면 `TransferException`으로 멈춘다. 이때 쓰기 0건, 체크포인트 변경 0건, 실행 id 목록 변경 0건이다. 점검을 건너뛰는 선택지는 없다.
-
-**준비용과 운영은 호출자가 명시한다.** `PreloadKind`는 `STAGING`(준비용)과 `OPERATING`(운영)뿐이다. 쓰기 실행은 kind가 없으면 만들 수 없다(기본값 없음). 준비용이라고 주면 0건 검사가 적용되므로, 운영 테이블에 잘못 주어도 멈춘다. 점검 실행(`Options.dryRun`)은 kind가 없고 준비용 0건 검사를 하지 않는다. 운영 점검 결과는 `preloadCheck(...)`로 따로 받는다.
-
-**규칙(설계 4.1, 4.2, 4.3, 10.2 G-4).**
-- 준비용 0건 검사: kind가 `STAGING`이고 체크포인트가 없는 첫 실행에서만 한다. 두 테이블 전체에서 합성 사본 행(테이블·키 기준)을 뺀 나머지가 0건이어야 한다. 계정 번호가 없는 항목도 센다(`STAGING_NOT_EMPTY`).
-- 실행 표식(`xferRunId`): 체크포인트의 실행 id 목록에 있으면 정상이다. 목록 밖 표식이 있으면 멈춘다(`RUN_MARKER_PRESENT`).
-- `XFER#` 항목: 있으면 멈춘다. 계정 번호 유무와 무관하다(`XFER_ITEM_PRESENT`).
-- 키 겹침(4.2의 1번): 원천에서 만들 `identity` 키가 대상에 있고, 그 항목이 목록의 표식 소속이 아니면 멈춘다(`IDENTITY_KEY_OVERLAP`).
-- 원천 계정 번호가 나오는 다른 `identity` 항목(4.2의 1번): 원천 키 밖의 항목이 원천 계정 소속인데 목록 소속이 아니면 멈춘다(`SOURCE_ACCOUNT_ITEM`).
-- 같은 이메일을 포함한 원천 내부 키 중복: 변환된 계정들 사이에 같은 키가 두 번 생기면 멈춘다(`SOURCE_DUPLICATE_KEY`). 이메일 잠금 키가 같아지는 경우도 여기서 잡힌다.
-- 사본 행 세 값 비교(4.3): 표식 없는 사본 행이 원천 계정과 `version`·`accountStatus`·`devAiAccess` 중 하나라도 다르면 멈춘다(`COPY_ROW_MISMATCH`). 같으면 identity만 쓰는 경로로 간다(기존 `copyRowLoad`).
-- 적재 전 사본 목록(4.3): 원천 계정의 사본 행(표식 없음)과 대상에만 있는 계정의 상태 행을 다섯 값(`version`, `accountStatus`, `devAiAccess`, `revokedAfter`, `mcpRevokedAfter`)으로 담는다. 이 목록을 `rollbackAllRuns`의 적재 전 사본 입력으로 그대로 넣는다. 시험 `g4MixedCopyAndNoCopyAccountsCheckLoadAndWholeRollbackCompleteOnRealEngine`가 이 왕복을 확인한다.
-
-**이어 하기와 점검 실행.** 준비용 0건 검사는 하지 않는다. 표식 검사는 목록 안 표식을 정상으로 본다. 목록에 있는 표식의 항목과 같은 계정의 잠금·로그인·자격 행은 이미 옮긴 것이므로 겹침으로 보지 않는다. 이 규칙은 설계 4.1의 "이어 하기와 점검 실행에는 적용하지 않는다"와 4.2의 "이미 쓴 항목이 있는 것이 정상이다"에서 끌어낸 것이다. 설계가 직접 규정한 문장이 아니므로 근거로 적는다. 체크포인트가 끝까지 읽힌 뒤 처음부터 다시 비교하는 실행도 같은 규칙을 쓴다(목록 안 표식은 정상).
-
-**계정 소속 판정(키 소속).** `accountOf`는 다음 항목을 계정에 붙인다. `ACCT#<id>`(PROFILE, CRED#, LOGINFAIL, EXT#, AUDIT#, EMAILCODE, CONSENT_TERMS# 등), `REVOKE_PENDING#<id>`, `GSESS#<id>`(세션 항목), 그리고 `accountId` 속성이 있는 항목(EMAIL#·LOGIN# 잠금 항목, RT#, GSESS_TOKEN#, EXT 역참조). 계정 번호가 없는 항목(RL#, MAILLIMIT# 등)은 소속이 없으므로 운영 점검을 막지 않는다. GSIGNUP# 재동의 대기 행은 `accountId`를 가지므로 계정 소속이다(소비한 뒤에도 TTL까지 남는다). 원천 계정의 재동의 대기 행은 `SOURCE_ACCOUNT_ITEM`으로 운영 적재를 막는다.
-
-**읽기와 쓰기 사이의 변경.** 점검은 두 테이블을 강한 일관성 읽기(`consistentRead`)로 끝까지 읽는다. 읽기가 실패하면 예외로 멈추며 통과로 보지 않는다. 점검과 실제 쓰기 사이에 바뀐 항목은 기존 조건부 쓰기(`attribute_not_exists`, 기대 값 비교)가 막는다. 점검은 그 사이의 변경을 막지 못하므로 쓰기 동결이 필요하다는 3.7을 따른다.
-
-**원천 변환 실패.** 변환이 안 되거나 검증이 실패하는 원천 계정은 건수(`sourceUnconvertible`)로만 보고하고 점검을 멈추지 않는다. 이는 기존 REJECTED 처리와 같다. 그 계정은 쓰이지 않고 완료는 거짓이 된다(설계 5.2의 4번: 건너뛴 계정이 있으면 미완료). 설계 4.2의 "하나라도 어긋나면"은 4.2에 적힌 세 검사(겹침·사본·표식)를 가리킨다고 읽었다. 변환 실패까지 적재를 막을지는 설계가 정하지 않았다. 확정이 필요하면 Owner 결정이다.
-
-**아직 없는 것.** 사본 행과 원천 계정 번호 외의 대상 전체 대조(4.4의 전체 재비교)는 이 절의 범위가 아니다. 점검 결과를 저장하는 것(G-2)과 실행 명령(G-6)도 아니다.
-
-**보고 건수(사유가 아니다, 읽기용).**
-- `keylessItems`: 계정 번호가 없는 대상 항목 수(RL#, MAILLIMIT# 등 원천 밖 서비스 항목). 막지 않는다.
-- `targetOnlyAccounts`: 원천에 없고 대상에만 있는 계정 수. 상태 행만 있는 계정과 identity 항목만 있는 계정을 모두 센다.
-
-**적재 전 목록(MINOR-2, MINOR-3).**
-- 목록 앞부분은 원천 계정의 사본 행이다. 변환이 안 되는 원천 계정의 사본 행도 여기에 든다.
-- 대상에만 있는 계정은 목록에 넣지 않는다. 되돌리기가 남의 계정 변화를 막는 사유가 되지 않게 하기 위해서다.
-- 목록은 `PreloadCheck.firstRun()`이 참일 때만 되돌리기에 넘어간다(체크포인트가 없던 첫 실행에서 나온 목록). 아니면 되돌리기는 아무것도 지우기 전에 거절한다.
-- 쓰기 실행은 첫 쓰기 전에 목록을 호출자에게 넘긴다(`run(options, runIdListener, preloadListener)`). 넘기다 실패하면 체크포인트도 쓰기도 일어나지 않는다. 실행 결과(`RunResult.preload`)에도 같은 목록이 든다.
-
-**원천 총수(MINOR-4).** 점검이 원천을 끝까지 읽은 계정·자격 증명·외부 계정 행 수가 점검 시작과 끝의 원천 총수와 같아야 한다. 같지 않거나, 총수를 알 수 없거나, 점검 도중 총수가 바뀌면 `SOURCE_INCOMPLETE`로 막는다.
-
-**한계와 이관 대상.**
-- 역방향(MINOR-1): 운영(OPERATING) 점검을 준비용 테이블에 주면 준비용 0건 검사를 하지 않으므로 막지 않는다. 이 한계는 G-6(실행 명령)에서 막는다. `m1_operatingCheckIsNotBlockedByStagingLeftoverUntilG6AndCountsKeylessItems`가 이 한계를 고정한다.
-- 사본 비교(NOTE 4): 합성 사본 행 제외는 키만 비교한다. 종류와 내용은 보지 않는다.
-- 끝 위치 초기화 저장(NOTE 5): 저장이 실패하면 실행은 예외로 멈춘다. 다음 실행이 0건을 읽어 완료로 나오는 예전 동작은 그대로 남는다. 저장 실패 복구는 실행 기록 저장소(G-2) 범위라 이번에 고치지 않았다.
 
 ## 5. 이 문서의 한계
 

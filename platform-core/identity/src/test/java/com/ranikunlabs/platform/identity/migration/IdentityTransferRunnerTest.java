@@ -329,15 +329,53 @@ class IdentityTransferRunnerTest {
         // 읽기 개수를 남기지 않은 옛 체크포인트로 이어 하면, 앞 계정의 읽기가 빠진 것으로 보고 완료로 치지 않는다.
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();
-        target.store.putAll(cleanRunStore(source));
+        // 이전 실행이 ANN의 PROFILE과 상태 행만 쓴 상태다. 표식 earlier-run은 체크포인트의 실행 ID 목록에 있다.
+        for (MigratedItem item : cleanRunStore(source).values()) {
+            boolean annProfile = item.table() == Table.IDENTITY && ("ACCT#" + ANN).equals(item.pk())
+                    && "PROFILE".equals(item.sk());
+            boolean annStatus = item.table() == Table.ACCOUNT_STATUS && ANN.toString().equals(item.pk());
+            if (annProfile || annStatus) {
+                target.store.put(key(item), item.with("xferRunId", "earlier-run"));
+            }
+        }
         MemoryCheckpoint checkpoint = new MemoryCheckpoint();
         checkpoint.saved = new Checkpoint(ANN.toString(), 1L, VERSION, Map.of("ALREADY_LOADED", 1L),
                 "memory-source", "memory-target", List.of("earlier-run"));
 
-        // 표식 없는 identity 행이 원천 키와 겹친다(설계 4.2 1번). 점검이 쓰기 전에 멈춘다.
-        assertThatThrownBy(() -> runner(source, target, checkpoint)
+        RunResult resumed = runner(source, target, checkpoint)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+
+        assertThat(resumed.report().complete()).isFalse();
+        assertThat(resumed.report().switchable()).isFalse();
+    }
+
+    @Test
+    void t8_sourceOnlyRevokedRowsStayBlockedAcrossInterruptionAndResume() {
+        // NOTE E: 원천만 회수되고 대상에 이전 실행 행이 남은 계정은 BLOCKED다. 중단과 재개를 거쳐도 BLOCKED 누적이 남는다.
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint first = new MemoryCheckpoint();
+        runner(source, target, first).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+        Snapshot revokedAnn = replaceAccount(source,
+                new AccountRow(ANN, "ACTIVE", ANN_EMAIL, ANN_CREATED_MICROS, 1_700_000_100_000_000L, 0L, "REVOKED"));
+        int writes = target.writeCalls;
+        MigratedItem annStatusBefore = target.get(Table.ACCOUNT_STATUS, ANN.toString(), null).orElseThrow();
+        // 시작 저장(1), ANN 처리 저장(2), BOB 처리 저장(3)에서 실패시킨다. ANN의 BLOCKED는 저장된 뒤다.
+        MemoryCheckpoint rerun = new MemoryCheckpoint();
+        rerun.saved = first.saved;
+        rerun.failSaveAt = 3;
+
+        assertThatThrownBy(() -> runner(revokedAnn, target, rerun)
                 .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())))
-                .isInstanceOf(TransferException.class).hasMessageContaining("IDENTITY_KEY_OVERLAP");
+                .isInstanceOf(TransferException.class);
+        rerun.failSaveAt = -1;
+        RunResult resumed = runner(revokedAnn, target, rerun)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+
+        assertThat(resumed.report().cumulative(Outcome.BLOCKED)).isEqualTo(1L);
+        assertThat(resumed.report().complete()).isFalse();
+        assertThat(target.writeCalls).isEqualTo(writes);
+        assertThat(target.get(Table.ACCOUNT_STATUS, ANN.toString(), null).orElseThrow()).isEqualTo(annStatusBefore);
     }
 
     @Test
@@ -1304,7 +1342,6 @@ class IdentityTransferRunnerTest {
         return item.table() + "|" + item.pk() + "|" + item.sk();
     }
 
-    /** 원천 총수만 바꿔 보이는 래퍼. 첫 호출은 {@code start}, 이후 호출은 {@code end}를 준다(없으면 start). */
     /** 원천 총수를 알 수 없는 원천. 실행기는 총수가 없으면 완료로 보지 않는다. */
     static final class UnknownTotals implements Source {
         private final Source delegate;
@@ -1374,6 +1411,7 @@ class IdentityTransferRunnerTest {
         }
     }
 
+    /** 원천 총수만 바꿔 보이는 래퍼. 첫 호출은 {@code start}, 이후 호출은 {@code end}를 준다(없으면 start). */
     static final class TotalsOverride implements Source {
         @Override
         public String sourceIdentity() {
@@ -3210,6 +3248,25 @@ class IdentityTransferRunnerTest {
                 .preloadCheck(IdentityTransferRunner.PreloadKind.OPERATING, List.of());
 
         assertThat(check.firstRun()).isFalse();
+    }
+
+    @Test
+    void m5_freshCheckAfterLosingTheCheckpointIsRefusedByRollbackBeforeDeleting() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint())
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())));
+        int before = target.store.size();
+        // 체크포인트를 잃은 뒤 새로 만든 점검은 firstRun이 참이다. 하지만 실행 표식이 남아 점검을 통과하지 못한다.
+        MemoryCheckpoint lost = new MemoryCheckpoint();
+        IdentityTransferRunner.PreloadCheck fresh = runner(source, target, lost)
+                .preloadCheck(IdentityTransferRunner.PreloadKind.OPERATING, List.of());
+        assertThat(fresh.firstRun()).isTrue();
+        assertThat(fresh.report().clear()).isFalse();
+
+        assertThatThrownBy(() -> wholeRollback(runner(source, target, lost), List.of(runId), fresh, source, true))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(target.store).hasSize(before);
     }
 
     @Test

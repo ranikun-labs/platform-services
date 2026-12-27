@@ -688,8 +688,8 @@ public final class IdentityTransferRunner {
             throw new IllegalArgumentException("실행 id 목록이 비었거나 빈 값을 담았다. 아무것도 지우지 않는다");
         }
         Objects.requireNonNull(check, "check");
-        if (!check.firstRun()) {
-            throw new IllegalArgumentException("적재 전 목록이 체크포인트 없는 첫 실행에서 나온 것이 아니다. 아무것도 지우지 않는다");
+        if (!check.firstRun() || !check.report().clear()) {
+            throw new IllegalArgumentException("적재 전 목록이 체크포인트 없는 첫 실행에서 나왔고 점검을 통과한 것이 아니다. 아무것도 지우지 않는다");
         }
         List<MigratedItem> preloadCopies = check.preloadCopies();
         Objects.requireNonNull(source, "source");
