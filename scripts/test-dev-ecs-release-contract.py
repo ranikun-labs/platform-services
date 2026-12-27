@@ -112,6 +112,26 @@ def main():
     check("exit 1" in gate_text, "the Core block gate job must fail the run (exit 1)")
     check("DB_APPLIED_SHA_CORE" in gate_text, "the Core block gate job must name the variable the Owner updates")
 
+    # RPL-249 (2026-12-27 follow-up): an unverified state (확인 안 됨) fails the run for Core and for Gateway too.
+    status_outputs = status.get("outputs", {})
+    for key in ("core_unknown", "gateway_unknown"):
+        check(status_outputs.get(key) == f"${{{{ steps.{status_step_id}.outputs.{key} }}}}",
+              f"status job must expose the {key} output from the summary step")
+    unverified = {
+        "core-unknown": ("Core DEV 배포 확인 안 됨", "core_unknown"),
+        "gateway-unknown": ("Gateway DEV 배포 확인 안 됨", "gateway_unknown"),
+    }
+    for job_id, (job_name, output) in unverified.items():
+        gate_job = jobs.get(job_id, {})
+        check(gate_job.get("name") == job_name, f"job {job_id} must be named '{job_name}'")
+        gate_job_needs = gate_job.get("needs")
+        check((gate_job_needs if isinstance(gate_job_needs, list) else [gate_job_needs]) == ["status"],
+              f"job {job_id} must need only status")
+        check(gate_job.get("if") == f"${{{{ always() && needs.status.outputs.{output} == 'true' }}}}",
+              f"job {job_id} must run only when status reports {output}")
+        check(gate_job.get("permissions") == {"contents": "read"}, f"job {job_id} must be contents: read only")
+        check("exit 1" in yaml.safe_dump(gate_job), f"job {job_id} must fail the run (exit 1)")
+
     dispatch = triggers.get("workflow_dispatch", {})
     inputs = dispatch.get("inputs", {})
     check(inputs.get("service", {}).get("options") == ["gateway", "core"], "dispatch service choices changed")
