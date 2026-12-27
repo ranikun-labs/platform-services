@@ -76,6 +76,21 @@ class DocumentHubServicesTest {
         assertThat(store.deletionMarker(account, document.id())).contains(deletedAt);
     }
 
+    /** 남아 있던 표시가 있어도 삭제는 성공하고, 표시 시각은 이번 삭제의 시각으로 바뀐다. */
+    @Test
+    void aStaleMarkerDoesNotBlockDeletionAndTakesTheNewTime() {
+        CategoryId category = category("메모");
+        Document document = document(category, "남은 표시가 있는 글");
+        store.seedDeletionMarker(account, document.id(), clock.instant().minusSeconds(3600));
+        clock.advance(Duration.ofSeconds(7));
+        Instant deletedAt = clock.instant();
+
+        documents.delete(account, document.id(), 1);
+
+        assertThat(store.deletionMarker(account, document.id())).contains(deletedAt);
+        assertFails(DOCUMENT_NOT_FOUND, () -> documents.get(account, document.id()));
+    }
+
     @Test
     void deletingAnotherAccountsDocumentLeavesNoMarker() {
         CategoryId category = category("메모");
