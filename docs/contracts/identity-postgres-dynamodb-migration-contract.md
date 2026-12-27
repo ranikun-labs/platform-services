@@ -158,18 +158,24 @@
 
 ### 3.6 실행 표식 (구현, RPL-601)
 
-- 저장 위치: 계정의 상태 항목(`ACCOUNT_STATUS`, `accountId` 키)에 속성 두 개를 붙인다. `xferRunId`(실행 id), `xferWrittenVersion`(쓴 상태 버전). 별도 항목은 만들지 않는다.
+- 저장 위치(RPL-565 G-9로 바뀜): 모든 이관 계정의 `ACCT#<id>` / `PROFILE` 항목에 `xferRunId`(실행 id)와 `xferStatusOrigin`(출처: `CREATED` 또는 `COPY`)을 붙인다. 상태 행을 이관이 새로 만든 계정은 상태 행에도 `xferRunId`와 `xferWrittenVersion`을 붙인다. 원래 있던 사본 행은 쓰지 않으므로 표식을 붙이지 않는다. 별도 `XFER#` 항목은 만들지 않는다(계정 삭제 도구가 모르는 기록으로 보고 거부하기 때문).
 - 고른 이유: 별도 항목(`XFER#`)은 계정 삭제 도구가 "모르는 기록"으로 보고 삭제를 거부한다(`scripts/dev_ai_account_erasure.py`의 `mentions`·`UNKNOWN_ROWS_FOUND`). 표식을 기존 상태 항목에 넣으면 같은 쓰기 호출에서 원자적으로 쓰이고, 계정 삭제 때 함께 지워지며, 묶음 크기도 늘지 않는다.
-- 쓰기: 계정 묶음과 같은 `writeAllIfAbsent` 호출. 쓰기가 실패하면 묶음 전체가 안 써지고 실행이 중단된다.
+- 쓰기: 상태 행이 없는 계정은 계정 묶음 전체를 `writeAllIfAbsent` 한 번으로 쓴다(출처 CREATED). 상태 행(사본)이 있는 계정은 식별 항목만 쓰고, 같은 호출에서 사본 행 조건(`ConditionCheck`)을 확인한다(출처 COPY). 쓰기가 실패하면 묶음 전체가 안 써지고 실행이 중단된다. 조건이 어긋나면 아무것도 쓰지 않고 그 계정만 격리한다.
+- 사본 행 규칙(G-9): 사본 행의 세 값(`version`, `accountStatus`, `devAiAccess`)이 원천과 같으면 사본 행은 쓰지 않고 식별 항목만 쓴다. 하나라도 다르면 그 계정은 한 항목도 쓰지 않고 격리한다. 두 회수 시각(`revokedAfter`, `mcpRevokedAfter`)은 비교하지도, 바꾸거나 지우지도 않는다. `updatedAt`의 차이도 격리 사유가 아니다. 원천이 회수 상태인 계정은 지금처럼 거절한다(G-8, 이번 범위 밖).
+- 쓰기 중 사본 행이 바뀌면 조건이 실패하고 쓰기는 0건이다. 조건 검사에는 `dynamodb:ConditionCheckItem` 권한이 필요하다. 이 계획에서는 IAM을 바꾸지 않으며, 운영 세션 티켓 대상이다.
+- 재실행: 식별 항목이 모두 있고 사본 행 세 값이 같으면 `ALREADY_LOADED`다. 내용 비교는 표식을 뺀 항목으로 한다(`withoutRunMarker`가 `xferRunId`, `xferWrittenVersion`, `xferStatusOrigin`을 뺀다).
 - 확인한 계약(코드 근거):
   - 런타임 판독기는 속성을 이름으로 읽는다(`DynamoAccountStatusMirrorAdapter`). 모르는 속성은 무시된다.
   - 런타임 상태 변경은 속성 단위 `UpdateItem`이고 `version`을 올린다(`DynamoAccountStatusMirrorAdapter`의 `replaceIfUnchanged`·`activateIfSuspended`·`replaceDevAiIfUnchanged`, `DynamoAccountStatusStoreAdapter`의 `revokeDevAi`). 표식은 남는다. `createIfAbsent`의 `putItem`은 `attribute_not_exists` 조건의 생성 전용이다. 그래서 되돌리기는 조회 시점 전체 비교와 삭제 직전 조건으로 바뀐 계정을 건너뛴다. 전제: 런타임 변경은 상태 항목의 `version`을 반드시 올린다. 표식이 없는 계정은 방어선으로 건너뛴다(시험 rr9, 실제 경로가 아니다).
   - 계정 삭제 도구는 상태 항목을 `parse_status`로 이름별로 읽고, 접근 기록 판정(`ACCESS_ATTRIBUTES`)에 표식 이름이 없다. 삭제 조건도 표식을 보지 않는다. 시험: `test_erases_account_whose_status_row_carries_migration_run_marker`.
   - 역변환은 속성을 이름으로 읽으므로 표식을 내용으로 보지 않는다. 재비교와 "이미 같음" 판정은 표식을 뺀 항목으로 비교한다.
-- 되돌리기 조건: 이관이 만든 항목 묶음 전체가 현재 값과 같고(표식 포함), 회수 표식이 없을 때만 지운다. 삭제 조건식은 상태 항목에 `attribute_not_exists(revokedAfter | mcpRevokedAfter | devAiAccess | withdrawnAt)`를 붙여, 조회와 삭제 사이에 이 4개 속성이 생기면 막는다.
+- 되돌리기 조건(RPL-565 G-9): 이관이 만든 항목을 기대 묶음과 비교한다. CREATED는 식별 항목과 상태 행, COPY는 식별 항목과 사본 행 세 값 조건이다. 사본 행은 지우지 않는다. CREATED의 상태 행 삭제 조건식은 `attribute_not_exists(revokedAfter | mcpRevokedAfter | devAiAccess | withdrawnAt)`를 붙여, 조회와 삭제 사이에 이 4개 속성이 생기면 막는다. COPY의 사본 행에는 이 조건을 붙이지 않는다(사본 행의 회수 시각은 이관 뒤의 변경이 아니므로 되돌리기를 막지 않는다).
 - 범위 주의(N2): 삭제 조건식은 운영 구현 `identity-transfer-tool` 모듈의 `DynamoIdentityTransferTarget`에 있고, 시험 대상 `DynamoTransferTestTarget`은 같은 구현에 시험 훅만 끼운다(중복 로직 없음). 막는 범위는 상태 항목의 회수 속성 4개뿐이다. 다른 항목(프로필, 자격 증명, 외부 계정, 로그인 실패 횟수, 감사 항목)에 속성이 생기는 경우와 새 항목 생성은 막지 못한다. 그래서 3.7의 쓰기 동결이 필수다.
 - 메모리 목록을 잃은 뒤의 복구(`IdentityTransferRunner.rollbackRun`): 상태 항목의 `xferRunId`로 이 실행이 쓴 계정을 찾는다. 대상 계정 열거나 조회가 끊기면 멈춘다(일부만 되돌리지 않는다). 표식 계정이 0건이면 예외다("대상 0건"을 성공으로 보고하지 않는다). 실행 id가 비었으면 아무것도 지우지 않는다. 원천을 끝까지 읽어 같은 묶음을 다시 만들고, 위 되돌리기 조건을 그대로 거친다. 원천에 없거나 원천 값으로 다시 만들 수 없는 표식 계정은 지우지 않고 수만 보고한다. 완료 판정 `RecoveryReport.fullyRolledBack()`은 적용 실행이고 (지운 계정 수 + 이미 없던 계정 수 = 표식 계정 수)일 때만 참이다. dry-run은 항상 거짓이다.
-- 구분: "새로 만듦"은 표식이 있는 항목으로 판정하고, "이미 같음·불일치·격리"는 실행 보고서에만 남긴다.
+- 구분(RPL-565 G-9): 출처 표식(`xferStatusOrigin`)이 CREATED면 이관이 만든 상태 행이고, COPY면 원래 있던 사본 행이다. PROFILE에 출처 표식이 없으면 상태 행의 `xferRunId`로 CREATED를 안다. 둘 다 없으면 이 실행의 계정이 아니다. 서비스가 상태 행을 나중에 바꿔 표식이 사라지면 기대 묶음과 달라서 그 계정은 건너뛰고, 완료가 아니다. 사본 행을 이관이 만든 것으로 오인해 지우지 않는다.
+- 잔여 확인(G-9): 사본 행만 남는 것은 정상이다. 이번 되돌리기가 지운 계정에 상태 행 밖의 항목이 남으면 미완료다.
+- 한계(G-9): 되돌리기 뒤 사본 행의 `updatedAt` 등 나머지 속성 차이는 역변환 비교에서 따로 세지 않는다(미구현). 적재 뒤 재비교는 세 값만 본다.
+- "새로 만듦"은 CREATED 출처 표식으로 판정한다. "이미 같음·불일치·격리"는 실행 보고서에만 남긴다.
 - 묶음 상한: 계정 묶음 항목 수가 100(`DynamoIdentityTransferTarget.MAX_TRANSACT_ITEMS`, `identity-transfer-tool`)을 넘으면 그 계정만 `GROUP_TOO_LARGE`로 격리하고 쓰지 않는다. DynamoDB Local 시험: 외부 계정 47개(묶음 99항목)는 쓰고, 48개(묶음 101항목)는 쓰기 전에 격리한다. 묶음 항목 수는 `5 + 2 × 외부 계정 수`라 현재 변환기 모양으로는 정확히 100항목 계정을 만들 수 없다. 100 경계는 생성자 상한을 N과 N-1로 바꾼 시험으로 확인한다.
 - 실행 id 알림: `IdentityTransferRunner.run(options, runIdListener)`은 쓰기 시작 전에 실행 id를 호출자에게 알린다. 프로세스가 쓰기 도중 죽어도 호출자는 이 id로 `rollbackRun`을 돌릴 수 있다. 보고와 로그에는 실행 id 외의 식별자(계정 값)를 담지 않는다.
 - 한계: 되돌리기 목록은 실행 프로세스 메모리에만 있다. 목록을 잃어도 `rollbackRun`이 표식으로 다시 찾는다. 다만 복구는 원천 값으로 기대 묶음을 다시 만들므로, 이관 뒤 원천이 바뀐 계정은 건너뛴다.

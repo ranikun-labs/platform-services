@@ -93,8 +93,8 @@ final class DynamoTransferTestTarget implements Target {
     }
 
     @Override
-    public void writeAllIfAbsent(List<MigratedItem> items) {
-        delegate.writeAllIfAbsent(items);
+    public void writeAllIfAbsent(List<MigratedItem> items, List<MigratedItem> copyChecks) {
+        delegate.writeAllIfAbsent(items, copyChecks);
     }
 
     @Override

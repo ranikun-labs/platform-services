@@ -29,6 +29,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Target;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.WriteConditionFailed;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.Options;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.Outcome;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.RollbackReport;
@@ -1017,9 +1018,12 @@ class IdentityTransferRunnerTest {
         IdentityTransferRunner.RecoveryReport applied = runner(source, target, new MemoryCheckpoint())
                 .rollbackRun(runId, new MemorySource(source), 2, true);
 
-        assertThat(applied.accountsWithMarker()).isEqualTo(2);
+        // 표식은 PROFILE에도 붙으므로 CAROL(PROFILE 표식은 이 실행, 상태 행 표식은 다른 실행)도 표식 계정이다.
+        // 상태 행이 다른 실행 표식이라 건너뛴다. 그래서 완료가 아니다(RPL-565 G-9).
+        assertThat(applied.accountsWithMarker()).isEqualTo(3);
         assertThat(applied.rollback().accountsTargeted()).isEqualTo(1);
-        assertThat(applied.rollback().accountsSkippedChanged()).isEqualTo(1);
+        assertThat(applied.rollback().accountsSkippedChanged()).isEqualTo(2);
+        assertThat(applied.fullyRolledBack()).isFalse();
         assertThat(target.store.values()).contains(bobStatus.with("version", 5L), carolStatus.with("xferRunId", "other-run"));
         assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, CAROL.toString()))).hasSize(5);
     }
@@ -1350,6 +1354,8 @@ class IdentityTransferRunnerTest {
         }
     }
 
+    static final List<String> COPY_CHECK_ATTRS = List.of("version", "accountStatus", "devAiAccess");
+
     /** 대상 메모리 구현. 묶음 쓰기는 전부 아니면 전무다. 계정 소속 항목 조회는 상태·ACCT#·accountId·회수 표식을 모두 본다. */
     static final class MemoryTarget implements Target {
         String identity = "memory-target";
@@ -1407,11 +1413,21 @@ class IdentityTransferRunnerTest {
             return Optional.ofNullable(store.get(table + "|" + pk + "|" + sk));
         }
 
+        /** 조건 검사 직전에 호출된다. 비교 뒤 쓰기 전에 사본 행이 바뀌는 경우를 흉내 낸다. */
+        Runnable beforeConditionalWrite = () -> { };
+
         @Override
-        public void writeAllIfAbsent(List<MigratedItem> items) {
+        public void writeAllIfAbsent(List<MigratedItem> items, List<MigratedItem> copyChecks) {
             writeCalls++;
             if (writeCalls == failWriteAt) {
                 throw new IllegalStateException("injected write failure");
+            }
+            beforeConditionalWrite.run();
+            for (MigratedItem check : copyChecks) {
+                MigratedItem now = store.get(key(check));
+                if (now == null || !COPY_CHECK_ATTRS.stream().allMatch(a -> Objects.equals(now.attribute(a), check.attribute(a)))) {
+                    throw new WriteConditionFailed("copy row changed");
+                }
             }
             for (MigratedItem item : items) {
                 if (store.containsKey(key(item))) {
@@ -1433,10 +1449,8 @@ class IdentityTransferRunnerTest {
                 throw new IllegalStateException("injected scan failure");
             }
             Map<String, List<MigratedItem>> out = new java.util.TreeMap<>();
-            for (MigratedItem item : store.values()) {
-                if (item.table() == Table.ACCOUNT_STATUS) {
-                    out.put(item.pk(), owned(item.pk()));
-                }
+            for (String id : listAccountIds()) {
+                out.put(id, owned(id));
             }
             // 읽기 뒤, 삭제 전에 일어나는 런타임 변경을 흉내 낸다(afterQuery 훅은 읽기 뒤에 호출된다).
             out.keySet().forEach(afterQuery);
@@ -1456,14 +1470,26 @@ class IdentityTransferRunnerTest {
             if (deleteCalls == failDeleteAt) {
                 throw new IllegalStateException("injected delete failure");
             }
-            List<MigratedItem> current = owned(accountId);
-            if (current.stream().anyMatch(IdentityTransferRunner::isRevocationMarked)) {
+            boolean copyKept = expected.stream().anyMatch(IdentityTransferRunner::isCopyCheck);
+            List<MigratedItem> ownedNow = owned(accountId);
+            List<MigratedItem> cur = copyKept
+                    ? ownedNow.stream().filter(i -> i.table() != Table.ACCOUNT_STATUS).toList() : ownedNow;
+            List<MigratedItem> exp = copyKept
+                    ? expected.stream().filter(i -> !IdentityTransferRunner.isCopyCheck(i)).toList() : expected;
+            if (cur.stream().anyMatch(IdentityTransferRunner::isRevocationMarked)) {
                 return false;
             }
-            if (current.size() != expected.size() || !new HashSet<>(current).equals(new HashSet<>(expected))) {
+            if (copyKept) {
+                MigratedItem check = expected.stream().filter(IdentityTransferRunner::isCopyCheck).findFirst().orElseThrow();
+                MigratedItem copy = store.get(key(check));
+                if (copy == null || !COPY_CHECK_ATTRS.stream().allMatch(a -> Objects.equals(copy.attribute(a), check.attribute(a)))) {
+                    return false;
+                }
+            }
+            if (cur.size() != exp.size() || !new HashSet<>(cur).equals(new HashSet<>(exp))) {
                 return false;
             }
-            for (MigratedItem item : expected) {
+            for (MigratedItem item : exp) {
                 store.remove(key(item));
             }
             return true;
@@ -1796,5 +1822,141 @@ class IdentityTransferRunnerTest {
         RollbackReport rolled = runner(source, target, checkpoint).rollback(run.createdItems(), true);
         assertThat(rolled.complete()).isTrue();
         assertThat(checkpoint.saved).isNull();
+    }
+    // ---- RPL-565 G-9: 사본 행이 있는 계정 ----
+
+    private static MigratedItem plannedStatus(Snapshot source, UUID id) {
+        return cleanRunStore(source).values().stream()
+                .filter(i -> i.table() == Table.ACCOUNT_STATUS && id.toString().equals(i.pk()))
+                .findFirst().orElseThrow();
+    }
+
+    private static List<MigratedItem> identityOf(MemoryTarget target, UUID id) {
+        return target.store.values().stream()
+                .filter(i -> i.table() == Table.IDENTITY && MemoryTarget.owns(i, id.toString())).toList();
+    }
+
+    @Test
+    void g9_copyWithSameThreeValuesLoadsIdentityOnlyAndLeavesCopyUntouched() {
+        Snapshot source = sample();
+        MigratedItem copy = plannedStatus(source, BOB).with("updatedAt", 1L).without("updatedAtMicros");
+        MemoryTarget target = new MemoryTarget();
+        target.store.put(key(copy), copy);
+
+        RunResult result = runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+
+        assertThat(outcomeOf(result, BOB)).isEqualTo(Outcome.WRITTEN);
+        assertThat(identityOf(target, BOB)).isNotEmpty();
+        assertThat(identityOf(target, BOB).stream().filter(i -> i.sk() != null && i.sk().equals("PROFILE")).findFirst()
+                .orElseThrow().attribute("xferStatusOrigin")).isEqualTo("COPY");
+        assertThat(target.get(Table.ACCOUNT_STATUS, BOB.toString(), null)).contains(copy);
+        RunResult rerun = runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        assertThat(outcomeOf(rerun, BOB)).isEqualTo(Outcome.ALREADY_LOADED);
+    }
+
+    @Test
+    void g9_copyDifferingInAnyOneOfThreeValuesIsQuarantinedAndNothingIsWrittenForIt() {
+        Snapshot source = sample();
+        MigratedItem planned = plannedStatus(source, BOB);
+        List<MigratedItem> changes = List.of(
+                planned.with("version", 99L),
+                planned.with("accountStatus", "SYNTHETIC_OTHER"),
+                planned.with("devAiAccess", "SYNTHETIC_OTHER"));
+        for (MigratedItem copy : changes) {
+            MemoryTarget target = new MemoryTarget();
+            target.store.put(key(copy), copy);
+
+            RunResult result = runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+
+            assertThat(outcomeOf(result, BOB)).isEqualTo(Outcome.MISMATCH);
+            assertThat(identityOf(target, BOB)).isEmpty();
+            assertThat(target.get(Table.ACCOUNT_STATUS, BOB.toString(), null)).contains(copy);
+        }
+    }
+
+    @Test
+    void g9_copyWithRevocationTimestampsIsLoadedAndTimestampsAreKeptAcrossRollback() {
+        Snapshot source = sample();
+        MigratedItem copy = plannedStatus(source, BOB).with("revokedAfter", 1_700_000_000L)
+                .with("mcpRevokedAfter", 1_700_000_001L);
+        MemoryTarget target = new MemoryTarget();
+        target.store.put(key(copy), copy);
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+
+        RunResult result = runner(source, target, checkpoint).run(Options.write(VERSION));
+        assertThat(outcomeOf(result, BOB)).isEqualTo(Outcome.WRITTEN);
+        assertThat(target.get(Table.ACCOUNT_STATUS, BOB.toString(), null)).contains(copy);
+
+        RollbackReport rolled = runner(source, target, checkpoint).rollback(result.createdItems(), true);
+        assertThat(rolled.complete()).isTrue();
+        assertThat(identityOf(target, BOB)).isEmpty();
+        assertThat(target.get(Table.ACCOUNT_STATUS, BOB.toString(), null)).contains(copy);
+    }
+
+    @Test
+    void g9_copyChangedBetweenCompareAndWriteWritesNothingForThatAccount() {
+        Snapshot source = sample();
+        MigratedItem copy = plannedStatus(source, BOB);
+        MemoryTarget target = new MemoryTarget();
+        target.store.put(key(copy), copy);
+        target.beforeConditionalWrite = () -> target.store.put(key(copy), copy.with("version", 99L));
+
+        RunResult result = runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+
+        assertThat(outcomeOf(result, BOB)).isEqualTo(Outcome.MISMATCH);
+        assertThat(identityOf(target, BOB)).isEmpty();
+        assertThat(target.get(Table.ACCOUNT_STATUS, BOB.toString(), null)).contains(copy.with("version", 99L));
+    }
+
+    @Test
+    void g9_copyAccountChangedAfterLoadIsNotRolledBackAndReportIsIncomplete() {
+        Snapshot source = sample();
+        MigratedItem copy = plannedStatus(source, BOB);
+        MemoryTarget target = new MemoryTarget();
+        target.store.put(key(copy), copy);
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        RunResult result = runner(source, target, checkpoint).run(Options.write(VERSION));
+        MigratedItem runtimeChanged = copy.with("version", 42L);
+        target.store.put(key(copy), runtimeChanged);
+
+        RollbackReport rolled = runner(source, target, checkpoint).rollback(result.createdItems(), true);
+
+        assertThat(rolled.complete()).isFalse();
+        assertThat(identityOf(target, BOB)).isNotEmpty();
+        assertThat(target.get(Table.ACCOUNT_STATUS, BOB.toString(), null)).contains(runtimeChanged);
+    }
+
+    @Test
+    void g9_createdStatusRowWhoseMarkerWasLostIsNotDeletedAndIsIncomplete() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        RunResult result = runner(source, target, checkpoint).run(Options.write(VERSION));
+        MigratedItem status = target.get(Table.ACCOUNT_STATUS, BOB.toString(), null).orElseThrow();
+        MigratedItem rewritten = status.without("xferRunId").without("xferWrittenVersion").with("version", 77L);
+        target.store.put(key(status), rewritten);
+
+        RollbackReport rolled = runner(source, target, checkpoint).rollback(result.createdItems(), true);
+
+        assertThat(rolled.complete()).isFalse();
+        assertThat(target.get(Table.ACCOUNT_STATUS, BOB.toString(), null)).contains(rewritten);
+        assertThat(identityOf(target, BOB)).isNotEmpty();
+    }
+
+    @Test
+    void g9_leftoverCountTreatsCopyRowOnlyAsNormalButNonStatusItemsOfDeletedAccountAsLeftover() {
+        UUID account = BOB;
+        MigratedItem copy = new MigratedItem(Table.ACCOUNT_STATUS, account.toString(), null,
+                Map.of("version", 1L, "accountStatus", "INACTIVE", "devAiAccess", "GRANTED"));
+        Map<String, List<MigratedItem>> groups = new LinkedHashMap<>();
+        groups.put(account.toString(), List.of(copy));
+        assertThat(IdentityTransferRunner.countLeftoverAccounts(groups, List.of(account.toString()),
+                Set.of(account.toString()))).isZero();
+
+        MigratedItem leftover = new MigratedItem(Table.IDENTITY, "ACCT#" + account, "PROFILE",
+                Map.of("primaryEmail", "synthetic@example.test"));
+        groups.put(account.toString(), List.of(copy, leftover));
+        assertThat(IdentityTransferRunner.countLeftoverAccounts(groups, List.of(account.toString()),
+                Set.of(account.toString()))).isEqualTo(1);
     }
 }

@@ -1,5 +1,6 @@
 package com.ranikunlabs.platform.identity.migration;
 
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ConversionResult;
@@ -122,6 +123,10 @@ public final class IdentityFullRecheck {
             }
         }
 
+        List<MigratedItem> owned = targetGroups.getOrDefault(id.toString(), List.of());
+        // 사본 행 계정의 상태 행은 세 값만 비교한다. 회수 시각과 갱신 시각은 이관이 만든 것이 아니다(RPL-565 G-9).
+        boolean copyOrigin = owned.stream().anyMatch(i -> i.table() == Table.IDENTITY && "PROFILE".equals(i.sk())
+                && IdentityTransferRunner.ORIGIN_COPY.equals(i.attribute(IdentityTransferRunner.ORIGIN_ATTR)));
         Set<String> plannedKeys = new HashSet<>();
         for (MigratedItem item : planned) {
             plannedKeys.add(keyOf(item));
@@ -129,11 +134,14 @@ public final class IdentityFullRecheck {
                     () -> target.get(item.table(), item.pk(), item.sk()));
             if (current.isEmpty()) {
                 increment(findings, "MISSING." + labelOf(item));
+            } else if (copyOrigin && item.table() == Table.ACCOUNT_STATUS) {
+                if (!IdentityTransferRunner.copyCheckOf(current.get()).equals(IdentityTransferRunner.copyCheckOf(item))) {
+                    increment(findings, "DIFFERS." + labelOf(item));
+                }
             } else if (!IdentityTransferRunner.withoutRunMarker(current.get()).equals(item)) {
                 increment(findings, "DIFFERS." + labelOf(item));
             }
         }
-        List<MigratedItem> owned = targetGroups.getOrDefault(id.toString(), List.of());
         for (MigratedItem item : owned) {
             if (!plannedKeys.contains(keyOf(item))) {
                 increment(findings, "TARGET_ONLY." + labelOf(item));
