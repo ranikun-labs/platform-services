@@ -16,6 +16,7 @@ import com.ranikunlabs.platform.identity.application.port.oauth.OAuthAuthorizati
 import com.ranikunlabs.platform.identity.application.port.oauth.OAuthCallbackCommand;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -57,13 +58,14 @@ public class AuthController {
     }
 
     @PostMapping("/logout")
-    public ResponseEntity<Void> logout(
+    public ResponseEntity<?> logout(
             Authentication authentication,
             @RequestHeader(HttpHeaders.AUTHORIZATION) String authHeader
     ) {
         UUID accountId = UUID.fromString(authentication.getName());
         if (!authHeader.startsWith("Bearer ")) {
-            return ApiResponse.noContent();
+            // Bearer 가 아니면 폐기할 access token 이 없다. 성공으로 가리지 않고 401 로 거부한다.
+            return ApiResponse.error(HttpStatus.UNAUTHORIZED, "Bearer 인증 토큰이 필요합니다.");
         }
         authService.logout(accountId, authHeader.substring(7));
         return ApiResponse.noContent();
