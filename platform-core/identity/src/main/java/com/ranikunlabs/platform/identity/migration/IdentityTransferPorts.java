@@ -324,11 +324,27 @@ public final class IdentityTransferPorts {
         private final String owner;
         private final transient Object result;
 
+        /** 해제 뒤 잠금 행에 남은 소유자가 이 되돌리기의 소유자다. */
+        public static final String MINE = "MINE";
+        /** 해제 뒤 잠금 상태를 읽지 못했다. 잠금이 있는지 없는지 모른다. */
+        public static final String UNKNOWN = "UNKNOWN";
+        private final String state;
+
         public RollbackCompletedUnlockFailed(String owner, Object result) {
-            super("되돌리기는 끝났지만 잠금 해제에 실패했다(잠금 소유자 " + owner
+            this(owner, result, MINE);
+        }
+
+        public RollbackCompletedUnlockFailed(String owner, Object result, String state) {
+            super("되돌리기는 끝났지만 잠금 해제에 실패했다(잠금 소유자 " + owner + ", 상태 " + state
                     + "). 운영자가 잠금을 확인한 뒤 명시 해제해야 다음 쓰기와 되돌리기가 진행된다");
             this.owner = owner;
             this.result = result;
+            this.state = state;
+        }
+
+        /** {@link #MINE} 또는 {@link #UNKNOWN}. */
+        public String state() {
+            return state;
         }
 
         public String owner() {

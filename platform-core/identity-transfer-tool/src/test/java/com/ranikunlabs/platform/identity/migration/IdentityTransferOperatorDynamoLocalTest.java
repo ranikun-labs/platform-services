@@ -32,6 +32,7 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
 import software.amazon.awssdk.services.dynamodb.model.BillingMode;
 import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
 import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
@@ -270,7 +271,7 @@ class IdentityTransferOperatorDynamoLocalTest {
 
         AtomicInteger unlockHits = new AtomicInteger();
         Predicate<Object> lockDelete = r -> r instanceof DeleteItemRequest d
-                && "LOCK".equals(d.key().get("pk").s());
+                && d.key().containsKey("pk") && "LOCK".equals(d.key().get("pk").s());
         DynamoDbClient failingUnlock = (DynamoDbClient) Proxy.newProxyInstance(
                 IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
                 new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
@@ -450,7 +451,7 @@ class IdentityTransferOperatorDynamoLocalTest {
                 split(rehearsal, "check"));
         assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
         assertThat(out.toString().split("\n")[0]).startsWith("판정: 전환 가능 여부(체크포인트 있음");
-        assertThat(out.toString()).contains("전환 판정: 전환 가능");
+        assertThat(out.toString()).contains("전환 판정: 4.4 첫 조건 통과");
         assertThat(writes.get()).isZero();
     }
 
@@ -603,6 +604,320 @@ class IdentityTransferOperatorDynamoLocalTest {
         assertThat(itemCount(names.identity())).isLessThan(before).isPositive();
         IdentityTransferPorts.RunStore lockStore = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
         assertThat(lockStore.lockHolder()).isNull();
+    }
+
+    /** 같은 잠금 행 접점: 해제 명령을 실제로 지운 뒤, 바로 다른 실행이 잠금을 잡는 상황을 만든다. */
+    static DynamoDbClient replaceLockAfterDelete(String newOwner, AtomicInteger hits, IdentityTransferOperator.Names names) {
+        Predicate<Object> lockDelete = r -> r instanceof DeleteItemRequest d && d.key().containsKey("pk") && "LOCK".equals(d.key().get("pk").s());
+        return (DynamoDbClient) Proxy.newProxyInstance(IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
+                new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
+                    boolean del = method.getName().equals("deleteItem") && args != null && args.length == 1 && lockDelete.test(args[0]);
+                    try {
+                        Object result = method.invoke(client, args);
+                        if (del) {
+                            hits.incrementAndGet();
+                            new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus()).acquireRunLock(newOwner);
+                        }
+                        return result;
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+    }
+
+    /** 잠금 행 해제 뒤 잠금 읽기가 실패하는 접점(확인 불가). */
+    static DynamoDbClient unreadableLockAfterDelete(AtomicInteger hits) {
+        AtomicInteger deleted = new AtomicInteger();
+        Predicate<Object> lockDelete = r -> r instanceof DeleteItemRequest d && d.key().containsKey("pk") && "LOCK".equals(d.key().get("pk").s());
+        Predicate<Object> lockRead = r -> r instanceof GetItemRequest g && g.key().containsKey("pk") && "LOCK".equals(g.key().get("pk").s());
+        return (DynamoDbClient) Proxy.newProxyInstance(IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
+                new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("deleteItem") && args != null && args.length == 1 && lockDelete.test(args[0])) {
+                        hits.incrementAndGet();
+                        deleted.incrementAndGet();
+                    }
+                    if (method.getName().equals("getItem") && args != null && args.length == 1 && lockRead.test(args[0])
+                            && deleted.get() > 0) {
+                        throw software.amazon.awssdk.core.exception.SdkClientException.create("simulated read failure");
+                    }
+                    try {
+                        return method.invoke(client, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+    }
+
+    /** 해제 뒤 다른 실행이 잠금을 잡았으면 아무것도 풀지 않았다고 보고 종료 2다(계약 3.13 unlock, MINOR-D). */
+    @Test
+    void unlockSeesAnotherRunTakingTheLockAndExitsTwo() {
+        String rehearsal = "68";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        IdentityTransferPorts.RunStore lockStore = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+        lockStore.acquireRunLock("run-mine");
+        AtomicInteger hits = new AtomicInteger();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(TransferTestFixtures.sample()),
+                replaceLockAfterDelete("run-other", hits, names)), out, err,
+                split(rehearsal, "unlock", "--owner", "run-mine", "--confirm-process-ended"));
+        assertThat(code).as(err.toString()).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+        assertThat(err.toString()).contains("다른 실행이 그 사이 잠금을 잡았다");
+        assertThat(lockStore.lockHolder().owner()).isEqualTo("run-other");
+        assertThat(hits.get()).isEqualTo(1);
+    }
+
+    /** 해제 뒤 잠금을 읽지 못하면 "확인 불가"로 종료 3이다. 잠금이 있는지 없는지 단정하지 않는다(MINOR-E). */
+    @Test
+    void unlockThatCannotReadTheLockAfterwardExitsThree() {
+        String rehearsal = "69";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        IdentityTransferPorts.RunStore lockStore = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+        lockStore.acquireRunLock("run-mine");
+        AtomicInteger hits = new AtomicInteger();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(TransferTestFixtures.sample()),
+                unreadableLockAfterDelete(hits)), out, err,
+                split(rehearsal, "unlock", "--owner", "run-mine", "--confirm-process-ended"));
+        assertThat(code).as(err.toString()).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
+        assertThat(err.toString()).contains("확인 불가");
+        assertThat(hits.get()).isEqualTo(1);
+    }
+
+    /** 되돌리기 뒤 잠금이 다른 실행의 것이면 되돌리기 결과는 완료이고 종료 0이다. 이 되돌리기의 잠금은 이미 없다(MINOR-E). */
+    @Test
+    void rollbackWhoseLockWasTakenByAnotherRunStillExitsZero() {
+        String rehearsal = "70";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isZero();
+        List<String> ids = runIdsFrom(out.toString());
+        out.reset();
+        AtomicInteger hits = new AtomicInteger();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(source), replaceLockAfterDelete("run-other", hits, stagingNames(rehearsal))), out, err,
+                split(rehearsal, "rollback", "--run-ids", String.join(",", ids), "--confirm-rollback"));
+        assertThat(code).as(err.toString() + out).isZero();
+        assertThat(out.toString()).contains("되돌리기 완료").doesNotContain("잠금 남음");
+    }
+
+    /** 되돌리기 뒤 잠금 상태를 읽지 못하면 "잠금 상태 확인 불가"로 종료 4다(MINOR-E). */
+    @Test
+    void rollbackWhoseLockCannotBeReadAfterwardExitsFour() {
+        String rehearsal = "71";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isZero();
+        List<String> ids = runIdsFrom(out.toString());
+        out.reset();
+        AtomicInteger hits = new AtomicInteger();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(source), unreadableLockAfterDelete(hits)), out, err,
+                split(rehearsal, "rollback", "--run-ids", String.join(",", ids), "--confirm-rollback"));
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_ROLLBACK_UNLOCK_FAILED);
+        assertThat(out.toString()).contains("되돌리기 완료, 잠금 상태 확인 불가");
+    }
+
+    /** 잠금이 있으면 점검은 종류와 시각을 보이고 판정하지 않는다. 0을 내지 않는다(MINOR-C). */
+    @Test
+    void checkRefusesToJudgeWhileALockIsHeld() {
+        String rehearsal = "72";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus()).acquireRunLock("run-busy");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(TransferTestFixtures.sample()), client), out, err,
+                split(rehearsal, "check"));
+        assertThat(code).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+        assertThat(out.toString().split("\n")[0]).startsWith("판정: 잠금이 잡혀 있어 판정하지 않는다");
+        assertThat(out.toString()).contains("잠금: 종류").doesNotContain("적재 전 검사 결과").doesNotContain("전환 판정");
+    }
+
+    /** 판정 중에 잠금이 잡히면 그 판정은 쓰지 않는다(MINOR-C, 판정 뒤 다시 읽기). */
+    @Test
+    void checkRefusesWhenALockAppearsWhileJudging() {
+        String rehearsal = "73";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        DynamoRunStore lockStore = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+        AtomicInteger lockReads = new AtomicInteger();
+        DynamoDbClient appearing = (DynamoDbClient) Proxy.newProxyInstance(
+                IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
+                new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("getItem") && args != null && args.length == 1
+                            && args[0] instanceof GetItemRequest g && g.key().containsKey("pk") && "LOCK".equals(g.key().get("pk").s())
+                            && lockReads.incrementAndGet() == 2) {
+                        lockStore.acquireRunLock("run-late");
+                    }
+                    try {
+                        return method.invoke(client, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(TransferTestFixtures.sample()), appearing), out, err,
+                split(rehearsal, "check"));
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+        assertThat(out.toString()).contains("판정 중에 잡혔다");
+    }
+
+    /**
+     * 합성 사본 목록은 0건 검사의 결과를 바꾼다. 목록에 있는 계정 상태 행은 잔여로 세지 않고, 목록이 없으면 잔여로 막는다(검수 5번, MINOR-B).
+     */
+    @Test
+    void syntheticCopyListChangesThePreLoadJudgement(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws java.io.IOException {
+        String rehearsal = "74";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        String copy = "00000000-0000-4000-8000-0000000000aa";
+        client.putItem(software.amazon.awssdk.services.dynamodb.model.PutItemRequest.builder().tableName(names.accountStatus())
+                .item(java.util.Map.of("accountId", AttributeValue.builder().s(copy).build(),
+                        "accountStatus", AttributeValue.builder().s("ACTIVE").build()))
+                .build());
+        java.nio.file.Path file = dir.resolve("copies.tsv");
+        java.nio.file.Files.writeString(file, "ACCOUNT_STATUS\t" + copy + "\t-\n");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        Source source = new TransferTestFixtures.MemorySource(TransferTestFixtures.sample());
+        assertThat(run(new TestDeps(source, client), out, err, split(rehearsal, "check"))).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+        assertThat(out.toString()).contains("적재 전 검사 결과: 적재 불가").contains("STAGING_NOT_EMPTY");
+        out.reset();
+        assertThat(run(new TestDeps(source, client), out, err, split(rehearsal, "check", "--synthetic-copies", file.toString())))
+                .as(err.toString()).isEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
+        assertThat(out.toString()).contains("적재 전 검사 결과: 적재 가능");
+    }
+
+    /** 체크포인트가 있는 재개에서 점검에 합성 사본을 주면 쓰기 전에 거절한다(MINOR-B). */
+    @Test
+    void checkRefusesSyntheticCopiesOnResume(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws java.io.IOException {
+        String rehearsal = "75";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), failingWriteClient(2)), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
+        java.nio.file.Path file = dir.resolve("copies.tsv");
+        java.nio.file.Files.writeString(file, "ACCOUNT_STATUS\t00000000-0000-4000-8000-0000000000aa\t-\n");
+        out.reset();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "check", "--synthetic-copies", file.toString()));
+        assertThat(code).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+        assertThat(err.toString()).contains("사유 코드 SYNTHETIC_COPIES_ON_RESUME");
+    }
+
+    /** 운영 구분의 점검 문구: 검사 통과만 말하고 "적재 가능"이라 하지 않는다(MINOR-A). */
+    @Test
+    void operatingCheckSaysInspectionPassedNotLoadable() {
+        String[] names = {"dev-platform-identity", "dev-platform-account-status", "dev-platform-identity-transfer-run"};
+        AttributeDefinition pk = attr("pk");
+        client.createTable(CreateTableRequest.builder().tableName(names[0]).attributeDefinitions(pk, attr("sk"))
+                .keySchema(key("pk", KeyType.HASH), key("sk", KeyType.RANGE)).billingMode(BillingMode.PAY_PER_REQUEST).build());
+        client.createTable(CreateTableRequest.builder().tableName(names[1]).attributeDefinitions(attr("accountId"))
+                .keySchema(key("accountId", KeyType.HASH)).billingMode(BillingMode.PAY_PER_REQUEST).build());
+        client.createTable(CreateTableRequest.builder().tableName(names[2]).attributeDefinitions(pk, attr("sk"))
+                .keySchema(key("pk", KeyType.HASH), key("sk", KeyType.RANGE)).billingMode(BillingMode.PAY_PER_REQUEST).build());
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(TransferTestFixtures.sample()), client), out, err,
+                "check", "--env", "op", "--aws-account", ACCOUNT, "--region", REGION);
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
+        assertThat(out.toString()).contains("검사 통과(운영 적재는 7.2 전 불가)").doesNotContain("적재 가능");
+    }
+
+    /**
+     * 표준 출력, 표준 오류, JDBC 드라이버 로그(JUL)에 비밀 값이 나오지 않는다(NOTE 4). 프로세스 수준에서 잡는다.
+     */
+    @Test
+    void secretsStayOutOfStdoutStderrAndDriverLogs() {
+        String sentinelPassword = "SENTINEL-PASSWORD-proc-5b1e";
+        java.util.Map<String, String> env = new java.util.HashMap<>();
+        env.put("IDENTITY_TRANSFER_SOURCE_JDBC_URL", "jdbc:postgresql://127.0.0.1:1/sentinel-proc-db");
+        env.put("IDENTITY_TRANSFER_SOURCE_USER", "sentinel-proc-user");
+        env.put("IDENTITY_TRANSFER_SOURCE_PASSWORD", sentinelPassword);
+        env.put("IDENTITY_TRANSFER_EMAIL_KEY_ID", "sentinel-proc-key-id");
+        env.put("IDENTITY_TRANSFER_EMAIL_KEY", java.util.Base64.getEncoder().encodeToString(new byte[32]));
+        IdentityTransferOperator.Deps real = IdentityTransferOperator.awsDeps(env);
+        IdentityTransferOperator.Deps deps = new IdentityTransferOperator.Deps() {
+            @Override
+            public DynamoDbClient dynamo(String region) {
+                return client;
+            }
+
+            @Override
+            public String arnRegion(String region) {
+                return LOCAL_ARN_REGION;
+            }
+
+            @Override
+            public Source openSource() {
+                return real.openSource();
+            }
+
+            @Override
+            public EmailIndexKeyer keyer() {
+                return real.keyer();
+            }
+        };
+        createStagingIdentityTables("76");
+        createRunTable("76");
+        java.util.List<String> captured = new ArrayList<>();
+        java.util.logging.Handler handler = new java.util.logging.Handler() {
+            @Override
+            public void publish(java.util.logging.LogRecord record) {
+                captured.add(record.getMessage() + " " + java.util.Arrays.toString(record.getParameters()));
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        java.util.logging.Logger driverLog = java.util.logging.Logger.getLogger("org.postgresql");
+        java.util.logging.Level oldLevel = driverLog.getLevel();
+        // 운영 기본 수준(INFO)으로 본다. FINE 이하에서는 드라이버가 접속 URL(호스트·포트·DB 이름)을 남긴다(계약 3.13 한계).
+        driverLog.setLevel(java.util.logging.Level.INFO);
+        driverLog.addHandler(handler);
+        java.io.PrintStream oldOut = System.out;
+        java.io.PrintStream oldErr = System.err;
+        ByteArrayOutputStream stdout = new ByteArrayOutputStream();
+        ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+        System.setOut(new PrintStream(stdout, true));
+        System.setErr(new PrintStream(stderr, true));
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        try {
+            run(deps, out, err, split("76", "check"));
+        } finally {
+            System.setOut(oldOut);
+            System.setErr(oldErr);
+            driverLog.removeHandler(handler);
+            driverLog.setLevel(oldLevel);
+        }
+        String everything = out + "\n" + err + "\n" + stdout + "\n" + stderr + "\n" + String.join("\n", captured);
+        assertThat(everything).doesNotContain(sentinelPassword).doesNotContain("sentinel-proc-db")
+                .doesNotContain("sentinel-proc-user").doesNotContain("sentinel-proc-key-id").doesNotContain("127.0.0.1:1");
     }
 
     /** 원천 접점과 키 접점을 실제로 지나가게 하고, 출력과 예외에 연결 문자열·비밀번호·키 값이 없는지 본다(MINOR-3). */
@@ -866,7 +1181,7 @@ class IdentityTransferOperatorDynamoLocalTest {
         int code = run(new TestDeps(new TransferTestFixtures.MemorySource(TransferTestFixtures.sample()), lockDeleteBroken(true, hits)),
                 out, err, split(rehearsal, "unlock", "--owner", "run-stuck", "--confirm-process-ended"));
         assertThat(code).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
-        assertThat(err.toString()).contains("잠금 해제를 확인하지 못했다");
+        assertThat(err.toString()).contains("내 잠금이 남아 있다");
         assertThat(hits.get()).isEqualTo(1);
         assertThat(lockStore.lockHolder().owner()).isEqualTo("run-stuck");
     }
@@ -874,7 +1189,7 @@ class IdentityTransferOperatorDynamoLocalTest {
     /** 잠금 행 삭제를 실패시키거나(silent=false) 아무것도 지우지 않고 성공처럼 돌려준다(silent=true). */
     static DynamoDbClient lockDeleteBroken(boolean silent, AtomicInteger hits) {
         Predicate<Object> lockDelete = r -> r instanceof DeleteItemRequest d
-                && "LOCK".equals(d.key().get("pk").s());
+                && d.key().containsKey("pk") && "LOCK".equals(d.key().get("pk").s());
         return (DynamoDbClient) Proxy.newProxyInstance(IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
                 new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
                     if (method.getName().equals("deleteItem") && args != null && args.length == 1 && lockDelete.test(args[0])) {

@@ -496,16 +496,29 @@ public final class IdentityTransferRunner {
             }
             throw failure;
         }
+        // 해제 명령은 조건 실패를 삼키므로(DynamoRunStore.releaseRunLock) 다시 읽어 누구의 잠금이 남았는지 본다.
+        RunStore.LockInfo holder;
         try {
-            checkpoints.releaseRunLock(owner);
-            // 해제 명령은 조건 실패를 삼키므로(DynamoRunStore.releaseRunLock) 다시 읽어 잠금이 없는지 확인한다.
-            if (checkpoints.lockHolder() != null) {
-                throw new IllegalStateException("잠금이 남아 있다");
+            try {
+                checkpoints.releaseRunLock(owner);
+            } catch (RuntimeException releaseFailed) {
+                // 해제가 실패해도 잠금 상태를 다시 읽어 누구의 잠금인지 가린다.
             }
-        } catch (RuntimeException unlockFailed) {
-            // 되돌리기 자체는 끝났다. 결과를 담아 알리고, 잠금이 남았다는 사실을 조용히 넘기지 않는다.
-            throw new RollbackCompletedUnlockFailed(owner, result);
+            holder = checkpoints.lockHolder();
+        } catch (RuntimeException unknown) {
+            throw new RollbackCompletedUnlockFailed(owner, result, RollbackCompletedUnlockFailed.UNKNOWN);
         }
+        if (holder == null) {
+            return result;
+        }
+        if (holder.owner() == null) {
+            throw new RollbackCompletedUnlockFailed(owner, result, RollbackCompletedUnlockFailed.UNKNOWN);
+        }
+        if (holder.owner().equals(owner)) {
+            // 이 되돌리기의 잠금이 남았다. 되돌리기 결과는 따로 알린다.
+            throw new RollbackCompletedUnlockFailed(owner, result, RollbackCompletedUnlockFailed.MINE);
+        }
+        // 다른 실행이 그 사이 잠금을 잡았다. 이 되돌리기의 잠금은 이미 없으므로 결과는 그대로 둔다.
         return result;
     }
 
@@ -539,14 +552,18 @@ public final class IdentityTransferRunner {
      * 되돌리기 전 확인. 체크포인트의 대상 식별값이 지금 대상과 다르면 거절한다. 대상이 없는 옛 형식 체크포인트는 막지 않는다.
      * 되돌리기는 표를 직접 비교해 지우므로 체크포인트가 없어도 안전하고, 막으면 되돌리기가 영영 안 된다.
      */
-    private void rejectRollbackAgainstOtherTarget() {
+    private void rejectRollbackAgainstOtherTarget(boolean beforeReset) {
         Optional<Checkpoint> saved = guarded("체크포인트 읽기", checkpoints::load);
         if (saved.isEmpty() || saved.get().targetId() == null || saved.get().targetId().isBlank()) {
             return;
         }
         String current = guarded("대상 식별값 읽기", target::targetIdentity);
         if (!saved.get().targetId().equals(current)) {
-            throw new RefusalBeforeWrite("ROLLBACK_TARGET_MISMATCH", "체크포인트 대상이 달라 되돌리기를 거절한다. 아무것도 지우지 않았다");
+            if (beforeReset) {
+                throw new RefusalBeforeWrite("ROLLBACK_TARGET_MISMATCH", "체크포인트 대상이 달라 되돌리기를 거절한다. 아무것도 지우지 않았다");
+            }
+            // 위치 초기화 뒤에 나면 쓰기가 이미 일어났다. 거절(2)이 아니라 오류(3)로 알린다(계약 3.13 NOTE 3).
+            throw new TransferException("되돌리기 중 대상이 바뀌었다. 체크포인트 위치는 이미 초기화됐다. 아무것도 지우지 않았다면 상태를 확인한다");
         }
     }
 
@@ -561,7 +578,7 @@ public final class IdentityTransferRunner {
         Objects.requireNonNull(created, "created");
         if (apply) {
             // 저장된 체크포인트가 다른 대상에 묶였으면 아무것도 지우지 않고 거절한다.
-            rejectRollbackAgainstOtherTarget();
+            rejectRollbackAgainstOtherTarget(false);
         }
         Map<String, List<MigratedItem>> byAccount = new LinkedHashMap<>();
         for (MigratedItem item : created) {
@@ -925,7 +942,7 @@ public final class IdentityTransferRunner {
         // 3) 적용이면 첫 삭제 전에 체크포인트 위치를 처음으로 되돌린다(실행 id 목록은 남긴다). 기존 비교·조건부 삭제로 지운다.
         Map<String, String> outcomes = new TreeMap<>();
         if (apply) {
-            rejectRollbackAgainstOtherTarget();
+            rejectRollbackAgainstOtherTarget(true);
             guarded("체크포인트 위치 초기화", () -> {
                 resetCheckpointPosition();
                 return null;
