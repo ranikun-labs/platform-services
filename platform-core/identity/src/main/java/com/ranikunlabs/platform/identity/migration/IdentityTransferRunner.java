@@ -204,7 +204,7 @@ public final class IdentityTransferRunner {
     /** 되돌리기 결과. 계정 단위로 적용·건너뜀을 나눠 보고한다. 적용하면 체크포인트를 비운다. */
     public record RollbackReport(boolean applied, int accountsTargeted, int itemsTargeted,
                                  int accountsSkippedChanged, int accountsSkippedRevocationMarked,
-                                 boolean checkpointCleared, int accountsAlreadyAbsent) {
+                                 boolean checkpointCleared, int accountsAlreadyAbsent, int accountsWithLeftoverItems) {
     }
 
     private final IdentityItemConverter converter;
@@ -336,6 +336,7 @@ public final class IdentityTransferRunner {
         Map<String, List<MigratedItem>> groups = byAccount.isEmpty()
                 ? Map.of() : guarded("되돌리기 조회", target::scanAccountGroups);
         int accountsTargeted = 0;
+        List<String> deletedAccounts = new ArrayList<>();
         int itemsTargeted = 0;
         int changed = 0;
         int revocation = 0;
@@ -363,11 +364,29 @@ public final class IdentityTransferRunner {
                     changed++;
                     continue;
                 }
+                deletedAccounts.add(accountId);
             }
             accountsTargeted++;
             itemsTargeted += expected.size();
         }
-        return new RollbackReport(apply, accountsTargeted, itemsTargeted, changed, revocation, apply, absent);
+        int leftover = 0;
+        if (apply) {
+            // 적용 뒤 두 테이블을 한 번 더 읽는다. 지운 계정을 가리키는 항목이 남았으면 지우지 않고 건수만 센다.
+            // 이 확인이 실패하면 완료로 보고하지 않는다. 이미 지운 계정이 있음을 메시지에 적는다.
+            Map<String, List<MigratedItem>> after;
+            try {
+                after = target.scanAccountGroups();
+            } catch (RuntimeException e) {
+                throw new TransferException("되돌리기 뒤 확인 스캔 실패: 이미 " + deletedAccounts.size()
+                        + "개 계정을 지운 뒤라 완료로 보고하지 않는다. 재실행으로 상태를 다시 확인한다");
+            }
+            for (String id : deletedAccounts) {
+                if (!after.getOrDefault(id, List.of()).isEmpty()) {
+                    leftover++;
+                }
+            }
+        }
+        return new RollbackReport(apply, accountsTargeted, itemsTargeted, changed, revocation, apply, absent, leftover);
     }
 
     /** 메모리 목록 없이 되돌리기. 복구 결과: 표식으로 찾은 계정 수, 원천에 없는 계정 수, 다시 만들 수 없는 계정 수, 되돌리기 결과. */
@@ -377,9 +396,11 @@ public final class IdentityTransferRunner {
         /**
          * 표식 계정 전부가 이번 실행에서 지워졌거나(지운 수) 이미 없었다(이미 없는 수)는 뜻이다. 두 수의 합이 표식 계정 수와 같고
          * 되돌리기가 적용된 실행일 때만 참이다. dry-run, 건너뛴 계정, 검증 못 한 계정이 있으면 거짓이다.
+         * 지운 뒤 확인 스캔에서 지운 계정을 가리키는 항목이 남았어도 거짓이다(완료가 아니다).
          */
         public boolean fullyRolledBack() {
             return rollback.applied()
+                    && rollback.accountsWithLeftoverItems() == 0
                     && rollback.accountsTargeted() + rollback.accountsAlreadyAbsent() == accountsWithMarker;
         }
     }

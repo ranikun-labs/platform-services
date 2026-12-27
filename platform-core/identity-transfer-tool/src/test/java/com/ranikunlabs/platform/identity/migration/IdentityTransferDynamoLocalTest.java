@@ -10,10 +10,10 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Transfe
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.Options;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.Outcome;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.RunResult;
-import com.ranikunlabs.platform.identity.migration.IdentityTransferRunnerTest.MemoryCheckpoint;
-import com.ranikunlabs.platform.identity.migration.IdentityTransferRunnerTest.MemorySource;
+import com.ranikunlabs.platform.identity.migration.TransferTestFixtures.MemoryCheckpoint;
+import com.ranikunlabs.platform.identity.migration.TransferTestFixtures.MemorySource;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
-import com.ranikunlabs.platform.identity.migration.IdentityTransferRunnerTest.MemoryTarget;
+import com.ranikunlabs.platform.identity.migration.TransferTestFixtures.MemoryTarget;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -113,26 +113,26 @@ class IdentityTransferDynamoLocalTest {
 
     private static IdentityTransferRunner runner(MemorySource source, DynamoTransferTestTarget target,
                                                  MemoryCheckpoint checkpoint) {
-        return new IdentityTransferRunner(IdentityTransferRunnerTest.KEYER, source, target, checkpoint);
+        return new IdentityTransferRunner(TransferTestFixtures.KEYER, source, target, checkpoint);
     }
 
     /** 메모리 기준 결과(깨끗한 한 번 실행). 엔진 내용과 같아야 한다. */
     private static Map<String, MigratedItem> expectedStore(Snapshot source) {
         MemoryTarget clean = new MemoryTarget();
-        new IdentityTransferRunner(IdentityTransferRunnerTest.KEYER, new MemorySource(source), clean,
+        new IdentityTransferRunner(TransferTestFixtures.KEYER, new MemorySource(source), clean,
                 new MemoryCheckpoint()).run(Options.write(VERSION));
-        return IdentityTransferRunnerTest.withoutRunMarkers(clean.store);
+        return TransferTestFixtures.withoutRunMarkers(clean.store);
     }
 
     @Test
     void writeThenRerunOnRealEngineWritesOnceWithoutDuplicates() {
-        Snapshot source = IdentityTransferRunnerTest.sample();
+        Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget target = freshTarget();
 
         RunResult first = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
         assertThat(first.report().count(Outcome.WRITTEN)).isEqualTo(3);
         assertThat(first.report().complete()).isTrue();
-        assertThat(IdentityTransferRunnerTest.withoutRunMarkers(target.snapshot())).isEqualTo(expectedStore(source));
+        assertThat(TransferTestFixtures.withoutRunMarkers(target.snapshot())).isEqualTo(expectedStore(source));
         Map<String, MigratedItem> afterFirst = target.snapshot();
 
         RunResult rerun = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
@@ -145,7 +145,7 @@ class IdentityTransferDynamoLocalTest {
 
     @Test
     void interruptedRunResumesOnRealEngineToTheSameStateAsCleanRun() {
-        Snapshot source = IdentityTransferRunnerTest.sample();
+        Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget target = freshTarget();
         MemoryCheckpoint checkpoint = new MemoryCheckpoint();
         target.failWriteAt = 2;
@@ -159,12 +159,12 @@ class IdentityTransferDynamoLocalTest {
         assertThat(resumed.report().resumed()).isTrue();
         assertThat(resumed.report().readFromStart()).isFalse();
         assertThat(resumed.report().complete()).isTrue();
-        assertThat(IdentityTransferRunnerTest.withoutRunMarkers(target.snapshot())).isEqualTo(expectedStore(source));
+        assertThat(TransferTestFixtures.withoutRunMarkers(target.snapshot())).isEqualTo(expectedStore(source));
     }
 
     @Test
     void rollbackRemovesAccountGroupsOnRealEngineAndRewriteRestoresThem() {
-        Snapshot source = IdentityTransferRunnerTest.sample();
+        Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget target = freshTarget();
         IdentityTransferRunner r = runner(new MemorySource(source), target, new MemoryCheckpoint());
         RunResult written = r.run(Options.write(VERSION));
@@ -176,19 +176,19 @@ class IdentityTransferDynamoLocalTest {
 
         RunResult again = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
         assertThat(again.report().count(Outcome.WRITTEN)).isEqualTo(3);
-        assertThat(IdentityTransferRunnerTest.withoutRunMarkers(target.snapshot())).isEqualTo(expectedStore(source));
+        assertThat(TransferTestFixtures.withoutRunMarkers(target.snapshot())).isEqualTo(expectedStore(source));
     }
 
     @Test
     void recheckOnRealEngineFindsOneMissingAndOneValueDifferenceAndWritesNothing() {
-        Snapshot source = IdentityTransferRunnerTest.sample();
+        Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget target = freshTarget();
         runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
         assertThat(recheck(source, target).complete()).isTrue();
 
         // 값 차이 1건: 개수는 그대로 두고 BOB 상태의 version만 바꾼다.
         client.putItem(PutItemRequest.builder().tableName(statusTableName(target)).item(Map.of(
-                "accountId", s(IdentityTransferRunnerTest.BOB.toString()),
+                "accountId", s(TransferTestFixtures.BOB.toString()),
                 "accountStatus", s("INACTIVE"),
                 "version", n(9L),
                 "updatedAt", n(1_700_000_200L),
@@ -196,7 +196,7 @@ class IdentityTransferDynamoLocalTest {
                 "devAiAccess", s("GRANTED"))).build());
         // 누락 1건: ANN의 PROFILE 항목을 지운다.
         client.deleteItem(DeleteItemRequest.builder().tableName(identityTableName(target))
-                .key(Map.of("pk", s("ACCT#" + IdentityTransferRunnerTest.ANN), "sk", s("PROFILE"))).build());
+                .key(Map.of("pk", s("ACCT#" + TransferTestFixtures.ANN), "sk", s("PROFILE"))).build());
 
         Map<String, MigratedItem> before = target.snapshot();
         RecheckReport report = recheck(source, target);
@@ -211,14 +211,14 @@ class IdentityTransferDynamoLocalTest {
 
     @Test
     void rollbackSkipsAccountChangedBetweenCheckAndDeleteOnRealEngine() {
-        Snapshot source = IdentityTransferRunnerTest.sample();
+        Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget target = freshTarget();
         IdentityTransferRunner r = runner(new MemorySource(source), target, new MemoryCheckpoint());
         RunResult written = r.run(Options.write(VERSION));
         // 조회와 검사가 끝난 뒤, 조건부 삭제 직전에 ANN 상태 값이 바뀐다. 조건식이 이를 막아야 한다.
         target.beforeDeleteTransact = () -> {
             client.putItem(PutItemRequest.builder().tableName(statusTableName(target)).item(Map.of(
-                    "accountId", s(IdentityTransferRunnerTest.ANN.toString()),
+                    "accountId", s(TransferTestFixtures.ANN.toString()),
                     "accountStatus", s("SUSPENDED"),
                     "version", n(7L),
                     "updatedAt", n(1_700_000_100L),
@@ -232,20 +232,20 @@ class IdentityTransferDynamoLocalTest {
         assertThat(applied.accountsSkippedChanged()).isEqualTo(1);
         assertThat(applied.accountsTargeted()).isEqualTo(2);
         Map<String, MigratedItem> after = target.snapshot();
-        assertThat(after).containsKey("ACCOUNT_STATUS|" + IdentityTransferRunnerTest.ANN + "|null");
-        assertThat(after.get("ACCOUNT_STATUS|" + IdentityTransferRunnerTest.ANN + "|null").attribute("version")).isEqualTo(7L);
+        assertThat(after).containsKey("ACCOUNT_STATUS|" + TransferTestFixtures.ANN + "|null");
+        assertThat(after.get("ACCOUNT_STATUS|" + TransferTestFixtures.ANN + "|null").attribute("version")).isEqualTo(7L);
     }
 
     @Test
     void rollbackRefusesWhenRevocationAttributeAppearsBetweenCheckAndDeleteOnRealEngine() {
-        Snapshot source = IdentityTransferRunnerTest.sample();
+        Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget target = freshTarget();
         IdentityTransferRunner r = runner(new MemorySource(source), target, new MemoryCheckpoint());
         RunResult written = r.run(Options.write(VERSION));
         // 조회 뒤 삭제 직전에 ANN 상태에 회수 속성이 붙는다(런타임 회수 경로). 조건식이 삭제를 막아야 한다.
         target.beforeDeleteTransact = () -> {
             client.updateItem(UpdateItemRequest.builder().tableName(statusTableName(target))
-                    .key(Map.of("accountId", s(IdentityTransferRunnerTest.ANN.toString())))
+                    .key(Map.of("accountId", s(TransferTestFixtures.ANN.toString())))
                     .updateExpression("SET revokedAfter = :v")
                     .expressionAttributeValues(Map.of(":v", n(1_700_000_400L))).build());
             target.beforeDeleteTransact = () -> { };
@@ -255,21 +255,21 @@ class IdentityTransferDynamoLocalTest {
 
         assertThat(applied.accountsSkippedChanged()).isEqualTo(1);
         assertThat(applied.accountsTargeted()).isEqualTo(2);
-        assertThat(target.snapshot()).containsKey("ACCOUNT_STATUS|" + IdentityTransferRunnerTest.ANN + "|null");
+        assertThat(target.snapshot()).containsKey("ACCOUNT_STATUS|" + TransferTestFixtures.ANN + "|null");
     }
 
     private static Snapshot withExternals(int count) {
-        Snapshot base = IdentityTransferRunnerTest.sample();
+        Snapshot base = TransferTestFixtures.sample();
         List<ExternalRow> externals = new ArrayList<>();
         for (int i = 0; i < count; i++) {
-            externals.add(new ExternalRow(IdentityTransferRunnerTest.ANN, "google", "synthetic-sub-" + i, 1_700_000_300_500_000L));
+            externals.add(new ExternalRow(TransferTestFixtures.ANN, "google", "synthetic-sub-" + i, 1_700_000_300_500_000L));
         }
         return new Snapshot(base.accounts(), base.credentials(), externals);
     }
 
     @Test
     void recoveryAfterProcessDeathRestoresTheRunsAccountsOnRealEngineWithPagedScans() {
-        Snapshot source = IdentityTransferRunnerTest.sample();
+        Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget target = freshTarget();
         RunResult written = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
         String runId = String.valueOf(written.createdItems().stream().filter(i -> i.table() == Table.ACCOUNT_STATUS)
@@ -287,14 +287,14 @@ class IdentityTransferDynamoLocalTest {
 
     @Test
     void recoveryKeepsAccountChangedByRuntimeUpdateOnRealEngine() {
-        Snapshot source = IdentityTransferRunnerTest.sample();
+        Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget target = freshTarget();
         RunResult written = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
         String runId = String.valueOf(written.createdItems().stream().filter(i -> i.table() == Table.ACCOUNT_STATUS)
                 .findFirst().orElseThrow().attribute("xferRunId"));
         // 런타임 갱신을 흉내 낸다: 속성 단위 UpdateItem으로 version을 올린다(표식은 남는다).
         client.updateItem(UpdateItemRequest.builder().tableName(statusTableName(target))
-                .key(Map.of("accountId", s(IdentityTransferRunnerTest.BOB.toString())))
+                .key(Map.of("accountId", s(TransferTestFixtures.BOB.toString())))
                 .updateExpression("SET #v = :v").expressionAttributeNames(Map.of("#v", "version"))
                 .expressionAttributeValues(Map.of(":v", n(9L))).build());
 
@@ -303,7 +303,7 @@ class IdentityTransferDynamoLocalTest {
 
         assertThat(applied.rollback().accountsSkippedChanged()).isEqualTo(1);
         assertThat(applied.rollback().accountsTargeted()).isEqualTo(2);
-        assertThat(target.snapshot()).containsKey("ACCOUNT_STATUS|" + IdentityTransferRunnerTest.BOB + "|null");
+        assertThat(target.snapshot()).containsKey("ACCOUNT_STATUS|" + TransferTestFixtures.BOB + "|null");
     }
 
     @Test
@@ -311,21 +311,21 @@ class IdentityTransferDynamoLocalTest {
         // 계정 묶음 = 상태 1 + 식별 4 + 외부 계정당 2. 외부 47개면 99항목, 48개면 101항목이다.
         DynamoTransferTestTarget ok = freshTarget();
         RunResult fits = runner(new MemorySource(withExternals(47)), ok, new MemoryCheckpoint()).run(Options.write(VERSION));
-        assertThat(fits.report().results().stream().filter(r -> r.accountId().equals(IdentityTransferRunnerTest.ANN))
+        assertThat(fits.report().results().stream().filter(r -> r.accountId().equals(TransferTestFixtures.ANN))
                 .findFirst().orElseThrow().outcome()).isEqualTo(Outcome.WRITTEN);
         assertThat(fits.createdItems().stream().filter(i -> IdentityTransferRunner.accountOf(i)
-                .equals(IdentityTransferRunnerTest.ANN.toString())).count()).isEqualTo(99L);
+                .equals(TransferTestFixtures.ANN.toString())).count()).isEqualTo(99L);
 
         DynamoTransferTestTarget over = freshTarget();
         RunResult tooBig = runner(new MemorySource(withExternals(48)), over, new MemoryCheckpoint()).run(Options.write(VERSION));
-        assertThat(tooBig.report().results().stream().filter(r -> r.accountId().equals(IdentityTransferRunnerTest.ANN))
+        assertThat(tooBig.report().results().stream().filter(r -> r.accountId().equals(TransferTestFixtures.ANN))
                 .findFirst().orElseThrow().reasons()).containsExactly("GROUP_TOO_LARGE");
-        assertThat(over.snapshot().values().stream().noneMatch(i -> i.pk().contains(IdentityTransferRunnerTest.ANN.toString())
-                || IdentityTransferRunnerTest.ANN.toString().equals(i.pk()))).isTrue();
+        assertThat(over.snapshot().values().stream().noneMatch(i -> i.pk().contains(TransferTestFixtures.ANN.toString())
+                || TransferTestFixtures.ANN.toString().equals(i.pk()))).isTrue();
     }
 
     private static RecheckReport recheck(Snapshot source, DynamoTransferTestTarget target) {
-        return new IdentityFullRecheck(IdentityTransferRunnerTest.KEYER, new MemorySource(source), target).run(100);
+        return new IdentityFullRecheck(TransferTestFixtures.KEYER, new MemorySource(source), target).run(100);
     }
 
     private static String identityTableName(DynamoTransferTestTarget target) {
@@ -353,12 +353,25 @@ class IdentityTransferDynamoLocalTest {
 
     /** 호출 횟수를 세고 쓰기 요청만 훅으로 넘기는 클라이언트 감싸기. */
     private static DynamoDbClient instrument(Map<String, Integer> calls, TransactHook hook) {
+        return instrument(calls, hook, null, null);
+    }
+
+    /** {@code beforeQuery}는 질의 전에, {@code failScans[0]}이 참이면 스캔 전에 불린다. 둘 다 null이면 그대로 넘긴다. */
+    private static DynamoDbClient instrument(Map<String, Integer> calls, TransactHook hook,
+                                             java.util.function.Consumer<software.amazon.awssdk.services.dynamodb.model.QueryRequest> beforeQuery,
+                                             boolean[] failScans) {
         return (DynamoDbClient) Proxy.newProxyInstance(DynamoDbClient.class.getClassLoader(),
                 new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
                     String name = method.getName();
                     calls.merge(name, 1, Integer::sum);
                     if ("transactWriteItems".equals(name) && hook != null) {
                         return hook.apply((TransactWriteItemsRequest) args[0], client);
+                    }
+                    if ("query".equals(name) && beforeQuery != null) {
+                        beforeQuery.accept((software.amazon.awssdk.services.dynamodb.model.QueryRequest) args[0]);
+                    }
+                    if ("scan".equals(name) && failScans != null && failScans[0]) {
+                        throw SdkClientException.create("injected scan failure");
                     }
                     try {
                         return method.invoke(client, args);
@@ -368,13 +381,32 @@ class IdentityTransferDynamoLocalTest {
                 });
     }
 
+    /** 계정 n개(외부 계정 없음). 계정마다 식별 항목 4개와 상태 항목 1개다. */
+    private static Snapshot accounts(int n) {
+        List<IdentityMigrationModel.AccountRow> accounts = new ArrayList<>();
+        List<IdentityMigrationModel.CredentialRow> credentials = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            UUID id = UUID.nameUUIDFromBytes(("synthetic-account-" + i).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            accounts.add(new IdentityMigrationModel.AccountRow(id, "ACTIVE", "user" + i + "@example.test",
+                    1_700_000_000_000_000L + i, 1_700_000_100_000_000L + i, 0L, null));
+            credentials.add(new IdentityMigrationModel.CredentialRow(id, "login-" + i, "$2a$SYNTHETIC-HASH-" + i, 0L));
+        }
+        return new Snapshot(accounts, credentials, List.of());
+    }
+
+    /** 쓰기 요청이 이 계정의 삭제를 담고 있는지. 키가 계정 UUID이거나 ACCT#계정이면 참이다. */
+    private static boolean deletesAccount(TransactWriteItemsRequest request, String accountId) {
+        return request.transactItems().stream().filter(a -> a.delete() != null).anyMatch(a -> a.delete().key().values().stream()
+                .anyMatch(v -> accountId.equals(v.s()) || ("ACCT#" + accountId).equals(v.s())));
+    }
+
     private static boolean hasDelete(TransactWriteItemsRequest request) {
         return request.transactItems().stream().anyMatch(a -> a.delete() != null);
     }
 
     @Test
     void readsScanEachTableOnceForTheWholeRollbackNotOncePerAccount() {
-        Snapshot source = IdentityTransferRunnerTest.sample(); // 계정 3개
+        Snapshot source = TransferTestFixtures.sample(); // 계정 3개
         DynamoTransferTestTarget base = freshTarget();
         IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
                 .run(Options.write(VERSION));
@@ -382,7 +414,7 @@ class IdentityTransferDynamoLocalTest {
         DynamoIdentityTransferTarget counted = new DynamoIdentityTransferTarget(
                 instrument(calls, null), base.identityTableName(), base.statusTableName());
 
-        IdentityTransferRunner.RollbackReport dry = new IdentityTransferRunner(IdentityTransferRunnerTest.KEYER,
+        IdentityTransferRunner.RollbackReport dry = new IdentityTransferRunner(TransferTestFixtures.KEYER,
                 new MemorySource(source), counted, new MemoryCheckpoint()).rollback(run.createdItems(), false);
 
         // 상태 테이블과 identity 테이블을 한 번씩 끝까지 읽는다. 계정 수(3)에 곱해지지 않는다.
@@ -393,7 +425,7 @@ class IdentityTransferDynamoLocalTest {
 
     @Test
     void itemWithoutAccountKeyThatNamesTheAccountInAnAttributeBlocksThatAccountsDelete() {
-        Snapshot source = IdentityTransferRunnerTest.sample();
+        Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget base = freshTarget();
         IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
                 .run(Options.write(VERSION));
@@ -401,7 +433,7 @@ class IdentityTransferDynamoLocalTest {
         client.putItem(PutItemRequest.builder().tableName(base.identityTableName()).item(Map.of(
                 "pk", AttributeValue.builder().s("RT#late").build(),
                 "sk", AttributeValue.builder().s("row").build(),
-                "owner", AttributeValue.builder().s(IdentityTransferRunnerTest.ANN.toString()).build())).build());
+                "owner", AttributeValue.builder().s(TransferTestFixtures.ANN.toString()).build())).build());
 
         IdentityTransferRunner.RollbackReport applied = runner(new MemorySource(source), base, new MemoryCheckpoint())
                 .rollback(run.createdItems(), true);
@@ -413,10 +445,10 @@ class IdentityTransferDynamoLocalTest {
 
     @Test
     void conditionOnlyCancelReturnsChangedWhileAnyOtherCancelReasonStopsWithoutDeleting() {
-        Snapshot source = IdentityTransferRunnerTest.sample();
+        Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget base = freshTarget();
         runner(new MemorySource(source), base, new MemoryCheckpoint()).run(Options.write(VERSION));
-        List<MigratedItem> group = base.scanAccountGroups().get(IdentityTransferRunnerTest.ANN.toString());
+        List<MigratedItem> group = base.scanAccountGroups().get(TransferTestFixtures.ANN.toString());
         Map<String, MigratedItem> before = base.snapshot();
         List<String> codes = new ArrayList<>();
         TransactHook cancel = (request, real) -> {
@@ -431,24 +463,24 @@ class IdentityTransferDynamoLocalTest {
 
         codes.clear();
         codes.addAll(List.of("ConditionalCheckFailed", "None", "ConditionalCheckFailed"));
-        assertThat(target.deleteAccountGroupIfUnchanged(IdentityTransferRunnerTest.ANN.toString(), group)).isFalse();
+        assertThat(target.deleteAccountGroupIfUnchanged(TransferTestFixtures.ANN.toString(), group)).isFalse();
 
         codes.clear();
         codes.addAll(List.of("ConditionalCheckFailed", "TransactionConflict"));
-        assertThatThrownBy(() -> target.deleteAccountGroupIfUnchanged(IdentityTransferRunnerTest.ANN.toString(), group))
+        assertThatThrownBy(() -> target.deleteAccountGroupIfUnchanged(TransferTestFixtures.ANN.toString(), group))
                 .isInstanceOf(TransferException.class)
-                .hasMessageNotContaining(IdentityTransferRunnerTest.ANN.toString());
+                .hasMessageNotContaining(TransferTestFixtures.ANN.toString());
 
         codes.clear();
         codes.addAll(List.of("ThrottlingError"));
-        assertThatThrownBy(() -> target.deleteAccountGroupIfUnchanged(IdentityTransferRunnerTest.ANN.toString(), group))
+        assertThatThrownBy(() -> target.deleteAccountGroupIfUnchanged(TransferTestFixtures.ANN.toString(), group))
                 .isInstanceOf(TransferException.class);
         assertThat(base.snapshot()).isEqualTo(before);
     }
 
     @Test
     void requestTokenIsBoundedHashedPerOperationAndNeverContainsTheAccountId() {
-        String accountId = IdentityTransferRunnerTest.ANN.toString();
+        String accountId = TransferTestFixtures.ANN.toString();
         List<MigratedItem> group = List.of(new MigratedItem(Table.ACCOUNT_STATUS, accountId, null,
                 Map.of("xferRunId", "run-1", "version", 0L)));
         String write = DynamoIdentityTransferTarget.requestToken('w', group);
@@ -468,7 +500,7 @@ class IdentityTransferDynamoLocalTest {
 
     @Test
     void writeResponseLostStopsThenRerunSeesTheGroupAlreadyLoadedWithSameToken() {
-        Snapshot source = IdentityTransferRunnerTest.sample();
+        Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget base = freshTarget();
         List<String> tokens = new ArrayList<>();
         boolean[] lost = {true};
@@ -482,24 +514,24 @@ class IdentityTransferDynamoLocalTest {
             }
             return response;
         });
-        IdentityTransferRunner first = new IdentityTransferRunner(IdentityTransferRunnerTest.KEYER,
+        IdentityTransferRunner first = new IdentityTransferRunner(TransferTestFixtures.KEYER,
                 new MemorySource(source), new DynamoIdentityTransferTarget(faulty, base.identityTableName(),
                 base.statusTableName()), new MemoryCheckpoint());
 
         assertThatThrownBy(() -> first.run(Options.write(VERSION))).isInstanceOf(TransferException.class);
         assertThat(tokens).hasSize(1);
-        assertThat(tokens.get(0)).hasSize(32).doesNotContain(IdentityTransferRunnerTest.ANN.toString());
+        assertThat(tokens.get(0)).hasSize(32).doesNotContain(TransferTestFixtures.ANN.toString());
 
         // 재실행은 이미 적용된 묶음을 "이미 같음"으로 센다. 나머지 묶음은 새로 쓴다.
         IdentityTransferRunner.RunResult again = runner(new MemorySource(source), base, new MemoryCheckpoint())
                 .run(Options.write(VERSION));
-        assertThat(IdentityTransferRunnerTest.withoutRunMarkers(base.snapshot())).isEqualTo(expectedStore(source));
+        assertThat(TransferTestFixtures.withoutRunMarkers(base.snapshot())).isEqualTo(expectedStore(source));
         assertThat(again.report().runId()).isNotBlank();
     }
 
     @Test
     void deleteResponseLostStopsThenRerunCountsTheDeletedAccountAsAlreadyAbsent() {
-        Snapshot source = IdentityTransferRunnerTest.sample();
+        Snapshot source = TransferTestFixtures.sample();
         DynamoTransferTestTarget base = freshTarget();
         IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
                 .run(Options.write(VERSION));
@@ -512,7 +544,7 @@ class IdentityTransferDynamoLocalTest {
             }
             return response;
         });
-        IdentityTransferRunner first = new IdentityTransferRunner(IdentityTransferRunnerTest.KEYER,
+        IdentityTransferRunner first = new IdentityTransferRunner(TransferTestFixtures.KEYER,
                 new MemorySource(source), new DynamoIdentityTransferTarget(faulty, base.identityTableName(),
                 base.statusTableName()), new MemoryCheckpoint());
 
@@ -523,6 +555,147 @@ class IdentityTransferDynamoLocalTest {
         assertThat(again.accountsAlreadyAbsent()).isEqualTo(1);
         assertThat(again.accountsTargeted()).isEqualTo(2);
         assertThat(base.snapshot()).isEmpty();
+    }
+
+
+    // ---- RPL-601 삭제 틈: 삭제 직전 ACCT# 구역 재조회와 끝난 뒤 확인 스캔 ----
+
+    private static String annId() {
+        return TransferTestFixtures.ANN.toString();
+    }
+
+    private static void putRaw(String table, Map<String, AttributeValue> item) {
+        client.putItem(PutItemRequest.builder().tableName(table).item(item).build());
+    }
+
+    private static AttributeValue sv(String value) {
+        return AttributeValue.builder().s(value).build();
+    }
+
+    @Test
+    void newAcctZoneItemAfterScanBlocksThatAccountsDeleteAndNothingIsDeleted() {
+        Snapshot source = TransferTestFixtures.sample();
+        DynamoTransferTestTarget base = freshTarget();
+        IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        boolean[] inserted = {false};
+        // 스캔이 끝난 뒤, 삭제 직전 구역 재조회 전에 ANN의 ACCT# 구역에 새 항목이 생긴다.
+        DynamoDbClient hooked = instrument(new HashMap<>(), (request, real) -> {
+            // 스캔 뒤 삭제 직전: 삭제 트랜잭션이 먼저 오면 그 앞에 넣는다.
+            if (!inserted[0] && deletesAccount(request, annId())) {
+                inserted[0] = true;
+                putRaw(base.identityTableName(), Map.of(
+                    "pk", sv("ACCT#" + annId()), "sk", sv("EXT#late"), "provider", sv("apple")));
+            }
+            return real.transactWriteItems(request);
+        }, request -> {
+            // 스캔 뒤 삭제 직전: 구역 재조회가 먼저 오면 그 앞에 넣는다.
+            if (!inserted[0] && ("ACCT#" + annId()).equals(request.expressionAttributeValues().get(":pk").s())) {
+                inserted[0] = true;
+                putRaw(base.identityTableName(), Map.of(
+                    "pk", sv("ACCT#" + annId()), "sk", sv("EXT#late"), "provider", sv("apple")));
+            }
+        }, null);
+        IdentityTransferRunner.RollbackReport applied = new IdentityTransferRunner(TransferTestFixtures.KEYER,
+                new MemorySource(source), new DynamoIdentityTransferTarget(hooked, base.identityTableName(),
+                base.statusTableName()), new MemoryCheckpoint()).rollback(run.createdItems(), true);
+
+        assertThat(inserted[0]).isTrue();
+        assertThat(applied.accountsSkippedChanged()).isEqualTo(1);
+        assertThat(applied.accountsTargeted()).isEqualTo(2);
+        assertThat(applied.accountsWithLeftoverItems()).isZero();
+        // ANN의 상태 항목은 그대로 남는다(지우지 않았다). 새 ACCT# 항목도 남는다.
+        assertThat(base.get(Table.ACCOUNT_STATUS, annId(), null)).isPresent();
+        assertThat(base.get(Table.IDENTITY, "ACCT#" + annId(), "EXT#late")).isPresent();
+    }
+
+    @Test
+    void keylessItemAddedAfterScanIsNotBlockedButIsFoundAfterTheRunAndNotReportedComplete() {
+        Snapshot source = TransferTestFixtures.sample();
+        DynamoTransferTestTarget base = freshTarget();
+        IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        String runId = TransferTestFixtures.runIdOf(run);
+        boolean[] inserted = {false};
+        // 키에 계정이 없고 속성에만 계정 UUID가 있는 항목이 스캔 뒤에 생긴다. ACCT# 구역 검사로는 보이지 않는다.
+        DynamoDbClient hooked = instrument(new HashMap<>(), (request, real) -> {
+            // 스캔 뒤 삭제 직전: 삭제 트랜잭션이 먼저 오면 그 앞에 넣는다.
+            if (!inserted[0] && deletesAccount(request, annId())) {
+                inserted[0] = true;
+                putRaw(base.identityTableName(), Map.of(
+                    "pk", sv("RT#late"), "sk", sv("row"), "owner", sv(annId())));
+            }
+            return real.transactWriteItems(request);
+        }, request -> {
+            // 스캔 뒤 삭제 직전: 구역 재조회가 먼저 오면 그 앞에 넣는다.
+            if (!inserted[0] && ("ACCT#" + annId()).equals(request.expressionAttributeValues().get(":pk").s())) {
+                inserted[0] = true;
+                putRaw(base.identityTableName(), Map.of(
+                    "pk", sv("RT#late"), "sk", sv("row"), "owner", sv(annId())));
+            }
+        }, null);
+        IdentityTransferRunner.RollbackReport applied = new IdentityTransferRunner(TransferTestFixtures.KEYER,
+                new MemorySource(source), new DynamoIdentityTransferTarget(hooked, base.identityTableName(),
+                base.statusTableName()), new MemoryCheckpoint()).rollback(run.createdItems(), true);
+
+        assertThat(inserted[0]).isTrue();
+        // 막지 못한다: ANN은 지워진다. 끝난 뒤 확인 스캔이 남은 항목을 찾아 건수로만 보고한다.
+        assertThat(applied.accountsTargeted()).isEqualTo(3);
+        assertThat(applied.accountsWithLeftoverItems()).isEqualTo(1);
+        assertThat(base.get(Table.IDENTITY, "RT#late", "row")).isPresent(); // 찾은 항목은 지우지 않는다.
+        assertThat(base.get(Table.ACCOUNT_STATUS, annId(), null)).isEmpty();
+        // 완료로 보지 않는다.
+        IdentityTransferRunner.RecoveryReport recovery = new IdentityTransferRunner.RecoveryReport(
+                1, 0, 0, applied);
+        assertThat(recovery.fullyRolledBack()).isFalse();
+        assertThat(runId).isNotBlank();
+    }
+
+    @Test
+    void postApplyScanFailureStopsWithoutReportingCompleteAndSaysSomeAccountsWereAlreadyDeleted() {
+        Snapshot source = TransferTestFixtures.sample();
+        DynamoTransferTestTarget base = freshTarget();
+        IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        boolean[] failScans = {false};
+        // 첫 삭제가 적용된 뒤 확인 스캔이 실패하게 한다.
+        DynamoDbClient hooked = instrument(new HashMap<>(), (request, real) -> {
+            TransactWriteItemsResponse response = real.transactWriteItems(request);
+            if (hasDelete(request)) {
+                failScans[0] = true;
+            }
+            return response;
+        }, null, failScans);
+
+        assertThatThrownBy(() -> new IdentityTransferRunner(TransferTestFixtures.KEYER, new MemorySource(source),
+                new DynamoIdentityTransferTarget(hooked, base.identityTableName(), base.statusTableName()),
+                new MemoryCheckpoint()).rollback(run.createdItems(), true))
+                .isInstanceOf(TransferException.class)
+                .hasMessageContaining("지운")
+                .hasMessageContaining("완료로 보고하지 않는다")
+                .hasMessageNotContaining(annId());
+        // 지운 계정이 실제로 있다(확인 스캔 실패는 되돌리기를 취소하지 않는다).
+        assertThat(base.snapshot().size()).isLessThan(17);
+    }
+
+    @Test
+    void scanCountIsTheSameForThreeAndTenAccounts() {
+        int[] counts = new int[2];
+        int index = 0;
+        for (Snapshot source : List.of(TransferTestFixtures.sample(), accounts(10))) {
+            DynamoTransferTestTarget base = freshTarget();
+            IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                    .run(Options.write(VERSION));
+            Map<String, Integer> calls = new HashMap<>();
+            DynamoIdentityTransferTarget counted = new DynamoIdentityTransferTarget(
+                    instrument(calls, null), base.identityTableName(), base.statusTableName());
+            new IdentityTransferRunner(TransferTestFixtures.KEYER, new MemorySource(source), counted,
+                    new MemoryCheckpoint()).rollback(run.createdItems(), true);
+            counts[index++] = calls.getOrDefault("scan", 0);
+        }
+        // 계정 수와 무관하게 스캔 횟수가 같다(두 테이블 x 되돌리기 전후 2회).
+        assertThat(counts[1]).isEqualTo(counts[0]);
+        assertThat(counts[0]).isEqualTo(4);
     }
 
 }

@@ -92,7 +92,7 @@ public final class IdentityTransferPorts {
          * 상태 항목은 {@code expected}에 없는 회수 관련 속성(revokedAfter, mcpRevokedAfter, devAiAccess, withdrawnAt)이 없어야 한다.
          * 이 조건은 조회와 삭제 사이에 속성이 추가되는 경우를 막는다. 새 항목이 생기는 경우는 조건으로 막을 수 없다(고아·신규 행).
          * 그래서 실제 이관 전에 쓰기 동결이 필요하다(계약 문서 F7).
-         * 이 조건식은 시험용 구현에만 있다. 운영 구현은 같은 조건식과 DynamoDB Local 계약 시험을 통과해야 한다(N2).
+         * 운영 구현은 identity-transfer-tool 모듈의 DynamoIdentityTransferTarget에 있고, 같은 조건식과 DynamoDB Local 계약 시험을 통과해야 한다(N2).
          */
         boolean deleteAccountGroupIfUnchanged(String accountId, List<MigratedItem> expected);
     }

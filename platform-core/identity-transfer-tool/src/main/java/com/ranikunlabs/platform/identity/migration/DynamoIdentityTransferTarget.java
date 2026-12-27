@@ -11,6 +11,7 @@ import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
 import software.amazon.awssdk.services.dynamodb.model.Delete;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.Put;
+import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
@@ -221,6 +222,10 @@ public final class DynamoIdentityTransferTarget implements Target {
     /**
      * 삭제. 조회를 다시 하지 않는다. 기대 항목의 키·값과 상태 항목의 회수 속성 부재를 한 트랜잭션 조건으로 검사한다.
      * 실행기는 이 호출 직전에 {@link #scanAccountGroups()} 결과와 기대 묶음을 비교한다.
+     *
+     * <p>삭제 직전에는 이 계정의 {@code ACCT#} 구역과 상태 항목만 강한 일관성으로 다시 읽는다({@link #readZone}).
+     * 스캔 때와 집합이 다르면(항목이 늘었거나 값이 다르면) 아무것도 지우지 않고 false다. {@code ACCT#} 구역 밖의 새 항목
+     * (키에 계정이 없는 항목)은 이 검사로 막지 못한다. 그런 항목은 되돌리기 뒤 확인 스캔에서 찾는다.
      */
     @Override
     public boolean deleteAccountGroupIfUnchanged(String accountId, List<MigratedItem> expected) {
@@ -228,6 +233,16 @@ public final class DynamoIdentityTransferTarget implements Target {
         Objects.requireNonNull(expected, "expected");
         if (expected.isEmpty()) {
             throw new TransferException("삭제 묶음이 비었다. 아무것도 지우지 않는다");
+        }
+        List<MigratedItem> zoneNow = readZone(accountId);
+        Set<MigratedItem> zoneExpected = new HashSet<>();
+        for (MigratedItem item : expected) {
+            if (inZone(item, accountId)) {
+                zoneExpected.add(item);
+            }
+        }
+        if (zoneNow.size() != zoneExpected.size() || !new HashSet<>(zoneNow).equals(zoneExpected)) {
+            return false;
         }
         String token = requestToken('d', expected);
         List<TransactWriteItem> actions = new ArrayList<>();
@@ -285,6 +300,36 @@ public final class DynamoIdentityTransferTarget implements Target {
             throw new TransferException("삭제 결과를 확인하지 못했다(" + e.getClass().getSimpleName() + "). 자동으로 다시 지우지 않는다");
         }
         return true;
+    }
+
+    /** 계정의 ACCT# 구역(pk가 ACCT#계정)과 상태 항목을 강한 일관성으로 끝까지 읽는다. 계정마다 한 번씩만 쓴다. */
+    private List<MigratedItem> readZone(String accountId) {
+        List<MigratedItem> out = new ArrayList<>();
+        get(Table.ACCOUNT_STATUS, accountId, null).ifPresent(out::add);
+        Map<String, AttributeValue> startKey = null;
+        do {
+            QueryRequest.Builder query = QueryRequest.builder().tableName(identityTable).consistentRead(true)
+                    .keyConditionExpression("#pk = :pk")
+                    .expressionAttributeNames(Map.of("#pk", "pk"))
+                    .expressionAttributeValues(Map.of(":pk", s(ACCT + accountId)));
+            if (startKey != null) {
+                query.exclusiveStartKey(startKey);
+            }
+            var page = client.query(query.build());
+            for (Map<String, AttributeValue> row : page.items()) {
+                out.add(toItem(Table.IDENTITY, row.get("pk").s(), row.get("sk").s(), row));
+            }
+            startKey = page.hasLastEvaluatedKey() && !page.lastEvaluatedKey().isEmpty() ? page.lastEvaluatedKey() : null;
+        } while (startKey != null);
+        return out;
+    }
+
+    /** 삭제 직전 구역 검사의 대상: 상태 항목과 pk가 ACCT#계정인 항목. */
+    static boolean inZone(MigratedItem item, String accountId) {
+        if (item.table() == Table.ACCOUNT_STATUS) {
+            return accountId.equals(item.pk());
+        }
+        return (ACCT + accountId).equals(item.pk());
     }
 
     /** 취소 원인이 전부 조건 실패(또는 원인 없음)이고 조건 실패가 하나 이상일 때만 참이다. */
