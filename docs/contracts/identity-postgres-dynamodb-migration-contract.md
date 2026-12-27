@@ -190,8 +190,16 @@
 - 원천 프로파일: 시험은 `SourceInspectionProfile.canonicalTarget()`(identity 스키마, 체크인 Migration V1~V6)을 쓴다. 실제 원본이 어느 프로파일과 맞는지는 Owner 확인이 필요하다(platform-legacy, carelog-legacy 중 하나일 수 있다). 프로파일을 코드에 고정하지 않았다.
 - 시험 환경: T12 왕복은 Testcontainers PostgreSQL 16을 쓴다. 환경 변수 `RPL565_PG_URL`을 주면 그 서버를 쓴다. 합성 데이터만 넣는다.
 - 재개(resume): 재개는 새 스냅샷이다. 이전 실행이 읽은 페이지와 이어 읽는 것은 같은 시점의 원천이 아니다. 재개 실행 중에도 원천에 쓰기가 가능하면 전환 근거가 되지 못한다. 전환(cutover) 근거는 처음부터 다시 끝까지 읽은 실행만 인정한다. 전환 전에는 원천 쓰기를 멈추는(write freeze) 것이 필요하다.
-- 이메일 정규화: 적재 시 이메일은 정규화된다(trim·NFC·소문자, `DevAiEmail.normalize`). 되돌린 이메일은 원천의 원래 대소문자·공백과 같지 않을 수 있고, 같아야 하는 값은 정규화된 값이다(시험은 정규화된 값과 비교한다).
-- 옮기지 않는 원천 항목(근거를 찾지 못했다, Owner 결정 필요): 표 `refresh_token`, `shared_signup`, `carelog_registration_operation`, `product_clients`. 열 `external_identities.email_snapshot`, `external_identities.updated_at`, `password_credentials.created_at`, `password_credentials.updated_at`. 매핑 명세와 이 계약 어디에도 제외 이유가 없다. 이 목록을 확정하기 전에는 이관이 전체 완료라고 말할 수 없다. 이 실행 보고서는 위 목록 밖의 읽은 열과 표만 다룬다.
+- 이메일 정규화: 적재 시 이메일은 정규화된다(trim·NFC·소문자, `DevAiEmail.normalize`). 되돌린 이메일은 원천의 원래 대소문자·공백과 같지 않을 수 있고, 같아야 하는 값은 정규화된 값이다. 시험 기대값은 리터럴이다(BOB 원천 `  Bob@Example.TEST ` → `bob@example.test`).
+- 역방향 한계: 전환 뒤 DynamoDB에서 PostgreSQL로 되옮기면 원래 이메일 표기(대소문자·공백)는 복원할 수 없다. 설계 7.2의 "손실 없이 왕복 가능"은 이메일 표기에는 적용되지 않는다. 되옮김 계약을 세우기 전에 Owner 확인이 필요하다.
+- 옮기지 않는 원천 항목 (8개 모두 Owner 결정 필요). 근거는 대상 설계 문서 `docs/architecture/backend-service-foundation/identity-dynamodb-transition-design.md`(harness-foundation-docs `origin/dev`)의 추천안이다. 이 문서 상태는 **Proposed**(Owner 설계 승인 전)이며, 추천에 대한 승인 기록은 찾지 못했다.
+  - 표 `refresh_token`: 추천은 이전하지 않음, 전환 때 재로그인 1회(설계 7.2, 14절 D-6 추천).
+  - 표 `shared_signup`: 추천은 `SIGNUP#` 항목으로 옮김, IN_PROGRESS 항목이 있으면 Cutover 연기(설계 7.2). 이 도구는 아직 옮기지 않으므로 설계와 다르다.
+  - 표 `product_clients`: 추천은 설정 파일 또는 `CLIENT#` 항목으로 참조 데이터 처리(설계 7.2). 이 도구 밖에서 다룬다.
+  - 표 `carelog_registration_operation`: 추천은 이전하지 않음(Carelog 등록 경로 유지 시 JPA 유지)(설계 7.2).
+  - 열 `external_identities.email_snapshot`: 설계 4.2와 auth 계약 L.5는 Google 행에 `emailSnapshot`을 쓰지 않는다고 정한다. 이것은 대상 설계의 사실이며, 원천 열을 옮기지 않는 근거로 충분하지 않다.
+  - 열 `external_identities.updated_at`, `password_credentials.created_at`, `password_credentials.updated_at`: 근거를 찾지 못했다.
+  - 이 목록이 확정되기 전에는 이관이 전체 완료라고 말할 수 없다. 이 실행 보고서는 위 목록 밖의 읽은 열과 표만 다룬다.
 - 한계: 원천에 없는 계정의 고아 항목은 여전히 찾지 못한다(3.8). 읽기 전용 DB 역할의 권한 부여는 운영 설정 대상이며 이 코드가 만들지 않는다.
 
 ## 4. M2 시험 목록과 통과 기준
@@ -215,7 +223,7 @@
 | T15b | 메모리 목록 없이 되돌리기: DynamoDB Local (RPL-601) | `IdentityTransferDynamoLocalTest`. 표식 계정을 목록 페이지가 나뉘어도 전부 찾는다(스캔 1건씩). 실제 대상 시험은 NOT_RUN. 상태: 통과. | RPL-601 |
 | T16 | 계정 묶음 읽기, 취소 원인, 멱등 토큰, 응답 유실 (RPL-601 강화) | DynamoDB Local. (a) 되돌리기 드라이런의 scan 2회, query 0회. (b) 키에 계정 UUID가 없고 속성에만 있는 항목이 있으면 그 계정은 "바뀜"으로 남는다. (c) 취소 원인이 조건 실패뿐일 때만 "바뀜", 취소 원인 목록이 비었거나 전부 None이면 그 밖의 원인과 같이 멈춤. (d) 토큰은 32자, 계정 UUID 원문 없음. (e) 계정 UUID 두 개를 가진 항목은 두 계정 묶음에 모두 들어간다. (f) 쓰기·삭제 응답 유실 뒤 재실행은 "이미 같음"·"이미 없음"으로 센다. 실제 DynamoDB의 토큰 중복 제거는 NOT_RUN. 상태: 통과. | RPL-601 |
 | T17 | ACCT# 구역 재조회와 확인 스캔 (RPL-601 강화 2) | DynamoDB Local. (a) 스캔 뒤 ACCT# 구역에 새 항목이 생기면 그 계정은 "바뀜"으로 건너뛰고 아무것도 지우지 않는다. (b) 스캔 뒤 키에 계정이 없는 항목이 생기면 삭제는 막지 못하고, 끝난 뒤 확인 스캔이 찾아 `accountsWithLeftoverItems`로 보고하며 완료로 보지 않는다. (c) 적용 뒤 확인 스캔이 실패하면 예외로 끝나고 "이미 지운 계정 수"를 메시지에 적는다. (d) 스캔 횟수는 계정 3개와 10개에서 같다(4회). (e) 앞 되돌리기가 A를 지운 뒤 A의 UUID만 가진 항목 K를 남기고 B 삭제에서 멈추면, 재실행은 A가 원천에 있으므로 K를 잡아 완료로 보지 않는다(`rerunAfterPartialRollback…`). (f) 실행 표식 계정이 0건이어도 원천 계정에 상태 항목 없이 남은 항목이 있으면 그 수를 메시지에 적고 예외로 끝난다(`zeroMarker…`). (a)·(b)는 수정 전 e009679c, (e)·(f)는 수정 전 031f81dd에서 실패를 확인했다. 상태: 통과(DynamoDB Local). | RPL-601 |
-| T12 | PostgreSQL 포함 왕복 (RPL-565) | `IdentityTransferDynamoLocalTest.roundTripFromPostgresSourceThroughDynamoLocalAndRollback`: 합성 PostgreSQL 16 원천 → 읽기 전용 스냅샷 → DynamoDB Local 쓰기 → 되돌리기로 0개. 원천 읽기 시험(`JdbcIdentitySourceIntegrationTest`)은 페이지·스냅샷·쓰기 거절·구조 거절·끊김을 포함한다. 상태: 일회용 로컬 PostgreSQL 16.16에서 통과. Docker 기반 실행은 CI 확인 대상. 실제 원본 DB 시험은 NOT_RUN. |
+| T12 | PostgreSQL 포함 왕복 (RPL-565) | `IdentityTransferDynamoLocalTest.roundTripFromPostgresSourceThroughDynamoLocalAndRollback`: 합성 PostgreSQL 16 원천 → 읽기 전용 스냅샷 → DynamoDB Local 쓰기 → 되돌리기. 통과 기준: 적재 보고서 `complete()`이 참이고 모든 결과가 `WRITTEN`이다. 역변환 결과가 원천과 필드 단위로 같다(이메일은 정규화 값). 되돌리기 뒤 `complete()`가 참이고 대상이 비어 있다. 원천 읽기 시험(`JdbcIdentitySourceIntegrationTest`)은 페이지·스냅샷·필드 값·쓰기 거절(SQLState 25006)·구조 거절·끊김을 포함한다. 상태: 일회용 로컬 PostgreSQL 16.16에서 전체 `identity-transfer-tool` 시험 38개 통과(실패 0, 건너뜀 0). CI: 작업 161051888990(`Test PR source (core)`, HEAD `c665490e`)이 성공했고, 로그에 `:identity-transfer-tool:test` 실행과 `BUILD SUCCESSFUL`이 있다. 로그에는 개별 시험 이름이 없어 Testcontainers 시험 각각의 실행은 이 로그로 확인하지 못했다. 실제 원본 DB 시험은 NOT_RUN. |
 
 통과 기준: T1~T11, T13, T14, T15a, T15b, T16, T17은 모두 통과해야 한다. T12는 Docker 또는 `RPL565_PG_URL` 서버가 있는 환경에서 돌린다. 둘 다 없으면 NOT_RUN이다. T13·T14의 "확인 범위 밖" 항목은 쓰기 동결(3.7)이 있어야 전환 판정에 쓸 수 있다.
 

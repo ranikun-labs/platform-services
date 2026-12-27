@@ -172,6 +172,17 @@ class JdbcIdentitySourceIntegrationTest {
     }
 
     @Test
+    void realSourceSessionRefusesLargeObjectWriteWithSqlstate25006() throws SQLException {
+        // 쓰기 함수는 SELECT로 시작하므로 코드 검사는 통과한다. 거절은 DB 읽기 전용 트랜잭션이 한다(SQLState 25006).
+        try (JdbcIdentitySource source = open();
+             PreparedStatement p = source.prepareForTest("SELECT lo_create(0)")) {
+            Throwable refused = catchThrowable(p::executeQuery);
+            assertThat(refused).isInstanceOf(SQLException.class);
+            assertThat(((SQLException) refused).getSQLState()).isEqualTo("25006");
+        }
+    }
+
+    @Test
     void snapshotDoesNotShowChangesMadeByOthersWhileReadingAndTotalsStayTheSame() throws SQLException {
         try (JdbcIdentitySource source = open()) {
             SourceTotals before = source.declaredTotals().orElseThrow();

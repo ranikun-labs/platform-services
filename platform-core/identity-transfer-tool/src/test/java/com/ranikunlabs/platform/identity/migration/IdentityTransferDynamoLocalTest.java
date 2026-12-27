@@ -4,7 +4,6 @@ import com.amazonaws.services.dynamodbv2.local.main.ServerRunner;
 import com.amazonaws.services.dynamodbv2.local.server.DynamoDBProxyServer;
 import com.ranikunlabs.platform.identity.migration.IdentityFullRecheck.RecheckReport;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ExternalRow;
-import com.ranikunlabs.platform.identity.core.DevAiEmail;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.MigratedItem;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
@@ -849,6 +848,17 @@ class IdentityTransferDynamoLocalTest {
     // ---- RPL-565 T12: 원천 PostgreSQL(읽기 전용) -> DynamoDB Local -> 되돌리기 왕복 ----
 
     @Test
+    /** 왕복 뒤 기대 이메일(리터럴). BOB 원천 "  Bob@Example.TEST "는 적재 때 정규화되어 "bob@example.test"가 된다. */
+    private static String expectedEmailAfterRoundTrip(UUID id) {
+        return switch (id.toString()) {
+            case "11111111-1111-4111-8111-111111111111" -> "ann@example.test";
+            case "22222222-2222-4222-8222-222222222222" -> "bob@example.test";
+            case "33333333-3333-4333-8333-333333333333" -> "carol@example.test";
+            default -> throw new AssertionError("샘플에 없는 계정");
+        };
+    }
+
+    @Test
     void roundTripFromPostgresSourceThroughDynamoLocalAndRollback() throws Exception {
         try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
             String db = pg.createDatabase("source_roundtrip");
@@ -861,6 +871,10 @@ class IdentityTransferDynamoLocalTest {
                         new MemoryCheckpoint()).run(Options.write(VERSION));
                 // 적재 보고서: 원천을 끝까지 읽었고, 세 계정 모두 쓰였고, 거절·건너뜀이 없다.
                 assertThat(run.report().reachedEnd()).isTrue();
+                // 실행 보고서의 완료 판정(Report.complete): 총수 일치, 원천 변경 없음, 실패 없음.
+                assertThat(run.report().complete()).isTrue();
+                // 시험 전제: 원천 BOB 이메일은 공백과 대문자를 포함한다(적재 때 정규화된다).
+                assertThat(seeded.accounts()).anyMatch(a -> "  Bob@Example.TEST ".equals(a.primaryEmail()));
                 assertThat(run.report().results()).hasSize(3)
                         .allMatch(r -> r.outcome() == IdentityTransferRunner.Outcome.WRITTEN);
                 assertThat(base.snapshot()).hasSize(17);
@@ -873,7 +887,7 @@ class IdentityTransferDynamoLocalTest {
                 assertThat(back.snapshot().accounts().stream().map(a -> List.of(a.id(), a.status(), a.primaryEmail(),
                         a.createdAtMicros(), a.updatedAtMicros(), a.version(), String.valueOf(a.devAiAccess()))).toList())
                         .containsExactlyInAnyOrderElementsOf(seeded.accounts().stream().map(a -> List.of(a.id(), a.status(),
-                                DevAiEmail.normalize(a.primaryEmail()).orElseThrow(), a.createdAtMicros(), a.updatedAtMicros(),
+                                expectedEmailAfterRoundTrip(a.id()), a.createdAtMicros(), a.updatedAtMicros(),
                                 a.version(), String.valueOf(a.devAiAccess()))).toList());
                 assertThat(back.snapshot().credentials()).containsExactlyInAnyOrderElementsOf(seeded.credentials());
                 assertThat(back.snapshot().externals()).containsExactlyInAnyOrderElementsOf(seeded.externals());
