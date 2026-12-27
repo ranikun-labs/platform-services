@@ -21,6 +21,9 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.Preloa
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.RunResult;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.WholeRollbackReport;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.io.PrintStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -232,8 +235,8 @@ public final class IdentityTransferOperator {
         List<MigratedItem> copies = List.of();
         String copiesPath = values.get("--synthetic-copies");
         if (copiesPath != null) {
-            if (command != Command.LOAD || e != Env.STAGING) {
-                throw new Refused("--synthetic-copies 는 준비용 적재에서만 쓴다");
+            if ((command != Command.LOAD && command != Command.CHECK) || e != Env.STAGING) {
+                throw new Refused("--synthetic-copies 는 준비용 적재와 준비용 점검에서만 쓴다");
             }
             copies = readSyntheticCopies(copiesPath);
         }
@@ -247,46 +250,73 @@ public final class IdentityTransferOperator {
      * 파티션 키, 정렬 키({@code -}이면 없음). 키 비교만 하므로 속성은 담지 않는다(NOTE 4, 계약 3.12).
      * 오류 메시지에는 줄 번호만 담는다.
      */
+    /** 합성 사본 파일의 상한(바이트). 읽기 전에 크기부터 본다(계약 3.13). */
+    static final long MAX_SYNTHETIC_COPY_BYTES = 1L << 20;
+    static final Pattern LOWER_UUID = Pattern.compile(
+            "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+
+    /**
+     * 합성 사본 목록을 읽는다. 줄은 탭으로 나눈 세 칸이다: 테이블({@code ACCOUNT_STATUS}만), 소문자 계정 UUID, 정렬 키({@code -}).
+     * 읽기 전에 크기를 보고, BOM은 건너뛰며, UTF-8이 아니면 거절한다. CRLF 줄 끝을 받는다.
+     * 오류 메시지에는 줄 번호만 담는다(내용·경로는 담지 않는다).
+     */
     static List<MigratedItem> readSyntheticCopies(String path) {
-        List<String> lines;
+        long size;
+        byte[] bytes;
         try {
-            lines = Files.readAllLines(Path.of(path), StandardCharsets.UTF_8);
+            size = Files.size(Path.of(path));
         } catch (IOException | RuntimeException unreadable) {
             throw new Refused("합성 사본 파일을 읽을 수 없다");
         }
-        if (lines.size() > MAX_SYNTHETIC_COPY_LINES) {
-            throw new Refused("합성 사본 파일이 너무 크다(줄 수 상한 " + MAX_SYNTHETIC_COPY_LINES + ")");
+        if (size > MAX_SYNTHETIC_COPY_BYTES) {
+            throw new Refused("합성 사본 파일이 너무 크다(상한 1MiB)");
         }
+        try {
+            bytes = Files.readAllBytes(Path.of(path));
+        } catch (IOException | RuntimeException unreadable) {
+            throw new Refused("합성 사본 파일을 읽을 수 없다");
+        }
+        int start = bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF
+                ? 3 : 0;
+        String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes, start, bytes.length - start)).toString();
+        } catch (CharacterCodingException notUtf8) {
+            throw new Refused("합성 사본 파일이 UTF-8이 아니다");
+        }
+        String[] lines = text.split("\\r?\\n", -1);
         List<MigratedItem> copies = new ArrayList<>();
         Set<String> seen = new HashSet<>();
-        for (int i = 0; i < lines.size(); i++) {
-            String line = lines.get(i);
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
             if (line.isBlank()) {
                 continue;
             }
-            String[] cells = line.split("\t", -1);
             int number = i + 1;
+            String[] cells = line.split("\t", -1);
             if (cells.length != 3) {
                 throw new Refused("합성 사본 " + number + "번째 줄 형식이 틀리다(탭으로 세 칸)");
             }
-            Table table;
-            try {
-                table = Table.valueOf(cells[0]);
-            } catch (IllegalArgumentException unknown) {
-                throw new Refused("합성 사본 " + number + "번째 줄의 테이블 이름이 틀리다");
+            if (!"ACCOUNT_STATUS".equals(cells[0])) {
+                throw new Refused("합성 사본 " + number + "번째 줄: 합성 사본은 ACCOUNT_STATUS 행만 받는다");
             }
             String pk = cells[1];
-            if (pk.isBlank() || (table == Table.ACCOUNT_STATUS && !UUID_TEXT.matcher(pk).matches())) {
-                throw new Refused("합성 사본 " + number + "번째 줄의 파티션 키가 틀리다");
+            if (!LOWER_UUID.matcher(pk).matches()) {
+                throw new Refused("합성 사본 " + number + "번째 줄의 파티션 키가 소문자 계정 UUID가 아니다");
             }
-            String sk = "-".equals(cells[2]) ? null : cells[2];
-            if (sk != null && sk.isBlank()) {
-                throw new Refused("합성 사본 " + number + "번째 줄의 정렬 키가 틀리다");
+            if (!"-".equals(cells[2])) {
+                throw new Refused("합성 사본 " + number + "번째 줄의 정렬 키는 -만 받는다");
             }
-            if (!seen.add(table + "\u0000" + pk + "\u0000" + sk)) {
+            if (!seen.add(pk)) {
                 throw new Refused("합성 사본 " + number + "번째 줄이 앞 줄과 같은 키다");
             }
-            copies.add(new MigratedItem(table, pk, sk, Map.of()));
+            copies.add(new MigratedItem(Table.ACCOUNT_STATUS, pk, null, Map.of()));
+            if (copies.size() > MAX_SYNTHETIC_COPY_LINES) {
+                throw new Refused("합성 사본 줄 수가 상한(" + MAX_SYNTHETIC_COPY_LINES + ")을 넘는다");
+            }
         }
         return List.copyOf(copies);
     }
@@ -338,13 +368,16 @@ public final class IdentityTransferOperator {
                 out.println("되돌리기 결과: 지운 계정 " + report.rollback().accountsTargeted()
                         + "건 대상, 완료 " + report.complete());
             }
+            boolean mine = RollbackCompletedUnlockFailed.MINE.equals(failed.state());
             if (complete) {
-                out.println("되돌리기 완료, 잠금 남음: 소유자 " + failed.owner());
-                err.println("잠금 해제에 실패했다. 잠금 남음(소유자 값은 위 줄). 되돌리기 결과는 완료다");
+                out.println(mine ? "되돌리기 완료, 잠금 남음: 소유자 " + failed.owner()
+                        : "되돌리기 완료, 잠금 상태 확인 불가: 소유자 " + failed.owner());
+                err.println("잠금 해제에 실패했다. 되돌리기 결과는 완료다. 잠금은 상태 보기로 확인한다");
                 return EXIT_ROLLBACK_UNLOCK_FAILED;
             }
-            out.println("되돌리기 미완료, 잠금 남음: 소유자 " + failed.owner());
-            err.println("되돌리기가 끝나지 않았고 잠금도 남았다. 잠금을 풀기 전에 상태 보기로 확인한다");
+            out.println(mine ? "되돌리기 미완료, 잠금 남음: 소유자 " + failed.owner()
+                    : "되돌리기 미완료, 잠금 상태 확인 불가: 소유자 " + failed.owner());
+            err.println("되돌리기가 끝나지 않았고 잠금도 남았거나 확인되지 않았다. 잠금을 풀기 전에 상태 보기로 확인한다");
             return EXIT_ROLLBACK_INCOMPLETE_LOCKED;
         } catch (TransferException failed) {
             err.println("오류: " + failed.getMessage());
@@ -454,14 +487,24 @@ public final class IdentityTransferOperator {
                     throw new Refused("현재 잠금 소유자 값과 다르다. 아무것도 풀지 않았다");
                 }
                 store.releaseRunLock(req.owner());
-                // 해제 명령은 조건 실패를 삼키므로 다시 읽어 잠금이 없는지 확인한다. 남았거나 바뀌었으면 0을 내지 않는다.
-                RunStore.LockInfo after = store.lockHolder();
-                if (after != null) {
-                    err.println("오류: 잠금 해제를 확인하지 못했다. 잠금이 남아 있다(소유자 값은 출력하지 않는다)");
+                // 해제 명령은 조건 실패를 삼키므로 다시 읽어 누구의 잠금이 남았는지 본다(계약 3.13 unlock 확인).
+                RunStore.LockInfo after;
+                try {
+                    after = store.lockHolder();
+                } catch (RuntimeException unknown) {
+                    err.println("오류: 잠금 해제 뒤 상태를 확인하지 못했다(확인 불가). 상태 보기로 다시 본다");
                     return EXIT_ERROR;
                 }
-                out.println("잠금 해제 확인: 소유자 " + held.owner() + ", 종류 " + held.kind() + ", 잡은 시각 " + held.acquiredAt());
-                return EXIT_COMPLETE;
+                if (after == null) {
+                    out.println("잠금 해제 확인: 소유자 " + held.owner() + ", 종류 " + held.kind() + ", 잡은 시각 " + held.acquiredAt());
+                    return EXIT_COMPLETE;
+                }
+                if (after.owner() != null && after.owner().equals(req.owner())) {
+                    err.println("오류: 내 잠금이 남아 있다(해제 실패). 잠금 값은 출력하지 않는다");
+                    return EXIT_ERROR;
+                }
+                err.println("거절: 다른 실행이 그 사이 잠금을 잡았다. 아무것도 풀지 않았다");
+                return EXIT_REFUSED;
             }
             default -> throw new Refused("알 수 없는 명령이다");
         }
@@ -484,36 +527,63 @@ public final class IdentityTransferOperator {
             out.println("전환 판정: 판정 불가");
             return EXIT_INCOMPLETE;
         }
+        if (!req.syntheticCopies().isEmpty() && saved.isPresent()) {
+            throw new RefusalBeforeWrite("SYNTHETIC_COPIES_ON_RESUME", "체크포인트가 있는 재개에는 합성 사본 목록을 줄 수 없다");
+        }
+        RunStore.LockInfo held = store.lockHolder();
+        if (held != null) {
+            out.println("판정: 잠금이 잡혀 있어 판정하지 않는다(쓰지 않음)");
+            printNames(out, names);
+            out.println("잠금: 종류 " + held.kind() + ", 잡은 시각 " + held.acquiredAt());
+            return EXIT_INCOMPLETE;
+        }
+        int code;
         if (saved.isEmpty()) {
             out.println("판정: 적재 전 검사(체크포인트 없음, 쓰지 않음)");
             printNames(out, names);
             EmailIndexKeyer keyer = deps.keyer();
             Source source = deps.openSource();
             try {
-                PreloadCheck check = runner(keyer, source, dynamo, names, store).preloadCheck(kind, List.of());
+                PreloadCheck check = runner(keyer, source, dynamo, names, store).preloadCheck(kind, req.syntheticCopies());
                 boolean clear = check.report().clear();
                 List<String> reasons = check.report().reasons();
-                out.println("적재 전 검사 결과: " + (clear ? "적재 가능" : "적재 불가"));
+                if (!clear) {
+                    out.println("적재 전 검사 결과: 적재 불가");
+                } else if (kind == PreloadKind.STAGING) {
+                    out.println("적재 전 검사 결과: 적재 가능");
+                } else {
+                    out.println("적재 전 검사 결과: 검사 통과(운영 적재는 7.2 전 불가)");
+                }
                 out.println("사유 코드: " + (reasons.isEmpty() ? "없음" : String.join(", ", reasons)));
-                return clear ? EXIT_COMPLETE : EXIT_INCOMPLETE;
+                code = clear ? EXIT_COMPLETE : EXIT_INCOMPLETE;
+            } finally {
+                close(source);
+            }
+        } else {
+            out.println("판정: 전환 가능 여부(체크포인트 있음, 쓰지 않음)");
+            printNames(out, names);
+            EmailIndexKeyer keyer = deps.keyer();
+            Source source = deps.openSource();
+            try {
+                RunResult result = runner(keyer, source, dynamo, names, store).run(Options.dryRun(TOOL_VERSION));
+                boolean first = result.report().switchable();
+                out.println(first
+                        ? "전환 판정: 4.4 첫 조건 통과(전체 재비교 recompare가 더 필요하다)"
+                        : "전환 판정: 전환 불가(4.4 첫 조건 불충족)");
+                out.println("사유 코드: " + (first ? "없음" : "완료 여부 " + result.report().complete()
+                        + ", 읽기 시작 위치 " + (result.report().readFromStart() ? "처음" : "중간")));
+                code = first ? EXIT_COMPLETE : EXIT_INCOMPLETE;
             } finally {
                 close(source);
             }
         }
-        out.println("판정: 전환 가능 여부(체크포인트 있음, 쓰지 않음)");
-        printNames(out, names);
-        EmailIndexKeyer keyer = deps.keyer();
-        Source source = deps.openSource();
-        try {
-            RunResult result = runner(keyer, source, dynamo, names, store).run(Options.dryRun(TOOL_VERSION));
-            boolean switchable = result.report().switchable();
-            out.println("전환 판정: " + (switchable ? "전환 가능" : "전환 불가"));
-            out.println("사유 코드: " + (switchable ? "없음" : "완료 여부 " + result.report().complete()
-                    + ", 읽기 시작 위치 " + (result.report().readFromStart() ? "처음" : "중간")));
-            return switchable ? EXIT_COMPLETE : EXIT_INCOMPLETE;
-        } finally {
-            close(source);
+        // 판정 중에 잠금이 잡혔으면 그 사이의 읽기는 믿을 수 없다. 0을 내지 않는다.
+        RunStore.LockInfo after = store.lockHolder();
+        if (after != null) {
+            out.println("잠금: 판정 중에 잡혔다(종류 " + after.kind() + ", 잡은 시각 " + after.acquiredAt() + "). 판정 결과를 쓰지 않는다");
+            return EXIT_INCOMPLETE;
         }
+        return code;
     }
 
     private static void printNames(PrintStream out, Names names) {
@@ -624,7 +694,17 @@ public final class IdentityTransferOperator {
         return value;
     }
 
+    /** {@link #run}을 감싼다. 처리되지 않은 Error(메모리 부족 등)도 종료 3으로 바꾸고, 내용은 출력하지 않는다(NOTE 7). */
+    public static int runGuarded(String[] args, Deps deps, PrintStream out, PrintStream err) {
+        try {
+            return run(args, deps, out, err);
+        } catch (Throwable unexpected) {
+            err.println("오류: " + unexpected.getClass().getSimpleName() + " (세부 내용은 출력하지 않는다)");
+            return EXIT_ERROR;
+        }
+    }
+
     public static void main(String[] args) {
-        System.exit(run(args, awsDeps(System.getenv()), System.out, System.err));
+        System.exit(runGuarded(args, awsDeps(System.getenv()), System.out, System.err));
     }
 }
