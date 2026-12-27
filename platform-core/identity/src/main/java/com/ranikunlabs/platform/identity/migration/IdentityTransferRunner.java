@@ -210,7 +210,7 @@ public final class IdentityTransferRunner {
         }
     }
 
-    /** 되돌리기 결과. 계정 단위로 적용·건너뜀을 나눠 보고한다. 적용하면 체크포인트를 비운다. */
+    /** 되돌리기 결과. 계정 단위로 적용·건너뜀을 나눠 보고한다. checkpointCleared는 체크포인트를 실제로 비웠을 때만 참이다. */
     public record RollbackReport(boolean applied, int accountsTargeted, int itemsTargeted,
                                  int accountsSkippedChanged, int accountsSkippedRevocationMarked,
                                  boolean checkpointCleared, int accountsAlreadyAbsent, int accountsWithLeftoverItems) {
@@ -294,6 +294,12 @@ public final class IdentityTransferRunner {
             processed = checkpoint.processed();
             cumulative.putAll(checkpoint.counts());
             priorRuns.addAll(checkpoint.runIds());
+            if (cursor.isEmpty()) {
+                // 끝까지 읽은 뒤의 재비교(또는 되돌리기로 위치가 처음으로 돌아간 뒤)는 이번 비교의 집계만 남긴다.
+                // 이전 집계를 더하면 같은 계정이 두 번 세진다. 실행 ID 목록은 그대로 둔다.
+                cumulative.clear();
+                processed = 0L;
+            }
         }
         boolean readFromStart = cursor.isEmpty();
         Optional<SourceTotals> declaredStart = guarded("원천 총수 읽기", source::declaredTotals);
@@ -351,6 +357,15 @@ public final class IdentityTransferRunner {
                 }
             }
         }
+        if (write && reachedEnd) {
+            // 끝까지 읽었으면 다음 쓰기 실행은 처음부터 다시 비교한다. 끝 커서를 남기면 0건을 읽고 완료로 보고한다.
+            // 실행 id 목록은 남긴다.
+            long endProcessed = processed;
+            guarded("체크포인트 끝 표시 초기화", () -> {
+                checkpoints.save(new Checkpoint("", endProcessed, options.toolVersion(), cumulative, sourceId, targetId, runIds));
+                return null;
+            });
+        }
         Optional<SourceTotals> declaredEnd = guarded("원천 총수 읽기", source::declaredTotals);
         Report report = new Report(runId, !write, saved.isPresent(), readFromStart, reachedEnd, processedThisRun,
                 runCounts, cumulative, results, declaredStart, declaredEnd);
@@ -360,15 +375,13 @@ public final class IdentityTransferRunner {
     /**
      * 이 실행이 만든 항목을 계정 단위로 되돌린다. 계정의 항목이 모두 이관 값과 같고, 계정 소속 항목이 그것뿐이며,
      * 회수 표식이 없을 때만 그 계정을 전부 지운다. 하나라도 어긋나면 그 계정은 하나도 지우지 않는다.
-     * {@code apply}가 false면 지우지 않고 대상만 센다. 적용하면 체크포인트를 비운다.
+     * {@code apply}가 false면 지우지 않고 대상만 센다. 적용하면 체크포인트 위치를 처음으로 되돌리고, 완료일 때만 실행 id를 뺀다.
      */
     public RollbackReport rollback(List<MigratedItem> created, boolean apply) {
         RollbackReport report = rollbackAgainst(created, apply, null, null, null, true);
         if (apply && report.complete()) {
-            guarded("체크포인트 실행 id 제거", () -> {
-                removeRunsFromCheckpoint(runIdsOf(created));
-                return null;
-            });
+            boolean cleared = guarded("체크포인트 실행 id 제거", () -> removeRunsFromCheckpoint(runIdsOf(created)));
+            return withCheckpointCleared(report, cleared);
         }
         return report;
     }
@@ -476,7 +489,7 @@ public final class IdentityTransferRunner {
         }
         Set<String> checked = sourceAccountIds != null ? sourceAccountIds : byAccount.keySet();
         int leftover = apply ? leftoverAfterApply(deletedAccounts, checked) : 0;
-        return new RollbackReport(apply, accountsTargeted, itemsTargeted, changed, revocation, apply, absent, leftover);
+        return new RollbackReport(apply, accountsTargeted, itemsTargeted, changed, revocation, false, absent, leftover);
     }
 
     /** 되돌리기 뒤 사본 행만 남은 계정인가. 기대 묶음의 사본 조건과 세 값이 같을 때만 참이다. */
@@ -530,23 +543,30 @@ public final class IdentityTransferRunner {
      * 되돌리기가 끝나 완료라고 판정된 실행 id만 체크포인트 목록에서 뺀다. 남은 id가 없으면 체크포인트를 지운다.
      * 위치는 건드리지 않는다(삭제 전에 이미 초기화했다).
      */
-    private void removeRunsFromCheckpoint(Set<String> rolledRunIds) {
+    private boolean removeRunsFromCheckpoint(Set<String> rolledRunIds) {
         if (rolledRunIds.isEmpty()) {
-            return;
+            return false;
         }
         Optional<Checkpoint> saved = checkpoints.load();
         if (saved.isEmpty()) {
-            return;
+            return false;
         }
         Checkpoint c = saved.get();
         List<String> rest = c.runIds() == null ? List.of()
                 : c.runIds().stream().filter(id -> !rolledRunIds.contains(id)).toList();
         if (rest.isEmpty()) {
             checkpoints.clear();
-            return;
+            return true;
         }
         checkpoints.save(new Checkpoint(c.lastAccountId(), c.processed(), c.toolVersion(), c.counts(),
                 c.sourceId(), c.targetId(), rest));
+        return false;
+    }
+
+    /** 실제로 체크포인트를 비운 경우에만 checkpointCleared가 참인 되돌리기 결과로 바꾼다. */
+    private static RollbackReport withCheckpointCleared(RollbackReport r, boolean cleared) {
+        return new RollbackReport(r.applied(), r.accountsTargeted(), r.itemsTargeted(), r.accountsSkippedChanged(),
+                r.accountsSkippedRevocationMarked(), cleared, r.accountsAlreadyAbsent(), r.accountsWithLeftoverItems());
     }
 
     /** 적용 뒤 확인 스캔. 지운 계정(과 원천 계정 전체)을 가리키는 항목이 남은 계정 수. 실패하면 완료로 보고하지 않는다. */
@@ -663,6 +683,7 @@ public final class IdentityTransferRunner {
         Map<String, List<MigratedItem>> groups = guarded("되돌리기 조회", target::scanAccountGroups);
         Map<String, Set<String>> markers = new TreeMap<>();
         int unverifiable = 0;
+        int sourceUnconvertible = 0;
         for (List<MigratedItem> group : groups.values()) {
             for (MigratedItem item : group) {
                 if (item.attribute(RUN_ID_ATTR) instanceof String marker && listed.contains(marker)) {
@@ -702,7 +723,11 @@ public final class IdentityTransferRunner {
                 }
                 Snapshot single = new Snapshot(List.of(account), credentialsOf(page, account.id()), externalsOf(page, account.id()));
                 ConversionResult conversion = converter.convert(single);
-                if (!conversion.issues().isEmpty() || !verifier.verify(single, conversion).passed()) {
+                if (!conversion.issues().isEmpty()) {
+                    sourceUnconvertible++;
+                    continue;
+                }
+                if (!verifier.verify(single, conversion).passed()) {
                     unverifiable++;
                     continue;
                 }
@@ -757,7 +782,7 @@ public final class IdentityTransferRunner {
                 if (isCopyCheck(item)) {
                     remainingCopies.add(group.getKey());
                 }
-                if (item.table() == Table.IDENTITY && accountOf(item) == null) {
+                if (item.table() == Table.IDENTITY && accountOf(item) == null && sourceIds.contains(group.getKey())) {
                     unknownOwner = true;
                 }
             }
@@ -828,6 +853,9 @@ public final class IdentityTransferRunner {
         }
         if (unverifiable > 0) {
             reasons.add("UNVERIFIABLE");
+        }
+        if (sourceUnconvertible > 0) {
+            reasons.add("SOURCE_UNCONVERTIBLE");
         }
         if (outsideAccounts > 0) {
             reasons.add("MARKER_OUTSIDE_LIST");
@@ -960,10 +988,9 @@ public final class IdentityTransferRunner {
         RollbackReport rollback = rollbackAgainst(expected, apply, groups, sourceIds, null, true);
         RecoveryReport recovery = new RecoveryReport(candidates.size(), notInSource, unverifiable, rollback);
         if (apply && recovery.fullyRolledBack()) {
-            guarded("체크포인트 실행 id 제거", () -> {
-                removeRunsFromCheckpoint(Set.of(runId));
-                return null;
-            });
+            boolean cleared = guarded("체크포인트 실행 id 제거", () -> removeRunsFromCheckpoint(Set.of(runId)));
+            return new RecoveryReport(recovery.accountsWithMarker(), recovery.accountsNotInSource(),
+                    recovery.accountsUnverifiable(), withCheckpointCleared(rollback, cleared));
         }
         return recovery;
     }
@@ -1264,6 +1291,9 @@ public final class IdentityTransferRunner {
         }
         if (item.pk() != null && item.pk().startsWith(ACCT)) {
             return item.pk().substring(ACCT.length());
+        }
+        if (item.pk() != null && item.pk().startsWith("REVOKE_PENDING#")) {
+            return item.pk().substring("REVOKE_PENDING#".length());
         }
         Object accountId = item.attribute("accountId");
         return accountId == null ? null : accountId.toString();

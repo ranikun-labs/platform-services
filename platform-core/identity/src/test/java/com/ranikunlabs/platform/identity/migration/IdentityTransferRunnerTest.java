@@ -230,10 +230,12 @@ class IdentityTransferRunnerTest {
         assertThat(target.store).isEqualTo(firstStore);
         assertThat(target.store).hasSize(17);
         // 완료 뒤 재실행은 이번 실행에서 0건을 읽지만, 누적 결과는 남아 있고 전환 가능으로 보지 않는다.
-        assertThat(rerun.report().processedThisRun()).isZero();
-        assertThat(rerun.report().results()).isEmpty();
-        assertThat(rerun.report().cumulative(Outcome.WRITTEN)).isEqualTo(3L);
-        assertThat(rerun.report().switchable()).isFalse();
+        assertThat(rerun.report().readFromStart()).isTrue();
+        assertThat(rerun.report().processedThisRun()).isEqualTo(3L);
+        assertThat(rerun.report().cumulative(Outcome.ALREADY_LOADED)).isEqualTo(3L);
+        assertThat(rerun.report().cumulative(Outcome.WRITTEN)).isZero();
+        // 끝까지 다시 비교했고 전부 이미 적재돼 있으므로 전환 가능이다. 이전 값(거짓)은 MINOR-4 결함을 고정하고 있었다.
+        assertThat(rerun.report().switchable()).isTrue();
     }
 
     @Test
@@ -488,7 +490,8 @@ class IdentityTransferRunnerTest {
         assertThat(resumed.report().switchable()).isFalse();
 
         RunResult completed = runner(revokedAnn, target, checkpoint).run(Options.write(VERSION));
-        assertThat(completed.report().processedThisRun()).isZero();
+        assertThat(completed.report().readFromStart()).isTrue();
+        assertThat(completed.report().processedThisRun()).isEqualTo(3L);
         assertThat(completed.report().cumulative(Outcome.BLOCKED)).isEqualTo(1L);
         assertThat(completed.report().switchable()).isFalse();
 
@@ -687,7 +690,7 @@ class IdentityTransferRunnerTest {
         RollbackReport applied = r.rollback(run.createdItems(), true);
         assertThat(applied.accountsTargeted()).isEqualTo(1);
         assertThat(applied.itemsTargeted()).isEqualTo(7);
-        assertThat(applied.checkpointCleared()).isTrue();
+        assertThat(applied.checkpointCleared()).isFalse();
         // 완료가 아니므로 실행 id는 남기고 위치만 처음으로 되돌린다(계약 3.2a, PR 215 MAJOR-2·MINOR-4).
         assertThat(checkpoint.saved.runIds()).containsExactly(run.report().runId());
         assertThat(checkpoint.saved.lastAccountId()).isEmpty();
@@ -758,8 +761,9 @@ class IdentityTransferRunnerTest {
         MemoryCheckpoint checkpoint = new MemoryCheckpoint();
         RunResult first = runner(source, target, checkpoint).run(Options.write(VERSION));
         Map<String, MigratedItem> before = new LinkedHashMap<>(target.store);
-        // 쓰기 실행은 끝나도 체크포인트를 비우지 않는다. 이 시험은 빈 상태에서 스캔 실패가 체크포인트를 건드리지 않음만 본다.
-        checkpoint.saved = null;
+        // NOTE 3: 끝까지 읽은 쓰기 실행이 남긴 체크포인트를 둔 상태에서 스캔이 실패하면 같은 객체가 그대로여야 한다.
+        assertThat(checkpoint.saved).isNotNull();
+        assertThat(checkpoint.saved.runIds()).contains(first.report().runId());
         Checkpoint beforeCp = checkpoint.saved;
         target.failScanAt = 1; // 되돌리기는 계정 묶음을 한 번 읽는다. 그 읽기가 실패하면 아무것도 지우지 않는다.
 
@@ -772,8 +776,8 @@ class IdentityTransferRunnerTest {
 
         target.failScanAt = -1;
         RunResult again = runner(source, target, checkpoint).run(Options.write(VERSION));
-        assertThat(again.report().resumed()).isFalse();
         assertThat(again.report().readFromStart()).isTrue();
+        assertThat(again.report().processedThisRun()).isEqualTo(3L);
         assertThat(outcomeOf(again, ANN)).isEqualTo(Outcome.ALREADY_LOADED);
         assertThat(outcomeOf(again, BOB)).isEqualTo(Outcome.ALREADY_LOADED);
         assertThat(outcomeOf(again, CAROL)).isEqualTo(Outcome.ALREADY_LOADED);
@@ -1399,6 +1403,12 @@ class IdentityTransferRunnerTest {
                     ids.add(item.pk());
                 } else if (item.pk() != null && item.pk().startsWith("ACCT#")) {
                     ids.add(item.pk().substring("ACCT#".length()));
+                } else if (item.pk() != null && item.pk().startsWith("REVOKE_PENDING#")) {
+                    // 실제 대상과 같다: 키나 문자열 속성에 나오는 계정 UUID마다 그 계정 묶음이 생긴다.
+                    ids.add(item.pk().substring("REVOKE_PENDING#".length()));
+                }
+                if (item.attribute("accountId") instanceof String id && !id.isBlank()) {
+                    ids.add(id);
                 }
             }
             return ids;
@@ -2529,4 +2539,173 @@ class IdentityTransferRunnerTest {
         assertThat(report.reasons()).contains("MARKER_OUTSIDE_LIST");
         assertThat(target.store.values().stream().anyMatch(i -> first.equals(i.attribute("xferRunId")))).isTrue();
     }
+
+    // ---- RPL-565 PR 215 재검수 (커밋 A): MINOR-1~4, NOTE 3, 전용 시험 ----
+
+    @Test
+    void a_minor1_revokePendingOfUnrelatedAccountDoesNotBlockWholeRollback() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        MigratedItem pending = identityItem("REVOKE_PENDING#" + UNRELATED, Map.of("createdAt", 1L));
+        target.store.put(key(pending), pending);
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(), source, true);
+
+        assertThat(report.complete()).isTrue();
+        assertThat(report.reasons()).isEmpty();
+        assertThat(target.store.values()).containsExactly(pending);
+    }
+
+    @Test
+    void a_minor1_revokePendingOfSourceAccountStillBlocksWholeRollback() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        MigratedItem pending = identityItem("REVOKE_PENDING#" + BOB, Map.of("createdAt", 1L));
+        target.store.put(key(pending), pending);
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(), source, true);
+
+        assertThat(report.complete()).isFalse();
+        assertThat(report.reasons()).contains("ACCOUNT_ITEMS_LEFT");
+        assertThat(target.store.values()).contains(pending);
+    }
+
+    @Test
+    void a_minor2_unconvertibleSourceAccountIsReportedAsSourceUnconvertibleNotUnverifiable() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        // 원천의 CAROL이 미매핑 상태라 변환이 거부된다. 한 번도 쓰이지 않은 계정이다.
+        Snapshot broken = replaceAccount(source, new AccountRow(CAROL, "WITHDRAWN", CAROL_EMAIL,
+                1_700_000_250_000_000L, 1_700_000_250_000_000L, 2L, null));
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(broken, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(), broken, true);
+
+        assertThat(report.complete()).isFalse();
+        assertThat(report.reasons()).contains("SOURCE_UNCONVERTIBLE");
+        assertThat(report.reasons()).doesNotContain("UNVERIFIABLE");
+    }
+
+    @Test
+    void a_minor3_checkpointClearedIsTrueOnlyWhenTheCheckpointWasActuallyCleared() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        RunResult run = runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.saved = new Checkpoint("", 0L, VERSION, Map.of(), "memory-source", target.targetIdentity(),
+                List.of(runIdOf(run), "other-run"));
+        MemoryCheckpoint incomplete = checkpoint;
+        target.store.put(key(target.get(Table.ACCOUNT_STATUS, BOB.toString(), null).orElseThrow()),
+                target.get(Table.ACCOUNT_STATUS, BOB.toString(), null).orElseThrow().with("version", 5L));
+
+        RollbackReport partial = runner(source, target, incomplete).rollback(run.createdItems(), true);
+        assertThat(partial.complete()).isFalse();
+        assertThat(partial.checkpointCleared()).isFalse();
+        assertThat(incomplete.saved.runIds()).contains(runIdOf(run));
+
+        MemoryCheckpoint only = new MemoryCheckpoint();
+        MemoryTarget clean = new MemoryTarget();
+        RunResult cleanRun = runner(source, clean, new MemoryCheckpoint()).run(Options.write(VERSION));
+        only.saved = new Checkpoint("", 0L, VERSION, Map.of(), "memory-source", clean.targetIdentity(),
+                List.of(runIdOf(cleanRun)));
+        RollbackReport done = runner(source, clean, only).rollback(cleanRun.createdItems(), true);
+        assertThat(done.complete()).isTrue();
+        assertThat(done.checkpointCleared()).isTrue();
+        assertThat(only.saved).isNull();
+    }
+
+    @Test
+    void a_minor4_writeRunAfterACompletedRunStartsFromTheBeginningAndReadsEverything() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        RunResult first = runner(source, target, checkpoint).run(Options.write(VERSION));
+        assertThat(checkpoint.saved).isNotNull();
+        assertThat(checkpoint.saved.runIds()).contains(runIdOf(first));
+
+        RunResult second = runner(source, target, checkpoint).run(Options.write(VERSION));
+
+        assertThat(second.report().readFromStart()).isTrue();
+        assertThat(second.report().cumulative(Outcome.ALREADY_LOADED)).isEqualTo(3L);
+        assertThat(second.report().complete()).isTrue();
+        assertThat(checkpoint.saved.runIds()).contains(runIdOf(first), second.report().runId());
+    }
+
+    @Test
+    void a_minor4_interruptedRunStillResumesFromItsPosition() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        target.failWriteAt = 2;
+        assertThatThrownBy(() -> runner(source, target, checkpoint).run(Options.write(VERSION)))
+                .isInstanceOf(TransferException.class);
+        assertThat(checkpoint.saved.lastAccountId()).isNotEmpty();
+        target.failWriteAt = -1;
+
+        RunResult resumed = runner(source, target, checkpoint).run(Options.write(VERSION));
+
+        assertThat(resumed.report().readFromStart()).isFalse();
+        assertThat(resumed.report().resumed()).isTrue();
+        assertThat(resumed.report().complete()).isTrue();
+    }
+
+    @Test
+    void a_scanFailureKeepsAnEndCursorCheckpointUnchanged() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        RunResult run = runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.saved = new Checkpoint(CAROL.toString(), 3L, VERSION, Map.of("READ_ACCOUNT", 3L),
+                "memory-source", target.targetIdentity(), List.of(runIdOf(run)));
+        Checkpoint before = checkpoint.saved;
+        target.failScanAt = 1;
+
+        assertThatThrownBy(() -> runner(source, target, checkpoint).rollback(run.createdItems(), true))
+                .isInstanceOf(TransferException.class);
+        assertThat(checkpoint.saved).isSameAs(before);
+    }
+
+    @Test
+    void a_runMarkerLeftOnAnUnrelatedItemIsReportedAsRunMarkerLeft() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        MigratedItem stray = identityItem("OTHER#STRAY", Map.of("accountId", UNRELATED.toString(), "xferRunId", runId));
+        target.store.put(key(stray), stray);
+
+        IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
+                List.of(runId), List.of(), source, true);
+
+        assertThat(report.complete()).isFalse();
+        assertThat(report.reasons()).contains("RUN_MARKER_LEFT");
+        assertThat(target.store.values()).contains(stray);
+    }
+
+    @Test
+    void a_writeRunAfterASkippedAccountRestartsFromTheBeginningAndDoesNotReportComplete() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.saved = new Checkpoint("", 0L, VERSION, Map.of(), "memory-source", target.targetIdentity(),
+                List.of(runId));
+        MigratedItem bobStatus = target.get(Table.ACCOUNT_STATUS, BOB.toString(), null).orElseThrow();
+        target.store.put(key(bobStatus), bobStatus.with("version", 5L));
+        IdentityTransferRunner.WholeRollbackReport rolled = wholeOperator(runner(source, target, checkpoint),
+                List.of(runId), List.of(), source, true);
+        assertThat(rolled.complete()).isFalse();
+
+        RunResult again = runner(source, target, checkpoint).run(Options.write(VERSION));
+
+        assertThat(again.report().readFromStart()).isTrue();
+        assertThat(outcomeOf(again, ANN)).isEqualTo(Outcome.WRITTEN);
+        assertThat(outcomeOf(again, CAROL)).isEqualTo(Outcome.WRITTEN);
+        assertThat(again.report().complete()).isFalse();
+    }
+
 }
