@@ -995,12 +995,10 @@ class IdentityTransferDynamoLocalTest {
         assertThat(base.scanAccountGroups()).isEmpty();
 
         // 같은 입력으로 다시 해도 같은 판정이다.
-        // 되돌림이 끝난 목록은 다시 쓰지 못한다(NOTE G). 거절하고 아무것도 지우지 않는다.
-        int before = base.scanAccountGroups().size();
-        assertThatThrownBy(() -> runner(new MemorySource(source), base, new MemoryCheckpoint())
-                .rollbackAllRuns(ids, firstRunCheck(List.of()), new MemorySource(source), 2, true, true))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThat(base.scanAccountGroups()).hasSize(before);
+        IdentityTransferRunner.WholeRollbackReport again = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .rollbackAllRuns(ids, firstRunCheck(List.of()), new MemorySource(source), 2, true, true);
+        assertThat(again.complete()).isTrue();
+        assertThat(again.rollback().accountsTargeted()).isZero();
     }
 
     @Test
@@ -1076,14 +1074,12 @@ class IdentityTransferDynamoLocalTest {
         assertThatThrownBy(() -> new IdentityTransferRunner(TransferTestFixtures.KEYER, new MemorySource(source),
                 hookedTarget, checkpoint).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())))
                 .isInstanceOf(TransferException.class);
-        String first = checkpoint.saved.runIds().get(0);
         IdentityTransferRunner.RunResult resumed = runner(new MemorySource(source), base, checkpoint)
                 .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
         String second = resumed.report().runId();
 
-        // 첫 실행 목록을 저장한 것은 첫 실행이므로 되돌리기 목록에 첫 실행 id를 넣는다. 두 번째 실행 표지는 남는다.
         IdentityTransferRunner.WholeRollbackReport report = runner(new MemorySource(source), base, new MemoryCheckpoint())
-                .rollbackAllRuns(List.of(first), firstRunCheck(MemoryCheckpoint.storedFirstRunCopies(List.of(first))), new MemorySource(source), 2, true, true);
+                .rollbackAllRuns(List.of(second), firstRunCheck(MemoryCheckpoint.storedFirstRunCopies(List.of(second))), new MemorySource(source), 2, true, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("MARKER_OUTSIDE_LIST");

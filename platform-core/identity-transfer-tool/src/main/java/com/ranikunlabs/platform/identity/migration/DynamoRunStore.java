@@ -15,28 +15,32 @@ import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.UUID;
 
 /**
- * 실행 기록, 적재 전 목록, 체크포인트, 실행 잠금을 한 테이블에 저장한다(G-2). 이관 대상 두 테이블과 같은 테이블은 거절한다.
+ * 실행 기록, 적재 전 목록, 체크포인트, 실행 잠금, 실행 id 색인을 한 테이블에 저장한다(G-2). 이관 대상 두 테이블과 같은 이름은 거절한다.
  *
  * <p>항목 구성(pk, sk):
  * <ul>
- *   <li>{@code CHECKPOINT / CURSOR}: 체크포인트. 저장할 때마다 {@code ver}가 1 오르고, 읽은 {@code ver}가 그대로일 때만 쓴다.</li>
- *   <li>{@code LOCK / RUN}: 실행 잠금. 소유자 실행 id가 들어간다. 자동 만료는 없다. 정상 종료나 실행 중 예외에서만 풀린다.
- *       프로세스가 죽어 남은 잠금은 {@link #releaseRunLock}을 명시적으로 불러야 풀린다.</li>
- *   <li>{@code RUN#id / RECORD}: 실행 기록(첫 실행 여부, 목록 조각 수, 사본 수, 종료, 끝 도달, 되돌림 표시, 결과 건수).</li>
- *   <li>{@code RUN#id / LIST#nnnnnn}: 적재 전 목록 조각. 조각마다 {@code chunkSize}개 이하의 사본 행을 담는다(400KB 한도 안).</li>
+ *   <li>{@code CHECKPOINT / CURSOR}: 체크포인트. 저장마다 {@code ver}가 1 오르고, 읽은 {@code ver}일 때만 쓴다.</li>
+ *   <li>{@code LOCK / RUN}: 실행 잠금(소유자). 자동 만료가 없다. 정상 종료, 실행 중 예외, 되돌리기 종료에서 풀린다.
+ *       죽은 프로세스의 잠금은 운영자가 {@link #releaseRunLock}으로 명시 해제한다.</li>
+ *   <li>{@code RUN#id / RECORD}: 실행 기록(첫 실행 여부, 첫 실행 id, 시작·종료 시각, 목록 조각 수, 사본 수, 결과 건수,
+ *       되돌림 집합·시각·결과 건수).</li>
+ *   <li>{@code RUN#id / LIST#nnnnnn}: 적재 전 목록 조각. 조각당 {@code chunkSize}건 이하.</li>
+ *   <li>{@code INDEX / RUNS}: 실행 id 집합(string set). {@code ADD}로 갱신하므로 동시에 써도 id를 잃지 않는다.</li>
  * </ul>
  *
- * <p>저장하는 값은 계정 번호와 다섯 값뿐이다. 이메일, 해시, 로그인 ID, 외부 식별자는 쓰지 않는다. 예외 메시지도 종류만 담는다.
- * 모든 쓰기는 {@code writeId}를 붙인다. 응답이 유실되면 강한 일관성 읽기로 {@code writeId}를 확인하고, 없으면 멈춘다(다시 쓰지 않는다).
+ * <p>저장하는 값은 계정 번호와 다섯 값뿐이다. 이메일, 해시, 로그인 ID, 외부 식별자는 쓰지 않는다. 예외 메시지에는 종류만 담는다.
+ * 모든 쓰기는 {@code writeId}를 붙인다. 조건 실패나 응답 유실이 와도 {@code writeId}를 강한 일관성으로 읽어 자기 쓰기면 진행하고,
+ * 아니면 멈춘다. 같은 내용을 다시 쓰지 않는다.
  */
 public final class DynamoRunStore implements RunStore {
 
@@ -48,6 +52,8 @@ public final class DynamoRunStore implements RunStore {
     private static final String CHECKPOINT_SK = "CURSOR";
     private static final String LOCK_PK = "LOCK";
     private static final String LOCK_SK = "RUN";
+    private static final String INDEX_PK = "INDEX";
+    private static final String INDEX_SK = "RUNS";
     private static final String RUN_PREFIX = "RUN#";
     private static final String RECORD_SK = "RECORD";
     private static final String LIST_PREFIX = "LIST#";
@@ -65,8 +71,8 @@ public final class DynamoRunStore implements RunStore {
     }
 
     DynamoRunStore(DynamoDbClient client, String table, String identityTable, String statusTable, int chunkSize) {
-        this.client = java.util.Objects.requireNonNull(client, "client");
-        this.table = java.util.Objects.requireNonNull(table, "table");
+        this.client = Objects.requireNonNull(client, "client");
+        this.table = Objects.requireNonNull(table, "table");
         if (table.isBlank()) {
             throw new IllegalArgumentException("실행 기록 테이블 이름이 비었다");
         }
@@ -133,103 +139,90 @@ public final class DynamoRunStore implements RunStore {
     }
 
     @Override
-    public void beginRun(String runId, boolean firstRun, List<MigratedItem> preloadCopies) {
-        acquireLock(runId);
+    public void acquireRunLock(String owner) {
+        String writeId = UUID.randomUUID().toString();
+        Map<String, AttributeValue> lock = new HashMap<>(key(LOCK_PK, LOCK_SK));
+        lock.put("owner", s(owner));
+        lock.put(WRITE_ID, s(writeId));
+        PutItemRequest request = PutItemRequest.builder().tableName(table).item(lock)
+                .conditionExpression("attribute_not_exists(#pk)").expressionAttributeNames(Map.of("#pk", PK)).build();
+        putOnce(request, writeId, LOCK_PK, LOCK_SK, "다른 실행이나 되돌리기가 잠금을 잡고 있다. 대상 쓰기 전에 멈춘다");
+    }
+
+    @Override
+    public void releaseRunLock(String owner) {
         try {
-            List<List<MigratedItem>> chunks = partition(preloadCopies, chunkSize);
-            for (int i = 0; i < chunks.size(); i++) {
-                Map<String, AttributeValue> chunk = new HashMap<>(key(RUN_PREFIX + runId, LIST_PREFIX + pad(i)));
-                chunk.put("copies", AttributeValue.builder().l(chunks.get(i).stream().map(DynamoRunStore::copyAttribute).toList()).build());
-                client.putItem(PutItemRequest.builder().tableName(table).item(chunk).build());
-            }
-            String writeId = UUID.randomUUID().toString();
-            Map<String, AttributeValue> record = new HashMap<>(key(RUN_PREFIX + runId, RECORD_SK));
-            record.put(WRITE_ID, s(writeId));
-            record.put("firstRun", AttributeValue.builder().bool(firstRun).build());
-            record.put("chunks", n(chunks.size()));
-            record.put("copies", n(preloadCopies.size()));
-            record.put("rolledBack", AttributeValue.builder().bool(false).build());
-            record.put("reachedEnd", AttributeValue.builder().bool(false).build());
-            PutItemRequest request = PutItemRequest.builder().tableName(table).item(record)
-                    .conditionExpression("attribute_not_exists(#pk)").expressionAttributeNames(Map.of("#pk", PK)).build();
-            putOnce(request, writeId, RUN_PREFIX + runId, RECORD_SK, "실행 기록이 이미 있다. 거절한다");
-        } catch (RuntimeException e) {
-            releaseRunLockQuietly(runId, e);
-            throw e;
+            client.deleteItem(DeleteItemRequest.builder().tableName(table).key(key(LOCK_PK, LOCK_SK))
+                    .conditionExpression("#owner = :owner").expressionAttributeNames(Map.of("#owner", "owner"))
+                    .expressionAttributeValues(Map.of(":owner", s(owner))).build());
+        } catch (ConditionalCheckFailedException notOwner) {
+            // 이 소유자의 잠금이 아니다. 아무것도 풀지 않는다.
         }
+    }
+
+    @Override
+    public void beginRun(String runId, boolean firstRun, String firstRunId, List<MigratedItem> preloadCopies) {
+        List<List<MigratedItem>> chunks = partition(preloadCopies, chunkSize);
+        for (int i = 0; i < chunks.size(); i++) {
+            Map<String, AttributeValue> chunk = new HashMap<>(key(RUN_PREFIX + runId, LIST_PREFIX + pad(i)));
+            chunk.put("copies", AttributeValue.builder().l(chunks.get(i).stream().map(DynamoRunStore::copyAttribute).toList()).build());
+            client.putItem(PutItemRequest.builder().tableName(table).item(chunk).build());
+        }
+        String writeId = UUID.randomUUID().toString();
+        Map<String, AttributeValue> record = new HashMap<>(key(RUN_PREFIX + runId, RECORD_SK));
+        record.put(WRITE_ID, s(writeId));
+        record.put("firstRun", AttributeValue.builder().bool(firstRun).build());
+        record.put("firstRunId", s(firstRunId));
+        record.put("startedAt", n(System.currentTimeMillis()));
+        record.put("chunks", n(chunks.size()));
+        record.put("copies", n(preloadCopies.size()));
+        record.put("reachedEnd", AttributeValue.builder().bool(false).build());
+        PutItemRequest request = PutItemRequest.builder().tableName(table).item(record)
+                .conditionExpression("attribute_not_exists(#pk)").expressionAttributeNames(Map.of("#pk", PK)).build();
+        putOnce(request, writeId, RUN_PREFIX + runId, RECORD_SK, "실행 기록이 이미 있다. 거절한다");
+        addToIndex(runId);
     }
 
     @Override
     public void endRun(String runId, Map<String, Long> runCounts) {
         client.updateItem(UpdateItemRequest.builder().tableName(table).key(key(RUN_PREFIX + runId, RECORD_SK))
-                .updateExpression("SET endedCounts = :counts")
+                .updateExpression("SET endedCounts = :counts, endedAt = :at")
                 .conditionExpression("attribute_exists(#pk)").expressionAttributeNames(Map.of("#pk", PK))
-                .expressionAttributeValues(Map.of(":counts", countsAttribute(runCounts))).build());
+                .expressionAttributeValues(Map.of(":counts", countsAttribute(runCounts), ":at", n(System.currentTimeMillis())))
+                .build());
         releaseRunLock(runId);
     }
 
     @Override
-    public void releaseRunLock(String runId) {
-        try {
-            client.deleteItem(DeleteItemRequest.builder().tableName(table).key(key(LOCK_PK, LOCK_SK))
-                    .conditionExpression("#owner = :runId").expressionAttributeNames(Map.of("#owner", "owner"))
-                    .expressionAttributeValues(Map.of(":runId", s(runId))).build());
-        } catch (ConditionalCheckFailedException notOwner) {
-            // 이 실행의 잠금이 아니다. 아무것도 풀지 않는다.
+    public RunInfo runInfo(String runId) {
+        Map<String, AttributeValue> record = get(RUN_PREFIX + runId, RECORD_SK);
+        if (record.isEmpty()) {
+            return null;
         }
+        Optional<List<MigratedItem>> list = loadList(runId, record);
+        String firstId = stringOrNull(record, "firstRunId");
+        return new RunInfo(bool(record, "firstRun"), firstId == null ? runId : firstId,
+                list.orElse(List.of()), list.isPresent(), stringOrNull(record, "rollbackGroup"));
     }
 
     @Override
-    public Optional<List<MigratedItem>> firstRunPreload(List<String> runIds) {
-        List<String> firsts = new ArrayList<>();
-        for (String id : runIds) {
-            Map<String, AttributeValue> record = get(RUN_PREFIX + id, RECORD_SK);
-            if (!record.isEmpty() && bool(record, "firstRun") && !bool(record, "rolledBack")) {
-                firsts.add(id);
-            }
-        }
-        if (firsts.size() != 1) {
-            return Optional.empty();
-        }
-        String id = firsts.get(0);
-        Map<String, AttributeValue> record = get(RUN_PREFIX + id, RECORD_SK);
-        List<Map<String, AttributeValue>> chunks = new ArrayList<>();
-        Map<String, AttributeValue> values = Map.of(":pk", s(RUN_PREFIX + id), ":prefix", s(LIST_PREFIX));
-        Map<String, AttributeValue> startKey = null;
-        do {
-            QueryRequest.Builder query = QueryRequest.builder().tableName(table).consistentRead(true)
-                    .keyConditionExpression("#pk = :pk AND begins_with(#sk, :prefix)")
-                    .expressionAttributeNames(Map.of("#pk", PK, "#sk", SK)).expressionAttributeValues(values);
-            if (startKey != null) {
-                query.exclusiveStartKey(startKey);
-            }
-            var page = client.query(query.build());
-            page.items().forEach(chunks::add);
-            startKey = page.hasLastEvaluatedKey() ? page.lastEvaluatedKey() : null;
-        } while (startKey != null);
-        chunks.sort(Comparator.comparing(c -> string(c, SK)));
-        if (chunks.size() != number(record, "chunks")) {
-            return Optional.empty();
-        }
-        List<MigratedItem> copies = new ArrayList<>();
-        for (Map<String, AttributeValue> chunk : chunks) {
-            for (AttributeValue copy : chunk.get("copies").l()) {
-                copies.add(fromCopyAttribute(copy));
-            }
-        }
-        if (copies.size() != number(record, "copies")) {
-            return Optional.empty();
-        }
-        return Optional.of(List.copyOf(copies));
+    public List<String> indexedRunIds() {
+        Map<String, AttributeValue> index = get(INDEX_PK, INDEX_SK);
+        AttributeValue ids = index.get("runIds");
+        return ids == null ? List.of() : List.copyOf(ids.ss());
     }
 
     @Override
-    public void markRolledBack(List<String> runIds) {
+    public void markRolledBack(List<String> runIds, Map<String, Long> rollbackCounts) {
+        String group = String.join(",", runIds.stream().sorted().toList());
+        long now = System.currentTimeMillis();
         for (String id : runIds) {
             client.updateItem(UpdateItemRequest.builder().tableName(table).key(key(RUN_PREFIX + id, RECORD_SK))
-                    .updateExpression("SET rolledBack = :t").conditionExpression("attribute_exists(#pk)")
-                    .expressionAttributeNames(Map.of("#pk", PK))
-                    .expressionAttributeValues(Map.of(":t", AttributeValue.builder().bool(true).build())).build());
+                    .updateExpression("SET rollbackGroup = :group, rolledAt = :at, rollbackCounts = :counts")
+                    .conditionExpression("attribute_exists(#pk)").expressionAttributeNames(Map.of("#pk", PK))
+                    .expressionAttributeValues(Map.of(":group", s(group), ":at", n(now),
+                            ":counts", countsAttribute(rollbackCounts)))
+                    .build());
         }
     }
 
@@ -247,41 +240,66 @@ public final class DynamoRunStore implements RunStore {
         return !record.isEmpty() && bool(record, "reachedEnd");
     }
 
-    /** 잠금을 잡는다. 이미 다른 실행이 잡고 있으면 대상 쓰기 전에 멈춘다. */
-    private void acquireLock(String runId) {
-        String writeId = UUID.randomUUID().toString();
-        Map<String, AttributeValue> lock = new HashMap<>(key(LOCK_PK, LOCK_SK));
-        lock.put("owner", s(runId));
-        lock.put(WRITE_ID, s(writeId));
-        PutItemRequest request = PutItemRequest.builder().tableName(table).item(lock)
-                .conditionExpression("attribute_not_exists(#pk)").expressionAttributeNames(Map.of("#pk", PK)).build();
-        putOnce(request, writeId, LOCK_PK, LOCK_SK, "다른 실행이 잠금을 잡고 있다. 대상 쓰기 전에 멈춘다");
-    }
-
-    private void releaseRunLockQuietly(String runId, RuntimeException failure) {
+    /** 색인에 id를 더한다. 응답이 유실되면 강한 일관성으로 확인하고, 없으면 실패로 멈춘다. 같은 값을 두 번 더해도 같다. */
+    private void addToIndex(String runId) {
         try {
-            releaseRunLock(runId);
-        } catch (RuntimeException suppressed) {
-            failure.addSuppressed(suppressed);
+            client.updateItem(UpdateItemRequest.builder().tableName(table).key(key(INDEX_PK, INDEX_SK))
+                    .updateExpression("ADD runIds :id").expressionAttributeValues(Map.of(":id", AttributeValue.builder().ss(runId).build()))
+                    .build());
+        } catch (SdkException e) {
+            if (!indexedRunIds().contains(runId)) {
+                throw new IllegalStateException("실행 색인 저장 응답이 유실됐고 저장되지 않았다. 다시 쓰지 않는다", e);
+            }
         }
     }
 
-    /**
-     * 쓰기를 한 번 보낸다. 조건 실패는 {@code conflict} 메시지의 예외다. 응답이 유실되면 강한 일관성으로 읽어
-     * {@code writeId}가 있으면 저장된 것이고, 없으면 저장되지 않은 것이다. 어느 쪽이든 다시 쓰지 않는다.
-     */
+    /** 쓰기를 한 번 보낸다. 조건 실패 또는 응답 유실에서도 {@code writeId}가 자기 것이면 저장된 것으로 본다(SDK 자동 재시도 포함). */
     private void putOnce(PutItemRequest request, String writeId, String pk, String sk, String conflict) {
         try {
             client.putItem(request);
         } catch (ConditionalCheckFailedException e) {
+            if (writeId.equals(stringOrNull(get(pk, sk), WRITE_ID))) {
+                return;
+            }
             throw new IllegalStateException(conflict, e);
         } catch (SdkException e) {
-            Map<String, AttributeValue> now = get(pk, sk);
-            if (writeId.equals(stringOrNull(now, WRITE_ID))) {
+            if (writeId.equals(stringOrNull(get(pk, sk), WRITE_ID))) {
                 return;
             }
             throw new IllegalStateException("저장 응답이 유실됐고 저장되지 않았다. 다시 쓰지 않는다", e);
         }
+    }
+
+    /** 실행의 목록 조각을 모두 읽어 조각 수와 사본 수가 기록과 맞을 때만 돌려준다. 맞지 않으면 empty다. */
+    private Optional<List<MigratedItem>> loadList(String runId, Map<String, AttributeValue> record) {
+        List<Map<String, AttributeValue>> chunks = new ArrayList<>();
+        Map<String, AttributeValue> startKey = null;
+        do {
+            QueryRequest.Builder query = QueryRequest.builder().tableName(table).consistentRead(true)
+                    .keyConditionExpression("#pk = :pk AND begins_with(#sk, :prefix)")
+                    .expressionAttributeNames(Map.of("#pk", PK, "#sk", SK))
+                    .expressionAttributeValues(Map.of(":pk", s(RUN_PREFIX + runId), ":prefix", s(LIST_PREFIX)));
+            if (startKey != null) {
+                query.exclusiveStartKey(startKey);
+            }
+            var page = client.query(query.build());
+            chunks.addAll(page.items());
+            startKey = page.hasLastEvaluatedKey() ? page.lastEvaluatedKey() : null;
+        } while (startKey != null);
+        chunks.sort((a, b) -> string(a, SK).compareTo(string(b, SK)));
+        if (chunks.size() != number(record, "chunks")) {
+            return Optional.empty();
+        }
+        List<MigratedItem> copies = new ArrayList<>();
+        for (Map<String, AttributeValue> chunk : chunks) {
+            for (AttributeValue copy : chunk.get("copies").l()) {
+                copies.add(fromCopyAttribute(copy));
+            }
+        }
+        if (copies.size() != number(record, "copies")) {
+            return Optional.empty();
+        }
+        return Optional.of(List.copyOf(copies));
     }
 
     private Map<String, AttributeValue> get(String pk, String sk) {
@@ -330,7 +348,7 @@ public final class DynamoRunStore implements RunStore {
 
     private static AttributeValue countsAttribute(Map<String, Long> counts) {
         Map<String, AttributeValue> out = new LinkedHashMap<>();
-        counts.forEach((k, v) -> out.put(k, n(v)));
+        new TreeMap<>(counts).forEach((k, v) -> out.put(k, n(v)));
         return AttributeValue.builder().m(out).build();
     }
 
