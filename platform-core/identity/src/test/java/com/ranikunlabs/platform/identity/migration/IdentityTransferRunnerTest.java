@@ -282,7 +282,9 @@ class IdentityTransferRunnerTest {
 
         // 계정 3개는 모두 쓰이지만, 원천은 자격 증명 4개를 알린다. 종류별 읽기 개수가 맞지 않으므로 완료가 아니다.
         MemoryTarget target = new MemoryTarget();
-        RunResult short_ = new IdentityTransferRunner(KEYER, new TotalsOverride(source, new SourceTotals(3, 4, 1)),
+        // 점검의 두 번 읽기(0, 1)는 맞고, 실행이 읽는 총수(2, 3)는 자격 증명 4개다. 실행 판정의 원래 장면을 보존한다.
+        RunResult short_ = new IdentityTransferRunner(KEYER, new SequenceTotals(source, List.of(
+                new SourceTotals(3, 3, 1), new SourceTotals(3, 3, 1), new SourceTotals(3, 4, 1))),
                 target, new MemoryCheckpoint()).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
         assertThat(short_.report().count(Outcome.WRITTEN)).isEqualTo(3);
         assertThat(short_.report().complete()).isFalse();
@@ -293,7 +295,9 @@ class IdentityTransferRunnerTest {
     void t13_sourceChangedDuringRunIsNotComplete() {
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();
-        TotalsOverride changing = new TotalsOverride(source, new SourceTotals(3, 3, 1), new SourceTotals(4, 3, 1));
+        // 점검의 두 번 읽기(0, 1)는 같게 두고, 실행의 시작·끝(2, 3)이 달라지게 한다.
+        SequenceTotals changing = new SequenceTotals(source, List.of(new SourceTotals(3, 3, 1),
+                new SourceTotals(3, 3, 1), new SourceTotals(3, 3, 1), new SourceTotals(4, 3, 1)));
 
         RunResult result = new IdentityTransferRunner(KEYER, changing, target, new MemoryCheckpoint())
                 .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
@@ -468,6 +472,35 @@ class IdentityTransferRunnerTest {
 
     @Test
     void t8_blockedAndRejectedAccountsSurviveInterruptionAndResume() {
+        // 처음부터(빈 대상) 시작한다. 폐기된 원천 계정은 쓸 항목이 없이 REJECTED가 된다(REVOCATION_UNMAPPED).
+        Snapshot source = replaceAccount(sample(),
+                new AccountRow(ANN, "ACTIVE", ANN_EMAIL, ANN_CREATED_MICROS, 1_700_000_100_000_000L, 0L, "REVOKED"));
+        // 기준: 중단 없이 한 번에 끝낸 실행의 누적 결과. 중단 뒤 이어 한 결과가 여기와 같아야 한다.
+        RunResult clean = runner(source, new MemoryTarget(), new MemoryCheckpoint())
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+        assertThat(clean.report().cumulative(Outcome.REJECTED) + clean.report().cumulative(Outcome.BLOCKED))
+                .isGreaterThan(0L);
+
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        target.failWriteAt = 2;
+        assertThatThrownBy(() -> runner(source, target, checkpoint)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())))
+                .isInstanceOf(TransferException.class);
+        assertThat(checkpoint.saved.counts()).containsEntry("REJECTED", clean.report().cumulative(Outcome.REJECTED));
+
+        target.failWriteAt = -1;
+        RunResult resumed = runner(source, target, checkpoint)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+        assertThat(resumed.report().resumed()).isTrue();
+        for (Outcome outcome : List.of(Outcome.BLOCKED, Outcome.REJECTED, Outcome.WRITTEN)) {
+            assertThat(resumed.report().cumulative(outcome)).isEqualTo(clean.report().cumulative(outcome));
+        }
+        assertThat(resumed.report().complete()).isEqualTo(clean.report().complete());
+    }
+
+    @Test
+    void t8_seededAccountOverlapIsRefusedBeforeWrite() {
         Snapshot source = sample();
         Snapshot revokedAnn = replaceAccount(source,
                 new AccountRow(ANN, "ACTIVE", ANN_EMAIL, ANN_CREATED_MICROS, 1_700_000_100_000_000L, 0L, "REVOKED"));
@@ -1272,6 +1305,75 @@ class IdentityTransferRunnerTest {
     }
 
     /** 원천 총수만 바꿔 보이는 래퍼. 첫 호출은 {@code start}, 이후 호출은 {@code end}를 준다(없으면 start). */
+    /** 원천 총수를 알 수 없는 원천. 실행기는 총수가 없으면 완료로 보지 않는다. */
+    static final class UnknownTotals implements Source {
+        private final Source delegate;
+
+        UnknownTotals(Snapshot all) {
+            this.delegate = new MemorySource(all);
+        }
+
+        @Override
+        public String sourceIdentity() {
+            return delegate.sourceIdentity();
+        }
+
+        @Override
+        public Snapshot readPage(String afterAccountId, int limit) {
+            return delegate.readPage(afterAccountId, limit);
+        }
+
+        @Override
+        public Optional<SourceTotals> declaredTotals() {
+            return Optional.empty();
+        }
+    }
+
+    private static IdentityTransferRunner runnerOver(Source source, MemoryTarget target, MemoryCheckpoint checkpoint) {
+        return new IdentityTransferRunner(KEYER, source, target, checkpoint);
+    }
+
+    private static IdentityTransferRunner.WholeRollbackReport wholeRollback(IdentityTransferRunner runner,
+                                                                           List<String> ids,
+                                                                           IdentityTransferRunner.PreloadCheck preload,
+                                                                           Snapshot source, boolean apply) {
+        return runner.rollbackAllRuns(ids, preload, new MemorySource(source), 2, apply, true);
+    }
+
+    /** 테스트용 첫 실행 목록. 되돌리기는 점검 보고서를 보지 않으므로 빈 보고서를 쓴다. 실제 점검 결과는 preloadCheck로 받는다. */
+    private static IdentityTransferRunner.PreloadCheck firstRunCheck(List<MigratedItem> copies) {
+        return new IdentityTransferRunner.PreloadCheck(new IdentityTransferRunner.PreloadCheckReport(
+                false, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, List.of()), copies, true);
+    }
+
+    /** 원천 총수를 호출 순서대로 돌려준다(마지막 값은 반복). 적재 전 점검의 두 번 읽기와 실행의 두 번 읽기를 따로 정한다. */
+    static final class SequenceTotals implements Source {
+        private final Source delegate;
+        private final List<SourceTotals> totals;
+        private int calls;
+
+        SequenceTotals(Snapshot all, List<SourceTotals> totals) {
+            this.delegate = new MemorySource(all);
+            this.totals = List.copyOf(totals);
+        }
+
+        @Override
+        public String sourceIdentity() {
+            return delegate.sourceIdentity();
+        }
+
+        @Override
+        public Snapshot readPage(String afterAccountId, int limit) {
+            return delegate.readPage(afterAccountId, limit);
+        }
+
+        @Override
+        public Optional<SourceTotals> declaredTotals() {
+            int index = Math.min(calls++, totals.size() - 1);
+            return Optional.of(totals.get(index));
+        }
+    }
+
     static final class TotalsOverride implements Source {
         @Override
         public String sourceIdentity() {
@@ -1976,7 +2078,7 @@ class IdentityTransferRunnerTest {
     private static IdentityTransferRunner.WholeRollbackReport wholeRollback(IdentityTransferRunner runner,
                                                                            List<String> ids, List<MigratedItem> copies,
                                                                            Snapshot source, boolean apply) {
-        return runner.rollbackAllRuns(ids, copies, new MemorySource(source), 2, apply, true);
+        return runner.rollbackAllRuns(ids, firstRunCheck(copies), new MemorySource(source), 2, apply, true);
     }
 
     @Test
@@ -2282,7 +2384,7 @@ class IdentityTransferRunnerTest {
     private static IdentityTransferRunner.WholeRollbackReport wholeOperator(IdentityTransferRunner runner,
                                                                            List<String> ids, List<MigratedItem> copies,
                                                                            Snapshot source, boolean apply) {
-        return runner.rollbackAllRuns(ids, copies, new MemorySource(source), 2, apply, true);
+        return runner.rollbackAllRuns(ids, firstRunCheck(copies), new MemorySource(source), 2, apply, true);
     }
 
     private static MigratedItem copyOf(Snapshot source, long revoked) {
@@ -2452,7 +2554,7 @@ class IdentityTransferRunnerTest {
         int before = target.store.size();
 
         assertThatThrownBy(() -> runner(source, target, new MemoryCheckpoint())
-                .rollbackAllRuns(List.of(runId), List.of(), new MemorySource(source), 2, true, false))
+                .rollbackAllRuns(List.of(runId), firstRunCheck(List.of()), new MemorySource(source), 2, true, false))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(target.store).hasSize(before);
         assertThat(target.deleteCalls).isZero();
@@ -2758,7 +2860,7 @@ class IdentityTransferRunnerTest {
     }
 
     @Test
-    void g4_memberServiceRowWithoutMarkerDoesNotBlockOperatingCheck() {
+    void g4_memberServiceRowWithoutMarkerDoesNotBlockStagingCheck() {
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();
         MigratedItem profile = identityItem("ACCT#" + UNRELATED, Map.of("displayName", "member"));
@@ -2921,7 +3023,8 @@ class IdentityTransferRunnerTest {
         assertThat(check.report().clear()).isTrue();
         assertThat(check.report().copyRowsCompared()).isEqualTo(1L);
         assertThat(check.report().targetOnlyAccounts()).isEqualTo(1L);
-        assertThat(check.preloadCopies()).hasSize(2);
+        // 대상에만 있는 UNRELATED는 목록에 넣지 않는다(MINOR-2). 원천 계정 BOB의 사본 행 하나만 남는다.
+        assertThat(check.preloadCopies()).hasSize(1);
         assertThat(check.preloadCopies()).allSatisfy(c -> assertThat(c.attributes().keySet())
                 .isSubsetOf(IdentityTransferRunner.COPY_JUDGE_ATTRS));
         assertThat(check.toString()).doesNotContain(BOB.toString()).doesNotContain(UNRELATED.toString());
@@ -2930,11 +3033,201 @@ class IdentityTransferRunnerTest {
                 .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
         String runId = runIdOf(run);
         IdentityTransferRunner.WholeRollbackReport rolled = wholeRollback(runner(source, target, checkpoint),
-                List.of(runId), check.preloadCopies(), source, true);
+                List.of(runId), check, source, true);
 
         assertThat(rolled.complete()).isTrue();
         assertThat(target.store.get(key(bobCopy))).isNotNull();
         assertThat(target.store.get(key(extraCopy))).isNotNull();
+    }
+
+    @Test
+    void m2_unconvertibleSourceAccountCopyRowIsInFrontPartOfPreloadList() {
+        Snapshot broken = replaceAccount(sample(), new AccountRow(CAROL, "WITHDRAWN", CAROL_EMAIL,
+                1_700_000_250_000_000L, 1_700_000_250_000_000L, 2L, null));
+        MemoryTarget target = new MemoryTarget();
+        MigratedItem carolCopy = new MigratedItem(Table.ACCOUNT_STATUS, CAROL.toString(), null,
+                Map.of("version", 2L, "accountStatus", "SUSPENDED", "devAiAccess", "NONE"));
+        target.store.put(key(carolCopy), carolCopy);
+
+        IdentityTransferRunner.PreloadCheck check = runner(broken, target, new MemoryCheckpoint())
+                .preloadCheck(IdentityTransferRunner.PreloadKind.OPERATING, List.of());
+
+        assertThat(check.report().sourceUnconvertible()).isEqualTo(1L);
+        assertThat(check.preloadCopies()).extracting(MigratedItem::pk).containsExactly(CAROL.toString());
+    }
+
+    @Test
+    void m2_targetOnlyAccountIsNotInPreloadListAndItsLaterChangeDoesNotBlockWholeRollback() {
+        assertTargetOnlyLaterChangeDoesNotBlockRollback(false);
+    }
+
+    @Test
+    void m2_targetOnlyAccountRemovedAfterLoadDoesNotBlockWholeRollback() {
+        assertTargetOnlyLaterChangeDoesNotBlockRollback(true);
+    }
+
+    private static void assertTargetOnlyLaterChangeDoesNotBlockRollback(boolean remove) {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        MigratedItem extraCopy = new MigratedItem(Table.ACCOUNT_STATUS, UNRELATED.toString(), null,
+                Map.of("version", 2L, "accountStatus", "ACTIVE", "devAiAccess", "NONE"));
+        target.store.put(key(extraCopy), extraCopy);
+
+        IdentityTransferRunner.PreloadCheck check = runner(source, target, checkpoint)
+                .preloadCheck(IdentityTransferRunner.PreloadKind.OPERATING, List.of());
+        assertThat(check.preloadCopies()).extracting(MigratedItem::pk).doesNotContain(UNRELATED.toString());
+        assertThat(check.report().targetOnlyAccounts()).isEqualTo(1L);
+
+        String runId = runIdOf(runner(source, target, checkpoint)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())));
+        // 남의 계정이 바뀌거나 사라져도 전체 되돌리기는 끝나야 한다.
+        if (remove) {
+            target.store.remove(key(extraCopy));
+        } else {
+            target.store.put(key(extraCopy), new MigratedItem(Table.ACCOUNT_STATUS, UNRELATED.toString(), null,
+                    Map.of("version", 9L, "accountStatus", "SUSPENDED", "devAiAccess", "NONE")));
+        }
+        IdentityTransferRunner.WholeRollbackReport rolled = wholeRollback(runner(source, target, checkpoint),
+                List.of(runId), check, source, true);
+
+        assertThat(rolled.complete()).isTrue();
+    }
+
+    @Test
+    void m4_sourceRowsThatDoNotMatchDeclaredTotalsBlockAsSourceIncomplete() {
+        IdentityTransferRunner.PreloadCheckReport report = runnerOver(
+                new TotalsOverride(sample(), new SourceTotals(4, 3, 1)), new MemoryTarget(), new MemoryCheckpoint())
+                .preloadCheck(IdentityTransferRunner.PreloadKind.OPERATING, List.of()).report();
+
+        assertThat(report.reasons()).containsExactly("SOURCE_INCOMPLETE");
+        assertThat(report.clear()).isFalse();
+    }
+
+    @Test
+    void m4_totalsThatChangedDuringTheCheckBlockAsSourceIncomplete() {
+        IdentityTransferRunner.PreloadCheckReport report = runnerOver(
+                new TotalsOverride(sample(), new SourceTotals(3, 3, 1), new SourceTotals(3, 3, 2)),
+                new MemoryTarget(), new MemoryCheckpoint())
+                .preloadCheck(IdentityTransferRunner.PreloadKind.OPERATING, List.of()).report();
+
+        assertThat(report.reasons()).containsExactly("SOURCE_INCOMPLETE");
+    }
+
+    @Test
+    void m4_unknownSourceTotalsBlockAsSourceIncomplete() {
+        IdentityTransferRunner.PreloadCheckReport report = runnerOver(new UnknownTotals(sample()),
+                new MemoryTarget(), new MemoryCheckpoint())
+                .preloadCheck(IdentityTransferRunner.PreloadKind.OPERATING, List.of()).report();
+
+        assertThat(report.reasons()).containsExactly("SOURCE_INCOMPLETE");
+    }
+
+    @Test
+    void m4_matchingTotalsAreNotBlocked() {
+        IdentityTransferRunner.PreloadCheckReport report = runnerOver(
+                new TotalsOverride(sample(), new SourceTotals(3, 3, 1)), new MemoryTarget(), new MemoryCheckpoint())
+                .preloadCheck(IdentityTransferRunner.PreloadKind.OPERATING, List.of()).report();
+
+        assertThat(report.clear()).isTrue();
+    }
+
+    @Test
+    void m1_operatingCheckIsNotBlockedByStagingLeftoverUntilG6AndCountsKeylessItems() {
+        MemoryTarget target = new MemoryTarget();
+        MigratedItem leftover = identityItem("OTHER#LEFT", Map.of());
+        target.store.put(key(leftover), leftover);
+
+        IdentityTransferRunner.PreloadCheckReport report = runner(sample(), target, new MemoryCheckpoint())
+                .preloadCheck(IdentityTransferRunner.PreloadKind.OPERATING, List.of()).report();
+
+        assertThat(report.stagingChecked()).isFalse();
+        assertThat(report.clear()).isTrue();
+        assertThat(report.keylessItems()).isEqualTo(1L);
+    }
+
+    @Test
+    void m1_rateLimitAndMailLimitItemsDoNotBlockTheOperatingFirstRun() {
+        MemoryTarget target = new MemoryTarget();
+        MigratedItem rateLimit = identityItem("RL#login#synthetic", Map.of("count", 1L));
+        MigratedItem mailLimit = identityItem("MAILLIMIT#synthetic", Map.of("count", 2L));
+        target.store.put(key(rateLimit), rateLimit);
+        target.store.put(key(mailLimit), mailLimit);
+
+        IdentityTransferRunner.PreloadCheck check = runner(sample(), target, new MemoryCheckpoint())
+                .preloadCheck(IdentityTransferRunner.PreloadKind.OPERATING, List.of());
+
+        assertThat(check.report().clear()).isTrue();
+        assertThat(check.report().keylessItems()).isEqualTo(2L);
+    }
+
+    @Test
+    void m3_writeRunHandsOverThePreloadListBeforeTheFirstWriteAndKeepsItInTheResult() {
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        List<IdentityTransferRunner.PreloadCheck> handed = new ArrayList<>();
+        List<Integer> sizeAtHandover = new ArrayList<>();
+
+        RunResult run = runner(sample(), target, checkpoint).run(
+                Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()),
+                runId -> { },
+                check -> {
+                    sizeAtHandover.add(target.store.size());
+                    handed.add(check);
+                });
+
+        assertThat(handed).hasSize(1);
+        assertThat(sizeAtHandover).containsExactly(0);
+        assertThat(handed.get(0).firstRun()).isTrue();
+        assertThat(run.preload()).contains(handed.get(0));
+    }
+
+    @Test
+    void m3_failingPreloadHandoverWritesNothingAndSavesNoCheckpoint() {
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+
+        assertThatThrownBy(() -> runner(sample(), target, checkpoint).run(
+                Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()),
+                runId -> { },
+                check -> {
+                    throw new IllegalStateException("handover failed");
+                })).isInstanceOf(IllegalStateException.class);
+
+        assertThat(target.store).isEmpty();
+        assertThat(checkpoint.load()).isEmpty();
+    }
+
+    @Test
+    void m3_checkAfterAnEarlierRunIsNotAFirstRun() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        runner(source, target, checkpoint).run(
+                Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+
+        IdentityTransferRunner.PreloadCheck check = runner(source, target, checkpoint)
+                .preloadCheck(IdentityTransferRunner.PreloadKind.OPERATING, List.of());
+
+        assertThat(check.firstRun()).isFalse();
+    }
+
+    @Test
+    void m3_rollbackRefusesAPreloadListNotFromAFirstRunBeforeDeletingAnything() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        IdentityTransferRunner.PreloadCheck firstRun = runner(source, target, checkpoint)
+                .preloadCheck(IdentityTransferRunner.PreloadKind.OPERATING, List.of());
+        String runId = runIdOf(runner(source, target, checkpoint)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())));
+        int before = target.store.size();
+        IdentityTransferRunner.PreloadCheck notFirstRun = new IdentityTransferRunner.PreloadCheck(
+                firstRun.report(), firstRun.preloadCopies(), false);
+
+        assertThatThrownBy(() -> wholeRollback(runner(source, target, checkpoint), List.of(runId), notFirstRun,
+                source, true)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(target.store).hasSize(before);
     }
 
     @Test
