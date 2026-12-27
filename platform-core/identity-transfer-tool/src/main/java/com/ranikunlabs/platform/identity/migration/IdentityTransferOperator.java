@@ -35,6 +35,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -68,6 +69,11 @@ public final class IdentityTransferOperator {
     public static final int EXIT_ERROR = 3;
     public static final int EXIT_ROLLBACK_UNLOCK_FAILED = 4;
     public static final int EXIT_ROLLBACK_INCOMPLETE_LOCKED = 5;
+    /**
+     * 잠금 풀기 뒤 지금 잠금이 다른 실행의 것이다. 내 잠금은 없다. 풀지 않았다(MINOR-2). 2(쓰기 전 거절)와 구분한다.
+     * 이 값은 "풀렸다"가 아니라 "다른 실행이 잠금을 쥐고 있다"는 뜻이므로 운영자는 그 잠금을 다시 풀면 안 된다.
+     */
+    public static final int EXIT_LOCK_HELD_BY_OTHER = 6;
 
     static final Pattern REHEARSAL = Pattern.compile("[0-9]{1,4}");
     static final Pattern ACCOUNT = Pattern.compile("[0-9]{12}");
@@ -473,6 +479,16 @@ public final class IdentityTransferOperator {
                             .rollbackAllRuns(req.runIds(), check, source, IdentityTransferRunner.DEFAULT_PAGE_SIZE, true, false);
                     out.println("되돌리기 " + (report.complete() ? "완료" : "미완료") + ": 실행 " + report.runIdCount()
                             + "개, 지운 계정 " + report.rollback().accountsTargeted() + "건");
+                    // 되돌리기가 끝난 뒤 지금 잠금이 다른 실행의 것이면 한 줄로 알린다. 이 되돌리기의 결과와는 별개다(MINOR-3).
+                    try {
+                        RunStore.LockInfo now = store.lockHolder();
+                        if (now != null) {
+                            out.println("지금 잠금: 다른 실행(종류 " + now.kind() + ", 잡은 시각 " + now.acquiredAt()
+                                    + "). 이 되돌리기의 결과와 별개다");
+                        }
+                    } catch (RuntimeException unreadable) {
+                        out.println("지금 잠금: 확인 불가(이 되돌리기의 결과와 별개다)");
+                    }
                     return report.complete() ? EXIT_COMPLETE : EXIT_INCOMPLETE;
                 } finally {
                     close(source);
@@ -503,8 +519,11 @@ public final class IdentityTransferOperator {
                     err.println("오류: 내 잠금이 남아 있다(해제 실패). 잠금 값은 출력하지 않는다");
                     return EXIT_ERROR;
                 }
-                err.println("거절: 다른 실행이 그 사이 잠금을 잡았다. 아무것도 풀지 않았다");
-                return EXIT_REFUSED;
+                // 내 잠금은 해제됐거나 이미 없다. 지금 잠금은 다른 실행의 것이다. 이 출력으로 그 잠금을 풀면 살아 있는 실행을 깬다.
+                out.println("내 잠금은 없다(해제됐거나 이미 없다). 지금 잠금은 다른 실행의 것이다(종류 " + after.kind()
+                        + ", 잡은 시각 " + after.acquiredAt() + "). 풀지 않는다");
+                err.println("거절: 지금 잠금은 다른 실행의 것이다. 풀지 않는다. 그 실행이 끝났는지 확인한 뒤 상태 보기로 다시 본다");
+                return EXIT_LOCK_HELD_BY_OTHER;
             }
             default -> throw new Refused("알 수 없는 명령이다");
         }
@@ -537,10 +556,15 @@ public final class IdentityTransferOperator {
             out.println("잠금: 종류 " + held.kind() + ", 잡은 시각 " + held.acquiredAt());
             return EXIT_INCOMPLETE;
         }
+        // 판정 전후로 체크포인트와 실행 ID 색인을 비교한다. 판정 중에 잠금이 잡혔다 풀리거나 다른 실행이 저장했으면 0을 내지 않는다(MINOR-1).
+        List<String> indexBefore = store.indexedRunIds();
         int code;
+        // 판정 줄은 재확인을 통과한 뒤에만 보인다. 판정 도중 바뀌었으면 "적재 가능" 같은 말을 내지 않는다(MINOR-1).
+        java.io.ByteArrayOutputStream judged = new java.io.ByteArrayOutputStream();
+        PrintStream j = new PrintStream(judged, true, StandardCharsets.UTF_8);
         if (saved.isEmpty()) {
-            out.println("판정: 적재 전 검사(체크포인트 없음, 쓰지 않음)");
-            printNames(out, names);
+            j.println("판정: 적재 전 검사(체크포인트 없음, 쓰지 않음)");
+            printNames(j, names);
             EmailIndexKeyer keyer = deps.keyer();
             Source source = deps.openSource();
             try {
@@ -548,29 +572,29 @@ public final class IdentityTransferOperator {
                 boolean clear = check.report().clear();
                 List<String> reasons = check.report().reasons();
                 if (!clear) {
-                    out.println("적재 전 검사 결과: 적재 불가");
+                    j.println("적재 전 검사 결과: 적재 불가");
                 } else if (kind == PreloadKind.STAGING) {
-                    out.println("적재 전 검사 결과: 적재 가능");
+                    j.println("적재 전 검사 결과: 적재 가능");
                 } else {
-                    out.println("적재 전 검사 결과: 검사 통과(운영 적재는 7.2 전 불가)");
+                    j.println("적재 전 검사 결과: 검사 통과(운영 적재는 7.2 전 불가)");
                 }
-                out.println("사유 코드: " + (reasons.isEmpty() ? "없음" : String.join(", ", reasons)));
+                j.println("사유 코드: " + (reasons.isEmpty() ? "없음" : String.join(", ", reasons)));
                 code = clear ? EXIT_COMPLETE : EXIT_INCOMPLETE;
             } finally {
                 close(source);
             }
         } else {
-            out.println("판정: 전환 가능 여부(체크포인트 있음, 쓰지 않음)");
-            printNames(out, names);
+            j.println("판정: 전환 가능 여부(체크포인트 있음, 쓰지 않음)");
+            printNames(j, names);
             EmailIndexKeyer keyer = deps.keyer();
             Source source = deps.openSource();
             try {
                 RunResult result = runner(keyer, source, dynamo, names, store).run(Options.dryRun(TOOL_VERSION));
                 boolean first = result.report().switchable();
-                out.println(first
+                j.println(first
                         ? "전환 판정: 4.4 첫 조건 통과(전체 재비교 recompare가 더 필요하다)"
                         : "전환 판정: 전환 불가(4.4 첫 조건 불충족)");
-                out.println("사유 코드: " + (first ? "없음" : "완료 여부 " + result.report().complete()
+                j.println("사유 코드: " + (first ? "없음" : "완료 여부 " + result.report().complete()
                         + ", 읽기 시작 위치 " + (result.report().readFromStart() ? "처음" : "중간")));
                 code = first ? EXIT_COMPLETE : EXIT_INCOMPLETE;
             } finally {
@@ -583,6 +607,11 @@ public final class IdentityTransferOperator {
             out.println("잠금: 판정 중에 잡혔다(종류 " + after.kind() + ", 잡은 시각 " + after.acquiredAt() + "). 판정 결과를 쓰지 않는다");
             return EXIT_INCOMPLETE;
         }
+        if (!Objects.equals(store.load(), saved) || !store.indexedRunIds().equals(indexBefore)) {
+            out.println("체크포인트: 판정 중에 바뀌었다(다른 실행이 쓰거나 되돌리기가 지웠다). 판정 결과를 쓰지 않는다");
+            return EXIT_INCOMPLETE;
+        }
+        out.print(judged.toString(StandardCharsets.UTF_8));
         return code;
     }
 

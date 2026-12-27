@@ -652,7 +652,7 @@ class IdentityTransferOperatorDynamoLocalTest {
 
     /** 해제 뒤 다른 실행이 잠금을 잡았으면 아무것도 풀지 않았다고 보고 종료 2다(계약 3.13 unlock, MINOR-D). */
     @Test
-    void unlockSeesAnotherRunTakingTheLockAndExitsTwo() {
+    void unlockSeesAnotherRunTakingTheLockAndExitsSix() {
         String rehearsal = "68";
         createStagingIdentityTables(rehearsal);
         createRunTable(rehearsal);
@@ -665,8 +665,9 @@ class IdentityTransferOperatorDynamoLocalTest {
         int code = run(new TestDeps(new TransferTestFixtures.MemorySource(TransferTestFixtures.sample()),
                 replaceLockAfterDelete("run-other", hits, names)), out, err,
                 split(rehearsal, "unlock", "--owner", "run-mine", "--confirm-process-ended"));
-        assertThat(code).as(err.toString()).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
-        assertThat(err.toString()).contains("다른 실행이 그 사이 잠금을 잡았다");
+        assertThat(code).as(err.toString()).isEqualTo(IdentityTransferOperator.EXIT_LOCK_HELD_BY_OTHER);
+        assertThat(out.toString()).contains("내 잠금은 없다").contains("다른 실행의 것이다").contains("풀지 않는다");
+        assertThat(out.toString()).doesNotContain("run-other").doesNotContain("run-mine");
         assertThat(lockStore.lockHolder().owner()).isEqualTo("run-other");
         assertThat(hits.get()).isEqualTo(1);
     }
@@ -709,6 +710,7 @@ class IdentityTransferOperatorDynamoLocalTest {
                 split(rehearsal, "rollback", "--run-ids", String.join(",", ids), "--confirm-rollback"));
         assertThat(code).as(err.toString() + out).isZero();
         assertThat(out.toString()).contains("되돌리기 완료").doesNotContain("잠금 남음");
+        assertThat(out.toString()).contains("지금 잠금: 다른 실행").contains("이 되돌리기의 결과와 별개다");
     }
 
     /** 되돌리기 뒤 잠금 상태를 읽지 못하면 "잠금 상태 확인 불가"로 종료 4다(MINOR-E). */
@@ -909,14 +911,17 @@ class IdentityTransferOperatorDynamoLocalTest {
         System.setErr(new PrintStream(stderr, true));
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code;
         try {
-            run(deps, out, err, split("76", "check"));
+            code = run(deps, out, err, split("76", "check"));
         } finally {
             System.setOut(oldOut);
             System.setErr(oldErr);
             driverLog.removeHandler(handler);
             driverLog.setLevel(oldLevel);
         }
+        // 접속이 실패하는 주소라서 종료 3이어야 한다. 그렇지 않으면 원천 접속 경로를 지나지 않은 것이므로 시험이 아무것도 못 본다.
+        assertThat(code).as(out + "\n" + err).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
         String everything = out + "\n" + err + "\n" + stdout + "\n" + stderr + "\n" + String.join("\n", captured);
         assertThat(everything).doesNotContain(sentinelPassword).doesNotContain("sentinel-proc-db")
                 .doesNotContain("sentinel-proc-user").doesNotContain("sentinel-proc-key-id").doesNotContain("127.0.0.1:1");
@@ -1354,5 +1359,97 @@ class IdentityTransferOperatorDynamoLocalTest {
                 RehearsalSourcePrepTest.dropSourceDatabase(pg);
             }
         }
+    }
+
+    /** 원천 읽기 한 번 뒤에 훅을 한 번 실행하는 원천 래퍼. 판정 도중 다른 실행이 체크포인트를 바꾸는 상황을 만든다. */
+    static Source hookedOnceAtFirstRead(Source delegate, Runnable beforeFirstRead) {
+        java.util.concurrent.atomic.AtomicBoolean fired = new java.util.concurrent.atomic.AtomicBoolean();
+        return (Source) Proxy.newProxyInstance(IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
+                new Class<?>[] {Source.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("readPage") && fired.compareAndSet(false, true)) {
+                        beforeFirstRead.run();
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+    }
+
+    /** 체크포인트를 같은 내용으로 바꿔 쓰기 전 상태를 흉내 낸다(처리 수만 바꾼다). */
+    static void bumpCheckpointProcessed(DynamoRunStore store, IdentityTransferPorts.Checkpoint saved, String targetId) {
+        store.save(new IdentityTransferPorts.Checkpoint(saved.lastAccountId(), saved.processed() + 1, saved.toolVersion(),
+                saved.counts(), saved.sourceId(), targetId, saved.runIds()));
+    }
+
+    /** MINOR-1: 체크포인트가 있던 점검. 판정 도중 체크포인트가 바뀌면 0을 내지 않는다. */
+    @Test
+    void checkDoesNotJudgeWhenTheCheckpointChangesDuringJudgement() {
+        String rehearsal = "77";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), failingWriteClient(2)), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
+        DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+        IdentityTransferPorts.Checkpoint saved = store.load().orElseThrow();
+        out.reset();
+        Source hooked = hookedOnceAtFirstRead(new TransferTestFixtures.MemorySource(source),
+                () -> bumpCheckpointProcessed(store, saved, saved.targetId()));
+        int code = run(new TestDeps(hooked, client), out, err, split(rehearsal, "check"));
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+        assertThat(out.toString()).contains("체크포인트: 판정 중에 바뀌었다").doesNotContain("전환 판정: 4.4 첫 조건 통과");
+    }
+
+    /** MINOR-1: 체크포인트가 없던 점검. 판정 도중 다른 실행이 체크포인트를 쓰면 적재 가능이라고 하지 않는다. */
+    @Test
+    void preLoadCheckDoesNotSayLoadableWhenACheckpointAppearsDuringJudgement() {
+        String rehearsal = "78";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        Source hooked = hookedOnceAtFirstRead(new TransferTestFixtures.MemorySource(source), () -> store.save(
+                new IdentityTransferPorts.Checkpoint("", 0L, "late-writer", java.util.Map.of(), null, null, null)));
+        int code = run(new TestDeps(hooked, client), out, err, split(rehearsal, "check"));
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+        assertThat(out.toString()).contains("체크포인트: 판정 중에 바뀌었다").doesNotContain("적재 가능").doesNotContain("검사 통과");
+    }
+
+    /**
+     * MINOR-4: 되돌리기 전에 체크포인트 대상이 다르면 쓰기 전 거절(종료 2)이고, 아무것도 지우지 않는다.
+     */
+    @Test
+    void rollbackRefusesABeforeResetTargetMismatchWithExitTwoAndDeletesNothing() {
+        String rehearsal = "79";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        Snapshot source = TransferTestFixtures.sample();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "load", "--confirm-write"))).isZero();
+        List<String> ids = runIdsFrom(out.toString());
+        DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+        IdentityTransferPorts.Checkpoint saved = store.load().orElseThrow();
+        store.save(new IdentityTransferPorts.Checkpoint(saved.lastAccountId(), saved.processed(), saved.toolVersion(),
+                saved.counts(), saved.sourceId(), "another-target", saved.runIds()));
+        int before = (int) client.scan(ScanRequest.builder().tableName(names.identity()).build()).count();
+        out.reset();
+        err.reset();
+        int code = run(new TestDeps(new TransferTestFixtures.MemorySource(source), client), out, err,
+                split(rehearsal, "rollback", "--run-ids", String.join(",", ids), "--confirm-rollback"));
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+        assertThat(err.toString()).contains("ROLLBACK_TARGET_MISMATCH");
+        assertThat((int) client.scan(ScanRequest.builder().tableName(names.identity()).build()).count()).isEqualTo(before);
+        assertThat(store.lockHolder()).isNull();
     }
 }
