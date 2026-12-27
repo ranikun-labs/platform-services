@@ -204,4 +204,10 @@ class IdentityTransferOperatorParseTest {
         refuse("rehearsal-source", "--env", "stg", "--rehearsal", "12345", "--aws-account", ACCOUNT, "--region", REGION,
                 "--confirm-rehearsal");
     }
+
+    /** 역변환 비교는 운영 구분에서 인자 단계에서 거절한다(네트워크 호출 0건). */
+    @Test
+    void reverseCompareIsRefusedForTheOperatingEnvironment() {
+        refuse(concat(new String[] {"reverse-compare"}, op()));
+    }
 }

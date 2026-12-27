@@ -25,6 +25,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 import java.util.function.Predicate;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -1427,6 +1428,10 @@ class IdentityTransferOperatorDynamoLocalTest {
                 out.reset();
                 assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "recompare"))).as(err.toString() + out).isZero();
                 assertThat(out.toString()).contains("재비교 완료(일치)");
+                // 9b: 역변환 비교(M5). 대상을 역변환해 원천과 맞고, 아무것도 쓰지 않는다
+                out.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "reverse-compare"))).as(err.toString() + out).isZero();
+                assertThat(out.toString()).contains("판정: 일치").contains("빠진 행 0건, 남는 행 0건");
 
                 // 11: 두 실행을 함께 되돌린다
                 out.reset();
@@ -1814,6 +1819,240 @@ class IdentityTransferOperatorDynamoLocalTest {
             } finally {
                 dropSourceDatabase(pg);
                 dropReaderRole(pg);
+            }
+        }
+    }
+
+    /** 역변환 비교 시험용: 준비용 원천을 만들고 사본 없이 적재한 뒤 적재 결과의 연습 표 이름을 돌려준다. */
+    private static void loadedStaging(PostgresSourceFixture pg, String rehearsal, DynamoDbClient dynamo) throws Exception {
+        createSourceWithRehearsalCommand(pg, rehearsal);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(pgDeps(pg, dynamo), out, err, split(rehearsal, "load", "--confirm-write")))
+                .as(err.toString() + out).isZero();
+    }
+
+    private static long countStagingItems(IdentityTransferOperator.Names names) {
+        return client.scan(ScanRequest.builder().tableName(names.identity()).build()).count()
+                + client.scan(ScanRequest.builder().tableName(names.accountStatus()).build()).count();
+    }
+
+    /** 계정 상태 표의 첫 항목 키. 시험이 값을 고칠 대상을 고른다. */
+    private static String firstStatusAccountId(IdentityTransferOperator.Names names) {
+        return client.scan(ScanRequest.builder().tableName(names.accountStatus()).build()).items().get(0)
+                .get("accountId").s();
+    }
+
+    /** 적재 뒤 역변환 비교는 일치로 답하고, 아무것도 쓰지 않으며, 회원 값을 출력하지 않는다. */
+    @Test
+    void reverseCompareIsCleanAfterLoadAndWritesNothing() throws Exception {
+        String rehearsal = "91";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                long before = countStagingItems(names);
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "reverse-compare")))
+                        .as(err.toString() + out).isZero();
+                assertThat(out.toString()).contains("판정: 일치").contains("빠진 행 0건, 남는 행 0건").contains("값 차이 0건");
+                assertThat(out.toString()).contains("갱신 시각 차이 0건").doesNotContain("@example.test").doesNotContain("$2a$");
+                assertThat(countStagingItems(names)).isEqualTo(before);
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 값 하나를 바꾸면 값 차이 1건(버전)으로 잡고 일치로 답하지 않는다. */
+    @Test
+    void reverseCompareCountsOneChangedValueAsNotMatching() throws Exception {
+        String rehearsal = "92";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                String id = firstStatusAccountId(names);
+                client.updateItem(UpdateItemRequest.builder().tableName(names.accountStatus())
+                        .key(Map.of("accountId", AttributeValue.builder().s(id).build()))
+                        .updateExpression("SET #v = :v").expressionAttributeNames(Map.of("#v", "version"))
+                        .expressionAttributeValues(Map.of(":v", AttributeValue.builder().n("999999").build())).build());
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "reverse-compare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("값 차이 1건").contains("버전=1").contains("판정: 차이 있음");
+                assertThat(out.toString()).doesNotContain(id);
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 대상 상태 행이 빠지면 빠진 행 1건이고 판정은 차이다. */
+    @Test
+    void reverseCompareCountsAMissingTargetRow() throws Exception {
+        String rehearsal = "93";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                String id = firstStatusAccountId(names);
+                client.deleteItem(DeleteItemRequest.builder().tableName(names.accountStatus())
+                        .key(Map.of("accountId", AttributeValue.builder().s(id).build())).build());
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "reverse-compare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("빠진 행 1건, 남는 행 0건").contains("역변환 문제");
+                assertThat(out.toString()).contains("판정: 차이 있음");
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 원천에서 계정을 지우면 대상에만 남는 행 1건이고 판정은 차이다. */
+    @Test
+    void reverseCompareCountsAnExtraTargetRow() throws Exception {
+        String rehearsal = "94";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                try (java.sql.Connection c = pg.admin(RehearsalSourceGuard.SOURCE_DB); java.sql.Statement st = c.createStatement()) {
+                    java.sql.ResultSet rs = st.executeQuery("SELECT id::text FROM identity.platform_accounts ORDER BY id LIMIT 1");
+                    rs.next();
+                    String id = rs.getString(1);
+                    st.execute("DELETE FROM identity.password_credentials WHERE account_id = '" + id + "'");
+                    st.execute("DELETE FROM identity.platform_accounts WHERE id = '" + id + "'");
+                }
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "reverse-compare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("빠진 행 0건, 남는 행 1건");
+                assertThat(out.toString()).contains("판정: 차이 있음");
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /**
+     * 갱신 시각의 초 속성과 마이크로초 속성이 어긋나면 역변환이 TIME_MISMATCH로 그 계정을 뺀다.
+     * 일치로 답하지 않는다. 갱신 시각만 다른 경우의 따로 세기는 ReverseComparisonTest가 본다.
+     */
+    @Test
+    void reverseCompareDoesNotMatchATimeMismatchAndReportsIt() throws Exception {
+        String rehearsal = "95";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                String id = firstStatusAccountId(names);
+                client.updateItem(UpdateItemRequest.builder().tableName(names.accountStatus())
+                        .key(Map.of("accountId", AttributeValue.builder().s(id).build()))
+                        .updateExpression("SET updatedAtMicros = :u")
+                        .expressionAttributeValues(Map.of(":u", AttributeValue.builder().n("1700000000000001").build())).build());
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "reverse-compare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("역변환 문제").contains("TIME_MISMATCH");
+                assertThat(out.toString()).contains("판정: 차이 있음");
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 적재 기록(체크포인트)이 없으면 일치로 답하지 않는다. */
+    @Test
+    void reverseCompareDoesNotAnswerMatchWithoutACheckpoint() throws Exception {
+        String rehearsal = "96";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            createSourceWithRehearsalCommand(pg, rehearsal);
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "reverse-compare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("체크포인트가 없다").doesNotContain("판정: 일치");
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 읽는 동안 진행 기록(체크포인트)이 바뀌면 일치로 답하지 않는다. 원천 읽기 도중에 체크포인트를 바꾼다. */
+    @Test
+    void reverseCompareDoesNotMatchWhenTheRunRecordChangesWhileReading() throws Exception {
+        String rehearsal = "97";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                IdentityTransferPorts.Checkpoint saved = store.load().orElseThrow();
+                Deps base = pgDeps(pg, client);
+                Deps hooked = (Deps) Proxy.newProxyInstance(IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
+                        new Class<?>[] {Deps.class}, (proxy, method, args) -> {
+                            if (method.getName().equals("openSource")) {
+                                return hookedOnceAtFirstRead((Source) method.invoke(base, args),
+                                        () -> bumpCheckpointProcessed(store, saved, saved.targetId()));
+                            }
+                            try {
+                                return method.invoke(base, args);
+                            } catch (InvocationTargetException e) {
+                                throw e.getCause();
+                            }
+                        });
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(hooked, out, err, split(rehearsal, "reverse-compare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("읽는 동안 진행 기록이 바뀌었다").doesNotContain("판정: 일치");
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 잠금이 잡혀 있으면(진행 중이거나 끊긴 실행) 일치로 답하지 않는다. */
+    @Test
+    void reverseCompareDoesNotMatchWhileALockIsHeld() throws Exception {
+        String rehearsal = "98";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                store.acquireRunLock("run-held-by-test");
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "reverse-compare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("잠금이 잡혀 있다").doesNotContain("판정: 일치");
+                store.releaseRunLock("run-held-by-test");
+            } finally {
+                dropSourceDatabase(pg);
             }
         }
     }
