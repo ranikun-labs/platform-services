@@ -102,7 +102,12 @@ public class AuthServiceImpl implements AuthService {
     }
 
     /**
-     * 로그아웃 순서(auth 계약 §9.2): 세션 폐기 확정 → 현재 access token 차단 → 두 단계가 모두 성공할 때만 성공.
+     * 로그아웃의 구현 범위(auth 계약 §9.2). 2단계(세션 폐기 확정)와 3단계(현재 access token 차단)만 구현했다.
+     * 1단계 마커(DynamoDB {@code revokedAfter} 기록)는 이 변경에 포함되지 않았고 미구현이다.
+     * 따라서 이 메서드가 성공을 돌려줘도 계약 §9.2 의 3종 폐기 전체가 끝났다는 뜻이 아니다.
+     *
+     * <p>순서: 세션 폐기 확정 → 현재 access token 차단. 두 단계가 모두 성공할 때만 정상 종료한다.
+     * 어느 하나라도 실패하면 {@link LogoutIncompleteException} 으로 실패하며, 응답은 503 이다.
      *
      * <p>{@code NOT_SUPPORTED}: 바깥 readOnly 트랜잭션에 묶이면 세션 삭제가 메서드 끝에서야 커밋되어, 차단이 커밋 전에 실행된다.
      * 상위 트랜잭션을 두지 않고 {@code TokenSessionJpaAdapter} 의 자체 트랜잭션이 {@code deleteForAccount} 리턴 전에 커밋하게 한다.
@@ -113,22 +118,25 @@ public class AuthServiceImpl implements AuthService {
         // 부수효과 없는 단계: 서명 검증과 남은 수명 계산. 서명이 틀리면 아무것도 폐기하지 않고 실패한다.
         Duration remaining = tokenProvider.getRemainingValidity(accessToken);
 
+        boolean sessionRevoked = false;
+        boolean tokenBlacklisted = false;
         try {
             tokenSessionPort.deleteForAccount(accountId);
-        } catch (RuntimeException exception) {
-            log.warn("Logout incomplete: stage={}", LogoutIncompleteException.Stage.SESSION_REVOCATION);
-            throw new LogoutIncompleteException(LogoutIncompleteException.Stage.SESSION_REVOCATION, exception);
-        }
+            sessionRevoked = true;
 
-        // 서명이 맞고 만료된 토큰(remaining 0)은 차단할 것이 없다. 세션 폐기만으로 성공이다.
-        if (remaining.isZero()) {
-            return;
-        }
-        try {
-            tokenBlacklistPort.addToBlacklist(accessToken, remaining);
+            // 서명이 맞고 만료된 토큰(remaining 0)은 차단할 것이 없다. 세션 폐기만으로 성공이다.
+            if (!remaining.isZero()) {
+                tokenBlacklistPort.addToBlacklist(accessToken, remaining);
+            }
+            tokenBlacklisted = true;
         } catch (RuntimeException exception) {
-            log.warn("Logout incomplete: stage={}", LogoutIncompleteException.Stage.TOKEN_BLACKLIST);
-            throw new LogoutIncompleteException(LogoutIncompleteException.Stage.TOKEN_BLACKLIST, exception);
+            LogoutIncompleteException.Stage stage = sessionRevoked
+                    ? LogoutIncompleteException.Stage.TOKEN_BLACKLIST
+                    : LogoutIncompleteException.Stage.SESSION_REVOCATION;
+            // 로그에는 단계별 성공 여부와 원인 예외 클래스 이름만 남긴다. 메시지·토큰·계정은 남기지 않는다.
+            log.warn("Logout incomplete: stage={}, sessionRevoked={}, tokenBlacklisted={}, cause={}",
+                    stage, sessionRevoked, tokenBlacklisted, exception.getClass().getSimpleName());
+            throw new LogoutIncompleteException(stage, exception);
         }
     }
 

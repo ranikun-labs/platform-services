@@ -218,7 +218,7 @@ class AuthLogoutRevocationIntegrationTest {
                 authService.logout(accountId, access);
                 return null;
             });
-            awaitLogoutBlockedOnLock();
+            awaitLockWaiters(1);
             assertThat(logout.isDone()).isFalse();
 
             // 회전이 새 refresh 토큰으로 바꾸고 커밋한다. 로그아웃은 이 커밋을 기다렸다가 그 행을 지운다.
@@ -241,7 +241,122 @@ class AuthLogoutRevocationIntegrationTest {
         assertThatThrownBy(() -> authService.refreshToken(rotatedRefresh)).isInstanceOf(TokenLifecycleException.class);
     }
 
-    private void awaitLogoutBlockedOnLock() throws SQLException {
+    /**
+     * 다른 연결이 세션 행을 지우고 커밋을 보류한다. 로그아웃은 잠금 대기에 들어간 뒤 커밋을 기다렸다가 성공해야 한다.
+     * 고치기 전 코드(파생 삭제: SELECT 뒤 엔티티별 DELETE)에서는 커밋 뒤 DELETE 가 0행을 세서 StaleStateException 이 나고,
+     * 로그아웃이 SESSION_REVOCATION 으로 실패해 차단이 호출되지 않는다. 이 시험은 그 실패를 잡는다.
+     */
+    @Test
+    void logoutWaitsForAnotherConnectionsPendingDeleteAndStillSucceedsWithTokenBlacklisted() throws Exception {
+        UUID accountId = activeAccount();
+        openSession(accountId);
+        String access = accessToken(accountId);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try (Connection other = dataSource.getConnection()) {
+            other.setAutoCommit(false);
+            try (PreparedStatement delete = other.prepareStatement(
+                    "delete from " + IdentityDatabaseSchema.NAME + ".refresh_token where account_id = ?")) {
+                delete.setObject(1, accountId);
+                assertThat(delete.executeUpdate()).isEqualTo(1);
+            }
+            Future<Void> logout = pool.submit(() -> {
+                authService.logout(accountId, access);
+                return null;
+            });
+            awaitLockWaiters(1);
+            assertThat(logout.isDone()).isFalse();
+
+            other.commit();
+
+            logout.get(30, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(blacklist.recorded()).containsExactly(access);
+        assertThat(sessionCount(accountId)).isZero();
+    }
+
+    /**
+     * 로그아웃 삭제가 커밋을 기다리는 동안 실제 refreshToken() 이 같은 행을 기다린다. 커밋 뒤에는 거부되고 세션이 생기지 않아야 한다.
+     */
+    @Test
+    void refreshDuringPendingLogoutDeleteIsRejectedAndCreatesNoSession() throws Exception {
+        UUID accountId = activeAccount();
+        String oldRefresh = openSession(accountId);
+        String access = accessToken(accountId);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try (Connection other = dataSource.getConnection()) {
+            other.setAutoCommit(false);
+            try (PreparedStatement delete = other.prepareStatement(
+                    "delete from " + IdentityDatabaseSchema.NAME + ".refresh_token where account_id = ?")) {
+                delete.setObject(1, accountId);
+                assertThat(delete.executeUpdate()).isEqualTo(1);
+            }
+            Future<Void> logout = pool.submit(() -> {
+                authService.logout(accountId, access);
+                return null;
+            });
+            Future<TokenLifecycleException> refresh = pool.submit(() -> {
+                try {
+                    authService.refreshToken(oldRefresh);
+                    return null;
+                } catch (TokenLifecycleException rejected) {
+                    return rejected;
+                }
+            });
+            awaitLockWaiters(2);
+
+            other.commit();
+
+            logout.get(30, TimeUnit.SECONDS);
+            TokenLifecycleException rejected = refresh.get(30, TimeUnit.SECONDS);
+            assertThat(rejected).isNotNull();
+            assertThat(rejected.reason()).isEqualTo(TokenLifecycleException.Reason.REFRESH_TOKEN_NOT_FOUND);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(sessionCount(accountId)).isZero();
+        assertThatThrownBy(() -> authService.refreshToken(oldRefresh)).isInstanceOf(TokenLifecycleException.class);
+    }
+
+    /**
+     * 실제 프록시와 실제 DB 에서 세션 삭제가 실패하도록 트리거로 주입한다. 실패는 SESSION_REVOCATION 이고 차단은 호출되지 않는다.
+     */
+    @Test
+    void databaseDeleteFailureIsSessionRevocationAndNeverBlacklists() throws Exception {
+        UUID accountId = activeAccount();
+        openSession(accountId);
+        String access = accessToken(accountId);
+        String suffix = accountId.toString().replace("-", "");
+        String function = IdentityDatabaseSchema.NAME + ".test_fail_delete_" + suffix;
+        String trigger = "test_fail_delete_trigger_" + suffix;
+        execute("create function " + function + "() returns trigger language plpgsql as $$ begin "
+                + "raise exception 'injected delete failure'; end $$");
+        execute("create trigger " + trigger + " before delete on " + IdentityDatabaseSchema.NAME + ".refresh_token "
+                + "for each row when (old.account_id = '" + accountId + "'::uuid) execute function " + function + "()");
+        try {
+            assertThatThrownBy(() -> authService.logout(accountId, access))
+                    .isInstanceOfSatisfying(LogoutIncompleteException.class, error ->
+                            assertThat(error.stage()).isEqualTo(LogoutIncompleteException.Stage.SESSION_REVOCATION));
+            assertThat(blacklist.recorded()).isEmpty();
+            assertThat(sessionCount(accountId)).isEqualTo(1);
+        } finally {
+            execute("drop trigger if exists " + trigger + " on " + IdentityDatabaseSchema.NAME + ".refresh_token");
+            execute("drop function if exists " + function + "()");
+        }
+    }
+
+    private void execute(String sql) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.execute();
+        }
+    }
+
+    /** pg_stat_activity 에서 refresh_token 잠금 대기 세션이 expected 개 이상 생길 때까지 기다린다(고정 sleep 없음). */
+    private void awaitLockWaiters(int expected) throws SQLException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
         try (Connection observer = dataSource.getConnection();
              PreparedStatement waiting = observer.prepareStatement(
@@ -250,12 +365,12 @@ class AuthLogoutRevocationIntegrationTest {
             while (true) {
                 try (ResultSet rs = waiting.executeQuery()) {
                     rs.next();
-                    if (rs.getInt(1) > 0) {
+                    if (rs.getInt(1) >= expected) {
                         return;
                     }
                 }
                 if (System.nanoTime() > deadline) {
-                    throw new AssertionError("logout did not block on the rotation row lock");
+                    throw new AssertionError("expected " + expected + " lock waiter(s) on refresh_token");
                 }
                 LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
             }

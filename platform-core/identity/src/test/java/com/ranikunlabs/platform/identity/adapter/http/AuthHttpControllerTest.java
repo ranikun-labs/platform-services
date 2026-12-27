@@ -266,12 +266,13 @@ class AuthHttpControllerTest {
     }
 
     @Test
-    void logoutPreservesCanonicalNonBearerNoContentBehavior() throws Exception {
+    void logoutRejectsNonBearerHeaderWithUnauthorizedInsteadOfSuccess() throws Exception {
         mockMvc.perform(post("/api/v1/auth/logout")
                         .principal(new UsernamePasswordAuthenticationToken(
                                 ACCOUNT_ID.toString(), null, List.of()))
                         .header(HttpHeaders.AUTHORIZATION, "Basic credentials"))
-                .andExpect(status().isNoContent());
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.status").value(401));
 
         verify(authService, never()).logout(any(), any());
     }
