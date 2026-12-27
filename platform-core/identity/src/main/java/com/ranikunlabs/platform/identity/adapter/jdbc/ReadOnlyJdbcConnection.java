@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.adapter.jdbc;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
+import java.util.regex.Pattern;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
@@ -40,11 +41,17 @@ public final class ReadOnlyJdbcConnection implements AutoCloseable {
      * SELECT 문만 준비한다. 쓰기 문은 여기서 거절한다. 읽기 전용 트랜잭션이 DB 쪽에서도 쓰기를 막는다.
      */
     public PreparedStatement prepareSelect(String sql) throws SQLException {
-        if (sql == null || !sql.stripLeading().regionMatches(true, 0, "SELECT ", 0, 7)) {
-            throw new IllegalArgumentException("only SELECT statements may run on the read-only session");
+        // 보조 검사다. 실제 보장은 DB의 읽기 전용 트랜잭션이다(쓰기는 25006으로 거절된다).
+        if (sql == null || !sql.stripLeading().regionMatches(true, 0, "SELECT ", 0, 7)
+                || sql.indexOf(';') >= 0 || LOCKING_CLAUSE.matcher(sql).find() || INTO_CLAUSE.matcher(sql).find()) {
+            throw new IllegalArgumentException("only a plain SELECT may run on the read-only session");
         }
         return connection.prepareStatement(sql);
     }
+
+    private static final Pattern LOCKING_CLAUSE =
+            Pattern.compile("(?i)\\bFOR\\s+(NO\\s+KEY\\s+UPDATE|KEY\\s+SHARE|UPDATE|SHARE)\\b");
+    private static final Pattern INTO_CLAUSE = Pattern.compile("(?i)\\bINTO\\b");
 
     private static ReadOnlyJdbcConnection open(JdbcSourceConfiguration source, String transactionSql) throws SQLException {
         char[] password = source.passwordCopy();

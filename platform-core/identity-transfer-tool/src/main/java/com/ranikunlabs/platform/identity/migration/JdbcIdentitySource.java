@@ -51,11 +51,15 @@ public final class JdbcIdentitySource implements Source, AutoCloseable {
 
     /** 구조와 이력을 확인한 뒤 스냅샷 세션을 연다. 기대와 다르면 읽기 전에 예외다. */
     public static JdbcIdentitySource open(JdbcSourceConfiguration config, SourceInspectionProfile profile) {
+        // 프로파일 스키마가 이 리더가 읽는 스키마와 다르면 아무것도 열지 않는다.
+        if (!IdentityDatabaseSchema.NAME.equals(profile.schema())) {
+            throw new TransferException("프로파일 스키마가 읽는 스키마와 다르다. 읽지 않는다");
+        }
         StructuralInspectionResult inspection;
         try {
             inspection = new JdbcSourceInspector().inspect(config, profile);
         } catch (SourceInspectionException e) {
-            throw new TransferException("원천 구조 확인 실패(" + e.getClass().getSimpleName() + "). 읽지 않는다");
+            throw new TransferException("원천 구조 확인 실패(" + IdentityTransferRunner.diagnosis(e) + "). 읽지 않는다");
         }
         if (!inspection.isExpected()) {
             throw new TransferException("원천 구조 또는 Migration 이력이 기대와 다르다(" + inspection.state()
@@ -63,7 +67,7 @@ public final class JdbcIdentitySource implements Source, AutoCloseable {
         }
         try {
             return new JdbcIdentitySource(ReadOnlyJdbcConnection.openRepeatableRead(config));
-        } catch (SQLException e) {
+        } catch (SQLException | SourceInspectionException e) {
             throw new TransferException("원천 스냅샷 열기 실패(" + IdentityTransferRunner.diagnosis(e) + ")");
         }
     }
@@ -109,7 +113,7 @@ public final class JdbcIdentitySource implements Source, AutoCloseable {
     public void close() {
         try {
             session.close();
-        } catch (SQLException e) {
+        } catch (SQLException | SourceInspectionException e) {
             throw new TransferException("원천 세션 닫기 실패(" + IdentityTransferRunner.diagnosis(e) + ")");
         }
     }
