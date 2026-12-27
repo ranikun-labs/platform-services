@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Self-test for scripts/dev_release_status.py (RPL-651).
+"""Self-test for scripts/dev_release_status.py (RPL-651, RPL-249).
 
-Pure decision cases per state (deployed, skipped, blocked, unknown), empty and unknown deploy_mode values,
-and a temporary git repository for the DB migration gate check. No GitHub API or AWS call is made.
+Pure decision cases per state (deployed, failed, blocked, skipped, unknown), empty and unknown deploy_mode values,
+manual publish-only runs, and a temporary git repository for the DB migration gate check. No GitHub API or AWS call.
 Run from the repository root: python3 scripts/test-dev-release-status.py
 """
 import os
@@ -13,7 +13,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from dev_release_status import BLOCKED, DEPLOYED, SKIPPED, UNKNOWN, classify, migration_blocked  # noqa: E402
+from dev_release_status import classify, migration_blocked  # noqa: E402
+
+# The state labels are the contract the run summary shows. They are pinned here as literals on purpose.
+DEPLOYED = "배포됨"
+FAILED = "실패"
+BLOCKED = "막힘"
+SKIPPED = "건너뜀"
+UNKNOWN = "확인 안 됨"
 
 REGEX = "^platform-core/identity/src/main/resources/db/migration/"
 ZERO = "0" * 40
@@ -24,8 +31,15 @@ failures = []
 
 
 def expect(name, got, want_state):
-    if got[0] != want_state:
+    # Deployed rows carry the mode after the category, e.g. "배포됨 (live)". Compare the category only.
+    state = got[0]
+    if state != want_state and not state.startswith(want_state + " ("):
         failures.append(f"{name}: expected state {want_state}, got {got}")
+
+
+def expect_reason(name, got, fragment):
+    if fragment not in got[1]:
+        failures.append(f"{name}: reason should contain {fragment!r}, got {got[1]!r}")
 
 
 def never(name):
@@ -41,17 +55,42 @@ def const(value):
 
 
 def check_pure_cases():
-    # Deployed: only the three real deploy modes with a successful release job.
+    # Deployed: only the three real deploy modes with a successful release job. The mode is shown in the state.
     for service in ("gateway", "core"):
         for mode in ("live", "dormant", "woken"):
-            expect(f"{service} {mode} is deployed", classify(service, "true", "success", mode, never("m"), never("s")), DEPLOYED)
+            got = classify(service, "true", "success", mode, never("m"), never("s"))
+            expect(f"{service} {mode} is deployed", got, DEPLOYED)
+            if f"({mode})" not in got[0]:
+                failures.append(f"{service} {mode}: state should show the mode, got {got[0]!r}")
+    if classify("core", "true", "success", "live", never("m"), never("s"))[0] == classify(
+            "core", "true", "success", "dormant", never("m"), never("s"))[0]:
+        failures.append("live and dormant must be distinct in the summary state")
+
+    # Failed: the release job itself failed (not a skip, not an unknown). Before RPL-249 this showed as unknown.
+    expect("core release failure", classify("core", "true", "failure", "", never("m"), never("s")), FAILED)
+    expect("core release failure with live output", classify("core", "true", "failure", "live", never("m"), never("s")), FAILED)
+    expect("gateway release failure", classify("gateway", "true", "failure", "", never("m"), never("s")), FAILED)
+    # Release skipped because the test job failed: the deploy did not happen and the cause is a failure.
+    got = classify("core", "true", "skipped", "", never("m"), never("s"), test_result="failure")
+    expect("core test failure skips release", got, FAILED)
+    expect_reason("core test failure skips release", got, "테스트 실패")
+
+    # Cancelled: whether a deploy happened part-way is unknown, so it is not shown as success or failure.
+    got = classify("core", "true", "cancelled", "", never("m"), never("s"))
+    expect("core release cancelled", got, UNKNOWN)
+    expect_reason("core release cancelled", got, "취소")
+    got = classify("core", "true", "skipped", "", never("m"), never("s"), test_result="cancelled")
+    expect("core test cancelled skips release", got, UNKNOWN)
+    expect_reason("core test cancelled skips release", got, "취소")
 
     # Skipped by the shared workflow: stale-commit skip (no DB gate for the Gateway).
     expect("gateway superseded skip", classify("gateway", "true", "success", "skipped", never("m"), const(True)), SKIPPED)
     expect("core superseded skip", classify("core", "true", "success", "skipped", const(False), const(True)), SKIPPED)
 
     # Skipped by the DB migration gate. The blocker wins even when the commit is also superseded.
-    expect("core migration block", classify("core", "true", "success", "skipped", const(True), const(False)), BLOCKED)
+    got = classify("core", "true", "success", "skipped", const(True), const(False))
+    expect("core migration block", got, BLOCKED)
+    expect_reason("core migration block", got, "DB 변경 검사")
     expect("core migration block with newer commit", classify("core", "true", "success", "skipped", const(True), const(True)), BLOCKED)
 
     # The Gateway has no migration gate, so a migration lookup is never made for it.
@@ -66,9 +105,24 @@ def check_pure_cases():
         expect(f"core mode {mode!r} unknown", classify("core", "true", "success", mode, never("m"), never("s")), UNKNOWN)
         expect(f"gateway mode {mode!r} unknown", classify("gateway", "true", "success", mode, never("m"), never("s")), UNKNOWN)
 
-    # A release job that did not succeed is not a deploy, even if an output was written before a failure.
-    expect("release failure with live mode", classify("core", "true", "failure", "live", never("m"), never("s")), UNKNOWN)
-    expect("release skipped (test failed)", classify("gateway", "true", "skipped", "", never("m"), never("s")), UNKNOWN)
+    # Manual run with deploy=false: publish only. Not a deploy and not a failure.
+    got = classify("core", "true", "success", "", never("m"), never("s"), test_result="success",
+                   event="workflow_dispatch", deploy_requested=False)
+    expect("dispatch publish only is skipped", got, SKIPPED)
+    expect_reason("dispatch publish only is skipped", got, "publish")
+    expect("gateway dispatch publish only is skipped",
+           classify("gateway", "true", "success", "", never("m"), never("s"), test_result="success",
+                    event="workflow_dispatch", deploy_requested=False), SKIPPED)
+    # Push with no deploy_mode is still unknown: a push always requests a deploy.
+    expect("push with empty mode stays unknown",
+           classify("core", "true", "success", "", never("m"), never("s"), test_result="success",
+                    event="push", deploy_requested=True), UNKNOWN)
+
+    # Manual run for the other service: the test job and release job were skipped by the service input.
+    got = classify("gateway", "true", "skipped", "", never("m"), never("s"), test_result="skipped",
+                   event="workflow_dispatch", deploy_requested=True)
+    expect("dispatch other service is skipped", got, SKIPPED)
+    expect_reason("dispatch other service is skipped", got, "선택하지 않음")
 
     # Plan decided no change for the service: the release job is skipped on purpose.
     expect("plan false is skipped", classify("gateway", "false", "skipped", "", never("m"), never("s")), SKIPPED)
@@ -133,7 +187,7 @@ def main():
         for message in failures:
             print(f"FAIL: {message}", file=sys.stderr)
         return 1
-    print("PASS: dev release status states, empty and unknown modes, migration gate")
+    print("PASS: dev release status states, failed/blocked/skipped/unknown, manual publish-only, migration gate")
     return 0
 
 
