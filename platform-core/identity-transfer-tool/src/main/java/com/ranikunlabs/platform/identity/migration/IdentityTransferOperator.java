@@ -47,8 +47,11 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -906,34 +909,16 @@ public final class IdentityTransferOperator {
             out.println("판정 불가: 잠금이 잡혀 있다(진행 중이거나 끊긴 실행). 일치로 답하지 않는다");
             return EXIT_INCOMPLETE;
         }
-        var checkpointBefore = store.load();
-        if (checkpointBefore.isEmpty()) {
+        if (store.load().isEmpty()) {
             out.println("판정 불가: 체크포인트가 없다(적재가 시작되지 않았다). 일치로 답하지 않는다");
             return EXIT_INCOMPLETE;
         }
-        List<String> idsBefore = store.indexedRunIds();
+        RunRecord before = RunRecord.read(store);
         DynamoIdentityTransferTarget target = new DynamoIdentityTransferTarget(dynamo, names.identity(), names.accountStatus());
         List<MigratedItem> targetItems = target.scanAllItems();
         Snapshot source = readAllSource(deps);
-        boolean moved = store.lockHolder() != null || !Objects.equals(checkpointBefore, store.load())
-                || !idsBefore.equals(store.indexedRunIds());
-        if (moved) {
-            out.println("판정 불가: 읽는 동안 진행 기록이 바뀌었다. 일치로 답하지 않는다");
-            return EXIT_INCOMPLETE;
-        }
         IdentityReverseItemConverter.ReverseResult reversed = new IdentityReverseItemConverter().reverse(targetItems);
-        Map<String, Integer> issueCounts = new TreeMap<>();
-        for (IdentityMigrationModel.Issue issue : reversed.issues()) {
-            issueCounts.merge(issue.code().name(), 1, Integer::sum);
-        }
-        ReverseComparison.Counts c = ReverseComparison.compare(source, reversed.snapshot());
-        out.println("원천 계정 " + c.sourceAccounts() + "건, 대상 계정 " + c.targetAccounts() + "건(역변환 뒤)");
-        out.println("빠진 행 " + c.missing() + "건, 남는 행 " + c.extra() + "건");
-        out.println("값 차이 " + c.fieldDiffTotal() + "건: " + c.fieldDiffs());
-        out.println("자격 증명 차이 " + c.credentialDiffs() + "건, 외부 계정 차이 " + c.externalDiffs() + "건");
-        out.println("갱신 시각 차이 " + c.updatedAtDiffs() + "건(일반 차이와 따로 센다. 일치로 보지 않는다)");
-        out.println("역변환 문제 " + (issueCounts.isEmpty() ? "없음" : issueCounts.toString()));
-        out.println("되살리지 못하는 것: 마이크로초 보조 속성이 없는 시각은 초 단위로 읽힌다(갱신 시각 차이에 든다).");
+        ReverseComparison.Counts c = ReverseComparison.compare(source, reversed.snapshot(), copyOriginAccounts(targetItems));
         IdentityFullRecheck.RecheckReport recheck;
         Source forwardSource = deps.openSource();
         try {
@@ -941,10 +926,45 @@ public final class IdentityTransferOperator {
         } finally {
             close(forwardSource);
         }
+        // 재비교가 끝난 뒤에도 같은 진행 기록인지 본다(재비교 도중 되돌리기나 적재가 시작됐으면 판정하지 않는다).
+        if (!before.equals(RunRecord.read(store))) {
+            out.println("판정 불가: 읽고 재비교하는 동안 진행 기록이 바뀌었다. 일치로 답하지 않는다");
+            return EXIT_INCOMPLETE;
+        }
+        Map<String, Integer> issueCounts = new TreeMap<>();
+        for (IdentityMigrationModel.Issue issue : reversed.issues()) {
+            issueCounts.merge(issue.code().name(), 1, Integer::sum);
+        }
+        out.println("원천 계정 " + c.sourceAccounts() + "건, 대상 계정 " + c.targetAccounts() + "건(역변환 뒤)");
+        out.println("빠진 행 " + c.missing() + "건, 남는 행 " + c.extra() + "건");
+        out.println("값 차이 " + c.fieldDiffTotal() + "건: " + c.fieldDiffs());
+        out.println("자격 증명 차이 " + c.credentialDiffs() + "건, 외부 계정 차이 " + c.externalDiffs() + "건");
+        out.println("사본 행 계정의 갱신 시각 차이 " + c.copyUpdatedAtDiffs() + "건(따로 센다. 설계가 판정 규칙을 정하기 전이라 일치로 보지 않는다)");
+        out.println("역변환 문제 " + (issueCounts.isEmpty() ? "없음" : issueCounts.toString()));
+        out.println("되살리지 못하는 것: 이메일 대소문자 원문, 마이크로초 보조 속성이 없는 시각(초 단위로 읽힌다)");
         out.println("정방향 전체 재비교: " + (recheck.complete() ? "완료(일치)" : "미완료"));
         boolean clean = reversed.passed() && c.clean() && recheck.complete();
         out.println("판정: " + (clean ? "일치" : "차이 있음 또는 판정 불가"));
         return clean ? EXIT_COMPLETE : EXIT_INCOMPLETE;
+    }
+
+    /** 진행 기록 한 시점의 모습(잠금, 체크포인트 전체, 실행 ID 목록). 두 시점이 같은지 비교한다. */
+    private record RunRecord(Object lock, Object checkpoint, List<String> runIds) {
+        static RunRecord read(DynamoRunStore store) {
+            return new RunRecord(store.lockHolder(), store.load().orElse(null), store.indexedRunIds());
+        }
+    }
+
+    /** 대상 PROFILE 항목의 출처 표식이 사본 행(COPY)인 계정 번호. 역변환은 출처를 버리므로 대상 항목에서 직접 읽는다. */
+    static Set<UUID> copyOriginAccounts(List<MigratedItem> items) {
+        Set<UUID> out = new HashSet<>();
+        for (MigratedItem item : items) {
+            if (item.table() == Table.IDENTITY && item.pk().startsWith("ACCT#") && "PROFILE".equals(item.sk())
+                    && IdentityTransferRunner.ORIGIN_COPY.equals(item.attribute(IdentityTransferRunner.ORIGIN_ATTR))) {
+                out.add(UUID.fromString(item.pk().substring("ACCT#".length())));
+            }
+        }
+        return out;
     }
 
     /** 원천 계정 전부를 읽는다. 커서가 줄지 않으면 예외다(끝없는 읽기 방지). */

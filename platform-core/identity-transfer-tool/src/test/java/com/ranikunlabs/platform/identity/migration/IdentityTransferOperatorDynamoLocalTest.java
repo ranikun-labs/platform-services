@@ -2026,7 +2026,7 @@ class IdentityTransferOperatorDynamoLocalTest {
                 ByteArrayOutputStream err = new ByteArrayOutputStream();
                 assertThat(run(hooked, out, err, split(rehearsal, "reverse-compare")))
                         .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
-                assertThat(out.toString()).contains("읽는 동안 진행 기록이 바뀌었다").doesNotContain("판정: 일치");
+                assertThat(out.toString()).contains("진행 기록이 바뀌었다").doesNotContain("판정: 일치");
             } finally {
                 dropSourceDatabase(pg);
             }
