@@ -1,0 +1,68 @@
+package com.ranikunlabs.platform.identity.migration;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
+import java.util.List;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+
+/** 역변환 비교의 건수 규칙. 회원 값은 쓰지 않고 건수만 본다. */
+class ReverseComparisonTest {
+
+    private static AccountRow row(UUID id, String status, long version, long updatedAt) {
+        return new AccountRow(id, status, "user@example.test", 1_700_000_000_000_000L, updatedAt, version, "NONE");
+    }
+
+    private static Snapshot snap(AccountRow... rows) {
+        return new Snapshot(List.of(rows), List.of(), List.of());
+    }
+
+    @Test
+    void identicalSnapshotsAreClean() {
+        UUID a = UUID.randomUUID();
+        ReverseComparison.Counts c = ReverseComparison.compare(snap(row(a, "ACTIVE", 1, 5)), snap(row(a, "ACTIVE", 1, 5)));
+        assertThat(c.clean()).isTrue();
+        assertThat(c.fieldDiffTotal()).isZero();
+    }
+
+    @Test
+    void aChangedVersionIsCountedAsOneFieldDiff() {
+        UUID a = UUID.randomUUID();
+        ReverseComparison.Counts c = ReverseComparison.compare(snap(row(a, "ACTIVE", 1, 5)), snap(row(a, "ACTIVE", 2, 5)));
+        assertThat(c.fieldDiffs()).containsEntry("버전", 1);
+        assertThat(c.fieldDiffTotal()).isEqualTo(1);
+        assertThat(c.updatedAtDiffs()).isZero();
+        assertThat(c.clean()).isFalse();
+    }
+
+    @Test
+    void anUpdatedAtOnlyChangeIsCountedSeparatelyAndIsNotClean() {
+        UUID a = UUID.randomUUID();
+        ReverseComparison.Counts c = ReverseComparison.compare(snap(row(a, "ACTIVE", 1, 5)), snap(row(a, "ACTIVE", 1, 6)));
+        assertThat(c.fieldDiffTotal()).isZero();
+        assertThat(c.updatedAtDiffs()).isEqualTo(1);
+        assertThat(c.clean()).isFalse();
+    }
+
+    @Test
+    void missingAndExtraAccountsAreCountedSeparately() {
+        UUID a = UUID.randomUUID();
+        UUID b = UUID.randomUUID();
+        ReverseComparison.Counts c = ReverseComparison.compare(snap(row(a, "ACTIVE", 1, 5)), snap(row(b, "ACTIVE", 1, 5)));
+        assertThat(c.missing()).isEqualTo(1);
+        assertThat(c.extra()).isEqualTo(1);
+        assertThat(c.clean()).isFalse();
+    }
+
+    @Test
+    void anEmailDifferingOnlyInCaseIsNotAValueDiff() {
+        UUID a = UUID.randomUUID();
+        AccountRow src = new AccountRow(a, "ACTIVE", "User@Example.test", 1L, 5L, 1L, "NONE");
+        AccountRow tgt = new AccountRow(a, "ACTIVE", "user@example.test", 1L, 5L, 1L, "NONE");
+        ReverseComparison.Counts c = ReverseComparison.compare(new Snapshot(List.of(src), List.of(), List.of()),
+                new Snapshot(List.of(tgt), List.of(), List.of()));
+        assertThat(c.fieldDiffs()).containsEntry("이메일", 0);
+    }
+}
