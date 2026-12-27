@@ -1024,12 +1024,12 @@ class IdentityTransferRunnerTest {
     }
 
     @Test
-    void rec5_listingInterruptionStopsRecoveryWithoutDeleting() {
+    void rec5_firstScanInterruptionStopsRecoveryWithoutDeleting() {
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();
         String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
         Map<String, MigratedItem> before = new LinkedHashMap<>(target.store);
-        target.failList = true;
+        target.failScanAt = 1; // 되돌리기 전 묶음 읽기가 끊기면 아무것도 지우지 않는다.
         assertThatThrownBy(() -> runner(source, target, new MemoryCheckpoint())
                 .rollbackRun(runId, new MemorySource(source), 2, true))
                 .isInstanceOf(TransferException.class)
@@ -1039,17 +1039,16 @@ class IdentityTransferRunnerTest {
     }
 
     @Test
-    void rec6_queryInterruptionMidScanStopsRecoveryWithoutDeletingPartialGroups() {
+    void rec6_postApplyScanFailureAfterDeletesStopsAndIsNotComplete() {
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();
         String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
-        Map<String, MigratedItem> before = new LinkedHashMap<>(target.store);
-        target.failScanAt = 2; // 1차 읽기는 표식 계정 찾기, 2차 읽기는 되돌리기 묶음 읽기다. 2차에서 실패해도 아무것도 지우지 않는다.
+        target.failScanAt = 2; // 1차는 묶음 읽기, 2차는 삭제 뒤 확인 스캔이다.
         assertThatThrownBy(() -> runner(source, target, new MemoryCheckpoint())
                 .rollbackRun(runId, new MemorySource(source), 2, true))
-                .isInstanceOf(TransferException.class);
-        assertThat(target.store).isEqualTo(before);
-        assertThat(target.deleteCalls).isZero();
+                .isInstanceOf(TransferException.class)
+                .hasMessageContaining("완료로 보고하지 않는다");
+        assertThat(target.deleteCalls).isPositive();
     }
 
     @Test
@@ -1398,17 +1397,6 @@ class IdentityTransferRunnerTest {
 
         int scanCalls;
         int failScanAt = -1;
-
-        @Override
-        public List<MigratedItem> queryAccountItems(String accountId) {
-            queryCalls++;
-            if (failQuery || queryCalls == failQueryAt) {
-                throw new IllegalStateException("injected query failure");
-            }
-            List<MigratedItem> found = owned(accountId);
-            afterQuery.accept(accountId);
-            return found;
-        }
 
         private List<MigratedItem> owned(String accountId) {
             return store.values().stream().filter(i -> owns(i, accountId)).toList();

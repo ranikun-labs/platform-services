@@ -166,11 +166,6 @@ public final class DynamoIdentityTransferTarget implements Target {
     /**
      * 계정 하나의 묶음. 전체 테이블을 읽는다. 계정이 많으면 {@link #scanAccountGroups()}를 한 번 쓰는 편이 낫다.
      */
-    @Override
-    public List<MigratedItem> queryAccountItems(String accountId) {
-        return scanAccountGroups().getOrDefault(accountId, List.of());
-    }
-
     /**
      * 두 테이블을 끝까지 한 번씩 읽어 계정별 묶음을 만든다. 읽기 횟수는 테이블 항목 수에 비례하고 계정 수와 무관하다.
      * 항목 하나가 계정 UUID를 두 개 이상 담으면 그 계정들 모두의 묶음에 들어간다. 그러면 기대 묶음과 달라져 "바뀜"이 된다.

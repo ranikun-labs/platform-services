@@ -242,17 +242,6 @@ final class TransferTestFixtures {
         int scanCalls;
         int failScanAt = -1;
 
-        @Override
-        public List<MigratedItem> queryAccountItems(String accountId) {
-            queryCalls++;
-            if (failQuery || queryCalls == failQueryAt) {
-                throw new IllegalStateException("injected query failure");
-            }
-            List<MigratedItem> found = owned(accountId);
-            afterQuery.accept(accountId);
-            return found;
-        }
-
         private List<MigratedItem> owned(String accountId) {
             return store.values().stream().filter(i -> owns(i, accountId)).toList();
         }

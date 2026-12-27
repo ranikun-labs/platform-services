@@ -3,3 +3,7 @@
 .idea/
 *.iml
 .DS_Store
+
+# DynamoDB Local이 테스트 실행마다 만드는 메타데이터 파일(좁게 지정)
+platform-core/identity/dynamodb-local-metadata.json
+platform-core/identity-transfer-tool/dynamodb-local-metadata.json

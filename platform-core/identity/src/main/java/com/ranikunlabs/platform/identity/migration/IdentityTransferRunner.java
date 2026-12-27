@@ -205,6 +205,12 @@ public final class IdentityTransferRunner {
     public record RollbackReport(boolean applied, int accountsTargeted, int itemsTargeted,
                                  int accountsSkippedChanged, int accountsSkippedRevocationMarked,
                                  boolean checkpointCleared, int accountsAlreadyAbsent, int accountsWithLeftoverItems) {
+
+        /** 완료는 적용됐고, 잔여 항목이 0이고, 바뀐 계정·회수 표식 계정 건너뛰기가 0일 때만 참이다. */
+        public boolean complete() {
+            return applied && accountsWithLeftoverItems == 0
+                    && accountsSkippedChanged == 0 && accountsSkippedRevocationMarked == 0;
+        }
     }
 
     private final IdentityItemConverter converter;
@@ -315,6 +321,16 @@ public final class IdentityTransferRunner {
      * {@code apply}가 false면 지우지 않고 대상만 센다. 적용하면 체크포인트를 비운다.
      */
     public RollbackReport rollback(List<MigratedItem> created, boolean apply) {
+        return rollbackAgainst(created, apply, null, null);
+    }
+
+    /**
+     * 되돌리기 본체. {@code firstScan}이 있으면 그 계정 묶음을 비교에 쓰고(스캔을 다시 하지 않는다), 없으면 한 번 읽는다.
+     * {@code sourceAccountIds}가 있으면 적용 뒤 잔여 확인이 원천 계정 전체를 본다. 없으면 지운 계정만 본다.
+     * 삭제 직전 확인은 어느 경우에도 {@link Target#deleteAccountGroupIfUnchanged}의 구역 재조회다.
+     */
+    private RollbackReport rollbackAgainst(List<MigratedItem> created, boolean apply,
+                                           Map<String, List<MigratedItem>> firstScan, Set<String> sourceAccountIds) {
         Objects.requireNonNull(created, "created");
         if (apply) {
             // 첫 삭제 전에 체크포인트를 비운다. 되돌리기 중간에 끊겨도 다음 쓰기 실행은 처음부터 다시 비교한다.
@@ -333,60 +349,99 @@ public final class IdentityTransferRunner {
             byAccount.computeIfAbsent(accountId, k -> new ArrayList<>()).add(item);
         }
         // 계정 묶음은 테이블을 한 번만 읽어 만든다. 계정마다 읽으면 읽기 횟수가 계정 수에 곱해진다.
-        Map<String, List<MigratedItem>> groups = byAccount.isEmpty()
-                ? Map.of() : guarded("되돌리기 조회", target::scanAccountGroups);
+        Map<String, List<MigratedItem>> groups = firstScan != null ? firstScan
+                : byAccount.isEmpty() ? Map.of() : guarded("되돌리기 조회", target::scanAccountGroups);
         int accountsTargeted = 0;
         List<String> deletedAccounts = new ArrayList<>();
         int itemsTargeted = 0;
         int changed = 0;
         int revocation = 0;
         int absent = 0;
-        for (Map.Entry<String, List<MigratedItem>> entry : byAccount.entrySet()) {
-            String accountId = entry.getKey();
-            List<MigratedItem> expected = entry.getValue();
-            List<MigratedItem> current = groups.getOrDefault(accountId, List.of());
-            if (current.isEmpty()) {
-                // 이미 지워졌다(앞 되돌리기나 재실행). 지울 것이 없으므로 따로 센다.
-                absent++;
-                continue;
-            }
-            if (current.stream().anyMatch(i -> isRevocationMarked(i) || isPendingFor(i, accountId))) {
-                revocation++;
-                continue;
-            }
-            if (!sameItems(current, expected)) {
-                changed++;
-                continue;
-            }
-            if (apply) {
-                boolean deleted = guarded("되돌리기 삭제", () -> target.deleteAccountGroupIfUnchanged(accountId, expected));
-                if (!deleted) {
+        try {
+            for (Map.Entry<String, List<MigratedItem>> entry : byAccount.entrySet()) {
+                String accountId = entry.getKey();
+                List<MigratedItem> expected = entry.getValue();
+                List<MigratedItem> current = groups.getOrDefault(accountId, List.of());
+                if (current.isEmpty()) {
+                    // 이미 지워졌다(앞 되돌리기나 재실행). 지울 것이 없으므로 따로 센다.
+                    absent++;
+                    continue;
+                }
+                if (current.stream().anyMatch(i -> isRevocationMarked(i) || isPendingFor(i, accountId))) {
+                    revocation++;
+                    continue;
+                }
+                if (!sameItems(current, expected)) {
                     changed++;
                     continue;
                 }
-                deletedAccounts.add(accountId);
-            }
-            accountsTargeted++;
-            itemsTargeted += expected.size();
-        }
-        int leftover = 0;
-        if (apply) {
-            // 적용 뒤 두 테이블을 한 번 더 읽는다. 지운 계정을 가리키는 항목이 남았으면 지우지 않고 건수만 센다.
-            // 이 확인이 실패하면 완료로 보고하지 않는다. 이미 지운 계정이 있음을 메시지에 적는다.
-            Map<String, List<MigratedItem>> after;
-            try {
-                after = target.scanAccountGroups();
-            } catch (RuntimeException e) {
-                throw new TransferException("되돌리기 뒤 확인 스캔 실패: 이미 " + deletedAccounts.size()
-                        + "개 계정을 지운 뒤라 완료로 보고하지 않는다. 재실행으로 상태를 다시 확인한다");
-            }
-            for (String id : deletedAccounts) {
-                if (!after.getOrDefault(id, List.of()).isEmpty()) {
-                    leftover++;
+                if (apply) {
+                    boolean deleted = guarded("되돌리기 삭제", () -> target.deleteAccountGroupIfUnchanged(accountId, expected));
+                    if (!deleted) {
+                        changed++;
+                        continue;
+                    }
+                    deletedAccounts.add(accountId);
                 }
+                accountsTargeted++;
+                itemsTargeted += expected.size();
+            }
+        } catch (RuntimeException e) {
+            if (!apply) {
+                throw e;
+            }
+            // 삭제 도중 멈췄다. 이미 지운 수와 남은 항목 확인(스캔 1회 시도)을 메시지에 적고, 원래 예외를 원인으로 둔다.
+            throw partialFailure(deletedAccounts, sourceAccountIds != null ? sourceAccountIds : byAccount.keySet(), e);
+        }
+        Set<String> checked = sourceAccountIds != null ? sourceAccountIds : byAccount.keySet();
+        int leftover = apply ? leftoverAfterApply(deletedAccounts, checked) : 0;
+        return new RollbackReport(apply, accountsTargeted, itemsTargeted, changed, revocation, apply, absent, leftover);
+    }
+
+    /** 적용 뒤 확인 스캔. 지운 계정(과 원천 계정 전체)을 가리키는 항목이 남은 계정 수. 실패하면 완료로 보고하지 않는다. */
+    private int leftoverAfterApply(List<String> deletedAccounts, Set<String> sourceAccountIds) {
+        Map<String, List<MigratedItem>> after;
+        try {
+            after = target.scanAccountGroups();
+        } catch (RuntimeException e) {
+            throw new TransferException("되돌리기 뒤 확인 스캔 실패: 이미 " + deletedAccounts.size()
+                    + "개 계정을 지운 뒤라 완료로 보고하지 않는다. 재실행으로 상태를 다시 확인한다", e);
+        }
+        return countLeftoverAccounts(after, deletedAccounts, sourceAccountIds);
+    }
+
+    /**
+     * 상태 항목이 없는데 항목이 남은 계정 수. 대상은 지운 계정과 원천 계정 전체다. 원천에 없는 계정은 세지 않는다(한계).
+     * 원천 계정 전체를 보는 이유: 앞 실행이 A를 지우고 K를 남긴 뒤 뒤 실행이 A를 대상에서 빼도, A는 원천에 있으므로 K가 잡힌다.
+     */
+    static int countLeftoverAccounts(Map<String, List<MigratedItem>> groups, List<String> deletedAccounts,
+                                     Set<String> sourceAccountIds) {
+        Set<String> checked = new HashSet<>(deletedAccounts);
+        if (sourceAccountIds != null) {
+            checked.addAll(sourceAccountIds);
+        }
+        int count = 0;
+        for (String id : checked) {
+            List<MigratedItem> items = groups.getOrDefault(id, List.of());
+            if (!items.isEmpty() && items.stream().noneMatch(i -> i.table() == Table.ACCOUNT_STATUS)) {
+                count++;
             }
         }
-        return new RollbackReport(apply, accountsTargeted, itemsTargeted, changed, revocation, apply, absent, leftover);
+        return count;
+    }
+
+    private TransferException partialFailure(List<String> deletedAccounts, Set<String> sourceAccountIds,
+                                             RuntimeException original) {
+        String check;
+        try {
+            // 확인 스캔은 한 번만 시도한다. 실패해도 원래 예외는 원인으로 남긴다.
+            check = "남은 항목이 있는 계정 " + countLeftoverAccounts(target.scanAccountGroups(), deletedAccounts, sourceAccountIds) + "개";
+        } catch (RuntimeException scanFailure) {
+            check = "확인 실패(확인 스캔도 실패)";
+            original.addSuppressed(scanFailure);
+        }
+        return new TransferException("되돌리기 중단: 이미 " + deletedAccounts.size() + "개 계정을 지웠다. " + check
+                + ". 완료로 보고하지 않는다. 재실행으로 상태를 다시 확인한다", original);
     }
 
     /** 메모리 목록 없이 되돌리기. 복구 결과: 표식으로 찾은 계정 수, 원천에 없는 계정 수, 다시 만들 수 없는 계정 수, 되돌리기 결과. */
@@ -394,13 +449,11 @@ public final class IdentityTransferRunner {
                                  RollbackReport rollback) {
 
         /**
-         * 표식 계정 전부가 이번 실행에서 지워졌거나(지운 수) 이미 없었다(이미 없는 수)는 뜻이다. 두 수의 합이 표식 계정 수와 같고
-         * 되돌리기가 적용된 실행일 때만 참이다. dry-run, 건너뛴 계정, 검증 못 한 계정이 있으면 거짓이다.
-         * 지운 뒤 확인 스캔에서 지운 계정을 가리키는 항목이 남았어도 거짓이다(완료가 아니다).
+         * 표식 계정 전부가 이번 실행에서 지워졌거나(지운 수) 이미 없었다(이미 없는 수)는 뜻이다. 되돌리기가 완료였고({@link RollbackReport#complete()})
+         * 두 수의 합이 표식 계정 수와 같을 때만 참이다. dry-run, 잔여 항목, 건너뛴 계정, 검증 못 한 계정이 있으면 거짓이다.
          */
         public boolean fullyRolledBack() {
-            return rollback.applied()
-                    && rollback.accountsWithLeftoverItems() == 0
+            return rollback.complete()
                     && rollback.accountsTargeted() + rollback.accountsAlreadyAbsent() == accountsWithMarker;
         }
     }
@@ -408,12 +461,14 @@ public final class IdentityTransferRunner {
     /**
      * 메모리 목록을 잃은 뒤(프로세스 중단)의 되돌리기. 상태 항목의 실행 표식({@code xferRunId})으로 이 실행이 쓴 계정을 찾고,
      * 원천에서 같은 묶음을 다시 만들어 {@link #rollback}과 같은 안전 조건(전체 비교, 바뀐 계정 건너뛰기, 조건부 삭제)으로 되돌린다.
+     * 스캔은 계정 묶음 읽기 1회(두 테이블 2 스캔)와 적용 뒤 잔여 확인 1회(2 스캔)로 4회다. 계정 수와 무관하다.
      *
      * <ul>
      *   <li>실행 id가 비었으면 {@link IllegalArgumentException}이다. 아무것도 지우지 않는다.</li>
-     *   <li>대상 계정 열거나 조회가 끊기면 예외다. 일부만 보고 되돌리지 않는다.</li>
-     *   <li>표식 계정이 0건이면 예외다. "대상 0건"을 성공으로 보고하지 않는다.</li>
+     *   <li>대상 조회가 끊기면 예외다. 일부만 보고 되돌리지 않는다.</li>
+     *   <li>표식 계정이 0건이면 예외다. 그 메시지에는 상태 항목 없이 남은 항목이 있는 원천 계정 수도 적는다.</li>
      *   <li>원천에 없거나 원천 값으로 다시 만들 수 없는 표식 계정은 지우지 않고 수만 보고한다.</li>
+     *   <li>원천에 있는 계정 중 상태 항목 없이 항목이 남은 계정이 있으면 완료가 아니다. 원천에 없는 계정은 이 방식으로 찾지 못한다(계약 3.8).</li>
      * </ul>
      */
     public RecoveryReport rollbackRun(String runId, Source source, int pageSize, boolean apply) {
@@ -424,23 +479,20 @@ public final class IdentityTransferRunner {
         if (pageSize <= 0) {
             throw new IllegalArgumentException("pageSize must be positive");
         }
-        // 1) 대상 계정을 전부 열거하고(끊기면 예외), 상태 항목의 표식이 이 실행인 계정만 고른다.
-        Set<String> ids = guarded("대상 계정 열거", target::listAccountIds);
+        // 1) 계정 묶음을 한 번 읽는다(스캔 2회). 같은 결과를 되돌리기 비교에도 쓴다. 삭제 직전 구역 재조회가 최종 확인이다.
         Map<String, List<MigratedItem>> groups = guarded("되돌리기 조회", target::scanAccountGroups);
         Set<String> candidates = new TreeSet<>();
-        for (String id : ids) {
-            List<MigratedItem> owned = groups.getOrDefault(id, List.of());
-            for (MigratedItem item : owned) {
+        for (Map.Entry<String, List<MigratedItem>> group : groups.entrySet()) {
+            for (MigratedItem item : group.getValue()) {
+                // 후보는 상태 항목 자신의 계정이다. 묶음 키(값에 나온 UUID)로 고르면 다른 계정 UUID를 가진 상태 항목이 엉뚱한 계정을 후보로 만든다.
                 if (item.table() == Table.ACCOUNT_STATUS && runId.equals(item.attribute(RUN_ID_ATTR))) {
-                    candidates.add(id);
+                    candidates.add(accountOf(item));
                 }
             }
         }
-        if (candidates.isEmpty()) {
-            throw new TransferException("실행 표식이 붙은 계정이 없다. 대상 0건은 되돌리기 성공이 아니다");
-        }
-        // 2) 원천을 끝까지 읽어 표식 계정의 기대 묶음을 다시 만든다(되돌리기 비교의 기준).
+        // 2) 원천을 끝까지 읽어 표식 계정의 기대 묶음을 다시 만들고, 원천 계정 전체를 잔여 확인용으로 모은다.
         Map<String, List<MigratedItem>> expectedByAccount = new TreeMap<>();
+        Set<String> sourceIds = new TreeSet<>();
         Set<String> seen = new HashSet<>();
         int unverifiable = 0;
         String cursor = "";
@@ -457,6 +509,7 @@ public final class IdentityTransferRunner {
                     throw new TransferException("원천 정렬 위반: 계정 순서가 커서보다 뒤가 아니다");
                 }
                 cursor = id;
+                sourceIds.add(id);
                 if (!candidates.contains(id)) {
                     continue;
                 }
@@ -475,11 +528,16 @@ public final class IdentityTransferRunner {
                 expectedByAccount.put(id, group);
             }
         }
+        if (candidates.isEmpty()) {
+            int orphans = countLeftoverAccounts(groups, List.of(), sourceIds);
+            throw new TransferException("실행 표식이 붙은 계정이 없다. 대상 0건은 되돌리기 성공이 아니다"
+                    + (orphans > 0 ? ". 다만 상태 항목 없이 남은 항목이 있는 원천 계정이 " + orphans + "개 있어 완료가 아니다" : ""));
+        }
         int notInSource = candidates.size() - seen.size();
-        // 3) 기대 묶음이 있는 계정만 기존 되돌리기에 넘긴다. 없는 계정은 건드리지 않는다.
+        // 3) 기대 묶음이 있는 계정만 되돌리기에 넘긴다. 첫 스캔 결과와 원천 계정 전체를 그대로 쓴다.
         List<MigratedItem> expected = new ArrayList<>();
         expectedByAccount.values().forEach(expected::addAll);
-        RollbackReport rollback = rollback(expected, apply);
+        RollbackReport rollback = rollbackAgainst(expected, apply, groups, sourceIds);
         return new RecoveryReport(candidates.size(), notInSource, unverifiable, rollback);
     }
 
@@ -686,7 +744,7 @@ public final class IdentityTransferRunner {
         } catch (TransferException e) {
             throw e;
         } catch (RuntimeException e) {
-            throw new TransferException(what + " 실패(" + e.getClass().getSimpleName() + ")");
+            throw new TransferException(what + " 실패(" + e.getClass().getSimpleName() + ")", e);
         }
     }
 }
