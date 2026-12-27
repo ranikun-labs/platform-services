@@ -74,6 +74,14 @@ public final class IdentityTransferPorts {
         Map<String, List<MigratedItem>> scanAccountGroups();
 
         /**
+         * 두 테이블의 모든 항목을 끝까지 읽는다. 계정 번호가 없는 항목도 포함한다(준비용 0건 검사용).
+         * 구현하지 않은 대상은 거절한다. 빈 목록을 돌려주면 검사가 거짓으로 통과하기 때문이다.
+         */
+        default List<MigratedItem> scanAllItems() {
+            throw new UnsupportedOperationException("이 대상은 전체 항목 읽기를 지원하지 않는다");
+        }
+
+        /**
          * 대상에 항목이 있는 계정 UUID 문자열 전부(상태 항목과 ACCT# 항목 기준). 전체 재비교가 대상에만 있는 계정을 찾을 때 쓴다.
          * 계약: 조회가 중간에 끊기거나 일부만 읽었으면 예외를 던진다. 일부 결과를 완전한 목록처럼 돌려주면 안 된다.
          */

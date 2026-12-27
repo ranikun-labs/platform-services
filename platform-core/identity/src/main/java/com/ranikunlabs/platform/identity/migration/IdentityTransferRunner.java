@@ -1371,4 +1371,65 @@ public final class IdentityTransferRunner {
         }
         return out.toString();
     }
+
+    /** 적재 전 검사 결과. 건수와 사유 코드만 담고 계정 식별값은 담지 않는다. */
+    public record PreloadCheckReport(boolean stagingChecked, long itemsInTarget, long stagingLeftover,
+                                     long keylessItems, long runMarkerItems, long xferItems, List<String> reasons) {
+        public PreloadCheckReport {
+            reasons = List.copyOf(reasons);
+        }
+
+        public boolean clear() {
+            return reasons.isEmpty();
+        }
+    }
+
+    /**
+     * 적재 전 읽기 전용 검사(G-4). 쓰지 않는다.
+     * 체크포인트가 없는 첫 실행에서만 준비용 0건 검사를 한다. 합성 사본 행(키 기준)은 뺀다.
+     * 이어 하기와 점검 실행에는 준비용 검사를 하지 않는다(이미 쓴 항목이 정상이다).
+     * 실행 표식(xferRunId)과 XFER# 항목은 있으면 막는다. 계정 번호가 없는 표식 없는 항목은 운영 검사를 막지 않는다.
+     * 대상이 전체 읽기를 지원하지 않으면 예외로 멈춘다.
+     */
+    public PreloadCheckReport preloadCheck(List<MigratedItem> syntheticCopies) {
+        Set<String> copyKeys = new HashSet<>();
+        for (MigratedItem copy : syntheticCopies) {
+            copyKeys.add(itemKey(copy));
+        }
+        boolean firstRun = guarded("체크포인트 읽기", checkpoints::load).isEmpty();
+        List<MigratedItem> all = guarded("전체 항목 읽기", target::scanAllItems);
+        long leftover = 0L;
+        long keyless = 0L;
+        long markers = 0L;
+        long xfer = 0L;
+        for (MigratedItem item : all) {
+            if (firstRun && !copyKeys.contains(itemKey(item))) {
+                leftover++;
+            }
+            if (accountOf(item) == null) {
+                keyless++;
+            }
+            if (item.attribute(RUN_ID_ATTR) != null) {
+                markers++;
+            }
+            if (item.pk() != null && item.pk().startsWith("XFER#")) {
+                xfer++;
+            }
+        }
+        List<String> reasons = new ArrayList<>();
+        if (firstRun && leftover > 0) {
+            reasons.add("STAGING_NOT_EMPTY");
+        }
+        if (markers > 0) {
+            reasons.add("RUN_MARKER_PRESENT");
+        }
+        if (xfer > 0) {
+            reasons.add("XFER_ITEM_PRESENT");
+        }
+        return new PreloadCheckReport(firstRun, all.size(), leftover, keyless, markers, xfer, reasons);
+    }
+
+    private static String itemKey(MigratedItem item) {
+        return item.table() + "|" + item.pk() + "|" + item.sk();
+    }
 }

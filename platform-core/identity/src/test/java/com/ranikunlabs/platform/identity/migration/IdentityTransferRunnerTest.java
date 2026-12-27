@@ -1481,6 +1481,11 @@ class IdentityTransferRunnerTest {
         }
 
         @Override
+        public List<MigratedItem> scanAllItems() {
+            return List.copyOf(store.values());
+        }
+
+        @Override
         public boolean deleteAccountGroupIfUnchanged(String accountId, List<MigratedItem> expected) {
             deleteCalls++;
             if (deleteCalls == failDeleteAt) {
@@ -2708,4 +2713,89 @@ class IdentityTransferRunnerTest {
         assertThat(again.report().complete()).isFalse();
     }
 
+    // ---- RPL-565 G-4: 적재 전 읽기 전용 검사 ----
+
+    @Test
+    void g4_stagingFirstRunStopsOnKeylessItemAndWritesNothing() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MigratedItem keyless = identityItem("OTHER#KEYLESS", Map.of("note", "synthetic"));
+        target.store.put(key(keyless), keyless);
+
+        IdentityTransferRunner.PreloadCheckReport report = runner(source, target, new MemoryCheckpoint())
+                .preloadCheck(List.of());
+
+        assertThat(report.stagingChecked()).isTrue();
+        assertThat(report.stagingLeftover()).isEqualTo(1L);
+        assertThat(report.keylessItems()).isEqualTo(1L);
+        assertThat(report.reasons()).containsExactly("STAGING_NOT_EMPTY");
+        assertThat(report.clear()).isFalse();
+        assertThat(target.writeCalls).isZero();
+        assertThat(target.store.values()).containsExactly(keyless);
+    }
+
+    @Test
+    void g4_runMarkerOfUnrelatedAccountStopsFirstRunAndCountsOnly() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MigratedItem stray = identityItem("OTHER#STRAY", Map.of("accountId", UNRELATED.toString(), "xferRunId", "old-run"));
+        target.store.put(key(stray), stray);
+
+        IdentityTransferRunner.PreloadCheckReport report = runner(source, target, new MemoryCheckpoint())
+                .preloadCheck(List.of());
+
+        assertThat(report.runMarkerItems()).isEqualTo(1L);
+        assertThat(report.reasons()).contains("RUN_MARKER_PRESENT", "STAGING_NOT_EMPTY");
+        assertThat(target.writeCalls).isZero();
+    }
+
+    @Test
+    void g4_resumeAndCheckRunsSkipStagingZeroCheckButStillSeeMarkers() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.saved = new Checkpoint("", 0L, VERSION, Map.of(), "memory-source", target.targetIdentity(),
+                List.of("earlier-run"));
+        MigratedItem leftover = identityItem("OTHER#NOMARK", Map.of("note", "member-service"));
+        target.store.put(key(leftover), leftover);
+
+        IdentityTransferRunner.PreloadCheckReport report = runner(source, target, checkpoint).preloadCheck(List.of());
+
+        assertThat(report.stagingChecked()).isFalse();
+        assertThat(report.reasons()).doesNotContain("STAGING_NOT_EMPTY");
+        assertThat(report.clear()).isTrue();
+        assertThat(target.writeCalls).isZero();
+    }
+
+    @Test
+    void g4_memberServiceRowWithoutMarkerDoesNotBlockOperatingCheck() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MigratedItem profile = identityItem("ACCT#" + UNRELATED, Map.of("displayName", "member"));
+        target.store.put(key(profile), profile);
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        checkpoint.saved = new Checkpoint("", 0L, VERSION, Map.of(), "memory-source", target.targetIdentity(),
+                List.of("earlier-run"));
+
+        IdentityTransferRunner.PreloadCheckReport report = runner(source, target, checkpoint).preloadCheck(List.of());
+
+        assertThat(report.runMarkerItems()).isZero();
+        assertThat(report.xferItems()).isZero();
+        assertThat(report.clear()).isTrue();
+    }
+
+    @Test
+    void g4_syntheticCopyRowsAreExcludedFromStagingCount() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MigratedItem copyStatus = new MigratedItem(Table.ACCOUNT_STATUS, BOB.toString(), null,
+                Map.of("version", 1L, "accountStatus", "ACTIVE", "devAiAccess", "GRANTED"));
+        target.store.put(key(copyStatus), copyStatus);
+
+        IdentityTransferRunner.PreloadCheckReport report = runner(source, target, new MemoryCheckpoint())
+                .preloadCheck(List.of(copyStatus));
+
+        assertThat(report.stagingLeftover()).isZero();
+        assertThat(report.reasons()).isEmpty();
+    }
 }
