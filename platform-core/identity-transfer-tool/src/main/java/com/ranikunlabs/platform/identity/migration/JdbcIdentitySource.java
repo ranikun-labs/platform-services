@@ -17,7 +17,10 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Transfe
 import java.sql.Array;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.sql.SQLException;
+import java.util.HexFormat;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -72,11 +75,36 @@ public final class JdbcIdentitySource implements Source, AutoCloseable {
             throw new TransferException("원천 구조 또는 Migration 이력이 기대와 다르다(" + inspection.state()
                     + "). 읽기 전에 멈춘다");
         }
+        ReadOnlyJdbcConnection session;
         try {
-            return new JdbcIdentitySource(ReadOnlyJdbcConnection.openRepeatableRead(config),
-                    "pg:" + config.sourceFingerprint() + ":" + profile.schema());
+            session = ReadOnlyJdbcConnection.openRepeatableRead(config);
         } catch (SQLException | SourceInspectionException e) {
             throw new TransferException("원천 스냅샷 열기 실패(" + IdentityTransferRunner.diagnosis(e) + ")");
+        }
+        // 식별값은 주소 지문과, 실제로 연결된 세션의 DB 이름 해시를 함께 쓴다. 주소 쪽 값만으로는 접속 대상을 증명하지 못한다.
+        String database;
+        try (PreparedStatement statement = session.prepareSelect("SELECT current_database()");
+             ResultSet result = statement.executeQuery()) {
+            result.next();
+            database = result.getString(1);
+        } catch (SQLException e) {
+            try {
+                session.close();
+            } catch (SQLException | SourceInspectionException ignored) {
+                // 닫기 실패는 분류만 남기고 원래 실패를 가리지 않는다.
+            }
+            throw new TransferException("원천 식별값 읽기 실패(" + IdentityTransferRunner.diagnosis(e) + ")");
+        }
+        return new JdbcIdentitySource(session,
+                "pg:" + config.sourceFingerprint() + ":" + sha16(database) + ":" + profile.schema());
+    }
+
+    private static String sha16(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest).substring(0, 16);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256을 쓸 수 없다");
         }
     }
 

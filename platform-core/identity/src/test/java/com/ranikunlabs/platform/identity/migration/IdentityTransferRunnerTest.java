@@ -1749,4 +1749,52 @@ class IdentityTransferRunnerTest {
         assertThat(ids).hasSize(2);
         assertThat(checkpoint.saved.runIds()).containsExactly(ids.get(0), ids.get(1));
     }
+    // RPL-565 되돌리기 바인딩: 저장된 체크포인트가 다른 대상에 묶였으면 아무것도 지우기 전에 거절한다.
+
+    @Test
+    void rollbackBoundToAnotherTargetRefusesBeforeDeletingAnything() {
+        Snapshot source = sample();
+        MemoryTarget bound = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        RunResult run = runner(source, bound, checkpoint).run(Options.write(VERSION));
+        MemoryTarget other = new MemoryTarget();
+        other.identity = "memory-target-other";
+        other.store.putAll(bound.store);
+        int before = other.store.size();
+        IdentityTransferRunner rollbackRunner = new IdentityTransferRunner(KEYER, new MemorySource(source), other, checkpoint);
+        assertThatThrownBy(() -> rollbackRunner.rollback(run.createdItems(), true)).isInstanceOf(TransferException.class);
+        assertThat(other.store).hasSize(before);
+        assertThat(checkpoint.saved).isNotNull();
+    }
+
+    @Test
+    void rollbackRunBoundToAnotherTargetRefusesBeforeDeletingAnything() {
+        Snapshot source = sample();
+        MemoryTarget bound = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        List<String> ids = new ArrayList<>();
+        runner(source, bound, checkpoint).run(Options.write(VERSION), ids::add);
+        MemoryTarget other = new MemoryTarget();
+        other.identity = "memory-target-other";
+        other.store.putAll(bound.store);
+        int before = other.store.size();
+        IdentityTransferRunner rollbackRunner = new IdentityTransferRunner(KEYER, new MemorySource(source), other, checkpoint);
+        assertThatThrownBy(() -> rollbackRunner.rollbackRun(ids.get(0), new MemorySource(source), 100, true))
+                .isInstanceOf(TransferException.class);
+        assertThat(other.store).hasSize(before);
+        assertThat(checkpoint.saved).isNotNull();
+    }
+
+    @Test
+    void rollbackWithLegacyCheckpointStillProceedsAndClearsIt() {
+        // 옛 형식(대상 식별값 없음)은 되돌리기를 막지 않는다. 되돌리기는 표를 직접 비교해 지우므로 안전하다.
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        RunResult run = runner(source, target, checkpoint).run(Options.write(VERSION));
+        checkpoint.saved = new Checkpoint("11111111-1111-4111-8111-111111111111", 1L, VERSION, Map.of("READ_ACCOUNT", 1L));
+        RollbackReport rolled = runner(source, target, checkpoint).rollback(run.createdItems(), true);
+        assertThat(rolled.complete()).isTrue();
+        assertThat(checkpoint.saved).isNull();
+    }
 }
