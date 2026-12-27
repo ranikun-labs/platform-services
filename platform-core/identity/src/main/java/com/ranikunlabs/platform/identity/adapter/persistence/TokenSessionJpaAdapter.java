@@ -82,7 +82,8 @@ public class TokenSessionJpaAdapter implements TokenSessionPort {
 
     @Override
     public void deleteForAccount(UUID accountId) {
-        repository.deleteByAccountId(accountId);
+        // 0행(이미 삭제됨)도 성공이다. 동시 로그아웃·회전과 겹쳐도 예외로 실패하지 않는다.
+        repository.deleteSessionsForAccount(accountId);
     }
 
     @Override

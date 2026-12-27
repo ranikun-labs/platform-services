@@ -8,6 +8,7 @@ import com.ranikunlabs.platform.identity.adapter.devai.HmacPasswordResetCodeHash
 import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
 import com.ranikunlabs.platform.identity.adapter.devai.SecretsManagerSecretFetcher;
 import com.ranikunlabs.platform.identity.adapter.devai.SesPasswordResetMailer;
+import com.ranikunlabs.platform.identity.adapter.devai.VerificationMailFormat;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoPasswordResetStore;
 import com.ranikunlabs.platform.identity.application.devai.DevAiPasswordResetService;
 import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
@@ -47,7 +48,7 @@ public class DevAiPasswordResetConfiguration {
             return new DevPasswordResetMailbox();
         }
         return new SesPasswordResetMailer(() -> ses.getIfAvailable(SesV2Client::create), auth.sesFromAddress(),
-                Duration.ofMillis(reset.mailTimeoutMillis()));
+                Duration.ofMillis(reset.mailTimeoutMillis()), VerificationMailFormat.of(auth.verificationMail()));
     }
 
     @Bean

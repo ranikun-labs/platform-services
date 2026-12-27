@@ -26,7 +26,7 @@ import java.util.Set;
  * @param tokenClockSkewSeconds Access JWT 검증의 시계 오차 허용. 기본 10(계약 O-2, 2026-12-10 Owner 결정), 상한 30. 30을 넘거나 음수면 기동에 실패한다
  * @param loginFailureLimit  계정별 연속 로그인 실패 상한. 기본 10. 이 횟수에 닿으면 잠근다
  * @param loginLockoutSeconds 로그인 잠금 시간. 기본 900(15분, 이메일 코드 제한과 같은 값). 잠금 중에도 응답은 일반 실패와 같다
- * @param verificationMinResponseMillis 인증 코드 요청·확인과 비밀번호 로그인 실패의 최소 응답 시간. 기본 1500, 1~10000. 계정 유무에 따른 처리 시간 차이를 덮는다
+ * @param verificationMinResponseMillis 가입, 인증 코드 요청·확인과 비밀번호 로그인 실패의 최소 응답 시간. 기본 1500, 1~10000. 계정 유무에 따른 처리 시간 차이를 덮는다
  * @param signupEnabled      Dev AI 신규 계정 생성 스위치. 기본 true(현재 동작). false면 새 계정이 만들어지는 경로를 막는다:
  *                           가입 요청과 가입용 이메일 코드 발송(503 temporarily_unavailable, 계정 존재 비노출), 그리고 Google 로그인의
  *                           신규 생성과 미인증 잠금 인수(리디렉트 일반 실패 general_error). 이미 연결된 Google 계정 로그인, 로그인·갱신·로그아웃,
@@ -36,6 +36,7 @@ import java.util.Set;
  * @param terms              약관 목록 {@code 버전|시행일|reagree 또는 notice}를 {@code ;}로 이은 값({@link com.ranikunlabs.platform.identity.core.TermsCatalog}).
  *                           비어 있거나 시행 중인 버전이 없으면 이메일 가입은 503으로 닫힌다. 로그인에는 영향이 없다
  * @param privacyNoticeVersion 가입 화면이 보여 주는 개인정보 고지의 버전. terms와 함께 설정한다
+ * @param verificationMail   Dev AI 메일 전체의 모양(sender=ses, 그림은 가입 인증 메일에만 있다): {@code text}(기본) | {@code html} | {@code html-image}. 비었거나 모르는 값이면 text다
  */
 @ConfigurationProperties(prefix = "platform.identity.dev-ai-auth")
 public record DevAiAuthProperties(
@@ -63,7 +64,8 @@ public record DevAiAuthProperties(
         Boolean signupEnabled,
         Integer emailSendDailyLimit,
         String terms,
-        String privacyNoticeVersion
+        String privacyNoticeVersion,
+        String verificationMail
 ) {
 
     /** 시도 상한 뒤 임시 제한 기본값(15분). */

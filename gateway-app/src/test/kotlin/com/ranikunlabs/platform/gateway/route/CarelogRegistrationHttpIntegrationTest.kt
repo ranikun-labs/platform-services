@@ -6,6 +6,7 @@ import com.ranikunlabs.platform.gateway.ratelimit.OAuthFailClosedRateLimiter
 import com.ranikunlabs.platform.gateway.ratelimit.OAuthRateLimitInfrastructureException
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.ArgumentMatchers.anyString
@@ -26,7 +27,6 @@ import java.util.concurrent.atomic.AtomicReference
     properties = [
         "PLATFORM_GATEWAY_PORT=0",
         "logging.level.org.springframework.web.cors=DEBUG",
-        "PLATFORM_GATEWAY_AUTH_URI=http://127.0.0.1:39158",
         "PLATFORM_GATEWAY_REDIS_HOST=localhost",
         "PLATFORM_GATEWAY_REDIS_PORT=6379",
         "PLATFORM_GATEWAY_REDIS_KEY_PREFIX=platform:gateway:",
@@ -91,14 +91,24 @@ class CarelogRegistrationHttpIntegrationTest {
         private const val path = "/api/v1/auth/carelog/registration"
         private val hits = AtomicInteger()
         private val idempotencyKey = AtomicReference<String?>()
-        private val server = HttpServer.create().host("127.0.0.1").port(39158)
-            .handle { req, res ->
-                hits.incrementAndGet()
-                idempotencyKey.set(req.requestHeaders().get("Idempotency-Key"))
-                res.sendString(Mono.just("OK"))
-            }.bindNow()
+        // Port 0 (the OS picks a free port). The URI is set as a system property in start() before the context starts.
+        private lateinit var server: reactor.netty.DisposableServer
+
+        @JvmStatic @BeforeAll
+        fun start() {
+            server = HttpServer.create().host("127.0.0.1").port(0)
+                .handle { req, res ->
+                    hits.incrementAndGet()
+                    idempotencyKey.set(req.requestHeaders().get("Idempotency-Key"))
+                    res.sendString(Mono.just("OK"))
+                }.bindNow()
+            System.setProperty("PLATFORM_GATEWAY_AUTH_URI", "http://127.0.0.1:${server.port()}")
+        }
 
         @JvmStatic @AfterAll
-        fun stop() = server.disposeNow()
+        fun stop() {
+            server.disposeNow()
+            System.clearProperty("PLATFORM_GATEWAY_AUTH_URI")
+        }
     }
 }

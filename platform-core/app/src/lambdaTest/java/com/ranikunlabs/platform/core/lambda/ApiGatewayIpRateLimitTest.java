@@ -75,6 +75,7 @@ class ApiGatewayIpRateLimitTest {
         set("PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE", "devai-identity-disconnect");
         set("platform.identity.dev-ai.consent-confirm.enabled", "true");
         set("platform.identity.dev-ai.fe-origin", "https://fe.example.invalid");
+        set("platform.identity.document-hub-account-check.enabled", "true");
     }
 
     private static void set(String key, String value) {

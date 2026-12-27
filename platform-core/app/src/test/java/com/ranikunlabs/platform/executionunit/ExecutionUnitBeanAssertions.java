@@ -20,15 +20,18 @@ final class ExecutionUnitBeanAssertions {
             "OpenAi",
             "ChatModel",
             "ChatClient",
-            "ModelGateway");
+            "ModelGateway",
+            "Redis",
+            "Lettuce");
 
     private static final List<String> FORBIDDEN_BEAN_NAME_FRAGMENTS = List.of(
-            "identity", "devai", "financereference", "carelog", "flyway", "entitymanager", "datasource");
+            "identity", "devai", "financereference", "carelog", "flyway", "entitymanager", "datasource",
+            "redis", "lettuce");
 
     private ExecutionUnitBeanAssertions() {
     }
 
-    static void assertNoIdentityDataSourceOrModelProvider(ApplicationContext context) {
+    static void assertNoIdentityDataSourceRedisOrModelProvider(ApplicationContext context) {
         for (String name : context.getBeanDefinitionNames()) {
             String className = context.getBean(name).getClass().getName();
             String lowerName = name.toLowerCase(Locale.ROOT);

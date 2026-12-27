@@ -7,8 +7,12 @@ on:
       - .github/workflows/dev-ecs-release.yml
       - .github/workflows/dev-ecs-release-pr-ci.yml
       - scripts/test-dev-ecs-release-contract.py
+      - scripts/dev_release_plan.py
+      - scripts/test-dev-release-plan.py
       - scripts/dev_ai_account_erasure.py
       - scripts/test-dev-ai-account-erasure.py
+      - scripts/dev_ai_restore_markers.py
+      - scripts/test-dev-ai-restore-markers.py
       - gateway-app/**
       - platform-core/**
       - gradle/**
@@ -63,7 +67,7 @@ jobs:
         run: ./gradlew -p gateway-app test --no-daemon --stacktrace --console=plain
       - name: Test Core
         if: matrix.service == 'core'
-        run: ./gradlew -p platform-core test --no-daemon --stacktrace --console=plain
+        run: ./gradlew -p platform-core test verifyModuleBoundaries --no-daemon --stacktrace --console=plain
 
   # Added job only. The existing check names and the container release path are unchanged. The Lambda handler tests
   # (actuator exposure, lambda profile boot) run in their own job because `test` does not include them.
@@ -109,6 +113,10 @@ jobs:
           "$RUNNER_TEMP/contract-venv/bin/pip" install --quiet pyyaml==6.0.3
       - name: Check release caller workflow contract
         run: $RUNNER_TEMP/contract-venv/bin/python scripts/test-dev-ecs-release-contract.py
+      - name: Check DEV release plan decisions
+        run: python3 scripts/test-dev-release-plan.py
+      - name: Check DEV release status decisions
+        run: python3 scripts/test-dev-release-status.py
 
   # Added job only (RPL-626). It talks to DynamoDB Local in this job and has no AWS credentials.
   account-erasure-tool:
@@ -138,3 +146,7 @@ jobs:
         env:
           DYNAMODB_LOCAL_ENDPOINT: http://127.0.0.1:8000
         run: $RUNNER_TEMP/erasure-venv/bin/python scripts/test-dev-ai-account-erasure.py
+      - name: Test restore marker tool
+        env:
+          DYNAMODB_LOCAL_ENDPOINT: http://127.0.0.1:8000
+        run: $RUNNER_TEMP/erasure-venv/bin/python scripts/test-dev-ai-restore-markers.py

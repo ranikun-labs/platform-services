@@ -34,6 +34,11 @@ dependencies {
     implementation(project(":identity"))
     implementation(project(":shared-ai"))
     implementation(project(":shared-audit"))
+    implementation(project(":document-hub"))
+    // 문서 허브 실행 단위가 클라이언트 타입(DynamoDbClient, LambdaClient)을 직접 만든다. 버전은 document-hub·identity와 같다.
+    implementation(platform("software.amazon.awssdk:bom:2.60.3"))
+    implementation("software.amazon.awssdk:dynamodb")
+    implementation("software.amazon.awssdk:lambda")
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-validation")
     implementation("org.springframework.boot:spring-boot-starter-web")
@@ -69,6 +74,8 @@ dependencies {
     // Test-only: the lambda test stubs the DynamoDB client type (identity declares it as implementation, so it is not inherited).
     lambdaTestImplementation(platform("software.amazon.awssdk:bom:2.60.3"))
     lambdaTestImplementation("software.amazon.awssdk:dynamodb")
+    // Test-only: the document hub calls Identity through this client.
+    lambdaTestImplementation("software.amazon.awssdk:lambda")
 }
 
 tasks.withType<Test>().configureEach {
@@ -97,4 +104,10 @@ val lambdaZip by tasks.registering(Zip::class) {
     into("lib") {
         from(configurations.named("lambdaRuntimeClasspath"))
     }
+}
+// LambdaZipMailTemplateTest opens the built zip.
+lambdaTestTask {
+    inputs.files(lambdaZip)
+    val zipPath = lambdaZip.flatMap { it.archiveFile }.map { it.asFile.path }
+    jvmArgumentProviders.add(CommandLineArgumentProvider { listOf("-Dplatform.lambda.zip=${zipPath.get()}") })
 }

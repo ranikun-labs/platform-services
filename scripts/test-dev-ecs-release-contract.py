@@ -11,10 +11,21 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from dev_release_plan import RECORD_GATEWAY_JOB_NAME  # noqa: E402
+
 WORKFLOW = ROOT / ".github/workflows/dev-ecs-release.yml"
 SHARED = "ranikun-labs/platform-infra/.github/workflows/dev-ecs-release.yml@"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 MIGRATION_REGEX = "^platform-core/identity/src/main/resources/db/migration/"
+# Exact release gates. A plan failure or missing output deploys; only a plan output of 'false' skips.
+GATEWAY_IF = "${{ always() && needs.test-gateway.result == 'success' && needs.plan.outputs.gateway != 'false' }}"
+CORE_IF = "${{ always() && needs.test-core.result == 'success' && needs.plan.outputs.core != 'false' }}"
+# The record job runs only for a real deploy reported by the shared workflow (not for skipped).
+RECORD_IF = ("${{ needs.release-gateway.result == 'success' && (needs.release-gateway.outputs.deploy_mode == 'live'"
+             " || needs.release-gateway.outputs.deploy_mode == 'dormant'"
+             " || needs.release-gateway.outputs.deploy_mode == 'woken') }}")
 
 failures = []
 
@@ -22,6 +33,10 @@ failures = []
 def check(condition, message):
     if not condition:
         failures.append(message)
+
+
+def plan_script_step_present(job):
+    return any("scripts/dev_release_plan.py" in str(step.get("run", "")) for step in job.get("steps", []))
 
 
 def main():
@@ -33,8 +48,43 @@ def main():
     push = triggers.get("push", {})
     check(push.get("branches") == ["dev"], "push must be limited to branches: [dev]")
     check("paths" not in push and "paths-ignore" not in push,
-          "push must not use path filters: every dev push releases both services")
-    check("plan" not in jobs, "the path-based plan job must not exist")
+          "push must not use path filters: the plan job decides per service")
+    # RPL-651: a read-only plan job decides per service; release jobs are gated on its output.
+    plan = jobs.get("plan", {})
+    check(plan.get("permissions") == {"contents": "read", "actions": "read"},
+          "plan permissions must be contents read and actions read only")
+    check(set(plan.get("outputs", {})) == {"gateway", "core"}, "plan must expose gateway and core outputs")
+    check(plan_script_step_present(plan), "plan must run scripts/dev_release_plan.py")
+    check("plan" in jobs.get("release-gateway", {}).get("needs", []), "release-gateway must need plan")
+    check("plan" in jobs.get("release-core", {}).get("needs", []), "release-core must need plan")
+    check(jobs.get("release-gateway", {}).get("if") == GATEWAY_IF,
+          "release-gateway if must be exactly the plan-output gate (no plan.result check)")
+    check(jobs.get("release-core", {}).get("if") == CORE_IF,
+          "release-core if must be exactly the plan-output gate (no plan.result check)")
+
+    # Recorded baseline: the record job's exact name is what the plan job searches for in the API.
+    record = next((job for job in jobs.values() if job.get("name") == RECORD_GATEWAY_JOB_NAME), None)
+    check(record is not None, f"a job named '{RECORD_GATEWAY_JOB_NAME}' must exist (plan baseline record)")
+    if record is not None:
+        needs = record.get("needs")
+        check((needs if isinstance(needs, list) else [needs]) == ["release-gateway"],
+              "record job must need only release-gateway")
+        check(record.get("if") == RECORD_IF, "record job if must be exactly the real-deploy gate")
+        check(record.get("permissions") in (None, {"contents": "read"}), "record job must be read-only")
+
+    # RPL-651: the status job only summarizes. It must run always, never deploy, and never add permissions.
+    status = jobs.get("status", {})
+    check(status.get("name") == "DEV release status", "status job must be named 'DEV release status'")
+    check(set(status.get("needs", [])) == {"plan", "test-gateway", "test-core", "release-gateway", "release-core"},
+          "status job must need plan, both tests and both release jobs")
+    check(status.get("if") == "${{ always() }}", "status job must run always (it reports skipped and blocked states)")
+    check(status.get("permissions") == {"contents": "read"}, "status job permissions must be contents: read only")
+    status_env = next((step.get("env", {}) for step in status.get("steps", [])
+                       if "scripts/dev_release_status.py" in str(step.get("run", ""))), {})
+    check(status_env.get("MIGRATION_PATH_REGEX") == MIGRATION_REGEX,
+          "status MIGRATION_PATH_REGEX must match release-core's migration_path_regex")
+    check(status_env.get("DB_APPLIED_SHA_CORE") == "${{ vars.DB_APPLIED_SHA_CORE }}",
+          "status must read the same DB_APPLIED_SHA_CORE variable as release-core")
 
     dispatch = triggers.get("workflow_dispatch", {})
     inputs = dispatch.get("inputs", {})

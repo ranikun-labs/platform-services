@@ -9,6 +9,8 @@ public interface EmailSendQuota {
 
     /** 상한 기본값(통). */
     int DEFAULT_LIMIT = 10;
+    /** 가입 안내 메일만의 상한(통). 같은 안내를 반복해 보낼 이유가 없고, 안내에는 재발송 간격이 없다(RPL-621). */
+    int SIGNUP_NOTICE_LIMIT = 1;
     /** 기간(24시간). 첫 발송에서 시작하는 고정 기간이다. */
     long WINDOW_SECONDS = 86_400;
 

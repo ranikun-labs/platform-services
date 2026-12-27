@@ -8,6 +8,7 @@ import com.ranikunlabs.platform.identity.application.port.CRMIdentityClaims;
 import com.ranikunlabs.platform.identity.application.port.CRMIdentityProjectionException;
 import com.ranikunlabs.platform.identity.application.port.CRMIdentityProjectionPort;
 import com.ranikunlabs.platform.identity.application.port.CredentialPort;
+import com.ranikunlabs.platform.identity.application.port.LogoutIncompleteException;
 import com.ranikunlabs.platform.identity.application.port.RefreshSession;
 import com.ranikunlabs.platform.identity.application.port.TokenBlacklistPort;
 import com.ranikunlabs.platform.identity.application.port.TokenLifecycleException;
@@ -34,9 +35,11 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -306,19 +309,62 @@ class AuthServiceImplTest {
     }
 
     @Test
-    void logoutBlacklistsBeforeDeletingSessionAndPropagatesBlacklistFailure() {
+    void logoutConfirmsSessionRevocationBeforeBlacklistingTheCurrentAccessToken() {
         when(tokenProvider.getRemainingValidity("access")).thenReturn(Duration.ofMinutes(5));
-        service.logout(ACCOUNT_ID, "access");
-        InOrder order = inOrder(blacklistPort, sessionPort);
-        order.verify(blacklistPort).addToBlacklist("access", Duration.ofMinutes(5));
-        order.verify(sessionPort).deleteForAccount(ACCOUNT_ID);
 
-        org.mockito.Mockito.clearInvocations(sessionPort);
+        service.logout(ACCOUNT_ID, "access");
+
+        InOrder order = inOrder(sessionPort, blacklistPort);
+        order.verify(sessionPort).deleteForAccount(ACCOUNT_ID);
+        order.verify(blacklistPort).addToBlacklist("access", Duration.ofMinutes(5));
+    }
+
+    @Test
+    void blacklistFailureAfterRevocationIsIncompleteAndRetryOnlyRetriesTheBlacklist() {
+        when(tokenProvider.getRemainingValidity("access")).thenReturn(Duration.ofMinutes(5));
         doThrow(new IllegalStateException("redis down"))
                 .when(blacklistPort).addToBlacklist("access", Duration.ofMinutes(5));
+
         assertThatThrownBy(() -> service.logout(ACCOUNT_ID, "access"))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessage("redis down");
-        verifyNoInteractions(sessionPort);
+                .isInstanceOfSatisfying(LogoutIncompleteException.class, error ->
+                        assertThat(error.stage()).isEqualTo(LogoutIncompleteException.Stage.TOKEN_BLACKLIST));
+        verify(sessionPort, times(1)).deleteForAccount(ACCOUNT_ID);
+
+        doNothing().when(blacklistPort).addToBlacklist("access", Duration.ofMinutes(5));
+        service.logout(ACCOUNT_ID, "access");
+
+        verify(sessionPort, times(2)).deleteForAccount(ACCOUNT_ID);
+        verify(blacklistPort, times(2)).addToBlacklist("access", Duration.ofMinutes(5));
+    }
+
+    @Test
+    void sessionRevocationFailureIsIncompleteAndNeverBlacklistsOrReportsSuccess() {
+        when(tokenProvider.getRemainingValidity("access")).thenReturn(Duration.ofMinutes(5));
+        doThrow(new IllegalStateException("aurora down")).when(sessionPort).deleteForAccount(ACCOUNT_ID);
+
+        assertThatThrownBy(() -> service.logout(ACCOUNT_ID, "access"))
+                .isInstanceOfSatisfying(LogoutIncompleteException.class, error ->
+                        assertThat(error.stage()).isEqualTo(LogoutIncompleteException.Stage.SESSION_REVOCATION));
+        verifyNoInteractions(blacklistPort);
+    }
+
+    @Test
+    void signedExpiredAccessTokenHasNothingToBlacklistButSessionIsStillRevoked() {
+        when(tokenProvider.getRemainingValidity("expired")).thenReturn(Duration.ZERO);
+
+        service.logout(ACCOUNT_ID, "expired");
+
+        verify(sessionPort).deleteForAccount(ACCOUNT_ID);
+        verify(blacklistPort, never()).addToBlacklist(any(), any());
+    }
+
+    @Test
+    void unverifiableAccessTokenFailsBeforeAnyRevocationStep() {
+        when(tokenProvider.getRemainingValidity("forged"))
+                .thenThrow(new IllegalArgumentException("bad signature"));
+
+        assertThatThrownBy(() -> service.logout(ACCOUNT_ID, "forged"))
+                .isInstanceOf(IllegalArgumentException.class);
+        verifyNoInteractions(sessionPort, blacklistPort);
     }
 }

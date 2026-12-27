@@ -14,6 +14,7 @@ import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
 import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
 import com.ranikunlabs.platform.identity.adapter.devai.SecretsManagerSecretFetcher;
 import com.ranikunlabs.platform.identity.adapter.devai.SesVerificationCodeSender;
+import com.ranikunlabs.platform.identity.adapter.devai.VerificationMailFormat;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountRegistrationAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoAccountStatusStoreAdapter;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DynamoCredentialAdapter;
@@ -94,6 +95,19 @@ public class DevAiAuthConfiguration {
         return new DevVerificationMailbox();
     }
 
+    /**
+     * 가입 안내 메일의 제한 시간은 최소 응답 시간 안에서 끝나야 한다. 비밀번호 재설정과 같은 규칙(메일 제한 < 최소 응답 - 500)이다.
+     * 가입이 꺼져 있으면 안내 메일을 보내지 않으므로 기동을 막지 않는다(RPL-621).
+     */
+    static void requireSignupNoticeUsable(long minResponseMillis) {
+        if (SesVerificationCodeSender.NOTICE_SEND_TIMEOUT_MILLIS >= minResponseMillis - DevAiPasswordResetProperties.PROCESSING_MARGIN_MILLIS) {
+            throw new IllegalStateException("platform.identity.dev-ai-auth.verification-min-response-millis must be at least "
+                    + (SesVerificationCodeSender.NOTICE_SEND_TIMEOUT_MILLIS + DevAiPasswordResetProperties.PROCESSING_MARGIN_MILLIS + 1)
+                    + " while signup is enabled (signup notice timeout plus " + DevAiPasswordResetProperties.PROCESSING_MARGIN_MILLIS
+                    + " ms for processing)");
+        }
+    }
+
     @Bean
     DevAiAuthServices devAiAuthServices(
             DevAiAuthProperties properties,
@@ -104,10 +118,14 @@ public class DevAiAuthConfiguration {
             ObjectProvider<Clock> clockProvider,
             ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
             ObjectProvider<SesV2Client> sesProvider,
-            ObjectProvider<com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing> timingProvider
+            ObjectProvider<com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing> timingProvider,
+            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin
     ) {
         properties.requireCompleteWhenEnabled();
         accountStatus.requireCompleteWhenEnabled();
+        if (properties.signupEnabled()) {
+            requireSignupNoticeUsable(properties.verificationMinResponseMillis());
+        }
         // 빈 값이나 이름 오타면 기본 true로 남는다. 적용된 값을 기동 로그 한 줄로 남긴다(비밀값 없음).
         LOG.info("dev-ai signup switch applied: signupEnabled={}", properties.signupEnabled());
         Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);
@@ -136,21 +154,26 @@ public class DevAiAuthConfiguration {
         } else {
             // sender=ses: 클라이언트 Bean이 있으면 그것을(시험·특수 설정), 없으면 기본 SesV2Client를 쓴다.
             // 기본 클라이언트의 지역·자격증명은 실행 환경(Lambda)에서 SDK가 찾는다. 발송 때까지 값을 설정에 두지 않는다.
-            sender = new SesVerificationCodeSender(() -> sesProvider.getIfAvailable(SesV2Client::create), properties.sesFromAddress());
+            // 메일 모양은 이름 오타면 기본(글자)으로 남는다. 적용된 모양을 기동 로그 한 줄로 남긴다.
+            var mailFormat = VerificationMailFormat.of(properties.verificationMail());
+            LOG.info("dev-ai verification mail format applied: {}", mailFormat);
+            sender = new SesVerificationCodeSender(() -> sesProvider.getIfAvailable(SesVerificationCodeSender::createClient),
+                    properties.sesFromAddress(), mailFormat, feOrigin);
         }
 
         var registration = new DynamoAccountRegistrationAdapter(dynamo, identity, statusTable, clock,
                 Duration.ofSeconds(properties.pendingWindowSeconds()), CONFLICT_RETRY_DELAY_MILLIS, hmac);
-        var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder), sender, terms, clock);
-
         var floor = new com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor(
                 properties.verificationMinResponseMillis(),
                 timingProvider.getIfAvailable(com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing::system));
+        // 주소로 메일을 보내는 두 경로(인증 코드, 가입 안내)가 같은 하루 한도를 쓴다.
+        var sendQuota = new DynamoEmailSendQuota(dynamo, identity, hmac, clock, properties.emailSendDailyLimit());
+        var signup = new DevAiSignupService(registration, new BcryptPasswordHashAdapter(passwordEncoder), sender, terms, clock,
+                DynamoEmailSendQuota.signupNotice(dynamo, identity, hmac, clock, sendQuota), floor);
         var verification = new DevAiEmailVerificationService(
                 new DynamoDevAiAccountDirectory(dynamo, identity, hmac), statusStore,
                 new DynamoEmailVerificationAdapter(dynamo, identity, statusTable, clock, hmac),
-                new DynamoEmailSendQuota(dynamo, identity, hmac, clock, properties.emailSendDailyLimit()),
-                hmac, sender, clock,
+                sendQuota, hmac, sender, clock,
                 new DevAiEmailVerificationService.Settings(
                         properties.codeTtlSeconds(), properties.maxAttempts(), properties.resendCooldownSeconds(),
                         properties.attemptLockoutSeconds()),
@@ -234,7 +257,8 @@ public class DevAiAuthConfiguration {
     ) {
         var hmac = googleEmailKeyer(properties, fetcherProvider);
         ConnectCodeMailer mailer = "dev".equals(properties.sender()) ? mailbox.getObject()
-                : new SesConnectCodeMailer(() -> sesProvider.getIfAvailable(SesV2Client::create), properties.sesFromAddress(), CONNECT_MAIL_TIMEOUT);
+                : new SesConnectCodeMailer(() -> sesProvider.getIfAvailable(SesV2Client::create), properties.sesFromAddress(), CONNECT_MAIL_TIMEOUT,
+                        VerificationMailFormat.of(properties.verificationMail()));
         return new DevAiConnectCodeService(
                 new DynamoConnectCodeStore(dynamo, properties.identityTable(), hmac, CONFLICT_RETRY_DELAY_MILLIS),
                 new HmacConnectCodeHasher(hmac), mailer, clockProvider.getIfAvailable(Clock::systemUTC));

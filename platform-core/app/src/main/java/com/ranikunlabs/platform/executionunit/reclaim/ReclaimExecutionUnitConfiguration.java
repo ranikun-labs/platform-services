@@ -1,5 +1,7 @@
 package com.ranikunlabs.platform.executionunit.reclaim;
 
+import com.ranikunlabs.platform.executionunit.common.ExecutionUnitProfileGuard;
+import com.ranikunlabs.platform.executionunit.common.RequiresRuntimeProfile;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
 /**
@@ -10,5 +12,6 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  * the container handler. Component scan is limited to this package, for the same reason as the Shared AI unit.
  */
 @SpringBootApplication
+@RequiresRuntimeProfile(ExecutionUnitProfileGuard.RECLAIM)
 public class ReclaimExecutionUnitConfiguration {
 }
