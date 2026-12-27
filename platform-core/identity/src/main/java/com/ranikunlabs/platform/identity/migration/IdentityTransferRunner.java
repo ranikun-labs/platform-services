@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -132,7 +133,7 @@ public final class IdentityTransferRunner {
      * 누적된 전체 결과와 원천 읽기 개수다(dry-run은 체크포인트를 읽지 않으므로 이번 실행과 같다).
      * {@code declaredStart}·{@code declaredEnd}는 실행 시작과 끝에 원천이 알려 준 총수다.
      */
-    public record Report(boolean dryRun, boolean resumed, boolean readFromStart, boolean reachedEnd,
+    public record Report(String runId, boolean dryRun, boolean resumed, boolean readFromStart, boolean reachedEnd,
                          long processedThisRun, Map<String, Long> runCounts, Map<String, Long> cumulativeCounts,
                          List<AccountResult> results, Optional<SourceTotals> declaredStart,
                          Optional<SourceTotals> declaredEnd) {
@@ -232,7 +233,16 @@ public final class IdentityTransferRunner {
     }
 
     public RunResult run(Options options) {
+        return run(options, runId -> { });
+    }
+
+    /**
+     * 실행한다. 실행 id는 쓰기 시작 전에 {@code runIdListener}로 먼저 알린다. 도중에 죽어도 호출자는 이 id로
+     * 상태 항목의 표식을 찾아 되돌릴 수 있다. 이 id 외의 식별자(계정 값)는 알리지 않는다.
+     */
+    public RunResult run(Options options, Consumer<String> runIdListener) {
         Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(runIdListener, "runIdListener");
         boolean write = options.writeEnabled();
         // dry-run은 체크포인트를 읽지 않는다. 처음부터 끝까지 읽어야 전환 판정이 의미를 가진다.
         Optional<Checkpoint> saved = write ? guarded("체크포인트 읽기", checkpoints::load) : Optional.empty();
@@ -255,6 +265,7 @@ public final class IdentityTransferRunner {
         List<MigratedItem> created = new ArrayList<>();
         Set<String> plannedKeys = new HashSet<>();
         String runId = UUID.randomUUID().toString();
+        runIdListener.accept(runId);
         Map<String, Long> runCounts = new TreeMap<>();
         long processedThisRun = 0L;
         boolean reachedEnd = false;
@@ -292,7 +303,7 @@ public final class IdentityTransferRunner {
             }
         }
         Optional<SourceTotals> declaredEnd = guarded("원천 총수 읽기", source::declaredTotals);
-        Report report = new Report(!write, saved.isPresent(), readFromStart, reachedEnd, processedThisRun,
+        Report report = new Report(runId, !write, saved.isPresent(), readFromStart, reachedEnd, processedThisRun,
                 runCounts, cumulative, results, declaredStart, declaredEnd);
         return new RunResult(report, created);
     }
@@ -358,6 +369,15 @@ public final class IdentityTransferRunner {
     /** 메모리 목록 없이 되돌리기. 복구 결과: 표식으로 찾은 계정 수, 원천에 없는 계정 수, 다시 만들 수 없는 계정 수, 되돌리기 결과. */
     public record RecoveryReport(int accountsWithMarker, int accountsNotInSource, int accountsUnverifiable,
                                  RollbackReport rollback) {
+
+        /**
+         * 표식 계정 전부가 이번 실행에서 지워졌거나(지운 수) 이미 없었다(이미 없는 수)는 뜻이다. 두 수의 합이 표식 계정 수와 같고
+         * 되돌리기가 적용된 실행일 때만 참이다. dry-run, 건너뛴 계정, 검증 못 한 계정이 있으면 거짓이다.
+         */
+        public boolean fullyRolledBack() {
+            return rollback.applied()
+                    && rollback.accountsTargeted() + rollback.accountsAlreadyAbsent() == accountsWithMarker;
+        }
     }
 
     /**

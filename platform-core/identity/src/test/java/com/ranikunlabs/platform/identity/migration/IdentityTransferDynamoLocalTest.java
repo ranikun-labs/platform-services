@@ -45,7 +45,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * 이관 실행 틀을 실제 DynamoDB 엔진(DynamoDB Local 인메모리, 내장 서버)에 대고 시험한다(RPL-601). Docker는 필요 없다.
  * 쓰기, 재실행 중복 없음, 중단 뒤 이어 하기, 되돌리기, 전체 재비교(누락·값 차이)를 본다.
- * 시험용 대상은 {@link DynamoTransferTestTarget}이며 운영 연결 코드가 아니다. 실제 AWS에는 연결하지 않는다.
+ * 대상 구현은 운영 클래스 {@link DynamoIdentityTransferTarget}을 쓰고, 시험 훅만 {@link DynamoTransferTestTarget}으로 끼운다. 실제 AWS에는 연결하지 않는다.
  */
 class IdentityTransferDynamoLocalTest {
 
@@ -265,7 +265,7 @@ class IdentityTransferDynamoLocalTest {
         RunResult written = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
         String runId = String.valueOf(written.createdItems().stream().filter(i -> i.table() == Table.ACCOUNT_STATUS)
                 .findFirst().orElseThrow().attribute("xferRunId"));
-        target.scanLimit = 1; // 목록 조회를 여러 페이지로 나눈다.
+        target.setScanLimit(1); // 목록 조회를 여러 페이지로 나눈다.
 
         IdentityTransferRunner.RecoveryReport applied = runner(new MemorySource(source), target, new MemoryCheckpoint())
                 .rollbackRun(runId, new MemorySource(source), 1, true);
