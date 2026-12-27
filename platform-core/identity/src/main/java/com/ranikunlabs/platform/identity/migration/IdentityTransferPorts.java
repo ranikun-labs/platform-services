@@ -288,6 +288,34 @@ public final class IdentityTransferPorts {
         }
     }
 
+    /** 쓰기 전에 낸 거절. 고정 사유 코드를 담는다(운영 명령은 쓰기가 없었을 때만 종료 2로 알린다). */
+    public static final class RefusalBeforeWrite extends TransferException {
+        private final String code;
+
+        public RefusalBeforeWrite(String code, String message) {
+            super(message);
+            this.code = code;
+        }
+
+        public String code() {
+            return code;
+        }
+    }
+
+    /** 되돌리기 판정·목록 거절. 쓰기 전에 나며 삭제는 0건이다. 고정 사유 코드를 담는다. */
+    public static final class RollbackRefusal extends IllegalArgumentException {
+        private final String code;
+
+        public RollbackRefusal(String code, String message) {
+            super(message);
+            this.code = code;
+        }
+
+        public String code() {
+            return code;
+        }
+    }
+
     /**
      * 되돌리기는 끝났지만 잠금 해제만 실패했다. 결과를 잃지 않도록 결과 객체와 잠금 소유자를 담는다(N2).
      * 호출자는 결과를 그대로 보고하고, 잠금이 남았다는 사실과 소유자를 함께 알린다.

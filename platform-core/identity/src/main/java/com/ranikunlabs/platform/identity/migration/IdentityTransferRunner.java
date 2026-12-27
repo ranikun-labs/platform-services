@@ -16,6 +16,8 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Target;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RefusalBeforeWrite;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RollbackRefusal;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RollbackCompletedUnlockFailed;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.WriteConditionFailed;
 
@@ -307,7 +309,7 @@ public final class IdentityTransferRunner {
             // 쓰기 실행은 점검을 스스로 먼저 돌린다. 통과하지 못하면 실행 id·체크포인트·쓰기 모두 바뀌지 않는다.
             check = preloadCheck(options.kind(), options.syntheticCopies());
             if (!check.report().clear()) {
-                throw new TransferException("적재 전 점검 실패: " + String.join(", ", check.report().reasons())
+                throw new RefusalBeforeWrite("PRELOAD_CHECK_FAILED", "적재 전 점검 실패: " + String.join(", ", check.report().reasons())
                         + ". 아무것도 쓰지 않았다");
             }
             preloadListener.accept(check);
@@ -322,19 +324,19 @@ public final class IdentityTransferRunner {
         Optional<Checkpoint> saved = write ? guarded("체크포인트 읽기", checkpoints::load) : Optional.empty();
         if (write) {
             if (check.firstRun() != saved.isEmpty()) {
-                throw new TransferException("첫 실행 표시와 체크포인트가 어긋나 쓰기 전에 멈춘다. 아무것도 쓰지 않았다");
+                throw new RefusalBeforeWrite("FIRST_RUN_CHECKPOINT_MISMATCH", "첫 실행 표시와 체크포인트가 어긋나 쓰기 전에 멈춘다. 아무것도 쓰지 않았다");
             }
             if (saved.isPresent()) {
                 List<String> savedRuns = saved.get().runIds() == null ? List.of() : saved.get().runIds();
                 if (saved.get().runIds() != null && !check.firstRun() && savedRuns.isEmpty()) {
-                    throw new TransferException("체크포인트에 실행 id가 없어 재개를 거절한다");
+                    throw new RefusalBeforeWrite("CHECKPOINT_NO_RUN_IDS", "체크포인트에 실행 id가 없어 재개를 거절한다");
                 }
                 RunStore.FirstRunLookup stale = guarded("되돌린 체크포인트 확인", () -> checkpoints.lookupFirstRun(savedRuns));
                 // 표시가 하나라도 남은 체크포인트로는 이어 하지 않는다. 일부 표시만 저장된 경우도 여기서 막는다.
                 boolean anyRolledMark = guarded("되돌린 표시 확인", () -> savedRuns.stream()
                         .anyMatch(id -> checkpoints.runInfo(id) != null && checkpoints.runInfo(id).rollbackGroup() != null));
                 if (anyRolledMark || (stale.refusal() == null && stale.rollbackGroup() != null)) {
-                    throw new TransferException("되돌린 실행의 체크포인트가 남아 있어 이어 하지 않는다. 같은 되돌리기를 다시 실행해 체크포인트를 비운다");
+                    throw new RefusalBeforeWrite("ROLLED_CHECKPOINT_PRESENT", "되돌린 실행의 체크포인트가 남아 있어 이어 하지 않는다. 같은 되돌리기를 다시 실행해 체크포인트를 비운다");
                 }
             }
         }
@@ -345,20 +347,20 @@ public final class IdentityTransferRunner {
         if (saved.isPresent()) {
             Checkpoint checkpoint = saved.get();
             if (!options.toolVersion().equals(checkpoint.toolVersion())) {
-                throw new TransferException("체크포인트 도구 버전이 달라 재개를 거절한다");
+                throw new RefusalBeforeWrite("CHECKPOINT_TOOL_VERSION", "체크포인트 도구 버전이 달라 재개를 거절한다");
             }
             // 옛 형식은 식별값과 실행 ID 목록이 없다. 자동으로 처음부터 시작하지 않고 멈춘다.
             if (checkpoint.sourceId() == null || checkpoint.targetId() == null || checkpoint.runIds() == null) {
-                throw new TransferException("옛 형식 체크포인트라 재개를 거절한다. 자동으로 처음부터 시작하지 않는다");
+                throw new RefusalBeforeWrite("LEGACY_CHECKPOINT", "옛 형식 체크포인트라 재개를 거절한다. 자동으로 처음부터 시작하지 않는다");
             }
             if (checkpoint.sourceId().isBlank() || checkpoint.targetId().isBlank()) {
-                throw new TransferException("체크포인트 식별값이 비어 있어 재개를 거절한다");
+                throw new RefusalBeforeWrite("CHECKPOINT_IDENTITY_EMPTY", "체크포인트 식별값이 비어 있어 재개를 거절한다");
             }
             if (!sourceId.equals(checkpoint.sourceId())) {
-                throw new TransferException("체크포인트 원천이 달라 재개를 거절한다");
+                throw new RefusalBeforeWrite("CHECKPOINT_SOURCE_MISMATCH", "체크포인트 원천이 달라 재개를 거절한다");
             }
             if (!targetId.equals(checkpoint.targetId())) {
-                throw new TransferException("체크포인트 대상이 달라 재개를 거절한다");
+                throw new RefusalBeforeWrite("CHECKPOINT_TARGET_MISMATCH", "체크포인트 대상이 달라 재개를 거절한다");
             }
             cursor = checkpoint.lastAccountId();
             processed = checkpoint.processed();
@@ -496,6 +498,10 @@ public final class IdentityTransferRunner {
         }
         try {
             checkpoints.releaseRunLock(owner);
+            // 해제 명령은 조건 실패를 삼키므로(DynamoRunStore.releaseRunLock) 다시 읽어 잠금이 없는지 확인한다.
+            if (checkpoints.lockHolder() != null) {
+                throw new IllegalStateException("잠금이 남아 있다");
+            }
         } catch (RuntimeException unlockFailed) {
             // 되돌리기 자체는 끝났다. 결과를 담아 알리고, 잠금이 남았다는 사실을 조용히 넘기지 않는다.
             throw new RollbackCompletedUnlockFailed(owner, result);
@@ -540,7 +546,7 @@ public final class IdentityTransferRunner {
         }
         String current = guarded("대상 식별값 읽기", target::targetIdentity);
         if (!saved.get().targetId().equals(current)) {
-            throw new TransferException("체크포인트 대상이 달라 되돌리기를 거절한다. 아무것도 지우지 않았다");
+            throw new RefusalBeforeWrite("ROLLBACK_TARGET_MISMATCH", "체크포인트 대상이 달라 되돌리기를 거절한다. 아무것도 지우지 않았다");
         }
     }
 
@@ -801,19 +807,22 @@ public final class IdentityTransferRunner {
     private WholeRollbackReport rollbackAllRunsUnlocked(List<String> runIds, PreloadCheck check,
                                                         Source source, int pageSize, boolean apply, boolean allowOperatorList) {
         if (runIds == null || runIds.isEmpty() || runIds.stream().anyMatch(id -> id == null || id.isBlank())) {
-            throw new IllegalArgumentException("실행 id 목록이 비었거나 빈 값을 담았다. 아무것도 지우지 않는다");
+            throw new RollbackRefusal("RUN_ID_LIST_EMPTY", "실행 id 목록이 비었거나 빈 값을 담았다. 아무것도 지우지 않는다");
+        }
+        if (runIds.stream().anyMatch(id -> id.contains(","))) {
+            throw new RollbackRefusal("RUN_ID_FORMAT", "실행 id에 쉼표가 있다. 아무것도 지우지 않는다");
         }
         Objects.requireNonNull(check, "check");
         if (!check.firstRun() || !check.report().clear()) {
-            throw new IllegalArgumentException("적재 전 목록이 체크포인트 없는 첫 실행에서 나왔고 점검을 통과한 것이 아니다. 아무것도 지우지 않는다");
+            throw new RollbackRefusal("CHECK_NOT_PASSED", "적재 전 목록이 체크포인트 없는 첫 실행에서 나왔고 점검을 통과한 것이 아니다. 아무것도 지우지 않는다");
         }
         if (apply) {
             RunStore.FirstRunLookup lookup = guarded("되돌리기 판정 읽기", () -> checkpoints.lookupFirstRun(runIds));
             if (lookup.refusal() != null) {
-                throw new IllegalArgumentException("되돌리기를 거절한다(" + lookup.refusal() + "). 아무것도 지우지 않는다");
+                throw new RollbackRefusal("LOOKUP_" + lookup.refusal(), "되돌리기를 거절한다(" + lookup.refusal() + "). 아무것도 지우지 않는다");
             }
             if (!lookup.copies().equals(check.preloadCopies())) {
-                throw new IllegalArgumentException("적재 전 목록이 저장된 첫 실행 목록과 다르다. 아무것도 지우지 않는다");
+                throw new RollbackRefusal("PRELOAD_LIST_MISMATCH", "적재 전 목록이 저장된 첫 실행 목록과 다르다. 아무것도 지우지 않는다");
             }
         }
         List<MigratedItem> preloadCopies = check.preloadCopies();
@@ -826,7 +835,7 @@ public final class IdentityTransferRunner {
         for (MigratedItem copy : preloadCopies) {
             String id = copy == null ? null : accountOf(copy);
             if (id == null || !isCopyCheck(copy) || preload.put(id, copy) != null) {
-                throw new IllegalArgumentException("적재 전 사본 목록이 잘못됐다(계정 없음, 사본 행 아님, 중복). 아무것도 지우지 않는다");
+                throw new RollbackRefusal("COPY_LIST_INVALID", "적재 전 사본 목록이 잘못됐다(계정 없음, 사본 행 아님, 중복). 아무것도 지우지 않는다");
             }
         }
         if (apply) {
@@ -834,10 +843,10 @@ public final class IdentityTransferRunner {
             Optional<Checkpoint> saved = guarded("체크포인트 읽기", checkpoints::load);
             if (saved.isPresent() && saved.get().runIds() != null) {
                 if (!new TreeSet<>(saved.get().runIds()).equals(listed)) {
-                    throw new IllegalArgumentException("실행 id 목록이 체크포인트에 저장된 목록과 다르다. 아무것도 지우지 않는다");
+                    throw new RollbackRefusal("RUN_LIST_MISMATCH", "실행 id 목록이 체크포인트에 저장된 목록과 다르다. 아무것도 지우지 않는다");
                 }
             } else if (!allowOperatorList && !alreadyRolledExactly(runIds)) {
-                throw new IllegalArgumentException("체크포인트 실행 id 목록이 없다. 운영자 목록은 명시 옵션일 때만 쓴다. 아무것도 지우지 않는다");
+                throw new RollbackRefusal("CHECKPOINT_LIST_MISSING", "체크포인트 실행 id 목록이 없다. 운영자 목록은 명시 옵션일 때만 쓴다. 아무것도 지우지 않는다");
             }
         }
         // 1) 대상 계정 묶음을 한 번 읽는다. 목록 실행 표식이 붙은 계정과 그 실행 id를 모은다.

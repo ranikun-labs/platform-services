@@ -2374,6 +2374,19 @@ class IdentityTransferRunnerTest {
         assertThat(target.store).hasSize(before);
     }
 
+    /** 쉼표가 든 실행 id는 목록 구분과 섞이므로 판정 전에 거절한다. 아무것도 지우지 않는다(NOTE 5). */
+    @Test
+    void rollbackRefusesARunIdThatContainsAComma() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+        int before = target.store.size();
+        assertThatThrownBy(() -> wholeRollback(runner(source, target, new MemoryCheckpoint()),
+                List.of("run-a,run-b"), source, true)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("쉼표");
+        assertThat(target.store).hasSize(before);
+    }
+
     @Test
     void g1_emptyOrBlankListIsRefusedBeforeAnyDelete() {
         Snapshot source = sample();

@@ -6,8 +6,11 @@ import com.ranikunlabs.platform.identity.adapter.jdbc.SourceInspectionProfile;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.MigratedItem;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityFullRecheck;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RefusalBeforeWrite;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RollbackCompletedUnlockFailed;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RollbackRefusal;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.RunStore;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
@@ -17,8 +20,12 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.Preloa
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.PreloadKind;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.RunResult;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.WholeRollbackReport;
+import java.io.IOException;
 import java.io.PrintStream;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -44,8 +51,10 @@ import software.amazon.awssdk.services.dynamodb.model.ResourceNotFoundException;
  * <p>운영 구분에서는 점검, 재비교, 상태 보기만 된다. 적재, 되돌리기, 잠금 풀기는 어떤 인자로도 실행하지 않는다(설계 7.2 전).
  * 엔드포인트 지정은 이 명령의 인자나 환경 변수로 열지 않는다. 시험 코드가 {@link Deps}로 클라이언트를 넣는다.
  *
- * <p>종료 코드: 0 완료, 1 미완료, 2 거절(인자·이름·ARN·운영 쓰기·확인 누락, 네트워크 호출 전), 3 오류,
- * 4 되돌리기는 완료됐으나 잠금 해제 실패(잠금이 남아 있음).
+ * <p>종료 코드: 0 완료, 1 미완료(점검은 판정 불가 포함), 2 거절(쓰기 전에 낸 거절. 인자·이름·ARN·운영 쓰기·확인 누락·
+ * 실행기의 쓰기 전 거절), 3 오류(쓰기가 시작된 뒤 실패, 원천·저장소 예외, 잠금 해제 확인 실패),
+ * 4 되돌리기는 완료됐으나 잠금 해제 실패(잠금 남음), 5 되돌리기는 미완료이고 잠금도 남음.
+ * 실행 방법과 시험 결과는 계약 3.13에 적는다.
  */
 public final class IdentityTransferOperator {
 
@@ -55,11 +64,16 @@ public final class IdentityTransferOperator {
     public static final int EXIT_REFUSED = 2;
     public static final int EXIT_ERROR = 3;
     public static final int EXIT_ROLLBACK_UNLOCK_FAILED = 4;
+    public static final int EXIT_ROLLBACK_INCOMPLETE_LOCKED = 5;
 
     static final Pattern REHEARSAL = Pattern.compile("[0-9]{1,4}");
     static final Pattern ACCOUNT = Pattern.compile("[0-9]{12}");
     static final Pattern REGION = Pattern.compile("[a-z]{2}(-[a-z]+)+-[0-9]");
     static final Pattern RUN_ID = Pattern.compile("[A-Za-z0-9-]{1,64}");
+    static final Pattern UUID_TEXT = Pattern.compile(
+            "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+    /** 합성 사본 목록의 줄 수 상한. 준비용 시험 목적이라 넉넉하지만 무제한은 아니다. */
+    static final int MAX_SYNTHETIC_COPY_LINES = 1000;
 
     public enum Env { STAGING, OPERATING }
 
@@ -69,20 +83,20 @@ public final class IdentityTransferOperator {
     public record Names(String identity, String accountStatus, String runStore) {
     }
 
-    /** 명령 인자 파싱 결과. */
+    /** 명령 인자 파싱 결과. {@code syntheticCopies}는 준비용 첫 적재에서만 채운다(계약 3.13). */
     public record Request(Env env, String rehearsal, String awsAccount, String region, Command command,
                           List<String> runIds, String owner, boolean confirmWrite, boolean confirmRollback,
-                          boolean confirmProcessEnded) {
+                          boolean confirmProcessEnded, List<MigratedItem> syntheticCopies) {
     }
 
-    /** 실행 전 거절. 종료 코드 2로 끝나며 네트워크 호출은 하지 않았다. */
+    /** 실행 전 거절. 종료 코드 2로 끝난다. 쓰기는 하지 않았다(일부 거절은 읽기 뒤에 난다). 메시지는 고정 문구만 쓴다. */
     public static final class Refused extends RuntimeException {
         public Refused(String message) {
             super(message);
         }
     }
 
-    /** 외부 자원 접근점. 실제 실행은 {@link #awsDeps()}, 시험은 시험 코드가 채운다. */
+    /** 외부 자원 접근점. 실제 실행은 {@link #awsDeps(Map)}, 시험은 시험 코드가 채운다. */
     public interface Deps {
         DynamoDbClient dynamo(String region);
 
@@ -111,12 +125,16 @@ public final class IdentityTransferOperator {
         return new Names(stem + "-identity", stem + "-account-status", stem + "-transfer-run");
     }
 
-    /** 인자를 파싱하고 규칙을 검사한다. 네트워크를 쓰지 않는다. */
+    /**
+     * 인자를 파싱하고 규칙을 검사한다. 네트워크를 쓰지 않는다. 합성 사본 파일은 이 단계에서 형식만 읽고 검사한다.
+     * 파일 내용과 줄 내용은 출력하지 않고, 잘못된 줄은 줄 번호만 알린다.
+     */
     public static Request parse(String[] args) {
         List<String> positional = new ArrayList<>();
         java.util.Map<String, String> values = new java.util.HashMap<>();
         Set<String> flags = new HashSet<>();
-        Set<String> valueOptions = Set.of("--env", "--rehearsal", "--aws-account", "--region", "--run-ids", "--owner");
+        Set<String> valueOptions = Set.of("--env", "--rehearsal", "--aws-account", "--region", "--run-ids", "--owner",
+                "--synthetic-copies");
         Set<String> flagOptions = Set.of("--confirm-write", "--confirm-rollback", "--confirm-process-ended");
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
@@ -211,9 +229,66 @@ public final class IdentityTransferOperator {
         if (command != Command.UNLOCK && flags.contains("--confirm-process-ended")) {
             throw new Refused("--confirm-process-ended 는 잠금 풀기에서만 쓴다");
         }
+        List<MigratedItem> copies = List.of();
+        String copiesPath = values.get("--synthetic-copies");
+        if (copiesPath != null) {
+            if (command != Command.LOAD || e != Env.STAGING) {
+                throw new Refused("--synthetic-copies 는 준비용 적재에서만 쓴다");
+            }
+            copies = readSyntheticCopies(copiesPath);
+        }
         return new Request(e, rehearsal, account, region, command, runIds, owner,
                 flags.contains("--confirm-write"), flags.contains("--confirm-rollback"),
-                flags.contains("--confirm-process-ended"));
+                flags.contains("--confirm-process-ended"), copies);
+    }
+
+    /**
+     * 합성 사본 목록을 읽는다. 한 줄은 탭으로 나눈 세 칸이다: 테이블({@code IDENTITY} 또는 {@code ACCOUNT_STATUS}),
+     * 파티션 키, 정렬 키({@code -}이면 없음). 키 비교만 하므로 속성은 담지 않는다(NOTE 4, 계약 3.12).
+     * 오류 메시지에는 줄 번호만 담는다.
+     */
+    static List<MigratedItem> readSyntheticCopies(String path) {
+        List<String> lines;
+        try {
+            lines = Files.readAllLines(Path.of(path), StandardCharsets.UTF_8);
+        } catch (IOException | RuntimeException unreadable) {
+            throw new Refused("합성 사본 파일을 읽을 수 없다");
+        }
+        if (lines.size() > MAX_SYNTHETIC_COPY_LINES) {
+            throw new Refused("합성 사본 파일이 너무 크다(줄 수 상한 " + MAX_SYNTHETIC_COPY_LINES + ")");
+        }
+        List<MigratedItem> copies = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            if (line.isBlank()) {
+                continue;
+            }
+            String[] cells = line.split("\t", -1);
+            int number = i + 1;
+            if (cells.length != 3) {
+                throw new Refused("합성 사본 " + number + "번째 줄 형식이 틀리다(탭으로 세 칸)");
+            }
+            Table table;
+            try {
+                table = Table.valueOf(cells[0]);
+            } catch (IllegalArgumentException unknown) {
+                throw new Refused("합성 사본 " + number + "번째 줄의 테이블 이름이 틀리다");
+            }
+            String pk = cells[1];
+            if (pk.isBlank() || (table == Table.ACCOUNT_STATUS && !UUID_TEXT.matcher(pk).matches())) {
+                throw new Refused("합성 사본 " + number + "번째 줄의 파티션 키가 틀리다");
+            }
+            String sk = "-".equals(cells[2]) ? null : cells[2];
+            if (sk != null && sk.isBlank()) {
+                throw new Refused("합성 사본 " + number + "번째 줄의 정렬 키가 틀리다");
+            }
+            if (!seen.add(table + "\u0000" + pk + "\u0000" + sk)) {
+                throw new Refused("합성 사본 " + number + "번째 줄이 앞 줄과 같은 키다");
+            }
+            copies.add(new MigratedItem(table, pk, sk, Map.of()));
+        }
+        return List.copyOf(copies);
     }
 
     private static Command commandNamed(String word) {
@@ -239,7 +314,10 @@ public final class IdentityTransferOperator {
             err.println("거절: " + refused.getMessage());
             return EXIT_REFUSED;
         }
-        out.println("테이블 이름: " + names.identity() + " / " + names.accountStatus() + " / " + names.runStore());
+        // 점검은 판정 줄을 첫 줄로 쓰므로 이름 줄은 execute에서 쓴다.
+        if (req.command() != Command.CHECK) {
+            out.println("테이블 이름: " + names.identity() + " / " + names.accountStatus() + " / " + names.runStore());
+        }
         // 클라이언트는 여기서 닫지 않는다. 한 번 실행하고 끝나는 프로세스가 종료와 함께 정리하고, 시험 클라이언트는 호출자가 쥔다.
         try {
             DynamoDbClient dynamo = deps.dynamo(req.region());
@@ -248,14 +326,26 @@ public final class IdentityTransferOperator {
         } catch (Refused refused) {
             err.println("거절: " + refused.getMessage());
             return EXIT_REFUSED;
+        } catch (RefusalBeforeWrite refused) {
+            err.println("거절(쓰기 전, 아무것도 쓰지 않음): 사유 코드 " + refused.code());
+            return EXIT_REFUSED;
+        } catch (RollbackRefusal refused) {
+            err.println("거절(쓰기 전, 아무것도 지우지 않음): 사유 코드 " + refused.code());
+            return EXIT_REFUSED;
         } catch (RollbackCompletedUnlockFailed failed) {
-            out.println("되돌리기 완료, 잠금 남음: 소유자 " + failed.owner());
+            boolean complete = failed.result() instanceof WholeRollbackReport report && report.complete();
             if (failed.result() instanceof WholeRollbackReport report) {
                 out.println("되돌리기 결과: 지운 계정 " + report.rollback().accountsTargeted()
                         + "건 대상, 완료 " + report.complete());
             }
-            err.println(failed.getMessage());
-            return EXIT_ROLLBACK_UNLOCK_FAILED;
+            if (complete) {
+                out.println("되돌리기 완료, 잠금 남음: 소유자 " + failed.owner());
+                err.println("잠금 해제에 실패했다. 잠금 남음(소유자 값은 위 줄). 되돌리기 결과는 완료다");
+                return EXIT_ROLLBACK_UNLOCK_FAILED;
+            }
+            out.println("되돌리기 미완료, 잠금 남음: 소유자 " + failed.owner());
+            err.println("되돌리기가 끝나지 않았고 잠금도 남았다. 잠금을 풀기 전에 상태 보기로 확인한다");
+            return EXIT_ROLLBACK_INCOMPLETE_LOCKED;
         } catch (TransferException failed) {
             err.println("오류: " + failed.getMessage());
             return EXIT_ERROR;
@@ -265,11 +355,16 @@ public final class IdentityTransferOperator {
         }
     }
 
-    /** 첫 읽기 전에 세 테이블의 실제 ARN이 계정·리전·이름과 맞는지 본다. 진행 기록 테이블은 상태 보기에서만 없어도 된다. */
+    /**
+     * 첫 읽기 전에 세 테이블의 실제 ARN이 계정·리전·이름과 맞는지 본다. 진행 기록 테이블은 상태 보기와 점검,
+     * 재비교에서는 없어도 된다(점검과 재비교는 그 사실을 판정 불가로 알린다). 적재, 되돌리기, 잠금 풀기는 있어야 한다.
+     */
     static void verifyTables(DynamoDbClient dynamo, Names names, Request req, Deps deps) {
         verifyOne(dynamo, names.identity(), req, deps, false);
         verifyOne(dynamo, names.accountStatus(), req, deps, false);
-        verifyOne(dynamo, names.runStore(), req, deps, req.command() == Command.STATUS);
+        Command c = req.command();
+        boolean runStoreOptional = c == Command.STATUS || c == Command.CHECK || c == Command.RECOMPARE;
+        verifyOne(dynamo, names.runStore(), req, deps, runStoreOptional);
     }
 
     private static void verifyOne(DynamoDbClient dynamo, String table, Request req, Deps deps, boolean mayBeMissing) {
@@ -296,20 +391,15 @@ public final class IdentityTransferOperator {
                 return status(store, out);
             }
             case CHECK -> {
-                Source source = deps.openSource();
-                try {
-                    RunResult result = runner(deps, source, dynamo, names, store)
-                            .run(Options.dryRun(TOOL_VERSION));
-                    return report(result, out, "점검");
-                } finally {
-                    close(source);
-                }
+                return check(req, names, dynamo, deps, store, out);
             }
             case RECOMPARE -> {
                 // 설계 4.4: 원천을 처음부터 끝까지 읽고 대상과 양방향으로 맞춘다. 체크포인트를 읽지도 쓰지도 않는다.
+                // 진행 기록 테이블이 없어도 된다(재비교는 그 테이블을 쓰지 않는다).
+                EmailIndexKeyer keyer = deps.keyer();
                 Source source = deps.openSource();
                 try {
-                    IdentityFullRecheck.RecheckReport recheck = new IdentityFullRecheck(deps.keyer(), source,
+                    IdentityFullRecheck.RecheckReport recheck = new IdentityFullRecheck(keyer, source,
                             new DynamoIdentityTransferTarget(dynamo, names.identity(), names.accountStatus()))
                             .run(IdentityTransferRunner.DEFAULT_PAGE_SIZE);
                     out.println("재비교 " + (recheck.complete() ? "완료(일치)" : "미완료") + ": 원천 계정 "
@@ -323,10 +413,16 @@ public final class IdentityTransferOperator {
                 }
             }
             case LOAD -> {
+                EmailIndexKeyer keyer = deps.keyer();
                 Source source = deps.openSource();
                 try {
-                    RunResult result = runner(deps, source, dynamo, names, store).run(
-                            Options.write(TOOL_VERSION, PreloadKind.STAGING, List.of()),
+                    if (!req.syntheticCopies().isEmpty() && store.load().isPresent()) {
+                        // 계약 3.12: 합성 사본은 첫 적재에서만 쓴다. 재개에서 주면 쓰기 전에 거절한다.
+                        throw new RefusalBeforeWrite("SYNTHETIC_COPIES_ON_RESUME",
+                                "체크포인트가 있는 재개에는 합성 사본 목록을 줄 수 없다");
+                    }
+                    RunResult result = runner(keyer, source, dynamo, names, store).run(
+                            Options.write(TOOL_VERSION, PreloadKind.STAGING, req.syntheticCopies()),
                             id -> out.println("실행 ID: " + id));
                     return report(result, out, "적재");
                 } finally {
@@ -334,12 +430,13 @@ public final class IdentityTransferOperator {
                 }
             }
             case ROLLBACK -> {
+                EmailIndexKeyer keyer = deps.keyer();
                 Source source = deps.openSource();
                 try {
                     List<MigratedItem> copies = copiesOf(store, req.runIds());
                     PreloadCheck check = new PreloadCheck(new PreloadCheckReport(false, 0L, 0L, 0L, 0L, 0L, 0L,
                             0L, 0L, 0L, 0L, 0L, 0L, 0L, List.of()), copies, true);
-                    WholeRollbackReport report = runner(deps, source, dynamo, names, store)
+                    WholeRollbackReport report = runner(keyer, source, dynamo, names, store)
                             .rollbackAllRuns(req.runIds(), check, source, IdentityTransferRunner.DEFAULT_PAGE_SIZE, true, false);
                     out.println("되돌리기 " + (report.complete() ? "완료" : "미완료") + ": 실행 " + report.runIdCount()
                             + "개, 지운 계정 " + report.rollback().accountsTargeted() + "건");
@@ -357,11 +454,70 @@ public final class IdentityTransferOperator {
                     throw new Refused("현재 잠금 소유자 값과 다르다. 아무것도 풀지 않았다");
                 }
                 store.releaseRunLock(req.owner());
-                out.println("잠금 해제: 소유자 " + held.owner() + ", 종류 " + held.kind() + ", 잡은 시각 " + held.acquiredAt());
+                // 해제 명령은 조건 실패를 삼키므로 다시 읽어 잠금이 없는지 확인한다. 남았거나 바뀌었으면 0을 내지 않는다.
+                RunStore.LockInfo after = store.lockHolder();
+                if (after != null) {
+                    err.println("오류: 잠금 해제를 확인하지 못했다. 잠금이 남아 있다(소유자 값은 출력하지 않는다)");
+                    return EXIT_ERROR;
+                }
+                out.println("잠금 해제 확인: 소유자 " + held.owner() + ", 종류 " + held.kind() + ", 잡은 시각 " + held.acquiredAt());
                 return EXIT_COMPLETE;
             }
             default -> throw new Refused("알 수 없는 명령이다");
         }
+    }
+
+    /**
+     * 점검. 체크포인트가 없으면 적재 전 검사(설계 4.2)의 결과와 사유 코드를 보이고, 있으면 전환 판정(설계 4.4 {@code switchable})을 낸다.
+     * 판정 대상은 첫 줄에 쓴다. 진행 기록 테이블이 없으면 두 판정 모두 판정 불가로 쓰고 종료 1이다. 쓰기는 0건이다.
+     */
+    private static int check(Request req, Names names, DynamoDbClient dynamo, Deps deps, DynamoRunStore store,
+                             PrintStream out) {
+        PreloadKind kind = req.env() == Env.STAGING ? PreloadKind.STAGING : PreloadKind.OPERATING;
+        Optional<?> saved;
+        try {
+            saved = store.load();
+        } catch (ResourceNotFoundException missing) {
+            out.println("판정: 적재 전 검사와 전환 판정 모두 판정 불가(진행 기록 테이블이 없다. 쓰지 않음)");
+            printNames(out, names);
+            out.println("적재 전 검사: 판정 불가");
+            out.println("전환 판정: 판정 불가");
+            return EXIT_INCOMPLETE;
+        }
+        if (saved.isEmpty()) {
+            out.println("판정: 적재 전 검사(체크포인트 없음, 쓰지 않음)");
+            printNames(out, names);
+            EmailIndexKeyer keyer = deps.keyer();
+            Source source = deps.openSource();
+            try {
+                PreloadCheck check = runner(keyer, source, dynamo, names, store).preloadCheck(kind, List.of());
+                boolean clear = check.report().clear();
+                List<String> reasons = check.report().reasons();
+                out.println("적재 전 검사 결과: " + (clear ? "적재 가능" : "적재 불가"));
+                out.println("사유 코드: " + (reasons.isEmpty() ? "없음" : String.join(", ", reasons)));
+                return clear ? EXIT_COMPLETE : EXIT_INCOMPLETE;
+            } finally {
+                close(source);
+            }
+        }
+        out.println("판정: 전환 가능 여부(체크포인트 있음, 쓰지 않음)");
+        printNames(out, names);
+        EmailIndexKeyer keyer = deps.keyer();
+        Source source = deps.openSource();
+        try {
+            RunResult result = runner(keyer, source, dynamo, names, store).run(Options.dryRun(TOOL_VERSION));
+            boolean switchable = result.report().switchable();
+            out.println("전환 판정: " + (switchable ? "전환 가능" : "전환 불가"));
+            out.println("사유 코드: " + (switchable ? "없음" : "완료 여부 " + result.report().complete()
+                    + ", 읽기 시작 위치 " + (result.report().readFromStart() ? "처음" : "중간")));
+            return switchable ? EXIT_COMPLETE : EXIT_INCOMPLETE;
+        } finally {
+            close(source);
+        }
+    }
+
+    private static void printNames(PrintStream out, Names names) {
+        out.println("테이블 이름: " + names.identity() + " / " + names.accountStatus() + " / " + names.runStore());
     }
 
     private static int status(DynamoRunStore store, PrintStream out) {
@@ -396,10 +552,10 @@ public final class IdentityTransferOperator {
         return lookup.copies();
     }
 
-    private static IdentityTransferRunner runner(Deps deps, Source source, DynamoDbClient dynamo, Names names,
+    private static IdentityTransferRunner runner(EmailIndexKeyer keyer, Source source, DynamoDbClient dynamo, Names names,
                                                  DynamoRunStore store) {
         DynamoIdentityTransferTarget target = new DynamoIdentityTransferTarget(dynamo, names.identity(), names.accountStatus());
-        return new IdentityTransferRunner(deps.keyer(), source, target, store);
+        return new IdentityTransferRunner(keyer, source, target, store);
     }
 
     /** 실제 실행 접점. 자격 증명은 기본 체인을 쓰고, 접속 정보는 환경 변수에서 읽어 출력하지 않는다. */
