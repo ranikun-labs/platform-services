@@ -248,6 +248,8 @@ jobs:
       contents: read
     outputs:
       core_blocked: ${{ steps.summary.outputs.core_blocked }}
+      core_unknown: ${{ steps.summary.outputs.core_unknown }}
+      gateway_unknown: ${{ steps.summary.outputs.gateway_unknown }}
     steps:
       - name: Check out head SHA with history
         # Full history: the DB migration check diffs db_applied_sha..test_sha, and test_sha is on this history.
@@ -294,4 +296,34 @@ jobs:
       - name: Fail because Core was not deployed
         run: |
           echo "::error title=Core DEV 배포 안 됨::Core: 배포 안 됨(DB 변경 대기). DB 마이그레이션을 먼저 적용한 뒤 Owner가 저장소 변수 DB_APPLIED_SHA_CORE를 적용된 SHA로 바꾸고 배포를 다시 실행해야 합니다."
+          exit 1
+
+  # RPL-249 follow-up: a deploy whose outcome cannot be confirmed (확인 안 됨) fails the run, so it never looks green.
+  # Blocked (막힘) and unverified (확인 안 됨) have separate job names. Planned or superseded skips stay green.
+  core-unknown:
+    name: Core DEV 배포 확인 안 됨
+    needs: [status]
+    if: ${{ always() && needs.status.outputs.core_unknown == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Fail because Core deploy could not be confirmed
+        run: |
+          echo "::error title=Core DEV 배포 확인 안 됨::Core 배포 반영 여부를 확인할 수 없습니다. 배포 작업 로그를 확인한 뒤 배포를 다시 실행해야 합니다."
+          exit 1
+
+  gateway-unknown:
+    name: Gateway DEV 배포 확인 안 됨
+    needs: [status]
+    if: ${{ always() && needs.status.outputs.gateway_unknown == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Fail because Gateway deploy could not be confirmed
+        run: |
+          echo "::error title=Gateway DEV 배포 확인 안 됨::Gateway 배포 반영 여부를 확인할 수 없습니다. 배포 작업 로그를 확인한 뒤 배포를 다시 실행해야 합니다."
           exit 1
