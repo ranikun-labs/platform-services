@@ -192,16 +192,16 @@
 - 재개(resume): 재개는 새 스냅샷이다. 이전 실행이 읽은 페이지와 이어 읽는 것은 같은 시점의 원천이 아니다. 재개 실행 중에도 원천에 쓰기가 가능하면 전환 근거가 되지 못한다. 전환(cutover) 근거는 처음부터 다시 끝까지 읽은 실행만 인정한다. 전환 전에는 원천 쓰기를 멈추는(write freeze) 것이 필요하다.
 - 이메일 정규화: 적재 시 이메일은 정규화된다(trim·NFC·소문자, `DevAiEmail.normalize`). 되돌린 이메일은 원천의 원래 대소문자·공백과 같지 않을 수 있고, 같아야 하는 값은 정규화된 값이다. 시험 기대값은 리터럴이다(BOB 원천 `  Bob@Example.TEST ` → `bob@example.test`).
 - 역방향 한계: 전환 뒤 DynamoDB에서 PostgreSQL로 되옮기면 원래 이메일 표기(대소문자·공백)는 복원할 수 없다. 설계 7.2의 "손실 없이 왕복 가능"은 이메일 표기에는 적용되지 않는다. 되옮김 계약을 세우기 전에 Owner 확인이 필요하다.
-- 옮기지 않는 원천 항목 (Owner 결정 필요 7개). 항목마다 근거가 다르므로 근거와 상태를 따로 적는다.
-  - 표 `refresh_token`: **결정됨.** DEC-185 B-3(2026-12-22 Owner 결정, accepted): 기존 세션은 옮기지 않고 사용자가 다시 로그인한다. 계약 발효(main 병합, DEC-179)와 실제 이전·전환 승인은 별개다(DEC-185 "승인하지 않은 것"). 이 항목은 결정 필요 목록에서 뺀다.
-  - 표 `shared_signup`: 결정 필요. DEC-154(`proposed`, 계약 개정 초안, 발효 전 효력 없음)의 초안은 `SIGNUP#` 항목으로 옮기고 IN_PROGRESS 항목이 있으면 Cutover를 연기한다. 확정이 아니다. 이 도구는 아직 옮기지 않으므로 설계와 다르다.
-  - 표 `product_clients`: 결정 필요. DEC-188의 "제안"(Owner 확인 대기)은 계정 표 5개의 PostgreSQL 보관을 임시 단계로 본다. 확정이 아니다. DEC-069는 product-client registry를 Identity 소유로만 정했고 이전 방식은 정하지 않았다. 설계 7.2 추천은 설정 파일 또는 `CLIENT#` 항목이며 이 도구 밖에서 다룬다.
-  - 표 `carelog_registration_operation`: 결정 필요. 결정 기록을 찾지 못했다. 설계 7.2 추천은 이전하지 않음(Carelog 등록 경로 유지 시 JPA 유지)이다.
-  - 제품 연결 참고: DEC-185 B-2(accepted)는 제품 연결 항목을 제품 식별자 연결에만 쓴다고 정했고, DEC-188은 Finance를 먼저 연결한다고 정했다. 둘 다 `product_clients` 이전 방식을 정하지 않는다.
-  - 열 `external_identities.email_snapshot`: 결정 필요. DEC-167은 `EXT#` `emailSnapshot`의 평문 처리를 UNKNOWN으로 남겼다. 설계 4.2와 auth 계약 L.5는 Google 행에 `emailSnapshot`을 쓰지 않는다고 정한다. 이것은 대상 설계의 사실이며, 원천 열을 옮기지 않는 근거는 아니다.
-  - 열 `external_identities.updated_at`, `password_credentials.created_at`, `password_credentials.updated_at`: 결정 필요. 결정 기록을 찾지 못했다.
+- 옮기지 않는 원천 항목. 결정 필요 행은 7개이고, 결정 번호로는 5개(shared_signup, product_clients, O-22, O-21, email_snapshot)다. 항목마다 근거와 상태를 따로 적는다. 인용 문서의 상태는 괄호 안에 적었다.
+  - 표 `refresh_token`: **결정됨.** 기존 세션과 refresh는 옮기지 않고 전환 때 재로그인 1회다. 근거: DEC-185 B-3(accepted, 2026-12-22 Owner 결정), 매핑 명세 §1.4(O-16 확정). 계약 발효(main 병합, DEC-179)와 실제 이전·전환 승인은 별개다.
+  - 표 `shared_signup`: 결정 필요. 저장 위치는 정해졌다: `SIGNUP#<applicationId>` / `APP` 항목이다(auth 계약 §3.11.2 개정 표기, DEC-170 accepted, 발효 시점은 DEC-193·DEC-194 accepted_with_constraints로 main 병합). 남은 질문은 두 가지다. (가) 기존 행을 옮길지다. V6 전 원본에는 테이블이 없고, 운영 행 존재는 설계 UNK-8이다. (나) 진행 중(IN_PROGRESS) 행을 어떻게 할지다. 설계 7.2(Proposed, 추천)는 Cutover 연기, 매핑 명세 §1.5c(Draft)는 이관 중단이다. Owner가 하나를 정한다. DEC-154(proposed, 계약 개정 초안, 발효 전 효력 없음)는 확정이 아니다. 이 도구는 아직 옮기지 않으므로 설계와 다르다.
+  - 표 `product_clients`: 결정 필요(이전 방식 확인). DEC-192(accepted_with_constraints, 2026-12-23)는 Carelog 계정 표 5개(`product_clients` 포함)를 최종 PostgreSQL 제거 범위에 넣었다. 이 결정은 DEC-188(accepted_with_constraints)의 같은 범위 제안, 즉 계정 표 5개를 임시로 PostgreSQL에 둔다는 제안을 대체한다. 이전 방식은 이 결정에 없다. 근거 자료는 다음과 같다. 매핑 명세 §1.5a(Draft, 테이블에 저장하지 않고 코드 목록을 쓴다). 에픽 설계 7.2(이전하지 않음). serverless 문서 3.11.1·3.11.5(시스템 초기화 데이터는 이전하지 않고 새 저장소에 다시 만들어 값을 비교한다, 작성 측 정리이며 Owner 결정이 아니다). CLIENT# 항목 안은 에픽판에서 빠졌다.
+  - 표 `carelog_registration_operation`: 결정 필요. O-22(매핑 명세 §1.5b, 미정). 추천은 옮기지 않음이다. 설계 7.2 추천과 같다.
+  - 제품 연결 참고: DEC-185 B-2(accepted)는 제품 연결 항목을 제품 식별자 연결에만 쓴다고 정했다. DEC-188은 Finance를 먼저 연결한다고 정했다. 둘 다 `product_clients` 이전 방식을 정하지 않는다.
+  - 열 `external_identities.email_snapshot`: 결정 필요(번호 없음). 매핑 명세 §1.2a 표("옮기지 않음")와 §3(평문 PII, 옮기지 않는다)이다(Draft). DEC-167(accepted, 방향만 확정)은 `EXT#` `emailSnapshot`의 평문 처리를 UNKNOWN으로 남겼다. 설계 4.2와 auth 계약 L.5는 Google 행에 `emailSnapshot`을 쓰지 않는다고 정한다. 이것은 대상 설계의 사실이며, 원천 열을 옮기지 않는 근거는 아니다.
+  - 열 `external_identities.updated_at`, `password_credentials.created_at`, `password_credentials.updated_at`: 결정 필요. O-21(매핑 명세 미결 표 §6.1, 신규, 미정). 추천은 옮기지 않고 원본 스냅샷에만 보존하는 것이다.
   - 이 목록이 확정되기 전에는 이관이 전체 완료라고 말할 수 없다. 이 실행 보고서는 위 목록 밖의 읽은 열과 표만 다룬다.
-- 한계: 원천에 없는 계정의 고아 항목은 여전히 찾지 못한다(3.8). 읽기 전용 DB 역할의 권한 부여는 운영 설정 대상이며 이 코드가 만들지 않는다.
+- 한계: 원천에 없는 계정의 고아 항목은 여전히 찾지 못한다(3.8). 읽기 전용 DB 역할의 권한 부여는 운영 설정 대상이며 이 코드가 만들지 않는다. 비밀번호 없는 계정은 변환기가 계정 전체를 거부한다(매핑 명세 O-20, 미정, 추천: 집계 뒤 결정). 격리 계정이 남은 상태의 전환 조건은 정해지지 않았다(O-23, 미정, 추천: 격리 0건이어야 전환).
 
 ## 4. M2 시험 목록과 통과 기준
 
