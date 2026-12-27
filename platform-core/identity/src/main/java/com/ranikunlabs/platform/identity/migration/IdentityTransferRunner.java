@@ -19,6 +19,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Transfe
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.WriteConditionFailed;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -114,20 +115,31 @@ public final class IdentityTransferRunner {
         REJECTED
     }
 
-    public record Options(boolean writeEnabled, String toolVersion, int pageSize) {
+    /** 적재 대상 테이블의 종류. 준비용은 0건 검사가 적용되고, 운영은 표식·겹침 검사만 한다. 기본값은 없다. */
+    public enum PreloadKind { STAGING, OPERATING }
+
+    public record Options(boolean writeEnabled, String toolVersion, int pageSize, PreloadKind kind,
+                          List<MigratedItem> syntheticCopies) {
         public Options {
             Objects.requireNonNull(toolVersion, "toolVersion");
+            Objects.requireNonNull(syntheticCopies, "syntheticCopies");
+            syntheticCopies = List.copyOf(syntheticCopies);
             if (pageSize <= 0) {
                 throw new IllegalArgumentException("pageSize must be positive");
             }
+            if (writeEnabled) {
+                Objects.requireNonNull(kind, "쓰기 실행은 준비용(STAGING)인지 운영(OPERATING)인지 명시해야 한다");
+            }
         }
 
+        /** 점검 실행. 준비용 0건 검사를 하지 않는다. 운영 점검 결과는 preloadCheck로 따로 받는다. */
         public static Options dryRun(String toolVersion) {
-            return new Options(false, toolVersion, DEFAULT_PAGE_SIZE);
+            return new Options(false, toolVersion, DEFAULT_PAGE_SIZE, null, List.of());
         }
 
-        public static Options write(String toolVersion) {
-            return new Options(true, toolVersion, DEFAULT_PAGE_SIZE);
+        /** 쓰기 실행. 점검을 먼저 돌리고 통과하지 못하면 아무것도 쓰지 않는다. */
+        public static Options write(String toolVersion, PreloadKind kind, List<MigratedItem> syntheticCopies) {
+            return new Options(true, toolVersion, DEFAULT_PAGE_SIZE, kind, syntheticCopies);
         }
     }
 
@@ -260,6 +272,14 @@ public final class IdentityTransferRunner {
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(runIdListener, "runIdListener");
         boolean write = options.writeEnabled();
+        if (write) {
+            // 쓰기 실행은 점검을 스스로 먼저 돌린다. 통과하지 못하면 실행 id·체크포인트·쓰기 모두 바뀌지 않는다.
+            PreloadCheck check = preloadCheck(options.kind(), options.syntheticCopies());
+            if (!check.report().clear()) {
+                throw new TransferException("적재 전 점검 실패: " + String.join(", ", check.report().reasons())
+                        + ". 아무것도 쓰지 않았다");
+            }
+        }
         // dry-run은 체크포인트를 읽지 않는다. 처음부터 끝까지 읽어야 전환 판정이 의미를 가진다.
         // 쓰기 실행은 원천·대상 식별값이 있어야 한다. 식별값은 체크포인트에 묶여, 다른 원천이나 다른 대상으로 재개하지 못한다.
         String sourceId = write ? guarded("원천 식별값 읽기", source::sourceIdentity) : "";
@@ -722,12 +742,13 @@ public final class IdentityTransferRunner {
                     seen.add(id);
                 }
                 Snapshot single = new Snapshot(List.of(account), credentialsOf(page, account.id()), externalsOf(page, account.id()));
-                ConversionResult conversion = converter.convert(single);
+                SourceConversion converted = convertSource(single);
+                ConversionResult conversion = converted.conversion();
                 if (!conversion.issues().isEmpty()) {
                     sourceUnconvertible++;
                     continue;
                 }
-                if (!verifier.verify(single, conversion).passed()) {
+                if (!converted.verified()) {
                     unverifiable++;
                     continue;
                 }
@@ -1292,6 +1313,10 @@ public final class IdentityTransferRunner {
         if (item.pk() != null && item.pk().startsWith(ACCT)) {
             return item.pk().substring(ACCT.length());
         }
+        // 세션 항목 pk = GSESS#<accountId> (DynamoTokenSessionAdapter). GSESS_TOKEN#은 이 접두어가 아니다.
+        if (item.pk() != null && item.pk().startsWith("GSESS#")) {
+            return item.pk().substring("GSESS#".length());
+        }
         if (item.pk() != null && item.pk().startsWith("REVOKE_PENDING#")) {
             return item.pk().substring("REVOKE_PENDING#".length());
         }
@@ -1372,9 +1397,12 @@ public final class IdentityTransferRunner {
         return out.toString();
     }
 
-    /** 적재 전 검사 결과. 건수와 사유 코드만 담고 계정 식별값은 담지 않는다. */
+    /** 적재 전 검사 결과. 건수와 사유 코드만 담는다. 계정 식별값은 없다. */
     public record PreloadCheckReport(boolean stagingChecked, long itemsInTarget, long stagingLeftover,
-                                     long keylessItems, long runMarkerItems, long xferItems, List<String> reasons) {
+                                     long keylessItems, long runMarkerItems, long xferItems, long sourceAccounts,
+                                     long sourceUnconvertible, long identityKeyOverlap, long sourceAccountItems,
+                                     long sourceDuplicateKeys, long copyRowsCompared, long copyRowsMismatched,
+                                     long targetOnlyAccounts, List<String> reasons) {
         public PreloadCheckReport {
             reasons = List.copyOf(reasons);
         }
@@ -1385,39 +1413,154 @@ public final class IdentityTransferRunner {
     }
 
     /**
-     * 적재 전 읽기 전용 검사(G-4). 쓰지 않는다.
-     * 체크포인트가 없는 첫 실행에서만 준비용 0건 검사를 한다. 합성 사본 행(키 기준)은 뺀다.
-     * 이어 하기와 점검 실행에는 준비용 검사를 하지 않는다(이미 쓴 항목이 정상이다).
-     * 실행 표식(xferRunId)과 XFER# 항목은 있으면 막는다. 계정 번호가 없는 표식 없는 항목은 운영 검사를 막지 않는다.
-     * 대상이 전체 읽기를 지원하지 않으면 예외로 멈춘다.
+     * 점검 결과와 적재 전 사본 목록(다섯 값). 목록은 계정 번호를 담으므로 보고서와 분리해 두고 toString에 내용을 싣지 않는다.
+     * 저장은 G-2에서 한다. 이 목록은 {@code rollbackAllRuns}의 적재 전 사본 입력으로 그대로 넣는다.
      */
-    public PreloadCheckReport preloadCheck(List<MigratedItem> syntheticCopies) {
+    public record PreloadCheck(PreloadCheckReport report, List<MigratedItem> preloadCopies) {
+        public PreloadCheck {
+            preloadCopies = List.copyOf(preloadCopies);
+        }
+
+        @Override
+        public String toString() {
+            return "PreloadCheck[report=" + report + ", preloadCopies=" + preloadCopies.size() + "]";
+        }
+    }
+
+    /**
+     * 적재 전 읽기 전용 검사(G-4). 쓰지 않는다. 두 테이블을 강한 일관성으로 끝까지 읽는다. 읽기 실패는 예외다.
+     * 준비용 0건 검사는 kind가 STAGING이고 체크포인트가 없는 첫 실행에서만 한다. 합성 사본 행(테이블·키 기준)은 뺀다.
+     * 실행 표식은 체크포인트의 실행 id 목록에 있으면 정상(이미 옮긴 항목)이고, 목록 밖이면 멈춘다.
+     * 목록에 있는 표식의 항목은 겹침으로 보지 않는다.
+     */
+    public PreloadCheck preloadCheck(PreloadKind kind, List<MigratedItem> syntheticCopies) {
+        Objects.requireNonNull(syntheticCopies, "syntheticCopies");
+        Optional<Checkpoint> saved = guarded("체크포인트 읽기", checkpoints::load);
+        Set<String> listed = new HashSet<>();
+        if (saved.isPresent() && saved.get().runIds() != null) {
+            listed.addAll(saved.get().runIds());
+        }
+        boolean stagingChecked = kind == PreloadKind.STAGING && saved.isEmpty();
         Set<String> copyKeys = new HashSet<>();
         for (MigratedItem copy : syntheticCopies) {
             copyKeys.add(itemKey(copy));
         }
-        boolean firstRun = guarded("체크포인트 읽기", checkpoints::load).isEmpty();
         List<MigratedItem> all = guarded("전체 항목 읽기", target::scanAllItems);
+        Map<String, MigratedItem> targetIdentity = new HashMap<>();
+        Map<String, MigratedItem> targetStatus = new HashMap<>();
+        // 표식은 프로필과 상태 행에만 붙는다. 같은 계정의 잠금·로그인·자격 행은 계정이 옮긴 계정이면 우리 것이다.
+        Set<String> listedAccounts = new HashSet<>();
+        for (MigratedItem item : all) {
+            if (isListedRun(item, listed) && accountOf(item) != null) {
+                listedAccounts.add(accountOf(item));
+            }
+        }
         long leftover = 0L;
         long keyless = 0L;
         long markers = 0L;
         long xfer = 0L;
         for (MigratedItem item : all) {
-            if (firstRun && !copyKeys.contains(itemKey(item))) {
+            if (stagingChecked && !copyKeys.contains(itemKey(item))) {
                 leftover++;
             }
             if (accountOf(item) == null) {
                 keyless++;
             }
-            if (item.attribute(RUN_ID_ATTR) != null) {
+            if (item.attribute(RUN_ID_ATTR) != null && !isListedRun(item, listed)) {
                 markers++;
             }
             if (item.pk() != null && item.pk().startsWith("XFER#")) {
                 xfer++;
             }
+            if (item.table() == Table.IDENTITY) {
+                targetIdentity.put(itemKey(item), item);
+            } else if (item.table() == Table.ACCOUNT_STATUS && item.pk() != null) {
+                targetStatus.put(item.pk(), item);
+            }
         }
+
+        // 원천을 끝까지 읽는다. 변환이 안 되는 계정이 있으면 적재를 막는다(완료 기준 4번: 건너뛴 계정이 있으면 미완료).
+        Set<String> sourceIds = new HashSet<>();
+        Set<String> plannedIdentityKeys = new HashSet<>();
+        List<MigratedItem> copies = new ArrayList<>();
+        long sourceAccounts = 0L;
+        long unconvertible = 0L;
+        long overlap = 0L;
+        long duplicates = 0L;
+        long copyCompared = 0L;
+        long copyMismatch = 0L;
+        String cursor = "";
+        while (true) {
+            String from = cursor;
+            Snapshot page = guarded("원천 읽기", () -> source.readPage(from, DEFAULT_PAGE_SIZE));
+            validatePage(page, DEFAULT_PAGE_SIZE);
+            if (page.accounts().isEmpty()) {
+                break;
+            }
+            for (AccountRow account : page.accounts()) {
+                String id = account.id().toString();
+                if (id.compareTo(cursor) <= 0) {
+                    throw new TransferException("원천 정렬 위반: 계정 순서가 커서보다 뒤가 아니다");
+                }
+                cursor = id;
+                sourceAccounts++;
+                sourceIds.add(id);
+                Snapshot single = new Snapshot(List.of(account), credentialsOf(page, account.id()),
+                        externalsOf(page, account.id()));
+                SourceConversion converted = convertSource(single);
+                if (!converted.conversion().issues().isEmpty() || !converted.verified()) {
+                    unconvertible++;
+                    continue;
+                }
+                MigratedItem plannedStatus = null;
+                for (MigratedItem planned : converted.conversion().items()) {
+                    if (planned.table() == Table.ACCOUNT_STATUS) {
+                        plannedStatus = planned;
+                        continue;
+                    }
+                    String key = itemKey(planned);
+                    if (!plannedIdentityKeys.add(key)) {
+                        duplicates++;
+                    }
+                    MigratedItem existing = targetIdentity.get(key);
+                    if (existing != null && !isOurs(existing, listed, listedAccounts)) {
+                        overlap++;
+                    }
+                }
+                MigratedItem tStatus = targetStatus.get(id);
+                if (tStatus != null && tStatus.attribute(RUN_ID_ATTR) == null && plannedStatus != null) {
+                    // 표식 없는 사본 행은 원천 계정의 사본이다. 세 값만 비교하고, 적재 전 목록에 다섯 값을 담는다.
+                    copyCompared++;
+                    if (!copyRowMatches(plannedStatus, tStatus)) {
+                        copyMismatch++;
+                    }
+                    copies.add(fiveValueCopy(id, tStatus));
+                }
+            }
+        }
+
+        // 원천 계정 번호가 나오는 다른 identity 항목과, 대상에만 있는 계정.
+        long sourceItems = 0L;
+        for (MigratedItem item : all) {
+            if (item.table() == Table.IDENTITY && !plannedIdentityKeys.contains(itemKey(item))
+                    && !isOurs(item, listed, listedAccounts)) {
+                String owner = accountOf(item);
+                if (owner != null && sourceIds.contains(owner)) {
+                    sourceItems++;
+                }
+            }
+        }
+        long targetOnly = 0L;
+        for (MigratedItem item : all) {
+            if (item.table() == Table.ACCOUNT_STATUS && item.pk() != null && !sourceIds.contains(item.pk())
+                    && item.attribute(RUN_ID_ATTR) == null) {
+                targetOnly++;
+                copies.add(fiveValueCopy(item.pk(), item));
+            }
+        }
+
         List<String> reasons = new ArrayList<>();
-        if (firstRun && leftover > 0) {
+        if (stagingChecked && leftover > 0) {
             reasons.add("STAGING_NOT_EMPTY");
         }
         if (markers > 0) {
@@ -1426,10 +1569,56 @@ public final class IdentityTransferRunner {
         if (xfer > 0) {
             reasons.add("XFER_ITEM_PRESENT");
         }
-        return new PreloadCheckReport(firstRun, all.size(), leftover, keyless, markers, xfer, reasons);
+        if (overlap > 0) {
+            reasons.add("IDENTITY_KEY_OVERLAP");
+        }
+        if (sourceItems > 0) {
+            reasons.add("SOURCE_ACCOUNT_ITEM");
+        }
+        if (duplicates > 0) {
+            reasons.add("SOURCE_DUPLICATE_KEY");
+        }
+        if (copyMismatch > 0) {
+            reasons.add("COPY_ROW_MISMATCH");
+        }
+        PreloadCheckReport report = new PreloadCheckReport(stagingChecked, all.size(), leftover, keyless, markers,
+                xfer, sourceAccounts, unconvertible, overlap, sourceItems, duplicates, copyCompared, copyMismatch,
+                targetOnly, reasons);
+        return new PreloadCheck(report, copies);
+    }
+
+    private static boolean isOurs(MigratedItem item, Set<String> listed, Set<String> listedAccounts) {
+        String owner = accountOf(item);
+        return isListedRun(item, listed) || (owner != null && listedAccounts.contains(owner));
+    }
+
+    private static boolean isListedRun(MigratedItem item, Set<String> listed) {
+        return item.attribute(RUN_ID_ATTR) instanceof String marker && listed.contains(marker);
+    }
+
+    /** 대상 상태 행에서 되돌리기가 보는 다섯 값만 뽑는다. 없는 값은 담지 않는다. */
+    private static MigratedItem fiveValueCopy(String accountId, MigratedItem row) {
+        Map<String, Object> attrs = new LinkedHashMap<>();
+        for (String name : COPY_JUDGE_ATTRS) {
+            Object value = row.attribute(name);
+            if (value != null) {
+                attrs.put(name, value);
+            }
+        }
+        return new MigratedItem(Table.ACCOUNT_STATUS, accountId, null, attrs);
     }
 
     private static String itemKey(MigratedItem item) {
         return item.table() + "|" + item.pk() + "|" + item.sk();
+    }
+
+    /** 원천 한 계정의 변환 결과. verified는 이슈가 없고 검증도 통과했을 때만 참이다. */
+    record SourceConversion(ConversionResult conversion, boolean verified) { }
+
+    /** 원천 한 계정을 변환하고 검증한다. 되돌리기와 적재 전 점검이 같이 쓴다. */
+    SourceConversion convertSource(Snapshot single) {
+        ConversionResult conversion = converter.convert(single);
+        boolean verified = conversion.issues().isEmpty() && verifier.verify(single, conversion).passed();
+        return new SourceConversion(conversion, verified);
     }
 }
