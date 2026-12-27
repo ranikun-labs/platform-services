@@ -190,6 +190,14 @@ public final class IdentityTransferPorts {
         /** 소유자가 일치할 때만 잠금을 푼다. 실행 중 예외나 되돌리기 종료에서 호출한다. */
         void releaseRunLock(String owner);
 
+        /** 잡힌 잠금의 소유자, 종류(TRANSFER 또는 ROLLBACK), 잡은 시각(UTC ISO). 잠금이 없으면 null. */
+        record LockInfo(String owner, String kind, String acquiredAt) {
+        }
+
+        default LockInfo lockHolder() {
+            return null;
+        }
+
         /**
          * 되돌리기 판정. 실행 id 집합이 저장된 첫 실행 목록을 쓸 수 있는지 정한다.
          * 사유 코드: UNKNOWN_RUN_ID, TWO_FIRST_RUNS, MIXED_MIGRATIONS, NO_FIRST_RUN, LIST_INCOMPLETE,
@@ -252,15 +260,17 @@ public final class IdentityTransferPorts {
             if (rolled.isEmpty()) {
                 return new FirstRunLookup(null, first.copies(), null);
             }
-            if (rolled.size() != infos.size() || groups.size() != 1) {
+            if (groups.size() != 1) {
                 return new FirstRunLookup("MIXED_SET", null, null);
             }
+            // 표시는 삭제가 끝난 뒤에만 쓴다. 그래서 같은 묶음의 표시가 일부만 남아도 되돌리기는 끝난 것이다.
+            // 같은 집합으로 다시 실행하면 나머지 표시를 채운다(설계 G-1). 표시가 하나도 없는 실행은 위의 첫 분기에서 처리한다.
             String group = groups.iterator().next();
             java.util.Set<String> groupIds = new java.util.HashSet<>(java.util.Arrays.asList(group.split(",")));
-            if (!groupIds.equals(new java.util.HashSet<>(infos.keySet()))) {
-                return new FirstRunLookup(groupIds.containsAll(infos.keySet()) ? "PARTIAL_SET" : "MIXED_SET", null, null);
+            if (groupIds.equals(new java.util.HashSet<>(infos.keySet()))) {
+                return new FirstRunLookup(null, first.copies(), group);
             }
-            return new FirstRunLookup(null, first.copies(), group);
+            return new FirstRunLookup(groupIds.containsAll(infos.keySet()) ? "PARTIAL_SET" : "MIXED_SET", null, null);
         }
     }
 

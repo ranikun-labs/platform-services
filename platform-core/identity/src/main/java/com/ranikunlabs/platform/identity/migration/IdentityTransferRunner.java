@@ -329,7 +329,10 @@ public final class IdentityTransferRunner {
                     throw new TransferException("체크포인트에 실행 id가 없어 재개를 거절한다");
                 }
                 RunStore.FirstRunLookup stale = guarded("되돌린 체크포인트 확인", () -> checkpoints.lookupFirstRun(savedRuns));
-                if (stale.refusal() == null && stale.rollbackGroup() != null) {
+                // 표시가 하나라도 남은 체크포인트로는 이어 하지 않는다. 일부 표시만 저장된 경우도 여기서 막는다.
+                boolean anyRolledMark = guarded("되돌린 표시 확인", () -> savedRuns.stream()
+                        .anyMatch(id -> checkpoints.runInfo(id) != null && checkpoints.runInfo(id).rollbackGroup() != null));
+                if (anyRolledMark || (stale.refusal() == null && stale.rollbackGroup() != null)) {
                     throw new TransferException("되돌린 실행의 체크포인트가 남아 있어 이어 하지 않는다. 같은 되돌리기를 다시 실행해 체크포인트를 비운다");
                 }
             }
@@ -479,15 +482,25 @@ public final class IdentityTransferRunner {
             checkpoints.acquireRunLock(owner);
             return null;
         });
+        T result;
         try {
-            return body.get();
-        } finally {
+            result = body.get();
+        } catch (RuntimeException failure) {
             try {
                 checkpoints.releaseRunLock(owner);
-            } catch (RuntimeException ignored) {
-                // 풀지 못하면 잠금이 남아 다음 쓰기와 되돌리기가 막힌다. 실패 쪽으로 닫힌다.
+            } catch (RuntimeException suppressed) {
+                failure.addSuppressed(suppressed);
             }
+            throw failure;
         }
+        try {
+            checkpoints.releaseRunLock(owner);
+        } catch (RuntimeException unlockFailed) {
+            // 되돌리기 자체는 끝났다. 잠금이 남으면 다음 쓰기와 되돌리기가 막히므로 조용히 넘기지 않고 소유자를 알린다.
+            throw new TransferException("되돌리기는 끝났지만 잠금 해제에 실패했다(잠금 소유자 " + owner
+                    + "). 운영자가 잠금을 확인한 뒤 명시 해제해야 다음 쓰기와 되돌리기가 진행된다");
+        }
+        return result;
     }
 
     private void releaseRunLockAfterFailure(String runId, RuntimeException failure) {
