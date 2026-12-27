@@ -9,6 +9,8 @@ on:
       - scripts/test-dev-ecs-release-contract.py
       - scripts/dev_release_plan.py
       - scripts/test-dev-release-plan.py
+      - scripts/dev_release_status.py
+      - scripts/test-dev-release-status.py
       - scripts/dev_ai_account_erasure.py
       - scripts/test-dev-ai-account-erasure.py
       - scripts/dev_ai_restore_markers.py
