@@ -6,6 +6,8 @@ import com.amazonaws.services.dynamodbv2.local.main.ServerRunner;
 import com.amazonaws.services.dynamodbv2.local.server.DynamoDBProxyServer;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.MigratedItem;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferOperator.Deps;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel;
@@ -1244,6 +1246,14 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
     }
 
+    static long countSourceAccounts(PostgresSourceFixture pg) throws java.sql.SQLException {
+        try (java.sql.Connection c = pg.admin(RehearsalSourceGuard.SOURCE_DB); java.sql.Statement s = c.createStatement();
+             java.sql.ResultSet rs = s.executeQuery("SELECT count(*) FROM identity.platform_accounts")) {
+            rs.next();
+            return rs.getLong(1);
+        }
+    }
+
     /** 원천 DB를 명령에 연결하는 접점. 실행마다 새 원천 연결을 연다(운영 실행과 같은 방식). */
     static Deps pgDeps(PostgresSourceFixture pg, DynamoDbClient dynamo) {
         return new Deps() {
@@ -1259,14 +1269,43 @@ class IdentityTransferOperatorDynamoLocalTest {
 
             @Override
             public Source openSource() {
-                return JdbcIdentitySource.open(pg.config(RehearsalSourcePrep.SOURCE_DB), pg.profile());
+                return JdbcIdentitySource.open(pg.config(RehearsalSourceGuard.SOURCE_DB), pg.profile());
             }
 
             @Override
             public EmailIndexKeyer keyer() {
                 return TransferTestFixtures.KEYER;
             }
+
+            @Override
+            public RehearsalSourceGuard.Endpoint sourceEndpoint() {
+                return new RehearsalSourceGuard.Endpoint(pg.url(RehearsalSourceGuard.SOURCE_DB), pg.user(),
+                        pg.password().toCharArray());
+            }
+
+            @Override
+            public void verifySourceServer() {
+                RehearsalSourceGuard.verifyServer(sourceEndpoint(), false);
+            }
         };
+    }
+
+    /** 원천 계정 앞 COPY_ACCOUNTS개의 기대 사본 행. 같은 변환기로 독립적으로 만든다. */
+    static Map<String, Map<String, AttributeValue>> expectedCopies() {
+        Snapshot all = RehearsalSourcePrep.synthetic();
+        List<IdentityMigrationModel.AccountRow> first = all.accounts().stream()
+                .sorted(java.util.Comparator.comparing(a -> a.id().toString()))
+                .limit(RehearsalSourcePrep.COPY_ACCOUNTS).toList();
+        List<IdentityMigrationModel.CredentialRow> creds = all.credentials().stream()
+                .filter(c -> first.stream().anyMatch(a -> a.id().equals(c.accountId()))).toList();
+        Snapshot firstPage = new Snapshot(first, creds, List.of());
+        Map<String, Map<String, AttributeValue>> out = new java.util.TreeMap<>();
+        for (MigratedItem item : new IdentityItemConverter(TransferTestFixtures.KEYER).convert(firstPage).items()) {
+            if (item.table() == Table.ACCOUNT_STATUS) {
+                out.put(item.pk(), DynamoIdentityTransferTarget.statusRowOf(item));
+            }
+        }
+        return out;
     }
 
     /**
@@ -1280,17 +1319,21 @@ class IdentityTransferOperatorDynamoLocalTest {
         createRunTable(rehearsal);
         IdentityTransferOperator.Names names = stagingNames(rehearsal);
         try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            // 시험이 빈 원천 DB를 만든다(이름이 있으면 실패한다). 만들기 전에 접속한 서버를 먼저 확인한다.
+            RehearsalSourceGuard.verifyServer(new RehearsalSourceGuard.Endpoint(pg.url("postgres"), pg.user(),
+                    pg.password().toCharArray()), false);
             try (java.sql.Connection admin = pg.admin("postgres"); java.sql.Statement s = admin.createStatement()) {
-                s.execute("CREATE DATABASE " + RehearsalSourcePrep.SOURCE_DB);
+                s.execute("CREATE DATABASE " + RehearsalSourceGuard.SOURCE_DB);
             }
             try {
-                // 3: 원천 Migration과 합성 데이터
-                RehearsalSourcePrep.seedSource(pg, "stg", RehearsalSourcePrep.SOURCE_DB);
-                assertThat(RehearsalSourcePrep.countAccounts(pg, RehearsalSourcePrep.SOURCE_DB)).isEqualTo(RehearsalSourcePrep.ACCOUNTS);
-
-                // 4: 상태와 점검. 진행 기록·잠금 없음, 적재 가능, 종료 0
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 ByteArrayOutputStream err = new ByteArrayOutputStream();
+                // 3: 원천 Migration과 합성 데이터(운영자 명령 rehearsal-source)
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-source", "--confirm-rehearsal")))
+                        .as(err.toString() + out).isZero();
+                assertThat(countSourceAccounts(pg)).isEqualTo(RehearsalSourcePrep.ACCOUNTS);
+
+                // 4: 상태와 점검. 진행 기록·잠금 없음, 적재 가능, 종료 0
                 assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "status"))).as(err.toString()).isZero();
                 assertThat(out.toString()).contains("실행 ID 0개").contains("체크포인트: 없음").contains("잠금: 없음");
                 out.reset();
@@ -1298,10 +1341,12 @@ class IdentityTransferOperatorDynamoLocalTest {
                 assertThat(out.toString()).contains("적재 전 검사 결과: 적재 가능");
 
                 // 5: 사본 행과 키 목록 파일
+                // 5: 사본 행과 키 목록(운영자 명령 rehearsal-copies, 목록은 새 파일에만 쓴다)
                 java.nio.file.Path keyFile = dir.resolve("copies.tsv");
-                Map<String, Map<String, AttributeValue>> inserted =
-                        RehearsalSourcePrep.writeCopyRows(client, names.accountStatus(), keyFile,
-                        RehearsalSourcePrep.synthetic());
+                out.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", keyFile.toString()))).as(err.toString() + out).isZero();
+                Map<String, Map<String, AttributeValue>> inserted = expectedCopies();
                 assertThat(java.nio.file.Files.readAllLines(keyFile)).hasSize(RehearsalSourcePrep.COPY_ACCOUNTS);
 
                 // 6: 사본 목록과 함께 적재하고 두 번째 쓰기에서 끊는다. 실행 ID가 나오고 종료는 3이다.
@@ -1356,7 +1401,9 @@ class IdentityTransferOperatorDynamoLocalTest {
                     }
                 }
             } finally {
-                RehearsalSourcePrepTest.dropSourceDatabase(pg);
+                try (java.sql.Connection admin = pg.admin("postgres"); java.sql.Statement s = admin.createStatement()) {
+                    s.execute("DROP DATABASE IF EXISTS " + RehearsalSourceGuard.SOURCE_DB + " WITH (FORCE)");
+                }
             }
         }
     }
@@ -1451,5 +1498,208 @@ class IdentityTransferOperatorDynamoLocalTest {
         assertThat(err.toString()).contains("ROLLBACK_TARGET_MISMATCH");
         assertThat((int) client.scan(ScanRequest.builder().tableName(names.identity()).build()).count()).isEqualTo(before);
         assertThat(store.lockHolder()).isNull();
+    }
+
+    /** 쓰기 실패를 n번째 항목 넣기에서 일으킨다(사본 행 넣기의 중간 중단 흉내). */
+    static DynamoDbClient failingPutClient(int nth) {
+        AtomicInteger puts = new AtomicInteger();
+        return (DynamoDbClient) Proxy.newProxyInstance(IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
+                new Class<?>[] {DynamoDbClient.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("putItem") && puts.incrementAndGet() == nth) {
+                        throw software.amazon.awssdk.core.exception.SdkClientException.create("simulated put failure");
+                    }
+                    try {
+                        return method.invoke(client, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+    }
+
+    /** 원천 DB를 명령의 대상으로 만든다(시험이 만들고, 만들기 전에 서버를 확인한다). */
+    static void createSourceWithRehearsalCommand(PostgresSourceFixture pg, String rehearsal) throws java.sql.SQLException {
+        RehearsalSourceGuard.verifyServer(new RehearsalSourceGuard.Endpoint(pg.url("postgres"), pg.user(),
+                pg.password().toCharArray()), false);
+        try (java.sql.Connection admin = pg.admin("postgres"); java.sql.Statement s = admin.createStatement()) {
+            s.execute("CREATE DATABASE " + RehearsalSourceGuard.SOURCE_DB);
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-source", "--confirm-rehearsal")))
+                .as(err.toString() + out).isZero();
+    }
+
+    static void dropSourceDatabase(PostgresSourceFixture pg) throws java.sql.SQLException {
+        try (java.sql.Connection admin = pg.admin("postgres"); java.sql.Statement s = admin.createStatement()) {
+            s.execute("DROP DATABASE IF EXISTS " + RehearsalSourceGuard.SOURCE_DB + " WITH (FORCE)");
+        }
+    }
+
+    static int stagingStatusCount(IdentityTransferOperator.Names names) {
+        return (int) client.scan(ScanRequest.builder().tableName(names.accountStatus()).build()).count();
+    }
+
+    /** 사본 행 넣기: 목록 파일이 이미 있으면 아무것도 넣지 않고 거절한다. */
+    @Test
+    void copiesRefuseAnExistingListFileBeforeAnyWrite(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        String rehearsal = "81";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        java.nio.file.Path existing = dir.resolve("already.tsv");
+        java.nio.file.Files.writeString(existing, "keep me\n");
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            createSourceWithRehearsalCommand(pg, rehearsal);
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", existing.toString()))).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+                assertThat(err.toString()).contains("덮어쓰지 않는다");
+                assertThat(stagingStatusCount(names)).isZero();
+                assertThat(java.nio.file.Files.readString(existing)).isEqualTo("keep me\n");
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 체크포인트나 잠금이 있으면 사본 행을 넣지 않는다. */
+    @Test
+    void copiesRefuseWhileACheckpointOrALockIsPresent(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        String rehearsal = "82";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            createSourceWithRehearsalCommand(pg, rehearsal);
+            try {
+                store.acquireRunLock("run-busy");
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                java.nio.file.Path file = dir.resolve("locked.tsv");
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", file.toString()))).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+                assertThat(err.toString()).contains("잠금이 잡혀");
+                assertThat(java.nio.file.Files.exists(file)).isFalse();
+                store.releaseRunLock("run-busy");
+                store.save(new IdentityTransferPorts.Checkpoint("", 0L, "tool", java.util.Map.of(), null, null, null));
+                err.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", file.toString()))).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+                assertThat(err.toString()).contains("체크포인트가 있다");
+                assertThat(stagingStatusCount(names)).isZero();
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 같은 계정에 다른 값의 행이 있으면 덮어쓰지 않고 거절한다. 처음 행이면 아무것도 쓰지 않은 것이다. */
+    @Test
+    void copiesRefuseAConflictingRowWithoutOverwritingIt(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        String rehearsal = "83";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        String first = expectedCopies().keySet().iterator().next();
+        client.putItem(software.amazon.awssdk.services.dynamodb.model.PutItemRequest.builder().tableName(names.accountStatus())
+                .item(java.util.Map.of("accountId", AttributeValue.builder().s(first).build(),
+                        "accountStatus", AttributeValue.builder().s("CONFLICT").build()))
+                .build());
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            createSourceWithRehearsalCommand(pg, rehearsal);
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                java.nio.file.Path file = dir.resolve("conflict.tsv");
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", file.toString()))).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+                assertThat(err.toString()).contains("다른 값으로 있다").contains("덮어쓰지 않았다");
+                assertThat(client.getItem(software.amazon.awssdk.services.dynamodb.model.GetItemRequest.builder()
+                        .tableName(names.accountStatus()).key(java.util.Map.of("accountId", AttributeValue.builder().s(first).build()))
+                        .build()).item().get("accountStatus").s()).isEqualTo("CONFLICT");
+                assertThat(stagingStatusCount(names)).isEqualTo(1);
+                assertThat(java.nio.file.Files.exists(file)).isFalse();
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /**
+     * 중간 실패 뒤 같은 명령을 다시 실행하면 같은 값의 행은 넣은 것으로 보고 이어 간다. 목록은 그때 새로 쓰고, 권한은 본인만이다.
+     */
+    @Test
+    void copiesRerunAfterAnInterruptedPutContinuesAndWritesOwnerOnlyList(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        String rehearsal = "84";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            createSourceWithRehearsalCommand(pg, rehearsal);
+            try {
+                java.nio.file.Path file = dir.resolve("resume.tsv");
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, failingPutClient(10)), out, err, split(rehearsal, "rehearsal-copies",
+                        "--confirm-rehearsal", "--out", file.toString()))).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
+                assertThat(stagingStatusCount(names)).isEqualTo(9);
+                assertThat(java.nio.file.Files.exists(file)).isFalse();
+
+                out.reset();
+                err.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", file.toString()))).as(err.toString() + out).isZero();
+                assertThat(out.toString()).contains("이미 같은 값인 9건").contains("새로 넣은 21건");
+                assertThat(stagingStatusCount(names)).isEqualTo(RehearsalSourcePrep.COPY_ACCOUNTS);
+                assertThat(java.nio.file.Files.readAllLines(file)).hasSize(RehearsalSourcePrep.COPY_ACCOUNTS);
+                assertThat(java.nio.file.Files.getPosixFilePermissions(file)).containsExactlyInAnyOrder(
+                        java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                        java.nio.file.attribute.PosixFilePermission.OWNER_WRITE);
+                // 넣은 행의 다섯 값은 변환 결과와 같다.
+                for (java.util.Map.Entry<String, java.util.Map<String, AttributeValue>> want : expectedCopies().entrySet()) {
+                    java.util.Map<String, AttributeValue> got = client.getItem(
+                            software.amazon.awssdk.services.dynamodb.model.GetItemRequest.builder().tableName(names.accountStatus())
+                                    .key(java.util.Map.of("accountId", AttributeValue.builder().s(want.getKey()).build())).build())
+                            .item();
+                    assertThat(got.get("accountStatus")).isEqualTo(want.getValue().get("accountStatus"));
+                    assertThat(got.get("version")).isEqualTo(want.getValue().get("version"));
+                }
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 원천이 Aurora 표시를 보이면 적재는 쓰기 전에 거절한다(준비용 적재에도 같은 서버 확인). */
+    @Test
+    void loadRefusesASourceThatShowsAnAuroraMarkerBeforeWriting() throws Exception {
+        String rehearsal = "85";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            createSourceWithRehearsalCommand(pg, rehearsal);
+            try {
+                try (java.sql.Connection c = pg.admin(RehearsalSourceGuard.SOURCE_DB); java.sql.Statement s = c.createStatement()) {
+                    s.execute("CREATE FUNCTION public.aurora_version() RETURNS integer LANGUAGE sql AS 'SELECT 1'");
+                }
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "load", "--confirm-write")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+                assertThat(err.toString()).contains("Aurora 표시");
+                assertThat(client.scan(ScanRequest.builder().tableName(names.identity()).build()).count()).isZero();
+                assertThat(stagingStatusCount(names)).isZero();
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
     }
 }

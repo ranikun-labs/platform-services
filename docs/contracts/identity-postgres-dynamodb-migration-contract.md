@@ -529,30 +529,56 @@
 - 처리되지 않은 Error(NOTE 7): `runGuarded`가 모든 `Throwable`을 종료 3으로 바꾼다. 출력에는 예외 종류 이름만 쓴다(메시지와 내용은 쓰지 않는다). 시험 `unexpectedErrorExitsThreeWithoutItsMessage`.
 - 스캔 횟수(MINOR-6, 코드와 맞춤): 드라이런은 계정 묶음 읽기 1회다(테이블 두 개를 끝까지 스캔, 스캔 2회, 시험 T16). 전체 되돌리기 적용(`rollbackAllRuns`)은 계정 묶음 읽기 3회다(삭제 전 읽기, 잔여 확인, 적용 뒤 확인). 스캔으로는 6회다. 3.8의 "4회"는 `rollback`·`rollbackRun` 경로 기준이라 이 절과 다르다.
 
-### 3.14 준비용 합성 원천과 사본 행 (RPL-565 연습 준비)
+### 3.14 준비용 원천과 사본 행 (RPL-565 실제 연습 수단)
 
-운영 도구 배포물에 들어가지 않는 시험 소스 전용 도구(`RehearsalSourcePrep`)다. 새 진입점, 새 라이브러리가 없다. 실제 회원 값, 실제 이메일 키, 실제 원천 주소를 쓰지 않는다.
+연습 절차 3(원천 준비)과 5(사본 행과 키 목록)를 실제 운영자 명령으로 수행한다. 두 명령은 stg 전용이며 운영 환경(`op`)에서는 인자 단계에서 거절한다. 실제 회원 값, 실제 이메일 키, 실제 원천 주소를 쓰지 않는다. 원천 DB 자체는 도구가 만들거나 지우지 않는다. 운영자가 빈 DB를 `identity_rehearsal_src`라는 이름으로 미리 만든다.
 
-**무엇을 하나.** 준비용 로컬 PostgreSQL 원천(DB 이름 `identity_rehearsal_src`)에 Migration V1~V6을 끝까지 적용하고 합성 계정 300개(예약 도메인 `.test` 이메일, 가짜 해시, 결정적 UUID)와 계정별 비밀번호 행을 넣는다. 스테이징 계정 상태 표에 사본 행 30개를 넣고 키 목록 파일(`ACCOUNT_STATUS\t<UUID>\t-`)을 쓴다. 사본 행의 세 값(version·accountStatus·devAiAccess)은 원천 계정과 같게 만든다. 일부 행에는 회수 시각(숫자)을 넣는다.
+**명령.**
 
-**어떻게 쓰나.** 별도 명령은 없다. 연습 절차 3~9, 11~12를 한 번에 수행하는 시험이 이 도구를 쓴다.
+| 명령 | 하는 일 | 필요한 인자 |
+|---|---|---|
+| `rehearsal-source` | 원천 서버 확인 후 Migration V1~V6을 적용하고 합성 계정 300개와 비밀번호 행을 한 트랜잭션으로 넣는다 | `--env stg --rehearsal <번호> --aws-account <12자리> --region <리전> --confirm-rehearsal` |
+| `rehearsal-copies` | 원천의 앞 30개 계정을 변환해 스테이징 계정 상태 표에 조건부로 넣고, 키 목록을 새 파일에 쓴다 | 위 인자 + `--out <새 파일 경로>` |
 
-```
-RPL565_PG_URL=jdbc:postgresql://127.0.0.1:<포트>/postgres RPL565_PG_USER=<로컬 사용자> RPL565_PG_PASSWORD=<로컬 비밀번호> \
-  /opt/gradle/bin/gradle --no-daemon -p <worktree>/platform-core :identity-transfer-tool:test --tests '*rehearsalProcedureEndToEnd*'
-```
+- `--rehearsal` 번호는 숫자 1~4자리다(다른 형식은 거절).
+- 원천 접속 값은 명령줄에 쓰지 않는다. 환경 변수 `IDENTITY_TRANSFER_SOURCE_JDBC_URL`, `IDENTITY_TRANSFER_SOURCE_USER`, `IDENTITY_TRANSFER_SOURCE_PASSWORD`로 받는다. 비밀번호는 명령 인자·로그·출력에 나오지 않는다.
+- `rehearsal-source`는 AWS에 접속하지 않는다(대상 DynamoDB 표를 열지 않는다). `rehearsal-copies`만 대상 표를 읽고 쓴다.
 
-시험은 (3) 마이그레이션과 합성 데이터, (4) 상태·점검(적재 가능, 종료 0), (5) 사본 행과 키 파일, (6) 사본 목록과 함께 적재하고 두 번째 쓰기에서 끊기(종료 3, 실행 ID 1개), (7) 끊긴 프로세스의 잠금을 같은 실행 ID로 다시 잡고 `unlock`(종료 0), (8) 사본 목록 없이 이어 적재(종료 0, 새 실행 ID), (9) `check`(첫 조건 통과)·`recompare`(완료(일치)), (11) 두 실행 함께 되돌리기(종료 0), (12) 도구 밖에서 확인(identity 0건, 사본 행 30개, 다섯 값 그대로)을 확인한다. 시험 끝에 원천 DB를 지운다.
+**서버 확인(`RehearsalSourceGuard.verifyServer`).** 쓰기 전에 원천 서버에 접속해 다음을 확인한다. 하나라도 걸리거나 확인을 끝내지 못하면 거절하고 아무것도 쓰지 않는다.
 
-**거절 조건(접속·쓰기 전).** 모두 `IllegalStateException`이고 실행을 멈춘다.
+- 접속한 DB 이름이 주소에 적힌 DB 이름과 같다. 주소의 DB 이름은 `identity_rehearsal_src`여야 한다.
+- Aurora 표시: `aurora_version` 함수, `aurora%`·`rds%` 함수, `rds.%` 설정(세션과 데이터베이스·역할 수준), `rds%`·`rdsadmin%` 역할, `aurora_stat_utils`·`rds_tools` 확장.
+- `rehearsal-source`만: `identity` 스키마, 사용자 표·뷰, 사용자 함수, 사용자 스키마가 하나라도 있으면 거절한다(빈 DB만 쓴다).
+- 확인 중 SQL 오류가 나면 "원천 서버를 확인하지 못했다"로 거절한다.
 
-| 조건 | 결과 |
+이 확인이 잡지 못하는 것: 프록시나 이름을 바꾼 서버, 표시가 없는 다른 관리형 DB, 권한 밖에서 숨긴 객체. 주소(루프백 여부)로 판단하지 않는다. 운영 원천을 실제로 가리킬 가능성은 운영자가 주소와 DB 이름을 확인하는 절차가 막는다.
+
+**`rehearsal-copies`의 쓰기 규칙.**
+
+- `--out` 파일이 이미 있으면 아무것도 쓰기 전에 거절한다(덮어쓰지 않는다).
+- 체크포인트가 있거나 잠금이 잡혀 있으면 거절한다(첫 적재 전에만 넣는다).
+- 행은 `attribute_not_exists(accountId)` 조건으로 넣는다. 값은 변환기의 ACCOUNT_STATUS 결과다.
+- 같은 계정에 같은 다섯 값(version·accountStatus·devAiAccess·revokedAfter·mcpRevokedAfter)의 행이 이미 있으면 넣은 것으로 보고 건너뛴다(다시 실행하면 이어 간다).
+- 다른 값의 행이 있으면 덮어쓰지 않고 거절한다. 이 실행이 아무것도 넣기 전이면 거절(종료 2), 넣은 뒤면 종료 3이고 넣은 건수를 남긴다.
+- 목록 파일은 마지막에 쓴다. 임시 파일(본인만 읽기·쓰기 권한)을 쓴 뒤 하드 링크로 이름을 붙인다. 이름이 이미 있으면 덮어쓰지 않고 실패한다.
+
+**종료 코드 (운영 명령 3.13과 같은 뜻, 준비용 명령에도 적용).**
+
+| 코드 | 뜻 |
 |---|---|
-| 환경이 `stg`가 아님(`op` 포함) | 거절. 접속하지 않는다 |
-| 원천 주소가 `localhost`·`127.0.0.1`·`[::1]`의 단일 호스트가 아님, 자격 증명이나 쿼리가 있음 | 거절. 접속하지 않는다 |
-| DB 이름이 `identity_rehearsal_src`가 아님 | 거절. 접속하지 않는다 |
-| 원천 DB에 `identity` 스키마가 이미 있음(빈 DB만 쓴다) | 거절. 쓰지 않는다 |
-| 사본 표 이름이 `dev-identity-stg-<번호>-account-status` 형식이 아님 | 거절. 쓰지 않는다 |
-| 사본 목록의 형식 오류(3.13 규칙) | 거절. 시험 도구 입력 검사 |
+| 0 | 완료 |
+| 2 | 쓰기 전에 거절(인자, 서버 확인, 목록 파일 이미 있음, 체크포인트·잠금, 다른 값 행) |
+| 3 | 오류. 일부 쓰기가 일어났을 수 있다. 같은 명령을 다시 실행하면 같은 값은 건너뛴다 |
 
-**한계.** 시험 소스 전용이라 운영 배포물과 운영 실행에는 쓰이지 않는다. 실제 원천 연결 시험과 역변환(M5)은 NOT_RUN이다. 로컬 PostgreSQL 버전은 `postgres:16`이고 운영 Aurora 버전과 같은지는 UNKNOWN이다.
+**적재와의 관계.** `load --env stg`도 쓰기 전에 같은 원천 서버 확인을 거친다. 원천이 Aurora 표시를 보이면 적재를 거절한다.
+
+**AWS 권한(`rehearsal-copies`).** 스테이징 계정 상태 표에 `dynamodb:PutItem`(조건 `attribute_not_exists`)과 `dynamodb:GetItem`(강한 일관성)이 필요하다. `dynamodb:DescribeTable`은 3.13과 같이 ARN 확인에 쓴다. 적재 역할이 이 표에 이미 같은 권한을 갖고 있는지는 이 저장소에서 확인하지 못했다(UNKNOWN). IAM 변경은 운영 세션 티켓 대상이다. `rehearsal-source`는 AWS 권한이 필요 없다.
+
+**한계와 NOT_RUN.**
+
+- 실제 원천 연결 시험(운영 Aurora 또는 실제 스테이징 원천)은 NOT_RUN이다.
+- 읽기 전용 역할로 적재하는 시험은 이 라운드에서 NOT_RUN이다(로컬 시험에 읽기 전용 역할을 만들지 않았다).
+- 별도 프로세스를 죽이는 시험(쓰기 뒤 체크포인트 저장 전 강제 종료 후 잠금 유지 확인)은 NOT_RUN이다. 같은 프로세스 안의 중단 흉내(쓰기 실패 주입)로 대신한다.
+- 역변환(M5)과 연습 절차 2(권한 거부 확인), 10(M5 명령)은 이 도구로 수행할 수 없다.
+- 로컬 PostgreSQL은 `postgres:16`이다. 운영 Aurora 버전과 같은지는 UNKNOWN이다.
+- 이 명령은 시험 소스 준비용이다. 운영 배포 산출물의 운영 실행 경로와는 별개다.

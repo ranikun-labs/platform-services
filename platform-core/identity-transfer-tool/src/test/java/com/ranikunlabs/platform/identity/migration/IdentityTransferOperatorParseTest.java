@@ -172,4 +172,36 @@ class IdentityTransferOperatorParseTest {
         assertThat(IdentityTransferOperator.parse(op("status")).command())
                 .isEqualTo(IdentityTransferOperator.Command.STATUS);
     }
+
+    /** 준비용 동작은 운영 구분에서 인자 단계에서 거절한다(네트워크 호출 0건). */
+    @Test
+    void rehearsalCommandsAreRefusedForTheOperatingEnvironment() {
+        refuse(concat(new String[] {"rehearsal-source"}, op("--confirm-rehearsal")));
+        refuse(concat(new String[] {"rehearsal-copies"}, op("--confirm-rehearsal", "--out", "/tmp/x")));
+    }
+
+    /** 준비용 동작은 확인 인자와 목록 파일 경로가 필요하고, 다른 명령에는 주지 못한다. */
+    @Test
+    void rehearsalCommandsNeedTheirConfirmationAndOutputArguments() {
+        refuse(concat(new String[] {"rehearsal-source"}, stg()));
+        refuse(concat(new String[] {"rehearsal-copies"}, stg("--confirm-rehearsal")));
+        refuse(concat(new String[] {"check"}, stg("--confirm-rehearsal")));
+        refuse(concat(new String[] {"load"}, stg("--confirm-write", "--out", "/tmp/x")));
+        refuse(concat(new String[] {"rehearsal-source"}, stg("--confirm-rehearsal", "--out", "/tmp/x")));
+    }
+
+    /** 사본 행 넣기는 합성 사본 목록을 받지 않는다. 목록을 만드는 쪽이다. */
+    @Test
+    void copiesDoNotAcceptASyntheticCopyListOrRollbackArguments() {
+        refuse(concat(new String[] {"rehearsal-copies"},
+                stg("--confirm-rehearsal", "--out", "/tmp/x", "--synthetic-copies", "/tmp/y")));
+        refuse(concat(new String[] {"rehearsal-copies"}, stg("--confirm-rehearsal", "--out", "/tmp/x", "--run-ids", "a")));
+    }
+
+    /** 준비용 번호는 숫자 1~4자리다. */
+    @Test
+    void rehearsalNumberIsOneToFourDigits() {
+        refuse("rehearsal-source", "--env", "stg", "--rehearsal", "12345", "--aws-account", ACCOUNT, "--region", REGION,
+                "--confirm-rehearsal");
+    }
 }

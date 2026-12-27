@@ -486,6 +486,21 @@ public final class DynamoIdentityTransferTarget implements Target {
         return new MigratedItem(table, pk, table == Table.ACCOUNT_STATUS ? null : sk, attrs);
     }
 
+    /**
+     * 계정 상태 항목 하나를 쓰는 속성 맵. 쓰기 경로와 준비용 사본 행 넣기가 같은 규칙을 쓴다(키 속성 accountId를 더한다).
+     */
+    static Map<String, AttributeValue> statusRowOf(MigratedItem item) {
+        if (item.table() != Table.ACCOUNT_STATUS) {
+            throw new IllegalArgumentException("계정 상태 항목만 받는다");
+        }
+        Map<String, AttributeValue> row = new HashMap<>();
+        for (Map.Entry<String, Object> attr : item.attributes().entrySet()) {
+            row.put(attr.getKey(), av(attr.getValue()));
+        }
+        row.put("accountId", s(item.pk()));
+        return row;
+    }
+
     private static AttributeValue s(String value) {
         return AttributeValue.builder().s(value).build();
     }

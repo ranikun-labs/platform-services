@@ -34,6 +34,8 @@ dependencies {
     implementation(platform("software.amazon.awssdk:bom:2.60.3"))
     implementation("software.amazon.awssdk:dynamodb")
     runtimeOnly("org.postgresql:postgresql")
+    // Flyway runs the identity migrations for the synthetic rehearsal source (same coordinate as the identity module).
+    implementation("org.flywaydb:flyway-database-postgresql")
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     // DynamoDB Local in-memory engine, the same version identity uses for its engine checks.
