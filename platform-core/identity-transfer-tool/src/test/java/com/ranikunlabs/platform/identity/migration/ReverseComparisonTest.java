@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.migration;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
+import java.util.Map;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
 import java.util.List;
 import java.util.Set;
@@ -74,5 +75,22 @@ class ReverseComparisonTest {
         ReverseComparison.Counts c = ReverseComparison.compare(new Snapshot(List.of(src), List.of(), List.of()),
                 new Snapshot(List.of(tgt), List.of(), List.of()), Set.of());
         assertThat(c.fieldDiffs()).containsEntry("이메일", 0);
+    }
+
+    /** 사본 행 계정은 대상 PROFILE의 출처 표식(COPY)으로만 가려진다. 다른 표식이나 표식 없음은 사본이 아니다. */
+    @Test
+    void copyOriginIsReadFromThePlainProfileOnly() {
+        UUID copy = UUID.randomUUID();
+        UUID built = UUID.randomUUID();
+        UUID none = UUID.randomUUID();
+        List<IdentityMigrationModel.MigratedItem> items = List.of(
+                new IdentityMigrationModel.MigratedItem(IdentityMigrationModel.Table.IDENTITY, "ACCT#" + copy, "PROFILE",
+                        Map.of(IdentityTransferRunner.ORIGIN_ATTR, IdentityTransferRunner.ORIGIN_COPY)),
+                new IdentityMigrationModel.MigratedItem(IdentityMigrationModel.Table.IDENTITY, "ACCT#" + built, "PROFILE",
+                        Map.of(IdentityTransferRunner.ORIGIN_ATTR, "BUILT")),
+                new IdentityMigrationModel.MigratedItem(IdentityMigrationModel.Table.IDENTITY, "ACCT#" + none, "PROFILE", Map.of()),
+                new IdentityMigrationModel.MigratedItem(IdentityMigrationModel.Table.IDENTITY, "ACCT#" + copy, "CRED#PASSWORD",
+                        Map.of(IdentityTransferRunner.ORIGIN_ATTR, IdentityTransferRunner.ORIGIN_COPY)));
+        assertThat(IdentityTransferOperator.copyOriginAccounts(items)).containsExactly(copy);
     }
 }

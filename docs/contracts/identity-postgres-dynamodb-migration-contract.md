@@ -653,8 +653,9 @@
 |---|---|---|
 | 아무것도 쓰지 않음(원천 300계정) | `재비교 미완료: 원천 계정 300건`, 발견 항목마다 300건(`MISSING.ACCOUNT_STATUS/ID/-`, `MISSING.IDENTITY/ACCT#/CRED#`, `MISSING.IDENTITY/ACCT#/PROFILE`, `MISSING.IDENTITY/EMAIL#/OWNER`, `MISSING.IDENTITY/LOGIN#/OWNER`) | 1 |
 | 두 번째 쓰기에서 끊김(계정 1개 묶음이 먼저 쓰임) | 같은 다섯 코드, 각 299건 | 1 |
+| 사본 행 30개와 목록을 주고 두 번째 쓰기에서 끊김 | `재비교 미완료: 원천 계정 300건`, `MISSING.ACCOUNT_STATUS/ID/-=270`, `MISSING.IDENTITY/ACCT#/CRED#=299`, `MISSING.IDENTITY/ACCT#/PROFILE=299`, `MISSING.IDENTITY/EMAIL#/OWNER=299`, `MISSING.IDENTITY/LOGIN#/OWNER=299`. `DIFFERS.*`, `TARGET_ONLY`, `REJECTED`, `VERIFY` 계열 없음. 설계 기준(70행: PROFILE 1~299면 중단, DIFFERS.ACCOUNT_STATUS 30 이하 정상, 나머지는 비정상)과 맞는다 | 1 |
 
-**회수 시각이 있는 사본 행.** 회수 시각(`revokedAfter`)이 있는 사본 행을 직접 넣고 적재를 시도하면 적재 전 점검이 `PRELOAD_CHECK_FAILED`로 거절한다(종료 2, 쓰기 0건, 그 행의 값은 그대로). 이 경로는 현재 적재에 들어가지 못한다. 명령은 바꾸지 않았다. 회수 시각이 있는 사본 행을 되돌리기·비교까지 통과시키는 것은 NOT_RUN이고, 설계가 그 행을 어떻게 다룰지 정한 뒤 다시 본다.
+**회수 시각이 있는 사본 행(실제 결과, 목록과 함께 적재).** 사본 행 30개 중 0번은 `revokedAfter`만, 1번은 `mcpRevokedAfter`만, 2번은 둘 다, 나머지는 없음으로 두고 목록(`ACCOUNT_STATUS\t<계정>\t-`)을 주고 적재한다. `load`는 종료 0이고, 다섯 값(version·accountStatus·devAiAccess·revokedAfter·mcpRevokedAfter)과 나머지 속성이 적재 전과 같다. `recompare`는 종료 0(완료 일치), `reverse-compare`는 종료 0(판정 일치, 값 차이 0건), 전체 되돌리기 `rollback`은 종료 0이다. 되돌린 뒤 사본 행은 같은 값으로 남고 identity 항목은 0건이다. 목록 없이 적재하면 `load`는 `PRELOAD_CHECK_FAILED`로 종료 2(쓰기 0건)이고, 원인 사유는 `check`가 `STAGING_NOT_EMPTY`로 보인다. 회수 시각이 없는 사본 행도 같은 결과다. 이전 판의 "적재 전 점검이 회수 시각이 있는 행을 PRELOAD_CHECK_FAILED로 거절한다"는 틀린 결론이었다. 원인은 목록 없이 적재한 것이며 회수 시각과 무관하다(설계 4.3과 계약 3.6은 회수 시각을 비교하지 않는다).
 
 **구조 확인의 거절 종류.** 계획의 최소 권한(회원 표 3개와 이력 표, USAGE)만 가진 역할로 `check`를 돌리면 원천 구조 확인이 `PARTIAL`로 멈춘다. 종료 3(오류)이고 읽기 전에 멈춘다(사유: "원천 구조 또는 Migration 이력이 기대와 다르다(PARTIAL)"). 종료 2가 아니다. `load`도 같은 사유로 종료 3이다. 쓰기 0건.
 
@@ -663,7 +664,7 @@
 **Aurora 표시.** `reverse-compare`는 Aurora 표시가 있으면 읽기 전에 종료 2로 거절하며, 건수 출력이 없다.
 
 **한계와 NOT_RUN.**
-- 별도 프로세스를 강제 종료한 시험은 NOT_RUN이다. 같은 프로세스 안에서 두 번째 쓰기를 실패시켜 흉내 냈다.
+- 별도 프로세스를 강제 종료한 시험은 NOT_RUN이다. 같은 프로세스 안에서 두 번째 쓰기를 실패시켜 흉내 냈다(사본 행 30개와 목록을 준 실제 모양).
 - 실제 Aurora와 실제 DynamoDB에서의 값은 NOT_RUN이다.
-- 회수 시각 사본 행의 되돌리기 뒤 값 확인은 NOT_RUN이다(적재 단계에서 거절).
+- 회수 시각 사본 행의 적재·재비교·되돌리기 뒤 값 보존은 목록과 함께 적재한 시험으로 확인했다(위 문단). 실제 Aurora와 실제 DynamoDB에서는 NOT_RUN이다.
 - 출처 분리(사본 행 계정의 갱신 시각 차이)의 변이 검사는 NOT_RUN이다.

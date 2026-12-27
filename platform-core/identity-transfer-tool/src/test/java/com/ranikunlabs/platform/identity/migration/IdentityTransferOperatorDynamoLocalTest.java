@@ -2098,7 +2098,6 @@ class IdentityTransferOperatorDynamoLocalTest {
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 ByteArrayOutputStream err = new ByteArrayOutputStream();
                 int code = run(reader, out, err, split(rehearsal, "check"));
-                System.out.println("MINIMAL_ROLE check exit=" + code + " out=" + out + " err=" + err);
                 // 실제 결과: 구조 확인이 PARTIAL로 멈춘다. 종료 3(오류)이며 읽기 전에 멈춘다. 종료 2가 아니다.
                 assertThat(code).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
                 assertThat(err.toString()).contains("(PARTIAL)").contains("읽기 전에 멈춘다");
@@ -2106,7 +2105,6 @@ class IdentityTransferOperatorDynamoLocalTest {
                 out.reset();
                 err.reset();
                 int loadCode = run(reader, out, err, split(rehearsal, "load", "--confirm-write"));
-                System.out.println("MINIMAL_ROLE load exit=" + loadCode + " out=" + out + " err=" + err);
                 assertThat(loadCode).isEqualTo(IdentityTransferOperator.EXIT_ERROR);
                 assertThat(err.toString()).contains("(PARTIAL)");
                 assertThat(stagingCount(stagingNames(rehearsal))).isZero();
@@ -2156,46 +2154,35 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
     }
 
-    /**
-     * 강제 종료(두 번째 쓰기에서 끊김) 뒤 이어 쓰기 전의 재비교 출력과, 아무것도 쓰지 않은 뒤의 재비교 출력을 남긴다.
-     * 실제 건수는 시험 출력(표준 출력)에 적고 판정 기준과 맞는지 본다.
-     */
-    @Test
-    void recompareAfterAnInterruptedLoadIsIncompleteAndReportsCodeCounts() throws Exception {
-        String rehearsal = "102";
-        createStagingIdentityTables(rehearsal);
-        createRunTable(rehearsal);
-        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
-            createSourceWithRehearsalCommand(pg, rehearsal);
-            try {
-                ByteArrayOutputStream before = new ByteArrayOutputStream();
-                ByteArrayOutputStream beforeErr = new ByteArrayOutputStream();
-                int emptyCode = run(pgDeps(pg, client), before, beforeErr, split(rehearsal, "recompare"));
-                System.out.println("RECOMPARE_EMPTY exit=" + emptyCode + " out=" + before + " err=" + beforeErr);
-                assertThat(emptyCode).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
-                assertThat(before.toString()).contains("재비교 미완료")
-                        .contains("MISSING.IDENTITY/ACCT#/PROFILE=300").contains("MISSING.ACCOUNT_STATUS/ID/-=300");
-
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                ByteArrayOutputStream err = new ByteArrayOutputStream();
-                assertThat(run(pgDeps(pg, failingWriteClient(2)), out, err, split(rehearsal, "load", "--confirm-write")))
-                        .isEqualTo(IdentityTransferOperator.EXIT_ERROR);
-                ByteArrayOutputStream mid = new ByteArrayOutputStream();
-                ByteArrayOutputStream midErr = new ByteArrayOutputStream();
-                int midCode = run(pgDeps(pg, client), mid, midErr, split(rehearsal, "recompare"));
-                System.out.println("RECOMPARE_AFTER_KILL exit=" + midCode + " out=" + mid + " err=" + midErr);
-                assertThat(midCode).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
-                assertThat(mid.toString()).contains("재비교 미완료")
-                        .contains("MISSING.IDENTITY/ACCT#/PROFILE=299").contains("MISSING.ACCOUNT_STATUS/ID/-=299");
-            } finally {
-                dropSourceDatabase(pg);
-            }
+    /** 사본 행 목록(ACCOUNT_STATUS, 계정 번호, "-")을 파일로 읽는다. */
+    private static List<String> keyIdsOf(java.nio.file.Path file) throws java.io.IOException {
+        List<String> ids = new java.util.ArrayList<>();
+        for (String line : java.nio.file.Files.readAllLines(file)) {
+            ids.add(line.split("\t")[1]);
         }
+        return ids;
     }
 
-    /** 사본 행에 회수 시각(revokedAfter)이 있을 때 적재와 역변환 비교 뒤에도 값이 그대로인지 본다(명령은 바꾸지 않는다). */
+    private static Map<String, AttributeValue> rowOf(IdentityTransferOperator.Names names, String id) {
+        return client.getItem(software.amazon.awssdk.services.dynamodb.model.GetItemRequest.builder()
+                .tableName(names.accountStatus()).key(Map.of("accountId", AttributeValue.builder().s(id).build()))
+                .consistentRead(true).build()).item();
+    }
+
+    private static void setRevocation(IdentityTransferOperator.Names names, String id, String attr) {
+        client.updateItem(software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest.builder()
+                .tableName(names.accountStatus()).key(Map.of("accountId", AttributeValue.builder().s(id).build()))
+                .updateExpression("SET #a = :n").expressionAttributeNames(Map.of("#a", attr))
+                .expressionAttributeValues(Map.of(":n", AttributeValue.builder().n("1700000000").build())).build());
+    }
+
+    /**
+     * 회수 시각이 있는 사본 행(revokedAfter, mcpRevokedAfter, 둘 다)과 없는 행을 섞어 목록과 함께 적재하고,
+     * 적재·재비교·역변환 비교·되돌리기 뒤에도 값이 그대로인지 본다.
+     */
     @Test
-    void copyRowWithARevocationTimeSurvivesLoadAndReverseCompare() throws Exception {
+    void copyRowsWithRevocationTimesSurviveListedLoadCompareAndRollback(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
         String rehearsal = "103";
         createStagingIdentityTables(rehearsal);
         createRunTable(rehearsal);
@@ -2203,23 +2190,210 @@ class IdentityTransferOperatorDynamoLocalTest {
         try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
             createSourceWithRehearsalCommand(pg, rehearsal);
             try {
-                Map.Entry<String, Map<String, AttributeValue>> first = expectedCopies().entrySet().iterator().next();
-                Map<String, AttributeValue> row = new java.util.HashMap<>(first.getValue());
-                row.put("revokedAfter", AttributeValue.builder().n("1700000000").build());
-                client.putItem(software.amazon.awssdk.services.dynamodb.model.PutItemRequest.builder()
-                        .tableName(names.accountStatus()).item(row).build());
+                java.nio.file.Path keyFile = dir.resolve("revocation-copies.tsv");
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 ByteArrayOutputStream err = new ByteArrayOutputStream();
-                int loadCode = run(pgDeps(pg, client), out, err, split(rehearsal, "load", "--confirm-write"));
-                System.out.println("REVOCATION_LOAD exit=" + loadCode + " out=" + out + " err=" + err);
-                // 실제 결과: 적재 전 점검이 PRELOAD_CHECK_FAILED로 거절한다(종료 2, 쓰기 0건). 회수 시각이 있는 사본 행은 현재 적재 경로에 들어가지 못한다.
-                assertThat(loadCode).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", keyFile.toString()))).as(err.toString() + out).isZero();
+                List<String> ids = keyIdsOf(keyFile);
+                assertThat(ids).hasSize(RehearsalSourcePrep.COPY_ACCOUNTS);
+                // 0: revokedAfter만, 1: mcpRevokedAfter만, 2: 둘 다, 3~: 없음
+                setRevocation(names, ids.get(0), "revokedAfter");
+                setRevocation(names, ids.get(1), "mcpRevokedAfter");
+                setRevocation(names, ids.get(2), "revokedAfter");
+                setRevocation(names, ids.get(2), "mcpRevokedAfter");
+                Map<String, Map<String, AttributeValue>> planted = new java.util.HashMap<>();
+                for (String id : ids) {
+                    planted.put(id, rowOf(names, id));
+                }
+                assertThat(planted.get(ids.get(0))).containsKey("revokedAfter");
+                assertThat(planted.get(ids.get(1))).containsKey("mcpRevokedAfter");
+                assertThat(planted.get(ids.get(2))).containsKeys("revokedAfter", "mcpRevokedAfter");
+                assertThat(planted.get(ids.get(3))).doesNotContainKeys("revokedAfter", "mcpRevokedAfter");
+
+                out.reset();
+                err.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "load", "--confirm-write",
+                        "--synthetic-copies", keyFile.toString()))).as("load " + err + out).isZero();
+                String loadedOut = out.toString();
+                for (String id : ids) {
+                    Map<String, AttributeValue> now = rowOf(names, id);
+                    for (String attr : List.of("version", "accountStatus", "devAiAccess", "revokedAfter", "mcpRevokedAfter")) {
+                        assertThat(now.get(attr)).as("값 보존 " + attr).isEqualTo(planted.get(id).get(attr));
+                    }
+                }
+                out.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "recompare"))).as("recompare " + err + out).isZero();
+                assertThat(out.toString()).contains("재비교 완료(일치)");
+                out.reset();
+                int cmp = run(pgDeps(pg, client), out, err, split(rehearsal, "reverse-compare"));
+                assertThat(out.toString()).as("역변환 비교 " + err + out).contains("판정:");
+                assertThat(cmp).as("역변환 비교 종료 " + out).isZero();
+                List<String> all = runIdsFrom(loadedOut);
+                assertThat(all).isNotEmpty();
+                out.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rollback", "--run-ids",
+                        String.join(",", all), "--confirm-rollback"))).as("rollback " + err + out).isZero();
+                assertThat(stagingCount(names)).as("되돌린 뒤 identity 0건, 사본 행만 남는다").isEqualTo(RehearsalSourcePrep.COPY_ACCOUNTS);
+                for (String id : ids) {
+                    Map<String, AttributeValue> now = rowOf(names, id);
+                    for (String attr : List.of("version", "accountStatus", "devAiAccess", "revokedAfter", "mcpRevokedAfter")) {
+                        assertThat(now.get(attr)).as("되돌린 뒤 값 보존 " + attr).isEqualTo(planted.get(id).get(attr));
+                    }
+                }
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /**
+     * 사본 행이 있는 상태에서 목록 없이 적재하면 STAGING_NOT_EMPTY로 쓰기 전에 거절한다.
+     * 회수 시각이 있는 행과 없는 행 모두 같다.
+     */
+    @Test
+    void loadWithoutAListRefusesWithStagingNotEmptyForCopyRowsWithAndWithoutRevocation(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        String rehearsal = "104";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            createSourceWithRehearsalCommand(pg, rehearsal);
+            try {
+                java.nio.file.Path keyFile = dir.resolve("unlisted.tsv");
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", keyFile.toString()))).isZero();
+                List<String> ids = keyIdsOf(keyFile);
+                // 회수 시각이 없는 사본 행만 있을 때
+                out.reset();
+                err.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "load", "--confirm-write")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
                 assertThat(err.toString()).contains("PRELOAD_CHECK_FAILED");
-                Map<String, AttributeValue> now = client.getItem(software.amazon.awssdk.services.dynamodb.model.GetItemRequest
-                        .builder().tableName(names.accountStatus()).key(Map.of("accountId", row.get("accountId")))
-                        .consistentRead(true).build()).item();
-                assertThat(now.get("revokedAfter")).isEqualTo(row.get("revokedAfter"));
-                assertThat(client.scan(ScanRequest.builder().tableName(names.identity()).build()).count()).isZero();
+                out.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "check"))).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("STAGING_NOT_EMPTY");
+                assertThat(stagingCount(names)).isEqualTo(RehearsalSourcePrep.COPY_ACCOUNTS);
+                // 회수 시각이 있는 사본 행을 섞은 뒤에도 같은 거절이다
+                setRevocation(names, ids.get(0), "revokedAfter");
+                setRevocation(names, ids.get(1), "mcpRevokedAfter");
+                out.reset();
+                err.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "load", "--confirm-write")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+                assertThat(err.toString()).contains("PRELOAD_CHECK_FAILED");
+                out.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "check"))).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("STAGING_NOT_EMPTY");
+                assertThat(stagingCount(names)).as("거절 뒤에도 쓰기 0건").isEqualTo(RehearsalSourcePrep.COPY_ACCOUNTS);
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /**
+     * 실제 연습 모양: 사본 행 30개와 목록을 주고 두 번째 쓰기에서 끊은 뒤 재비교의 발견 목록을 단언한다.
+     * 문서 기준(준비·백업 계획 70행, 118행): MISSING.IDENTITY/ACCT#/PROFILE 1~299면 중단, 300이면 쓴 계정 없음,
+     * DIFFERS.ACCOUNT_STATUS는 30 이하가 정상, DIFFERS.IDENTITY·TARGET_ONLY·REJECTED·VERIFY 계열은 비정상.
+     */
+    @Test
+    void recompareAfterAListedLoadIsKilledReportsTheDocumentedCodeCounts(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        String rehearsal = "105";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            createSourceWithRehearsalCommand(pg, rehearsal);
+            try {
+                java.nio.file.Path keyFile = dir.resolve("kill-copies.tsv");
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", keyFile.toString()))).isZero();
+
+                // 아무것도 쓰지 않은 상태: 전부 빠져 있다
+                out.reset();
+                err.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "recompare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                String empty = out.toString();
+                assertThat(empty).contains("재비교 미완료").contains("MISSING.IDENTITY/ACCT#/PROFILE=300");
+
+                // 목록과 함께 적재하되 두 번째 쓰기에서 끊는다
+                out.reset();
+                err.reset();
+                assertThat(run(pgDeps(pg, failingWriteClient(2)), out, err, split(rehearsal, "load", "--confirm-write",
+                        "--synthetic-copies", keyFile.toString()))).as("끊긴 적재 " + err + out)
+                        .isEqualTo(IdentityTransferOperator.EXIT_ERROR);
+                out.reset();
+                err.reset();
+                int code = run(pgDeps(pg, client), out, err, split(rehearsal, "recompare"));
+                String mid = out.toString();
+                assertThat(code).as("재비교 출력 " + mid).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(mid).contains("재비교 미완료");
+                int profileMissing = codeCount(mid, "MISSING.IDENTITY/ACCT#/PROFILE");
+                assertThat(profileMissing).as("MISSING.IDENTITY/ACCT#/PROFILE 1~299 이면 중단: " + mid)
+                        .isBetween(1, 299);
+                int copyDiffers = codeCount(mid, "DIFFERS.ACCOUNT_STATUS");
+                assertThat(copyDiffers).as("DIFFERS.ACCOUNT_STATUS 30 이하: " + mid).isBetween(0, RehearsalSourcePrep.COPY_ACCOUNTS);
+                for (String bad : List.of("DIFFERS.IDENTITY", "TARGET_ONLY", "REJECTED", "VERIFY")) {
+                    assertThat(mid).as("비정상 발견 " + bad + ": " + mid).doesNotContain(bad);
+                }
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 발견 목록에서 한 코드의 건수. 없으면 0이다. 발견 목록 형식은 "KEY=건수, KEY=건수".*/
+    private static int codeCount(String text, String key) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile(java.util.regex.Pattern.quote(key) + "=(\\d+)").matcher(text);
+        return m.find() ? Integer.parseInt(m.group(1)) : 0;
+    }
+
+    /**
+     * MINOR-1 시험: 재비교 도중(원천 읽기가 끝난 뒤) 체크포인트가 바뀌면 일치로 답하지 않는다.
+     * 원천은 두 번째로 열릴 때(재비교가 여는 쪽)의 첫 읽기 전에 체크포인트를 바꾼다.
+     */
+    @Test
+    void reverseCompareDoesNotMatchWhenTheRunRecordChangesDuringTheForwardRecheck() throws Exception {
+        String rehearsal = "106";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                IdentityTransferPorts.Checkpoint saved = store.load().orElseThrow();
+                Deps base = pgDeps(pg, client);
+                java.util.concurrent.atomic.AtomicInteger opens = new java.util.concurrent.atomic.AtomicInteger();
+                Deps hooked = (Deps) Proxy.newProxyInstance(IdentityTransferOperatorDynamoLocalTest.class.getClassLoader(),
+                        new Class<?>[] {Deps.class}, (proxy, method, args) -> {
+                            if (method.getName().equals("openSource")) {
+                                Source opened = (Source) method.invoke(base, args);
+                                // 1번째 열기는 역변환용 원천 읽기, 2번째 열기는 정방향 재비교용이다
+                                if (opens.incrementAndGet() == 2) {
+                                    return hookedOnceAtFirstRead(opened,
+                                            () -> bumpCheckpointProcessed(store, saved, saved.targetId()));
+                                }
+                                return opened;
+                            }
+                            try {
+                                return method.invoke(base, args);
+                            } catch (InvocationTargetException e) {
+                                throw e.getCause();
+                            }
+                        });
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(hooked, out, err, split(rehearsal, "reverse-compare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("진행 기록이 바뀌었다").doesNotContain("판정: 일치");
             } finally {
                 dropSourceDatabase(pg);
             }
