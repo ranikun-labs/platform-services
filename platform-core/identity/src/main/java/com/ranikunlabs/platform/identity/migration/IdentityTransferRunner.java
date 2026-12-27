@@ -53,7 +53,8 @@ import java.util.function.Supplier;
  *   <li>보고서는 이번 실행의 결과와 체크포인트에 누적된 결과를 나눠 보여준다. 완료 뒤 재실행이 빈 결과로 성공처럼 보이지 않게 한다.</li>
  *   <li>완료는 {@link Report#complete()}만 판정한다(fail-closed). 원천 총수를 모르거나, 실행 도중 총수가 바뀌었거나,
  *       종류별 읽기 개수 또는 계정 처리 개수가 총수와 다르면 완료가 아니다.</li>
- *   <li>보고서·체크포인트·예외에는 계정 UUID, 종류, 개수, 검증 코드 이름, 예외 클래스 이름만 담는다.</li>
+ *   <li>보고서·체크포인트에는 계정 UUID, 종류, 개수, 검증 코드 이름을 담는다. 예외 메시지에는 계정 UUID를 담지 않는다(고정 문구,
+ *       검증 코드 이름, 예외 클래스 이름만).</li>
  * </ul>
  *
  * <p>한계(이번 범위에서 하지 않은 것):
@@ -331,6 +332,9 @@ public final class IdentityTransferRunner {
             }
             byAccount.computeIfAbsent(accountId, k -> new ArrayList<>()).add(item);
         }
+        // 계정 묶음은 테이블을 한 번만 읽어 만든다. 계정마다 읽으면 읽기 횟수가 계정 수에 곱해진다.
+        Map<String, List<MigratedItem>> groups = byAccount.isEmpty()
+                ? Map.of() : guarded("되돌리기 조회", target::scanAccountGroups);
         int accountsTargeted = 0;
         int itemsTargeted = 0;
         int changed = 0;
@@ -339,7 +343,7 @@ public final class IdentityTransferRunner {
         for (Map.Entry<String, List<MigratedItem>> entry : byAccount.entrySet()) {
             String accountId = entry.getKey();
             List<MigratedItem> expected = entry.getValue();
-            List<MigratedItem> current = guarded("되돌리기 조회", () -> target.queryAccountItems(accountId));
+            List<MigratedItem> current = groups.getOrDefault(accountId, List.of());
             if (current.isEmpty()) {
                 // 이미 지워졌다(앞 되돌리기나 재실행). 지울 것이 없으므로 따로 센다.
                 absent++;
@@ -401,9 +405,10 @@ public final class IdentityTransferRunner {
         }
         // 1) 대상 계정을 전부 열거하고(끊기면 예외), 상태 항목의 표식이 이 실행인 계정만 고른다.
         Set<String> ids = guarded("대상 계정 열거", target::listAccountIds);
+        Map<String, List<MigratedItem>> groups = guarded("되돌리기 조회", target::scanAccountGroups);
         Set<String> candidates = new TreeSet<>();
         for (String id : ids) {
-            List<MigratedItem> owned = guarded("되돌리기 조회", () -> target.queryAccountItems(id));
+            List<MigratedItem> owned = groups.getOrDefault(id, List.of());
             for (MigratedItem item : owned) {
                 if (item.table() == Table.ACCOUNT_STATUS && runId.equals(item.attribute(RUN_ID_ATTR))) {
                     candidates.add(id);
@@ -481,7 +486,7 @@ public final class IdentityTransferRunner {
             List<String> reasons = verification.violations().stream().map(i -> i.code().name()).distinct().toList();
             for (var violation : verification.violations()) {
                 if (ABORT_CODES.contains(violation.code())) {
-                    throw new TransferException("실행 중단: 검증 코드 " + violation.code().name() + ", 계정 " + id);
+                    throw new TransferException("실행 중단: 검증 코드 " + violation.code().name());
                 }
             }
             return new AccountResult(id, Outcome.REJECTED, reasons);
@@ -518,7 +523,7 @@ public final class IdentityTransferRunner {
                 target.writeAllIfAbsent(group);
             } catch (RuntimeException e) {
                 // 응답이 유실됐을 수도 있다. 값이 섞일 수 있어 원인 예외는 연결하지 않는다. 재개하면 다시 비교한다.
-                throw new TransferException("쓰기 결과를 확인하지 못했다(계정 " + id + "). 재개하면 다시 비교한다");
+                throw new TransferException("쓰기 결과를 확인하지 못했다. 재개하면 다시 비교한다");
             }
             plannedKeys.addAll(keys);
             created.addAll(group);

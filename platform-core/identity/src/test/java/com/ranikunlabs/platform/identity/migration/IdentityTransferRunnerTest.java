@@ -720,23 +720,25 @@ class IdentityTransferRunnerTest {
     }
 
     @Test
-    void t11_queryFailureMidRollbackThenWriteStartsFromBeginningAndRestoresDeletedAccount() {
+    void t11_scanFailureBeforeAnyDeleteThenWriteRestoresAccounts() {
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();
         MemoryCheckpoint checkpoint = new MemoryCheckpoint();
         RunResult first = runner(source, target, checkpoint).run(Options.write(VERSION));
-        target.failQueryAt = 2; // 되돌리기에서 첫 계정(ANN)은 지우고, 두 번째 계정(BOB) 조회에서 실패한다.
+        Map<String, MigratedItem> before = new LinkedHashMap<>(target.store);
+        target.failScanAt = 1; // 되돌리기는 계정 묶음을 한 번 읽는다. 그 읽기가 실패하면 아무것도 지우지 않는다.
 
         assertThatThrownBy(() -> runner(source, target, checkpoint).rollback(first.createdItems(), true))
                 .isInstanceOf(TransferException.class);
-        assertThat(target.store.keySet().stream().noneMatch(k -> k.contains(ANN.toString()))).isTrue();
+        assertThat(target.store).isEqualTo(before);
+        assertThat(target.deleteCalls).isZero();
         assertThat(checkpoint.saved).isNull();
 
-        target.failQueryAt = -1;
+        target.failScanAt = -1;
         RunResult again = runner(source, target, checkpoint).run(Options.write(VERSION));
         assertThat(again.report().resumed()).isFalse();
         assertThat(again.report().readFromStart()).isTrue();
-        assertThat(outcomeOf(again, ANN)).isEqualTo(Outcome.WRITTEN);
+        assertThat(outcomeOf(again, ANN)).isEqualTo(Outcome.ALREADY_LOADED);
         assertThat(outcomeOf(again, BOB)).isEqualTo(Outcome.ALREADY_LOADED);
         assertThat(outcomeOf(again, CAROL)).isEqualTo(Outcome.ALREADY_LOADED);
         assertThat(withoutRunMarkers(target.store)).isEqualTo(cleanRunStore(source));
@@ -1042,7 +1044,7 @@ class IdentityTransferRunnerTest {
         MemoryTarget target = new MemoryTarget();
         String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
         Map<String, MigratedItem> before = new LinkedHashMap<>(target.store);
-        target.failQueryAt = 2;
+        target.failScanAt = 2; // 1차 읽기는 표식 계정 찾기, 2차 읽기는 되돌리기 묶음 읽기다. 2차에서 실패해도 아무것도 지우지 않는다.
         assertThatThrownBy(() -> runner(source, target, new MemoryCheckpoint())
                 .rollbackRun(runId, new MemorySource(source), 2, true))
                 .isInstanceOf(TransferException.class);
@@ -1376,6 +1378,26 @@ class IdentityTransferRunnerTest {
                 throw new IllegalStateException("response lost");
             }
         }
+
+        @Override
+        public Map<String, List<MigratedItem>> scanAccountGroups() {
+            scanCalls++;
+            if (failQuery || scanCalls == failScanAt) {
+                throw new IllegalStateException("injected scan failure");
+            }
+            Map<String, List<MigratedItem>> out = new java.util.TreeMap<>();
+            for (MigratedItem item : store.values()) {
+                if (item.table() == Table.ACCOUNT_STATUS) {
+                    out.put(item.pk(), owned(item.pk()));
+                }
+            }
+            // 읽기 뒤, 삭제 전에 일어나는 런타임 변경을 흉내 낸다(afterQuery 훅은 읽기 뒤에 호출된다).
+            out.keySet().forEach(afterQuery);
+            return out;
+        }
+
+        int scanCalls;
+        int failScanAt = -1;
 
         @Override
         public List<MigratedItem> queryAccountItems(String accountId) {
