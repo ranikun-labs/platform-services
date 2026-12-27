@@ -390,7 +390,7 @@ public final class IdentityTransferRunner {
             if (!apply) {
                 throw e;
             }
-            // 삭제 도중 멈췄다. 이미 지운 수와 남은 항목 확인(스캔 1회 시도)을 메시지에 적고, 원래 예외를 원인으로 둔다.
+            // 삭제 도중 멈췄다. 이미 지운 수와 남은 항목 확인(스캔 1회 시도)을 메시지에 적는다. 원래 예외는 분류만 남기고 버린다.
             throw partialFailure(deletedAccounts, sourceAccountIds != null ? sourceAccountIds : byAccount.keySet(), e);
         }
         Set<String> checked = sourceAccountIds != null ? sourceAccountIds : byAccount.keySet();
@@ -404,8 +404,8 @@ public final class IdentityTransferRunner {
         try {
             after = target.scanAccountGroups();
         } catch (RuntimeException e) {
-            throw new TransferException("되돌리기 뒤 확인 스캔 실패: 이미 " + deletedAccounts.size()
-                    + "개 계정을 지운 뒤라 완료로 보고하지 않는다. 재실행으로 상태를 다시 확인한다", e);
+            throw new TransferException("되돌리기 뒤 확인 스캔 실패(" + diagnosis(e) + "): 이미 " + deletedAccounts.size()
+                    + "개 계정을 지운 뒤라 완료로 보고하지 않는다. 재실행으로 상태를 다시 확인한다");
         }
         return countLeftoverAccounts(after, deletedAccounts, sourceAccountIds);
     }
@@ -423,7 +423,8 @@ public final class IdentityTransferRunner {
         int count = 0;
         for (String id : checked) {
             List<MigratedItem> items = groups.getOrDefault(id, List.of());
-            if (!items.isEmpty() && items.stream().noneMatch(i -> i.table() == Table.ACCOUNT_STATUS)) {
+            // 이 계정 자신의 상태 항목이 없을 때만 잔여다. 다른 계정의 상태 항목이 값에 이 계정 UUID를 가져도 그 계정은 세지 않는다.
+            if (!items.isEmpty() && items.stream().noneMatch(i -> i.table() == Table.ACCOUNT_STATUS && id.equals(accountOf(i)))) {
                 count++;
             }
         }
@@ -434,14 +435,15 @@ public final class IdentityTransferRunner {
                                              RuntimeException original) {
         String check;
         try {
-            // 확인 스캔은 한 번만 시도한다. 실패해도 원래 예외는 원인으로 남긴다.
+            // 확인 스캔은 한 번만 시도한다. 실패하면 그 분류만 적고, 예외 객체는 어디에도 붙이지 않는다.
             check = "남은 항목이 있는 계정 " + countLeftoverAccounts(target.scanAccountGroups(), deletedAccounts, sourceAccountIds) + "개";
         } catch (RuntimeException scanFailure) {
-            check = "확인 실패(확인 스캔도 실패)";
-            original.addSuppressed(scanFailure);
+            check = "확인 실패(확인 스캔: " + diagnosis(scanFailure) + ")";
         }
-        return new TransferException("되돌리기 중단: 이미 " + deletedAccounts.size() + "개 계정을 지웠다. " + check
-                + ". 완료로 보고하지 않는다. 재실행으로 상태를 다시 확인한다", original);
+        // 저장소 어댑터가 던진 TransferException은 값 없는 고정 문구(클래스 이름 포함)이므로 그 문구를 쓴다.
+        String cause = original instanceof TransferException ? original.getMessage() : diagnosis(original);
+        return new TransferException("되돌리기 중단(" + cause + "): 이미 " + deletedAccounts.size()
+                + "개 계정을 지웠다. " + check + ". 완료로 보고하지 않는다. 재실행으로 상태를 다시 확인한다");
     }
 
     /** 메모리 목록 없이 되돌리기. 복구 결과: 표식으로 찾은 계정 수, 원천에 없는 계정 수, 다시 만들 수 없는 계정 수, 되돌리기 결과. */
@@ -736,7 +738,8 @@ public final class IdentityTransferRunner {
     }
 
     /**
-     * 외부 호출을 감싼다. 원인 예외 메시지와 원인은 버린다(값이 섞일 수 있다). 클래스 이름만 남긴다.
+     * 외부 호출을 감싼다. 원인 예외는 붙이지 않는다. 메시지·스택·억제된 예외에 개인정보나 접속 문자열이 섞일 수 있어서다.
+     * 진단 분류({@link #diagnosis})만 남긴다.
      */
     static <T> T guarded(String what, Supplier<T> call) {
         try {
@@ -744,7 +747,30 @@ public final class IdentityTransferRunner {
         } catch (TransferException e) {
             throw e;
         } catch (RuntimeException e) {
-            throw new TransferException(what + " 실패(" + e.getClass().getSimpleName() + ")", e);
+            throw new TransferException(what + " 실패(" + diagnosis(e) + ")");
         }
+    }
+
+    /**
+     * 진단용 분류만 돌려준다: 최상위 예외 클래스 이름, 원인 사슬의 저장소 오류 코드와 요청 ID, SQLState.
+     * 예외 메시지, 원인 객체, 억제된 예외 값은 넣지 않는다. 원인 사슬은 깊이 8까지만 본다.
+     */
+    static String diagnosis(Throwable e) {
+        StringBuilder out = new StringBuilder(e.getClass().getSimpleName());
+        boolean aws = false;
+        boolean sql = false;
+        Throwable t = e;
+        for (int depth = 0; t != null && depth < 8; depth++, t = t.getCause()) {
+            if (!aws && t instanceof software.amazon.awssdk.awscore.exception.AwsServiceException svc) {
+                aws = true;
+                String code = svc.awsErrorDetails() == null ? null : svc.awsErrorDetails().errorCode();
+                out.append(" code=").append(code).append(" requestId=").append(svc.requestId());
+            }
+            if (!sql && t instanceof java.sql.SQLException sqlEx) {
+                sql = true;
+                out.append(" SQLState=").append(sqlEx.getSQLState());
+            }
+        }
+        return out.toString();
     }
 }
