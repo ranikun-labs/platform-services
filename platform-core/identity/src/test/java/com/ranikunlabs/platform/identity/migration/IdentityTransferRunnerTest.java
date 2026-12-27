@@ -1582,4 +1582,31 @@ class IdentityTransferRunnerTest {
         assertThat(thrown).isInstanceOf(TransferException.class).hasMessageContaining("되돌리기 뒤 확인 스캔 실패");
         assertLeakFree(thrown);
     }
+
+    // ---- RPL-565 A3: 남은 항목 판정 단위 시험 ----
+
+    private static MigratedItem identityItem(String pk, Map<String, Object> attributes) {
+        return new MigratedItem(Table.IDENTITY, pk, "S", attributes);
+    }
+
+    @Test
+    void leftoverRuleCountsOnlyItemsOwnedByTheAccountOrWithUnknownOwner() {
+        String a = ANN.toString();
+        String b = BOB.toString();
+        // 상태 항목 없이 소속 불명 항목(K)만 남은 계정은 잔여다.
+        assertThat(IdentityTransferRunner.countLeftoverAccounts(
+                Map.of(a, List.of(identityItem("LEFTOVER#K", Map.of("ref", a)))), List.of(a), null)).isEqualTo(1);
+        // 이 계정 소속 항목(ACCT#계정)만 남은 계정도 잔여다.
+        assertThat(IdentityTransferRunner.countLeftoverAccounts(
+                Map.of(a, List.of(identityItem("ACCT#" + a, Map.of()))), List.of(a), null)).isEqualTo(1);
+        // 다른 계정 B 소속 항목이 값에 A의 UUID를 가진 것만으로는 A를 잔여로 세지 않는다(반례).
+        assertThat(IdentityTransferRunner.countLeftoverAccounts(
+                Map.of(a, List.of(identityItem("ACCT#" + b, Map.of("peer", a)))), List.of(a), null)).isZero();
+        // 이 계정 자신의 상태 항목이 있으면 잔여가 아니다.
+        assertThat(IdentityTransferRunner.countLeftoverAccounts(
+                Map.of(a, List.of(new MigratedItem(Table.ACCOUNT_STATUS, a, null, Map.of()), identityItem("LEFTOVER#K", Map.of("ref", a)))),
+                List.of(a), null)).isZero();
+        // 원천 계정 목록에 있어도 묶음이 없으면 잔여가 아니다.
+        assertThat(IdentityTransferRunner.countLeftoverAccounts(Map.of(), List.of(a), Set.of(a))).isZero();
+    }
 }
