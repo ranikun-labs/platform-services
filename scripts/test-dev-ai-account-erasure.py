@@ -1721,12 +1721,74 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual(self.erase(new)[0], tool.OK)
         self.assertEqual(self.hub_rows(), {}, "열린 적이 없는 계정에는 표시를 만들지 않는다")
 
+    def deleted_marks(self, account, count):
+        """이용자가 지운 문서 표시(DEL#<문서 번호>). 문서 번호는 UUID다. 제목·본문 속성은 없다."""
+        return [{"pk": "ACCT#" + account, "sk": f"DEL#{uuid.uuid4()}", "type": "DEL", "schemaVersion": 1,
+                 "deletedAt": NOW * 1000, "ttl": NOW + 40 * DAY} for _ in range(count)]
+
+    def test_hub_deleted_marks_are_erased_with_the_account_and_counted_by_kind(self):
+        """지움 표시는 이 계정 파티션에서 함께 지운다. 다른 계정의 표시는 그대로 둔다. 보고에 문서 번호는 없다."""
+        self.open_hub()
+        me = self.add(Person("me"))
+        marks = self.deleted_marks(me.id, 3)
+        self.hub_put(*hub_items(me.id), *marks, *self.deleted_marks(self.other.id, 2))
+        others = {k: v for k, v in self.hub_rows().items() if k[0] not in hub_partitions(me.id)}
+        self.assertEqual(len(others), 2, "다른 계정의 표시 2개가 있어야 이 시험이 의미가 있다")
+
+        code, lines = self.erase(me)
+        self.assertEqual((code, lines[-1]["remaining"]), (tool.OK, 0), lines)
+        self.assertEqual(lines[0]["document_hub"], {"DOC": 2, "BODY": 2, "CAT": 1, "CATNAME": 1, "IDEM": 2, "MCP_FP": 1,
+                                                    "RL": 6, "DEL": 3}, lines[0])
+        for mark in marks:
+            self.assertNotIn(mark["sk"][4:], json.dumps(lines, ensure_ascii=False))
+        self.closed_only(me.id)
+        self.assertEqual({k: v for k, v in self.hub_rows().items() if k[0] not in hub_partitions(me.id)}, others)
+
+    def test_hub_deleted_mark_of_unknown_shape_stops_and_deletes_nothing(self):
+        """정렬 키가 UUID가 아니거나 schemaVersion이 다르면 모르는 행이다. 아무것도 지우지 않고 멈춘다."""
+        self.open_hub()
+        for bad in ({"sk": "DEL#doc-1"}, {"sk": f"DEL#{uuid.uuid4()}", "schemaVersion": 2}):
+            with self.subTest(bad=bad):
+                me = self.add(Person("me"))
+                self.ledger.write_text("")
+                row = {**self.deleted_marks(me.id, 1)[0], **bad}
+                self.hub_put(*hub_items(me.id), row)
+                before = set(self.hub_rows(me.id))
+                code, lines = self.erase(me)
+                self.assertEqual((code, lines[-1]), (tool.REFUSED, {"stopped": "DOCUMENT_HUB_UNKNOWN_ROWS"}), lines)
+                self.assertEqual(set(self.hub_rows(me.id)), before, "하나도 지우지 않는다")
+                self.assertIn(("ACCT#" + me.id, row["sk"]), self.hub_rows(me.id))
+
+    def test_hub_deleted_marks_rerun_after_a_lost_response_gives_the_same_result(self):
+        """지우는 중 응답을 잃어도 같은 접수로 다시 돌리면 같은 결과로 끝난다. 표시가 남지 않는다."""
+        self.open_hub()
+        me = self.add(Person("me"))
+        self.hub_put(*hub_items(me.id), *self.deleted_marks(me.id, 2))
+        real, calls = tool.delete_hub_row, []
+
+        def lost_after_delete(target, kind, item):
+            calls.append(kind)
+            if len(calls) == 3:
+                real(target, kind, item)
+                raise ConnectionError("응답 없음")
+            return real(target, kind, item)
+
+        with mock.patch.object(tool, "delete_hub_row", lost_after_delete):
+            code, _ = self.erase(me)
+        self.assertNotEqual(code, tool.OK)
+        code, lines = self.erase(me)
+        self.assertEqual((code, lines[-1]["remaining"]), (tool.OK, 0), lines)
+        self.closed_only(me.id)
+
     def test_every_document_hub_key_in_service_code_is_known(self):
         """문서 허브가 새 종류의 행이나 파티션을 쓰기 시작하면 실패한다. 그때 삭제 도구도 함께 고친다."""
         base = ROOT / "platform-core/document-hub/src/main/java/com/ranikunlabs/platform/documenthub"
         source = (base / "adapter/dynamodb/DocumentHubItems.java").read_text(encoding="utf-8")
         types = re.search(r"enum Type \{([^}]*)\}", source)[1].replace(" ", "").split(",")
-        self.assertEqual(set(types), set(tool.HUB_ROWS))
+        # 삭제 도구가 허브보다 먼저 아는 종류는 DEL 하나다(계약 §10.1 배포 순서). 허브가 DEL을 쓰기 시작하면
+        # 이 목록을 비운다. 이 밖의 차이는 여전히 실패다.
+        self.assertEqual(set(types), set(tool.HUB_ROWS) - {"DEL"})
+        self.assertEqual(set(tool.HUB_ROWS) - set(types), {"DEL"})
         self.assertEqual(set(re.findall(r'"([A-Z]+#[^"]*)"', source)),
                          {"ACCT#", "RL#", "CAT#", "CATNAME#", "DOC#", "BODY#", "IDEM#", "IDEM#mcp-fp#"})
         self.assertEqual(set(re.findall(r'[A-Z_]+\("([a-z]+\.[a-z]+)"\)', source)), {"category.create", "document.create"})

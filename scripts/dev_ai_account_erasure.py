@@ -90,8 +90,10 @@ ACTIVE_ONLY = frozenset({"handoff", "login_token", "login_family", *SHORT_LIVED_
                          *SHORT_LIVED_PARTITIONS.values()})
 
 # 문서 허브 표의 종류와 정렬 키 모양(DocumentHubItems와 같다). 둘이 맞지 않거나 여기 없는 행을 만나면 지우지 않고 멈춘다.
+# DEL(지움 표시)은 허브가 쓰기 전에 이 도구가 먼저 안다(문서 허브 계약 §10.1 배포 순서). 문서 번호는 UUID다.
 HUB_ROWS = {"USAGE": r"USAGE", "CAT": r"CAT#.+", "CATNAME": r"CATNAME#.+", "DOC": r"DOC#.+", "BODY": r"BODY#.+",
-            "IDEM": r"IDEM#(category|document)\.create#.+", "MCP_FP": r"IDEM#mcp-fp#.+", "RL": r"(MINUTE|DAY)#[0-9]+"}
+            "IDEM": r"IDEM#(category|document)\.create#.+", "MCP_FP": r"IDEM#mcp-fp#.+", "RL": r"(MINUTE|DAY)#[0-9]+",
+            "DEL": r"DEL#[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"}
 HUB_REQUEST_KINDS = ("READ", "WEB_WRITE", "AI_CREATE")
 HUB_SCHEMA_VERSION = 1
 HUB_ERASE_ROUNDS = 3  # 지우는 사이 늦은 요청이 횟수 기록을 다시 만들 수 있다. 이만큼 되풀이해도 남으면 멈춘다.
