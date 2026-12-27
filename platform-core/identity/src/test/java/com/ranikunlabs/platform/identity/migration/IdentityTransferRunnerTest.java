@@ -872,13 +872,13 @@ class IdentityTransferRunnerTest {
     }
 
     @Test
-    void rr9_overwriteByRuntimeRemovesMarkerAndRollbackSkipsThatAccount() {
+    void rr9_accountWithoutMarkerIsSkippedNotDeleted() {
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();
         IdentityTransferRunner r = runner(source, target, new MemoryCheckpoint());
         RunResult run = r.run(Options.write(VERSION));
         MigratedItem annStatus = target.get(Table.ACCOUNT_STATUS, ANN.toString(), null).orElseThrow();
-        // 런타임이 상태 항목을 통째로 다시 쓰면 표식이 사라진다. 되돌리기는 그 계정을 건너뛰어야 한다.
+        // 표식이 없는 계정(방어선 시험). 실제 런타임 변경은 UpdateItem이라 표식을 남기고 version을 올린다. 되돌리기는 이 계정을 건너뛴다.
         target.store.put(key(annStatus), withoutRunMarkerForTest(annStatus));
 
         RollbackReport applied = r.rollback(run.createdItems(), true);
@@ -945,6 +945,142 @@ class IdentityTransferRunnerTest {
         assertThatThrownBy(() -> new IdentityFullRecheck(KEYER, new MemorySource(source), target).run(100))
                 .isInstanceOf(TransferException.class)
                 .hasMessageNotContaining("9@example.test");
+    }
+
+    static String runIdOf(RunResult run) {
+        return String.valueOf(run.createdItems().stream().filter(i -> i.table() == Table.ACCOUNT_STATUS)
+                .findFirst().orElseThrow().attribute("xferRunId"));
+    }
+
+    @Test
+    void rec1_recoveryWithoutTheInMemoryListRestoresExactlyTheRunsAccounts() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        RunResult run = runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        String runId = runIdOf(run);
+        // 프로세스가 죽은 뒤를 흉내 낸다: 새 실행기, 빈 목록.
+        IdentityTransferRunner fresh = runner(source, target, new MemoryCheckpoint());
+
+        IdentityTransferRunner.RecoveryReport dry = fresh.rollbackRun(runId, new MemorySource(source), 1, false);
+        assertThat(dry.accountsWithMarker()).isEqualTo(3);
+        assertThat(dry.rollback().accountsTargeted()).isEqualTo(3);
+        assertThat(target.store).hasSize(17);
+
+        IdentityTransferRunner.RecoveryReport applied = fresh.rollbackRun(runId, new MemorySource(source), 1, true);
+        assertThat(applied.rollback().accountsTargeted()).isEqualTo(3);
+        assertThat(applied.rollback().itemsTargeted()).isEqualTo(17);
+        assertThat(target.store).isEmpty();
+    }
+
+    @Test
+    void rec2_otherRunAndChangedAccountAreNotDeletedByRecovery() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        RunResult run = runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        String runId = runIdOf(run);
+        MigratedItem carolStatus = target.get(Table.ACCOUNT_STATUS, CAROL.toString(), null).orElseThrow();
+        target.store.put(key(carolStatus), carolStatus.with("xferRunId", "other-run"));
+        MigratedItem bobStatus = target.get(Table.ACCOUNT_STATUS, BOB.toString(), null).orElseThrow();
+        target.store.put(key(bobStatus), bobStatus.with("version", 5L));
+
+        IdentityTransferRunner.RecoveryReport applied = runner(source, target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(source), 2, true);
+
+        assertThat(applied.accountsWithMarker()).isEqualTo(2);
+        assertThat(applied.rollback().accountsTargeted()).isEqualTo(1);
+        assertThat(applied.rollback().accountsSkippedChanged()).isEqualTo(1);
+        assertThat(target.store.values()).contains(bobStatus.with("version", 5L), carolStatus.with("xferRunId", "other-run"));
+        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, CAROL.toString()))).hasSize(5);
+    }
+
+    @Test
+    void rec3_blankRunIdIsRefusedBeforeAnyRead() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        Map<String, MigratedItem> before = new LinkedHashMap<>(target.store);
+        for (String blank : Arrays.asList(null, "", "   ")) {
+            assertThatThrownBy(() -> runner(source, target, new MemoryCheckpoint())
+                    .rollbackRun(blank, new MemorySource(source), 2, true))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(target.store).isEqualTo(before);
+        assertThat(target.deleteCalls).isZero();
+    }
+
+    @Test
+    void rec4_noMarkedAccountIsAnErrorNotAZeroSuccess() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        Map<String, MigratedItem> before = new LinkedHashMap<>(target.store);
+        assertThatThrownBy(() -> runner(source, target, new MemoryCheckpoint())
+                .rollbackRun("no-such-run", new MemorySource(source), 2, true))
+                .isInstanceOf(TransferException.class)
+                .hasMessageContaining("대상 0건");
+        assertThat(target.store).isEqualTo(before);
+    }
+
+    @Test
+    void rec5_listingInterruptionStopsRecoveryWithoutDeleting() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        Map<String, MigratedItem> before = new LinkedHashMap<>(target.store);
+        target.failList = true;
+        assertThatThrownBy(() -> runner(source, target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(source), 2, true))
+                .isInstanceOf(TransferException.class)
+                .hasMessageNotContaining("9@example.test");
+        assertThat(target.store).isEqualTo(before);
+        assertThat(target.deleteCalls).isZero();
+    }
+
+    @Test
+    void rec6_queryInterruptionMidScanStopsRecoveryWithoutDeletingPartialGroups() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        Map<String, MigratedItem> before = new LinkedHashMap<>(target.store);
+        target.failQueryAt = 2;
+        assertThatThrownBy(() -> runner(source, target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(source), 2, true))
+                .isInstanceOf(TransferException.class);
+        assertThat(target.store).isEqualTo(before);
+        assertThat(target.deleteCalls).isZero();
+    }
+
+    @Test
+    void rec7_sourceReadFailureStopsRecoveryWithoutDeleting() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        Map<String, MigratedItem> before = new LinkedHashMap<>(target.store);
+        MemorySource failing = new MemorySource(source);
+        failing.failRead = true;
+        assertThatThrownBy(() -> runner(source, target, new MemoryCheckpoint()).rollbackRun(runId, failing, 2, true))
+                .isInstanceOf(TransferException.class)
+                .hasMessage("원천 읽기 실패(IllegalStateException)");
+        assertThat(target.store).isEqualTo(before);
+    }
+
+    @Test
+    void rec8_markedAccountMissingFromSourceIsKeptAndReported() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        Snapshot withoutCarol = withAccounts(
+                source.accounts().stream().filter(a -> !a.id().equals(CAROL)).toList(),
+                source.credentials().stream().filter(c -> !c.accountId().equals(CAROL)).toList(),
+                source.externals());
+
+        IdentityTransferRunner.RecoveryReport applied = runner(withoutCarol, target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(withoutCarol), 2, true);
+
+        assertThat(applied.accountsWithMarker()).isEqualTo(3);
+        assertThat(applied.accountsNotInSource()).isEqualTo(1);
+        assertThat(applied.rollback().accountsTargeted()).isEqualTo(2);
+        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, CAROL.toString()))).hasSize(5);
     }
 
     @Test

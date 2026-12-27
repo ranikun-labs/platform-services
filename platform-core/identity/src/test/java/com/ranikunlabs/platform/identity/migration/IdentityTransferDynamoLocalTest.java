@@ -3,7 +3,9 @@ package com.ranikunlabs.platform.identity.migration;
 import com.amazonaws.services.dynamodbv2.local.main.ServerRunner;
 import com.amazonaws.services.dynamodbv2.local.server.DynamoDBProxyServer;
 import com.ranikunlabs.platform.identity.migration.IdentityFullRecheck.RecheckReport;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ExternalRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.MigratedItem;
+import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.Options;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferRunner.Outcome;
@@ -32,6 +34,8 @@ import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
 
 import java.net.ServerSocket;
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -243,6 +247,72 @@ class IdentityTransferDynamoLocalTest {
         assertThat(applied.accountsSkippedChanged()).isEqualTo(1);
         assertThat(applied.accountsTargeted()).isEqualTo(2);
         assertThat(target.snapshot()).containsKey("ACCOUNT_STATUS|" + IdentityTransferRunnerTest.ANN + "|null");
+    }
+
+    private static Snapshot withExternals(int count) {
+        Snapshot base = IdentityTransferRunnerTest.sample();
+        List<ExternalRow> externals = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            externals.add(new ExternalRow(IdentityTransferRunnerTest.ANN, "google", "synthetic-sub-" + i, 1_700_000_300_500_000L));
+        }
+        return new Snapshot(base.accounts(), base.credentials(), externals);
+    }
+
+    @Test
+    void recoveryAfterProcessDeathRestoresTheRunsAccountsOnRealEngineWithPagedScans() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        DynamoTransferTestTarget target = freshTarget();
+        RunResult written = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        String runId = String.valueOf(written.createdItems().stream().filter(i -> i.table() == Table.ACCOUNT_STATUS)
+                .findFirst().orElseThrow().attribute("xferRunId"));
+        target.scanLimit = 1; // 목록 조회를 여러 페이지로 나눈다.
+
+        IdentityTransferRunner.RecoveryReport applied = runner(new MemorySource(source), target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(source), 1, true);
+
+        assertThat(applied.accountsWithMarker()).isEqualTo(3);
+        assertThat(applied.rollback().accountsTargeted()).isEqualTo(3);
+        assertThat(applied.rollback().itemsTargeted()).isEqualTo(17);
+        assertThat(target.snapshot()).isEmpty();
+    }
+
+    @Test
+    void recoveryKeepsAccountChangedByRuntimeUpdateOnRealEngine() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        DynamoTransferTestTarget target = freshTarget();
+        RunResult written = runner(new MemorySource(source), target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        String runId = String.valueOf(written.createdItems().stream().filter(i -> i.table() == Table.ACCOUNT_STATUS)
+                .findFirst().orElseThrow().attribute("xferRunId"));
+        // 런타임 갱신을 흉내 낸다: 속성 단위 UpdateItem으로 version을 올린다(표식은 남는다).
+        client.updateItem(UpdateItemRequest.builder().tableName(statusTableName(target))
+                .key(Map.of("accountId", s(IdentityTransferRunnerTest.BOB.toString())))
+                .updateExpression("SET #v = :v").expressionAttributeNames(Map.of("#v", "version"))
+                .expressionAttributeValues(Map.of(":v", n(9L))).build());
+
+        IdentityTransferRunner.RecoveryReport applied = runner(new MemorySource(source), target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(source), 2, true);
+
+        assertThat(applied.rollback().accountsSkippedChanged()).isEqualTo(1);
+        assertThat(applied.rollback().accountsTargeted()).isEqualTo(2);
+        assertThat(target.snapshot()).containsKey("ACCOUNT_STATUS|" + IdentityTransferRunnerTest.BOB + "|null");
+    }
+
+    @Test
+    void groupOfNinetyNineItemsIsWrittenAndNinetyNinePlusTwoIsIsolatedBeforeAnyWrite() {
+        // 계정 묶음 = 상태 1 + 식별 4 + 외부 계정당 2. 외부 47개면 99항목, 48개면 101항목이다.
+        DynamoTransferTestTarget ok = freshTarget();
+        RunResult fits = runner(new MemorySource(withExternals(47)), ok, new MemoryCheckpoint()).run(Options.write(VERSION));
+        assertThat(fits.report().results().stream().filter(r -> r.accountId().equals(IdentityTransferRunnerTest.ANN))
+                .findFirst().orElseThrow().outcome()).isEqualTo(Outcome.WRITTEN);
+        assertThat(fits.createdItems().stream().filter(i -> IdentityTransferRunner.accountOf(i)
+                .equals(IdentityTransferRunnerTest.ANN.toString())).count()).isEqualTo(99L);
+
+        DynamoTransferTestTarget over = freshTarget();
+        RunResult tooBig = runner(new MemorySource(withExternals(48)), over, new MemoryCheckpoint()).run(Options.write(VERSION));
+        assertThat(tooBig.report().results().stream().filter(r -> r.accountId().equals(IdentityTransferRunnerTest.ANN))
+                .findFirst().orElseThrow().reasons()).containsExactly("GROUP_TOO_LARGE");
+        assertThat(over.snapshot().values().stream().noneMatch(i -> i.pk().contains(IdentityTransferRunnerTest.ANN.toString())
+                || IdentityTransferRunnerTest.ANN.toString().equals(i.pk()))).isTrue();
     }
 
     private static RecheckReport recheck(Snapshot source, DynamoTransferTestTarget target) {

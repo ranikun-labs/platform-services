@@ -44,6 +44,8 @@ final class DynamoTransferTestTarget implements Target {
     int deleteCalls;
     /** n번째 writeAllIfAbsent 호출(1부터)에서 쓰기 전에 실패한다. -1이면 실패하지 않는다. */
     int failWriteAt = -1;
+    /** 0이면 기본 페이지 크기다. 양수면 스캔 한 번에 그만큼만 읽어 여러 페이지를 강제한다. */
+    int scanLimit = 0;
     /** 되돌리기 삭제의 조건부 트랜잭션 직전에 호출된다. 조회·검사 뒤 값이 바뀌는 경우를 흉내 낸다. */
     Runnable beforeDeleteTransact = () -> { };
 
@@ -233,6 +235,9 @@ final class DynamoTransferTestTarget implements Target {
         Map<String, AttributeValue> startKey = null;
         do {
             ScanRequest.Builder scan = ScanRequest.builder().tableName(table).consistentRead(true);
+            if (scanLimit > 0) {
+                scan.limit(scanLimit);
+            }
             if (startKey != null) {
                 scan.exclusiveStartKey(startKey);
             }
