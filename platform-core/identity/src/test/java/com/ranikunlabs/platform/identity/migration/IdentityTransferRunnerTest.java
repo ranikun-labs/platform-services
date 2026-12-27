@@ -1084,6 +1084,143 @@ class IdentityTransferRunnerTest {
     }
 
     @Test
+    void dy1_versionRaisedOnBothSidesIsKeptBecauseTheRecordedValueDiffers() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        RunResult run = runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION));
+        String runId = runIdOf(run);
+        // 원천과 대상에 같은 새 version을 함께 올린다. 기록된 쓴 버전과 달라서 되돌리기는 이 계정을 지우지 않는다.
+        MigratedItem annStatus = target.get(Table.ACCOUNT_STATUS, ANN.toString(), null).orElseThrow();
+        target.store.put(key(annStatus), annStatus.with("version", 9L));
+        Snapshot raised = replaceAccount(source, new AccountRow(ANN, "ACTIVE", ANN_EMAIL, ANN_CREATED_MICROS,
+                1_700_000_100_000_000L, 9L, null));
+
+        IdentityTransferRunner.RecoveryReport applied = runner(raised, target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(raised), 2, true);
+
+        assertThat(applied.rollback().accountsTargeted()).isEqualTo(2);
+        assertThat(applied.rollback().accountsSkippedChanged()).isEqualTo(1);
+        assertThat(applied.fullyRolledBack()).isFalse();
+        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, ANN.toString()))).hasSize(7);
+    }
+
+    @Test
+    void dy2_sourceChangedAfterMigrationKeepsTheAccount() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        // 이관 뒤 원천만 바뀌었다(대상은 그대로). 다시 만든 기대 값과 현재 값이 달라 건너뛴다.
+        Snapshot changedSource = replaceAccount(source, new AccountRow(ANN, "ACTIVE", ANN_EMAIL, ANN_CREATED_MICROS,
+                1_700_000_100_000_000L, 9L, null));
+
+        IdentityTransferRunner.RecoveryReport applied = runner(changedSource, target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(changedSource), 2, true);
+
+        assertThat(applied.rollback().accountsSkippedChanged()).isEqualTo(1);
+        assertThat(applied.rollback().accountsTargeted()).isEqualTo(2);
+        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, ANN.toString()))).hasSize(7);
+        assertThat(applied.fullyRolledBack()).isFalse();
+    }
+
+    @Test
+    void dy3_markedAccountThatCannotBeRebuiltFromSourceIsKeptAndCounted() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        // 원천의 ANN 로그인 ID가 비었다. 값으로 다시 만들 수 없으므로 지우지 않는다.
+        Snapshot broken = new Snapshot(source.accounts(),
+                source.credentials().stream().map(c -> c.accountId().equals(ANN)
+                        ? new CredentialRow(ANN, " ", c.passwordHash(), c.credentialRevision()) : c).toList(),
+                source.externals());
+
+        IdentityTransferRunner.RecoveryReport applied = runner(broken, target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(broken), 2, true);
+
+        assertThat(applied.accountsUnverifiable()).isEqualTo(1);
+        assertThat(applied.rollback().accountsTargeted()).isEqualTo(2);
+        assertThat(target.store.values().stream().filter(i -> MemoryTarget.owns(i, ANN.toString()))).hasSize(7);
+        assertThat(applied.fullyRolledBack()).isFalse();
+    }
+
+    @Test
+    void dy4_dryRunDeletesNothingKeepsTheCheckpointAndIsNeverFullyRolledBack() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        Map<String, MigratedItem> before = new LinkedHashMap<>(target.store);
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        Checkpoint saved = new Checkpoint("zzz", 4L, VERSION, Map.of("WRITTEN", 3L));
+        checkpoint.saved = saved;
+
+        IdentityTransferRunner.RecoveryReport dry = runner(source, target, checkpoint)
+                .rollbackRun(runId, new MemorySource(source), 2, false);
+
+        assertThat(dry.rollback().applied()).isFalse();
+        assertThat(dry.rollback().accountsTargeted()).isEqualTo(3);
+        assertThat(dry.fullyRolledBack()).isFalse();
+        assertThat(target.deleteCalls).isZero();
+        assertThat(target.store).isEqualTo(before);
+        assertThat(checkpoint.clearCalls).isZero();
+        assertThat(checkpoint.saved).isSameAs(saved);
+    }
+
+    @Test
+    void dy5_partialDeleteThenFailureThenRerunFinishesTheRollback() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        target.failDeleteAt = 2; // ANN은 지워지고 BOB 삭제에서 실패한다.
+        assertThatThrownBy(() -> runner(source, target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(source), 2, true))
+                .isInstanceOf(TransferException.class);
+        assertThat(target.store.values().stream().noneMatch(i -> MemoryTarget.owns(i, ANN.toString()))).isTrue();
+
+        target.failDeleteAt = -1;
+        IdentityTransferRunner.RecoveryReport again = runner(source, target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(source), 2, true);
+
+        // 다시 실행은 아직 표식이 남은 두 계정(BOB, CAROL)만 본다. 지운 수와 이미 없는 수의 합이 표식 계정 수와 같다.
+        assertThat(again.accountsWithMarker()).isEqualTo(2);
+        assertThat(again.rollback().accountsTargeted()).isEqualTo(2);
+        assertThat(again.fullyRolledBack()).isTrue();
+        assertThat(target.store).isEmpty();
+    }
+
+    @Test
+    void dy6_runIdIsAnnouncedBeforeTheFirstWriteAndMatchesTheReport() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        target.failWriteAt = 1;
+        List<String> announced = new ArrayList<>();
+        assertThatThrownBy(() -> new IdentityTransferRunner(KEYER, new MemorySource(source), target, new MemoryCheckpoint())
+                .run(Options.write(VERSION), announced::add))
+                .isInstanceOf(TransferException.class);
+        // 쓰기 실패 전에 실행 id가 이미 알려졌다. 호출자는 죽은 뒤에도 이 id로 표식을 찾을 수 있다.
+        assertThat(announced).hasSize(1);
+        assertThat(target.store).isEmpty();
+
+        target.failWriteAt = -1;
+        List<String> second = new ArrayList<>();
+        RunResult run = new IdentityTransferRunner(KEYER, new MemorySource(source), target, new MemoryCheckpoint())
+                .run(Options.write(VERSION), second::add);
+        assertThat(second).hasSize(1);
+        assertThat(run.report().runId()).isEqualTo(second.get(0));
+        assertThat(runIdOf(run)).isEqualTo(second.get(0));
+    }
+
+    @Test
+    void dy7_fullRecoveryIsReportedAsFullyRolledBackOnlyWhenAppliedAndCountsMatch() {
+        Snapshot source = sample();
+        MemoryTarget target = new MemoryTarget();
+        String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION)));
+        IdentityTransferRunner.RecoveryReport applied = runner(source, target, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(source), 2, true);
+        assertThat(applied.accountsWithMarker()).isEqualTo(3);
+        assertThat(applied.fullyRolledBack()).isTrue();
+        assertThat(target.store).isEmpty();
+    }
+
+    @Test
     void rejectsRevocationWhenConverterOutputHasNoRevocationFields() {
         assertThat(IdentityTransferRunner.revocationComplete(List.of(
                 new MigratedItem(Table.ACCOUNT_STATUS, ANN.toString(), null, Map.of("devAiAccess", "REVOKED")))))
