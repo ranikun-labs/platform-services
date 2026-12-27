@@ -1695,7 +1695,7 @@ class IdentityTransferRunnerTest {
 
         // 되돌림 표시까지 끝나고 체크포인트 비우기 전에 멈춘다.
         checkpoint.failClear = true;
-        assertThatThrownBy(() -> wholeOperator(runner(source, target, checkpoint), List.of(runId), List.of(), source, true))
+        assertThatThrownBy(() -> wholeOperator(runner(source, target, checkpoint), List.of(runId), source, true))
                 .isInstanceOf(RuntimeException.class);
         assertThat(target.store).isEmpty();
         assertThat(checkpoint.saved).isNotNull();
@@ -1709,7 +1709,7 @@ class IdentityTransferRunnerTest {
 
         // 같은 되돌리기를 다시 실행하면 끝까지 가고 체크포인트를 비운다. 삭제는 0건이다.
         IdentityTransferRunner.WholeRollbackReport again =
-                wholeOperator(runner(source, target, checkpoint), List.of(runId), List.of(), source, true);
+                wholeOperator(runner(source, target, checkpoint), List.of(runId), source, true);
         assertThat(again.complete()).isTrue();
         assertThat(again.rollback().accountsTargeted()).isZero();
         assertThat(checkpoint.saved).isNull();
@@ -1728,11 +1728,11 @@ class IdentityTransferRunnerTest {
 
         // 쓰기 실행이 잠금을 쥐고 있을 때 적용 되돌리기는 아무것도 지우지 않고 거절한다.
         checkpoint.acquireRunLock("run-held");
-        assertThatThrownBy(() -> wholeOperator(runner(source, target, checkpoint), ids, List.of(), source, true))
+        assertThatThrownBy(() -> wholeOperator(runner(source, target, checkpoint), ids, source, true))
                 .isInstanceOf(RuntimeException.class);
         assertThat(target.store).hasSize(before);
         // 점검만 하는 되돌리기는 잠금을 잡지 않는다.
-        assertThat(wholeOperator(runner(source, target, checkpoint), ids, List.of(), source, false).applied()).isFalse();
+        assertThat(wholeOperator(runner(source, target, checkpoint), ids, source, false).applied()).isFalse();
         checkpoint.releaseRunLock("run-held");
 
         // 되돌리기가 잠금을 쥐고 있을 때 쓰기 실행은 대상 쓰기 전에 멈춘다.
@@ -1744,7 +1744,7 @@ class IdentityTransferRunnerTest {
         checkpoint.releaseRunLock("rollback-held");
 
         // 적용 되돌리기는 끝나면 잠금을 푼다.
-        assertThat(wholeOperator(runner(source, target, checkpoint), ids, List.of(), source, true).complete()).isTrue();
+        assertThat(wholeOperator(runner(source, target, checkpoint), ids, source, true).complete()).isTrue();
         assertThat(checkpoint.records.lockOwner).isNull();
     }
 
@@ -2313,7 +2313,7 @@ class IdentityTransferRunnerTest {
     // ---- RPL-565 G-1: 이관 전체 되돌리기 (계약 3.10) ----
 
     private static IdentityTransferRunner.WholeRollbackReport wholeRollback(IdentityTransferRunner runner,
-                                                                           List<String> ids, List<MigratedItem> copies,
+                                                                           List<String> ids,
                                                                            Snapshot source, boolean apply) {
         return runner.rollbackAllRuns(ids, firstRunCheck(storedCopies(ids)), new MemorySource(source), 2, apply, true);
     }
@@ -2332,7 +2332,7 @@ class IdentityTransferRunnerTest {
         String second = runIdOf(resumed);
         // 중단 뒤 목록은 앞 실행 id를 남기고, 이어 한 실행의 id를 뒤에 붙인다. 이 목록을 그대로 쓴다.
         IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
-                List.of(first, second), List.of(), source, true);
+                List.of(first, second), source, true);
 
         assertThat(report.complete()).isTrue();
         assertThat(report.reasons()).isEmpty();
@@ -2353,7 +2353,7 @@ class IdentityTransferRunnerTest {
                 List.of(first, second));
 
         IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, checkpoint),
-                List.of(first, second), List.of(), source, true);
+                List.of(first, second), source, true);
 
         assertThat(report.complete()).isTrue();
         assertThat(report.rollback().accountsTargeted()).isEqualTo(3);
@@ -2370,7 +2370,7 @@ class IdentityTransferRunnerTest {
 
         // 실행 기록이 없는 id는 판정이 UNKNOWN_RUN_ID로 거절한다. 아무것도 지우지 않는다.
         assertThatThrownBy(() -> wholeRollback(runner(source, target, new MemoryCheckpoint()),
-                List.of("not-the-run"), List.of(), source, true)).isInstanceOf(IllegalArgumentException.class)
+                List.of("not-the-run"), source, true)).isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("UNKNOWN_RUN_ID");
         assertThat(target.store).hasSize(before);
     }
@@ -2383,11 +2383,11 @@ class IdentityTransferRunnerTest {
         int before = target.store.size();
         IdentityTransferRunner runner = runner(source, target, new MemoryCheckpoint());
 
-        assertThatThrownBy(() -> wholeRollback(runner, List.of(), List.of(), source, true))
+        assertThatThrownBy(() -> wholeRollback(runner, List.of(), source, true))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> wholeRollback(runner, List.of(" "), List.of(), source, true))
+        assertThatThrownBy(() -> wholeRollback(runner, List.of(" "), source, true))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> wholeRollback(runner, Arrays.asList(runId, null), List.of(), source, true))
+        assertThatThrownBy(() -> wholeRollback(runner, Arrays.asList(runId, null), source, true))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(target.store).hasSize(before);
         assertThat(target.deleteCalls).isZero();
@@ -2403,7 +2403,7 @@ class IdentityTransferRunnerTest {
         target.store.put(key(annStatus), otherRun);
 
         IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("MARKER_OUTSIDE_LIST");
@@ -2419,7 +2419,7 @@ class IdentityTransferRunnerTest {
         String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())));
 
         IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(copy), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isTrue();
         assertThat(report.copyRowsExpected()).isEqualTo(1);
@@ -2437,7 +2437,7 @@ class IdentityTransferRunnerTest {
         target.store.remove(key(copy));
 
         IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(copy), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("COPY_MISSING_OR_CHANGED");
@@ -2455,7 +2455,7 @@ class IdentityTransferRunnerTest {
         target.store.put(key(copy), runtimeChanged);
 
         IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(copy), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("COPY_MISSING_OR_CHANGED");
@@ -2471,7 +2471,7 @@ class IdentityTransferRunnerTest {
         target.store.put(key(copy), copy);
 
         IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("COPY_UNLISTED");
@@ -2486,7 +2486,7 @@ class IdentityTransferRunnerTest {
         target.store.put(key(bobStatus), bobStatus.with("version", 5L));
 
         IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("ROLLBACK_INCOMPLETE");
@@ -2502,7 +2502,7 @@ class IdentityTransferRunnerTest {
         int before = target.store.size();
 
         IdentityTransferRunner.WholeRollbackReport report = wholeRollback(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(), source, false);
+                List.of(runId), source, false);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("NOT_APPLIED");
@@ -2514,11 +2514,11 @@ class IdentityTransferRunnerTest {
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();
         String runId = runIdOf(runner(source, target, new MemoryCheckpoint()).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())));
-        assertThat(wholeRollback(runner(source, target, new MemoryCheckpoint()), List.of(runId), List.of(), source, true)
+        assertThat(wholeRollback(runner(source, target, new MemoryCheckpoint()), List.of(runId), source, true)
                 .complete()).isTrue();
 
         IdentityTransferRunner.WholeRollbackReport again = wholeRollback(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(), source, true);
+                List.of(runId), source, true);
 
         assertThat(again.complete()).isTrue();
         assertThat(again.rollback().accountsTargeted()).isZero();
@@ -2534,14 +2534,14 @@ class IdentityTransferRunnerTest {
                 List.of(runId));
         target.failDeleteAt = 2;
 
-        assertThatThrownBy(() -> wholeRollback(runner(source, target, checkpoint), List.of(runId), List.of(), source, true))
+        assertThatThrownBy(() -> wholeRollback(runner(source, target, checkpoint), List.of(runId), source, true))
                 .isInstanceOf(TransferException.class);
         assertThat(checkpoint.saved).isNotNull();
         assertThat(checkpoint.saved.runIds()).containsExactly(runId);
 
         target.failDeleteAt = -1;
         IdentityTransferRunner.WholeRollbackReport rerun = wholeRollback(runner(source, target, checkpoint),
-                List.of(runId), List.of(), source, true);
+                List.of(runId), source, true);
         assertThat(rerun.complete()).isTrue();
         assertThat(checkpoint.saved).isNull();
     }
@@ -2618,7 +2618,7 @@ class IdentityTransferRunnerTest {
     private static final UUID UNRELATED = UUID.fromString("99999999-9999-4999-8999-999999999999");
 
     private static IdentityTransferRunner.WholeRollbackReport wholeOperator(IdentityTransferRunner runner,
-                                                                           List<String> ids, List<MigratedItem> copies,
+                                                                           List<String> ids,
                                                                            Snapshot source, boolean apply) {
         return runner.rollbackAllRuns(ids, firstRunCheck(storedCopies(ids)), new MemorySource(source), 2, apply, true);
     }
@@ -2644,13 +2644,13 @@ class IdentityTransferRunnerTest {
         };
 
         IdentityTransferRunner.WholeRollbackReport first = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(copy), source, true);
+                List.of(runId), source, true);
         assertThat(first.complete()).isFalse();
         assertThat(first.reasons()).contains("ACCOUNT_ITEMS_LEFT");
 
         target.afterDelete = null;
         IdentityTransferRunner.WholeRollbackReport second = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(copy), source, true);
+                List.of(runId), source, true);
         assertThat(second.complete()).isFalse();
         assertThat(second.reasons()).contains("ACCOUNT_ITEMS_LEFT");
         assertThat(target.store.values()).contains(rt);
@@ -2668,7 +2668,7 @@ class IdentityTransferRunnerTest {
         assertThat(identityOf(target, BOB)).isNotEmpty();
 
         IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(copy), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("ACCOUNT_ITEMS_LEFT");
@@ -2684,7 +2684,7 @@ class IdentityTransferRunnerTest {
                 "memory-source", target.targetIdentity(), List.of(runId));
         target.failDeleteAt = 2;
 
-        assertThatThrownBy(() -> wholeOperator(runner(source, target, checkpoint), List.of(runId), List.of(), source, true))
+        assertThatThrownBy(() -> wholeOperator(runner(source, target, checkpoint), List.of(runId), source, true))
                 .isInstanceOf(TransferException.class);
 
         assertThat(checkpoint.saved.lastAccountId()).isEmpty();
@@ -2702,7 +2702,7 @@ class IdentityTransferRunnerTest {
         checkpoint.saved = new Checkpoint(CAROL.toString(), 3L, VERSION, Map.of("READ_ACCOUNT", 3L, "WRITTEN", 3L),
                 "memory-source", target.targetIdentity(), List.of(runId));
         target.failDeleteAt = 2;
-        assertThatThrownBy(() -> wholeOperator(runner(source, target, checkpoint), List.of(runId), List.of(), source, true))
+        assertThatThrownBy(() -> wholeOperator(runner(source, target, checkpoint), List.of(runId), source, true))
                 .isInstanceOf(TransferException.class);
         target.failDeleteAt = -1;
 
@@ -2725,7 +2725,7 @@ class IdentityTransferRunnerTest {
         target.store.put(key(copy), copy.with("revokedAfter", 50L));
 
         IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(copy), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("COPY_MISSING_OR_CHANGED");
@@ -2743,7 +2743,7 @@ class IdentityTransferRunnerTest {
         target.store.put(key(copy), noRevoked);
 
         IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(copy), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("COPY_MISSING_OR_CHANGED");
@@ -2759,7 +2759,7 @@ class IdentityTransferRunnerTest {
         target.store.put(key(unrelated), unrelated);
 
         IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isTrue();
         assertThat(report.reasons()).isEmpty();
@@ -2776,7 +2776,7 @@ class IdentityTransferRunnerTest {
         checkpoint.saved = new Checkpoint("", 0L, VERSION, Map.of(), "memory-source", target.targetIdentity(),
                 List.of(first, "other-run"));
 
-        assertThatThrownBy(() -> wholeRollback(runner(source, target, checkpoint), List.of(first), List.of(), source, true))
+        assertThatThrownBy(() -> wholeRollback(runner(source, target, checkpoint), List.of(first), source, true))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(target.store).hasSize(before);
         assertThat(target.deleteCalls).isZero();
@@ -2804,12 +2804,12 @@ class IdentityTransferRunnerTest {
         MemoryCheckpoint checkpoint = new MemoryCheckpoint();
         checkpoint.saved = new Checkpoint("", 0L, VERSION, Map.of(), "memory-source", target.targetIdentity(),
                 List.of(runId));
-        assertThat(wholeOperator(runner(source, target, checkpoint), List.of(runId), List.of(), source, true).complete())
+        assertThat(wholeOperator(runner(source, target, checkpoint), List.of(runId), source, true).complete())
                 .isTrue();
         assertThat(checkpoint.saved).isNull();
 
         IdentityTransferRunner.WholeRollbackReport again = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(), source, true);
+                List.of(runId), source, true);
 
         assertThat(again.complete()).isTrue();
         assertThat(again.rollback().accountsTargeted()).isZero();
@@ -2824,7 +2824,7 @@ class IdentityTransferRunnerTest {
         String second = runner(source, target, shared).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())).report().runId();
 
         IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(first, second), List.of(), source, true);
+                List.of(first, second), source, true);
 
         assertThat(report.complete()).isTrue();
         IdentityTransferRunner.RunSummary f = report.runs().stream().filter(r -> r.runId().equals(first)).findFirst().orElseThrow();
@@ -2866,7 +2866,7 @@ class IdentityTransferRunnerTest {
         String second = runIdOf(runner(source, target, checkpoint).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of())));
 
         IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(second), List.of(), source, true);
+                List.of(second), source, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("MARKER_OUTSIDE_LIST");
@@ -2884,7 +2884,7 @@ class IdentityTransferRunnerTest {
         target.store.put(key(pending), pending);
 
         IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isTrue();
         assertThat(report.reasons()).isEmpty();
@@ -2900,7 +2900,7 @@ class IdentityTransferRunnerTest {
         target.store.put(key(pending), pending);
 
         IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("ACCOUNT_ITEMS_LEFT");
@@ -2917,7 +2917,7 @@ class IdentityTransferRunnerTest {
                 1_700_000_250_000_000L, 1_700_000_250_000_000L, 2L, null));
 
         IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(broken, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(), broken, true);
+                List.of(runId), broken, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("SOURCE_UNCONVERTIBLE");
@@ -3012,7 +3012,7 @@ class IdentityTransferRunnerTest {
         target.store.put(key(stray), stray);
 
         IdentityTransferRunner.WholeRollbackReport report = wholeOperator(runner(source, target, new MemoryCheckpoint()),
-                List.of(runId), List.of(), source, true);
+                List.of(runId), source, true);
 
         assertThat(report.complete()).isFalse();
         assertThat(report.reasons()).contains("RUN_MARKER_LEFT");
@@ -3030,7 +3030,7 @@ class IdentityTransferRunnerTest {
         MigratedItem bobStatus = target.get(Table.ACCOUNT_STATUS, BOB.toString(), null).orElseThrow();
         target.store.put(key(bobStatus), bobStatus.with("version", 5L));
         IdentityTransferRunner.WholeRollbackReport rolled = wholeOperator(runner(source, target, checkpoint),
-                List.of(runId), List.of(), source, true);
+                List.of(runId), source, true);
         assertThat(rolled.complete()).isFalse();
 
         RunResult again = runner(source, target, checkpoint).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));

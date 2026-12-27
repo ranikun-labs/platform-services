@@ -526,6 +526,80 @@ class DynamoRunStoreTest {
         assertThat(third.rollback().accountsTargeted()).isZero();
     }
 
+    /**
+     * 되돌리기가 두 번째 실행의 완료 표시만 실패한다. 표시가 일부만 남은 같은 집합은 다시 실행하면 끝까지 가고,
+     * 그 사이 쓰기 실행은 표시가 남은 체크포인트를 이어 하지 않는다(N1).
+     */
+    @Test
+    void partialRolledMarkRerunCompletesAndWriteIsRefused() {
+        Tables t = freshTables();
+        DynamoTransferTestTarget target = target(t);
+        Snapshot source = TransferTestFixtures.sample();
+        List<String> ids = new ArrayList<>();
+
+        target.failWriteAt = 2;
+        assertThatThrownBy(() -> runner(new MemorySource(source), target, store(t)).run(write(), ids::add))
+                .isInstanceOf(TransferException.class);
+        target.failWriteAt = -1;
+        runner(new MemorySource(source), target, store(t)).run(write(), ids::add);
+        assertThat(ids).hasSize(2);
+        String second = ids.get(1);
+
+        AtomicInteger markHits = new AtomicInteger();
+        Predicate<Object> secondRecord = r -> r instanceof UpdateItemRequest u
+                && ("RUN#" + second).equals(str(u.key(), "pk")) && "RECORD".equals(str(u.key(), "sk"));
+        DynamoRunStore broken = new DynamoRunStore(faulty("updateItem", secondRecord, simulated(), false, markHits),
+                t.run(), t.identity(), t.status());
+        assertThatThrownBy(() -> rollbackAll(broken, target, source, ids)).isInstanceOf(RuntimeException.class);
+        assertThat(markHits.get()).isEqualTo(1);
+        assertThat(target.scanAllItems()).isEmpty();
+
+        assertThatThrownBy(() -> runner(new MemorySource(source), target, store(t)).run(write()))
+                .isInstanceOf(RuntimeException.class).hasMessageContaining("되돌린");
+        assertThat(target.scanAllItems()).isEmpty();
+
+        IdentityTransferRunner.WholeRollbackReport again = rollbackAll(store(t), target, source, ids);
+        assertThat(again.complete()).isTrue();
+        assertThat(again.rollback().accountsTargeted()).isZero();
+        assertThat(store(t).runInfo(ids.get(0)).rollbackGroup()).isNotNull();
+        assertThat(store(t).runInfo(second).rollbackGroup()).isNotNull();
+    }
+
+    /** 잠금 보유자의 소유자, 종류, 잡은 시각을 읽는다. 해제하면 보이지 않는다(N2). */
+    @Test
+    void lockHolderShowsOwnerKindAndTimeUntilReleased() {
+        Tables t = freshTables();
+        DynamoRunStore s = store(t);
+        assertThat(s.lockHolder()).isNull();
+        s.acquireRunLock("rollback-held");
+        RunStore.LockInfo held = s.lockHolder();
+        assertThat(held.owner()).isEqualTo("rollback-held");
+        assertThat(held.kind()).isEqualTo("ROLLBACK");
+        assertThat(held.acquiredAt()).isNotBlank();
+        s.releaseRunLock("rollback-held");
+        assertThat(s.lockHolder()).isNull();
+    }
+
+    /** 되돌리기는 끝났는데 잠금 해제가 실패하면 조용히 넘기지 않고 소유자를 알린다(N2). */
+    @Test
+    void rollbackReportsWhenUnlockFailsAfterItSucceeded() {
+        Tables t = freshTables();
+        DynamoTransferTestTarget target = target(t);
+        Snapshot source = TransferTestFixtures.sample();
+        List<String> ids = new ArrayList<>();
+        runner(new MemorySource(source), target, store(t)).run(write(), ids::add);
+
+        AtomicInteger unlockHits = new AtomicInteger();
+        Predicate<Object> lockDelete = r -> r instanceof DeleteItemRequest d && "LOCK".equals(str(d.key(), "pk"));
+        DynamoRunStore broken = new DynamoRunStore(faulty("deleteItem", lockDelete, simulated(), false, unlockHits),
+                t.run(), t.identity(), t.status());
+        assertThatThrownBy(() -> rollbackAll(broken, target, source, ids))
+                .isInstanceOf(TransferException.class).hasMessageContaining("잠금 해제에 실패");
+        assertThat(unlockHits.get()).isEqualTo(1);
+        assertThat(target.scanAllItems()).isEmpty();
+        assertThat(store(t).lockHolder()).isNotNull();
+    }
+
     /** 쓰기 실행이 잠금을 쥐면 되돌리기는 지우기 전에 거절하고, 되돌리기가 쥐면 쓰기는 대상 쓰기 전에 멈춘다(MINOR-2). */
     @Test
     void writeAndRollbackRefuseEachOtherThroughTheLock() {

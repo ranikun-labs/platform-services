@@ -143,10 +143,21 @@ public final class DynamoRunStore implements RunStore {
         String writeId = UUID.randomUUID().toString();
         Map<String, AttributeValue> lock = new HashMap<>(key(LOCK_PK, LOCK_SK));
         lock.put("owner", s(owner));
+        lock.put("kind", s(owner.startsWith("rollback-") ? "ROLLBACK" : "TRANSFER"));
+        lock.put("acquiredAt", s(java.time.Instant.now().toString()));
         lock.put(WRITE_ID, s(writeId));
         PutItemRequest request = PutItemRequest.builder().tableName(table).item(lock)
                 .conditionExpression("attribute_not_exists(#pk)").expressionAttributeNames(Map.of("#pk", PK)).build();
         putOnce(request, writeId, LOCK_PK, LOCK_SK, "다른 실행이나 되돌리기가 잠금을 잡고 있다. 대상 쓰기 전에 멈춘다");
+    }
+
+    @Override
+    public LockInfo lockHolder() {
+        Map<String, AttributeValue> lock = get(LOCK_PK, LOCK_SK);
+        if (lock.isEmpty()) {
+            return null;
+        }
+        return new LockInfo(stringOrNull(lock, "owner"), stringOrNull(lock, "kind"), stringOrNull(lock, "acquiredAt"));
     }
 
     @Override
@@ -214,6 +225,10 @@ public final class DynamoRunStore implements RunStore {
 
     @Override
     public void markRolledBack(List<String> runIds, Map<String, Long> rollbackCounts) {
+        if (runIds.stream().anyMatch(id -> id == null || id.contains(","))) {
+            // 집합은 쉼표로 이어 저장하므로 쉼표가 든 id는 저장하지 않는다(NOTE j).
+            throw new IllegalArgumentException("실행 id에 쉼표가 있어 되돌림 집합을 저장하지 않는다");
+        }
         String group = String.join(",", runIds.stream().sorted().toList());
         long now = System.currentTimeMillis();
         for (String id : runIds) {
