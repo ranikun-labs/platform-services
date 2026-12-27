@@ -93,11 +93,6 @@ final class DynamoTransferTestTarget implements Target {
     }
 
     @Override
-    public List<MigratedItem> queryAccountItems(String accountId) {
-        return delegate.queryAccountItems(accountId);
-    }
-
-    @Override
     public Map<String, List<MigratedItem>> scanAccountGroups() {
         return delegate.scanAccountGroups();
     }

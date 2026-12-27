@@ -60,7 +60,6 @@ public final class IdentityTransferPorts {
          * accountId 속성을 가진 외부 계정 행(pk가 EXT#…), REVOKE_PENDING#&lt;계정 UUID&gt; 항목을 포함한다.
          * 외부 계정 행을 찾지 못하는 구현은 되돌리기를 적용하면 안 된다.
          */
-        List<MigratedItem> queryAccountItems(String accountId);
 
         /**
          * 두 테이블을 끝까지 한 번씩 읽어 계정 UUID별 묶음을 돌려준다. 계정이 여럿이면 계정마다 조회하지 말고 이것을 한 번 쓴다.
@@ -124,6 +123,10 @@ public final class IdentityTransferPorts {
     public static final class TransferException extends RuntimeException {
         public TransferException(String message) {
             super(message);
+        }
+
+        public TransferException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 }

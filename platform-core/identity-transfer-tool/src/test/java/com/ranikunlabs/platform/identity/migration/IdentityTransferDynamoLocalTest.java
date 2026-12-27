@@ -68,7 +68,7 @@ class IdentityTransferDynamoLocalTest {
         try (ServerSocket socket = new ServerSocket(0)) {
             port = socket.getLocalPort();
         }
-        server = ServerRunner.createServerFromCommandLineArgs(new String[] {"-inMemory", "-port", Integer.toString(port)});
+        server = ServerRunner.createServerFromCommandLineArgs(new String[] {"-inMemory", "-disableTelemetry", "-port", Integer.toString(port)});
         server.start();
         client = DynamoDbClient.builder()
                 .endpointOverride(URI.create("http://localhost:" + port))
@@ -698,4 +698,86 @@ class IdentityTransferDynamoLocalTest {
         assertThat(counts[0]).isEqualTo(4);
     }
 
+
+    // ---- RPL-601 F-A·F-D: 앞 되돌리기의 잔여 항목, 빈 취소 원인, 계정 두 개를 가진 항목 ----
+
+    private static CancellationReason reason(String code) {
+        return CancellationReason.builder().code(code).build();
+    }
+
+    @Test
+    void rerunAfterPartialRollbackStillFindsLeftoverOfAnAccountDeletedBeforeTheStopAndIsNotComplete() {
+        Snapshot source = TransferTestFixtures.sample(); // ANN, BOB, CAROL
+        DynamoTransferTestTarget base = freshTarget();
+        IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        String bob = TransferTestFixtures.BOB.toString();
+        boolean[] leftover = {false};
+        // ANN을 지운 뒤 K를 남긴다(K는 ANN의 UUID를 속성에만 가진다). BOB의 삭제는 SDK 예외로 끊긴다.
+        DynamoDbClient hooked = instrument(new HashMap<>(), (request, real) -> {
+            if (deletesAccount(request, bob)) {
+                throw SdkClientException.create("injected delete failure");
+            }
+            TransactWriteItemsResponse response = real.transactWriteItems(request);
+            if (!leftover[0] && deletesAccount(request, annId())) {
+                leftover[0] = true;
+                putRaw(base.identityTableName(), Map.of("pk", sv("LEFTOVER#K"), "sk", sv("K"), "ref", sv(annId())));
+            }
+            return response;
+        }, null, null);
+        DynamoIdentityTransferTarget hookedTarget = new DynamoIdentityTransferTarget(hooked,
+                base.identityTableName(), base.statusTableName());
+        assertThatThrownBy(() -> new IdentityTransferRunner(TransferTestFixtures.KEYER, new MemorySource(source),
+                hookedTarget, new MemoryCheckpoint()).rollback(run.createdItems(), true))
+                .isInstanceOf(TransferException.class)
+                .hasMessageContaining("이미 1개 계정을 지웠다")
+                .hasMessageContaining("남은 항목이 있는 계정 1개")
+                .hasMessageNotContaining(annId())
+                .hasMessageNotContaining(bob);
+        assertThat(leftover[0]).isTrue();
+
+        // 재실행: ANN은 상태 항목이 없어 표식 후보가 아니다. 그래도 원천에 있으므로 K가 잡혀 완료가 아니어야 한다.
+        IdentityTransferRunner.RecoveryReport rerun = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .rollbackRun(run.report().runId(), new MemorySource(source), 2, true);
+        assertThat(rerun.rollback().accountsWithLeftoverItems()).isEqualTo(1);
+        assertThat(rerun.rollback().complete()).isFalse();
+        assertThat(rerun.fullyRolledBack()).isFalse();
+    }
+
+    @Test
+    void zeroMarkerRollbackRunWithLeftoverItemSaysTheCountAndIsNotASuccess() {
+        Snapshot source = TransferTestFixtures.sample();
+        DynamoTransferTestTarget base = freshTarget();
+        IdentityTransferRunner.RunResult run = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        String runId = run.report().runId();
+        runner(new MemorySource(source), base, new MemoryCheckpoint()).rollback(run.createdItems(), true);
+        // 상태 항목 없이 ANN을 가리키는 항목만 남긴다. 이제 이 실행 표식 계정은 0건이다.
+        putRaw(base.identityTableName(), Map.of("pk", sv("LEFTOVER#K"), "sk", sv("K"), "ref", sv(annId())));
+        assertThatThrownBy(() -> runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .rollbackRun(runId, new MemorySource(source), 2, true))
+                .isInstanceOf(TransferException.class)
+                .hasMessageContaining("상태 항목 없이 남은 항목이 있는 원천 계정이 1개")
+                .hasMessageNotContaining(annId());
+    }
+
+    @Test
+    void itemNamingTwoAccountsIsGroupedUnderBothAccounts() {
+        DynamoTransferTestTarget base = freshTarget();
+        putRaw(base.identityTableName(), Map.of("pk", sv("LINK#shared"), "sk", sv("L"),
+                "first", sv(annId()), "second", sv(TransferTestFixtures.BOB.toString())));
+        Map<String, List<MigratedItem>> groups = base.scanAccountGroups();
+        assertThat(groups.get(annId())).hasSize(1);
+        assertThat(groups.get(TransferTestFixtures.BOB.toString())).hasSize(1);
+    }
+
+    @Test
+    void cancelReasonListThatIsEmptyOrAllNoneIsNotTreatedAsConditionFailure() {
+        assertThat(DynamoIdentityTransferTarget.onlyConditionFailures(TransactionCanceledException.builder()
+                .message("x").cancellationReasons(List.of()).build())).isFalse();
+        assertThat(DynamoIdentityTransferTarget.onlyConditionFailures(TransactionCanceledException.builder()
+                .message("x").cancellationReasons(List.of(reason("None"), reason("None"))).build())).isFalse();
+        assertThat(DynamoIdentityTransferTarget.onlyConditionFailures(TransactionCanceledException.builder()
+                .message("x").cancellationReasons(List.of(reason("None"), reason("ConditionalCheckFailed"))).build())).isTrue();
+    }
 }
