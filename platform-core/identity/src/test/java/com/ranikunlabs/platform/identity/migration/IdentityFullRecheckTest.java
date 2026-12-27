@@ -285,4 +285,91 @@ class IdentityFullRecheckTest {
         assertThat(report.findings()).containsKey("REJECTED.UNKNOWN_ENUM");
         assertThat(report.complete()).isFalse();
     }
+
+    // 계약 3.18(G-5): 대상 전용 계정은 저장된 목록과 정확히 같은 요약값일 때만 정상이다.
+    private static final UUID DAVE = UUID.fromString("44444444-4444-4444-8444-444444444444");
+    private static final UUID EVE = UUID.fromString("55555555-5555-4555-8555-555555555555");
+
+    private static final java.util.function.Function<List<MigratedItem>, String> DIGEST = items -> items.toString();
+
+    private static MemoryTarget withDaveOnly() {
+        Snapshot source = IdentityTransferRunnerTest.sample();
+        MemoryTarget target = new MemoryTarget();
+        target.store.putAll(IdentityTransferRunnerTest.cleanRunStore(source));
+        MigratedItem dave = new MigratedItem(Table.ACCOUNT_STATUS, DAVE.toString(), null,
+                Map.of("accountId", DAVE.toString(), "accountStatus", "ACTIVE", "version", 1L));
+        target.store.put(IdentityTransferRunnerTest.key(dave), dave);
+        return target;
+    }
+
+    private static RecheckReport recheckWithList(MemoryTarget target, Map<String, String> expected) {
+        return new IdentityFullRecheck(IdentityTransferRunnerTest.KEYER, new MemorySource(IdentityTransferRunnerTest.sample()), target)
+                .run(100, expected, DIGEST);
+    }
+
+    @Test
+    void aTargetOnlyAccountInTheSavedListWithTheSameDigestIsNotAFinding() {
+        MemoryTarget target = withDaveOnly();
+        String digest = DIGEST.apply(target.scanAccountGroups().get(DAVE.toString()));
+
+        RecheckReport report = recheckWithList(target, Map.of(DAVE.toString(), digest));
+
+        assertThat(report.findings()).isEmpty();
+        assertThat(report.complete()).isTrue();
+    }
+
+    @Test
+    void aTargetOnlyAccountWhoseDigestChangedIsAFinding() {
+        MemoryTarget target = withDaveOnly();
+
+        RecheckReport report = recheckWithList(target, Map.of(DAVE.toString(), "digest-saved-before"));
+
+        assertThat(report.findings()).containsExactly(Map.entry("TARGET_ONLY_CHANGED", 1L));
+        assertThat(report.complete()).isFalse();
+    }
+
+    @Test
+    void aTargetOnlyAccountNotInTheListIsAFinding() {
+        MemoryTarget target = withDaveOnly();
+
+        RecheckReport report = recheckWithList(target, Map.of());
+
+        assertThat(report.findings()).containsExactly(Map.entry("TARGET_ONLY_ACCOUNT", 1L));
+        assertThat(report.complete()).isFalse();
+    }
+
+    @Test
+    void aListedAccountThatIsNoLongerTargetOnlyIsAFinding() {
+        MemoryTarget target = new MemoryTarget();
+        target.store.putAll(IdentityTransferRunnerTest.cleanRunStore(IdentityTransferRunnerTest.sample()));
+
+        RecheckReport report = recheckWithList(target, Map.of(EVE.toString(), "digest-of-a-vanished-account"));
+
+        assertThat(report.findings()).containsExactly(Map.entry("TARGET_ONLY_MISSING", 1L));
+        assertThat(report.complete()).isFalse();
+    }
+
+    @Test
+    void aMissingListIsAFindingEvenWhenNoTargetOnlyAccountExists() {
+        MemoryTarget target = new MemoryTarget();
+        target.store.putAll(IdentityTransferRunnerTest.cleanRunStore(IdentityTransferRunnerTest.sample()));
+
+        RecheckReport report = new IdentityFullRecheck(IdentityTransferRunnerTest.KEYER,
+                new MemorySource(IdentityTransferRunnerTest.sample()), target).run(100, null, DIGEST);
+
+        assertThat(report.findings()).containsExactly(Map.entry("TARGET_ONLY_LIST_MISSING", 1L));
+        assertThat(report.complete()).isFalse();
+    }
+
+    @Test
+    void aRunMarkedTargetOnlyAccountFailsEvenWhenTheListHoldsTheSameDigest() {
+        MemoryTarget target = withDaveOnly();
+
+        RecheckReport report = new IdentityFullRecheck(IdentityTransferRunnerTest.KEYER,
+                new MemorySource(IdentityTransferRunnerTest.sample()), target)
+                .run(100, Map.of(DAVE.toString(), IdentityFullRecheck.RUN_MARKED_DIGEST), items -> IdentityFullRecheck.RUN_MARKED_DIGEST);
+
+        assertThat(report.findings()).containsExactly(Map.entry("TARGET_ONLY_RUN_MARKED", 1L));
+        assertThat(report.complete()).isFalse();
+    }
 }

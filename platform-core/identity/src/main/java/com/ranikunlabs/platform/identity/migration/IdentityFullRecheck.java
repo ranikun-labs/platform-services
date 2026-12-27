@@ -23,6 +23,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Function;
 import java.util.UUID;
 
 /**
@@ -42,6 +43,9 @@ import java.util.UUID;
  */
 public final class IdentityFullRecheck {
 
+    /** 표식이 붙은 대상 전용 계정의 요약값. 저장된 목록에는 들어갈 수 없고, 재비교에서는 항상 실패다(계약 3.18). */
+    public static final String RUN_MARKED_DIGEST = "RUN_MARKED";
+
     private final IdentityItemConverter converter;
     private final IdentityMigrationVerifier verifier;
     private final Source source;
@@ -54,8 +58,24 @@ public final class IdentityFullRecheck {
         this.target = Objects.requireNonNull(target, "target");
     }
 
-    /** 원천을 처음부터 끝까지 읽어 재비교한다. 체크포인트를 읽지도 쓰지도 않는다. */
+    /** 원천을 처음부터 끝까지 읽어 재비교한다. 체크포인트를 읽지도 쓰지도 않는다. 대상 전용 계정은 모두 실패로 센다. */
     public RecheckReport run(int pageSize) {
+        return runWith(pageSize, null, null, false);
+    }
+
+    /**
+     * 대상 전용 계정을 저장된 목록과 대조해 재비교한다(계약 3.18). 목록은 계정 번호와 요약값뿐이다.
+     * {@code expectedTargetOnly}가 null이면 목록이 없거나 깨졌거나 다른 대상의 것이다. 그러면 실패로 센다.
+     * 요약값은 {@code digester}가 계정 묶음마다 만든다. 목록에 있고 요약값이 같은 계정만 정상이다.
+     */
+    public RecheckReport run(int pageSize, Map<String, String> expectedTargetOnly,
+                             Function<List<MigratedItem>, String> digester) {
+        Objects.requireNonNull(digester, "digester");
+        return runWith(pageSize, expectedTargetOnly, digester, true);
+    }
+
+    private RecheckReport runWith(int pageSize, Map<String, String> expectedTargetOnly,
+                                  Function<List<MigratedItem>, String> digester, boolean requireList) {
         if (pageSize <= 0) {
             throw new IllegalArgumentException("pageSize must be positive");
         }
@@ -92,9 +112,36 @@ public final class IdentityFullRecheck {
         }
         // 대상 열거가 끊기면 여기서 예외다. 일부만 본 결과를 일치로 내지 않는다.
         Set<String> targetIds = IdentityTransferRunner.guarded("대상 계정 열거", target::listAccountIds);
+        if (requireList && expectedTargetOnly == null) {
+            increment(findings, "TARGET_ONLY_LIST_MISSING");
+        }
+        // 목록에 있고 지금도 대상 전용인 계정(같은 요약값이든 바뀌었든)은 여기서 한 번만 센다.
+        Set<String> seenTargetOnly = new HashSet<>();
         for (String id : targetIds) {
-            if (!sourceIds.contains(id)) {
+            if (sourceIds.contains(id)) {
+                continue;
+            }
+            String now = digester == null ? null : digester.apply(targetGroups.getOrDefault(id, List.of()));
+            seenTargetOnly.add(id);
+            // 표식이 붙은 대상 전용 계정은 목록에 같은 값이 있어도 항상 실패다(계약 3.18).
+            if (RUN_MARKED_DIGEST.equals(now)) {
+                increment(findings, "TARGET_ONLY_RUN_MARKED");
+                continue;
+            }
+            String known = expectedTargetOnly == null ? null : expectedTargetOnly.get(id);
+            if (known == null) {
                 increment(findings, "TARGET_ONLY_ACCOUNT");
+                continue;
+            }
+            if (!known.equals(now)) {
+                increment(findings, "TARGET_ONLY_CHANGED");
+            }
+        }
+        if (expectedTargetOnly != null) {
+            for (String id : expectedTargetOnly.keySet()) {
+                if (!seenTargetOnly.contains(id)) {
+                    increment(findings, "TARGET_ONLY_MISSING");
+                }
             }
         }
         Optional<SourceTotals> declaredEnd = IdentityTransferRunner.guarded("원천 총수 읽기", source::declaredTotals);

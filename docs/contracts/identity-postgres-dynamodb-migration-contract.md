@@ -280,6 +280,14 @@
 - 사본 행 세 값 비교(4.3): 표식 없는 사본 행이 원천 계정과 `version`·`accountStatus`·`devAiAccess` 중 하나라도 다르면 멈춘다(`COPY_ROW_MISMATCH`). 같으면 identity만 쓰는 경로로 간다(기존 `copyRowLoad`).
 - 적재 전 사본 목록(4.3): 원천 계정의 사본 행(표식 없음)을 다섯 값(`version`, `accountStatus`, `devAiAccess`, `revokedAfter`, `mcpRevokedAfter`)으로 담는다. 대상에만 있는 계정은 담지 않는다(3.11 참고). 이 목록을 `PreloadCheck`에 실어 `rollbackAllRuns`에 그대로 넣는다. 시험 `g4MixedCopyAndNoCopyAccountsCheckLoadAndWholeRollbackCompleteOnRealEngine`가 이 왕복을 확인한다.
 
+**새 거절 사유(RPL-565 G-5, MAJOR-1).** 사본 목록과 대상 전용 계정에 관한 두 사유다. 계정 식별자와 값은 출력하지 않는다.
+| 사유 | 나오는 곳 | 뜻 | 처리 |
+| --- | --- | --- | --- |
+| `COPY_NOT_IN_SOURCE` | `check`(사유 출력, 종료 1), `load`(사유 출력, 종료 2) | 사본 목록의 계정이 원천 계정 집합에 없다(원천에서 지워졌거나 잘못 적힘) | 쓰기 전 거절. 사본 행을 목록에 넣지 않는다 |
+| `TARGET_ONLY_IN_STAGING` | `load`(첫 적재, 목록을 쓰기 전) | 준비용 첫 적재인데 대상 전용 계정이 있다 | 쓰기 전 거절. 목록을 쓰지 않는다(종료 2) |
+- 원천에 있지만 사본 목록에서 빠진 계정: 그 계정의 대상 행은 목록 밖의 잔여 항목이 된다. 준비용 0건 검사(`STAGING_NOT_EMPTY`)가 막는다. 이 규칙은 바꾸지 않았다. 시험: `aSourceAccountLeftOutOfTheCopyListIsLeftoverAndRefusedBeforeAnyWrite`(검사 종료 1, 적재 종료 2, 두 표 그대로).
+- 적재 명령의 사유 출력: `load`는 점검이 막으면 사유 코드를 출력한다(RPL-565 G-5에서 추가). 점검 명령 `check`와 같은 사유를 보인다. 실행 중 `run(dryRun)` 경로도 같은 점검을 먼저 돌리므로 같은 사유를 낸다. 별도 `dry-run` 명령은 없다(코드 읽기 기준).
+
 **이어 하기와 점검 실행.** 준비용 0건 검사는 하지 않는다. 표식 검사는 목록 안 표식을 정상으로 본다. 목록에 있는 표식의 항목과 같은 계정의 잠금·로그인·자격 행은 이미 옮긴 것이므로 겹침으로 보지 않는다. 이 규칙은 설계 4.1의 "이어 하기와 점검 실행에는 적용하지 않는다"와 4.2의 "이미 쓴 항목이 있는 것이 정상이다"에서 끌어낸 것이다. 설계가 직접 규정한 문장이 아니므로 근거로 적는다. 체크포인트가 끝까지 읽힌 뒤 처음부터 다시 비교하는 실행도 같은 규칙을 쓴다(목록 안 표식은 정상).
 
 **계정 소속 판정(키 소속).** `accountOf`는 다음 항목을 계정에 붙인다. `ACCT#<id>`(PROFILE, CRED#, LOGINFAIL, EXT#, AUDIT#, EMAILCODE, CONSENT_TERMS# 등), `REVOKE_PENDING#<id>`, `GSESS#<id>`(세션 항목), 그리고 `accountId` 속성이 있는 항목(EMAIL#·LOGIN# 잠금 항목, RT#, GSESS_TOKEN#, EXT 역참조). 계정 번호가 없는 항목(RL#, MAILLIMIT# 등)은 소속이 없으므로 운영 점검을 막지 않는다. GSIGNUP# 재동의 대기 행은 `accountId`를 가지므로 계정 소속이다(소비한 뒤에도 TTL까지 남는다). 원천 계정의 재동의 대기 행은 `SOURCE_ACCOUNT_ITEM`으로 운영 적재를 막는다.
@@ -457,7 +465,7 @@
 |---|---|
 | 0 | 완료. check는 적재 가능 또는 4.4 첫 조건 통과, recompare는 일치, load·rollback은 완료, unlock은 풀림 |
 | 1 | 미완료(판정이 거짓). check의 판정 불가도 여기 든다 |
-| 2 | 거절: 인자, 이름, ARN, 운영 쓰기, 확인 누락, 합성 사본 목록 형식, 잠금 소유자 불일치, 실행기가 쓰기 전에 낸 거절(고정 사유 코드만 출력) |
+| 2 | 거절: 인자, 이름, ARN, 운영 쓰기, 확인 누락, 합성 사본 목록 형식, 잠금 소유자 불일치, 원천 구조·이력 불일치(`SOURCE_STRUCTURE_MISMATCH`, 원천을 여는 단계에서 읽기 전에 멈춤), 실행기가 쓰기 전에 낸 거절(고정 사유 코드만 출력) |
 | 3 | 오류: 쓰기가 시작된 뒤 실패, 원천·저장소 예외(세부는 출력하지 않음), unlock 뒤에도 잠금이 남음 |
 | 4 | 되돌리기는 완료됐으나 잠금 해제 실패(잠금 남음, 소유자 출력) |
 | 5 | 되돌리기는 미완료이고 잠금도 남음(완료라고 쓰지 않는다) |
@@ -618,7 +626,7 @@ SDK가 이 취소를 자동 재시도하는지는 `TransactionCanceledException`
 
 **적재와의 관계.** `load --env stg`도 쓰기 전에 같은 원천 서버 확인을 거친다. 원천이 Aurora 표시를 보이면 적재를 거절한다.
 
-**AWS 권한(`rehearsal-copies`).** 스테이징 계정 상태 표에 `dynamodb:PutItem`(조건 `attribute_not_exists`)과 `dynamodb:GetItem`(강한 일관성)이 필요하다. `dynamodb:DescribeTable`은 3.13과 같이 ARN 확인에 쓴다. 적재 역할이 이 표에 이미 같은 권한을 갖고 있는지는 이 저장소에서 확인하지 못했다(UNKNOWN). 검수 기록은 platform-infra 적재 역할 설정에서 이 권한들이 있다고 읽었지만, 이 저장소에서는 그 설정을 열어 확인하지 않았다. IAM 변경은 운영 세션 티켓 대상이다. `rehearsal-source`는 AWS 권한이 필요 없다.
+**AWS 권한(`rehearsal-copies`).** 스테이징 계정 상태 표에 `dynamodb:PutItem`(조건 `attribute_not_exists`)과 `dynamodb:GetItem`(강한 일관성)이 필요하다. `dynamodb:DescribeTable`은 3.13과 같이 ARN 확인에 쓴다. 적재 역할이 이 표에 이미 같은 권한을 갖고 있다는 검수 기록(3.15 권한 문단과 같은 근거, platform-infra `08f35e2b`)은 읽었지만, 이 저장소에서 그 설정을 열어 다시 확인하지 않았다(NOT_RUN). IAM 변경은 운영 세션 티켓 대상이다. `rehearsal-source`는 AWS 권한이 필요 없다.
 
 **한계와 NOT_RUN.**
 
@@ -708,3 +716,100 @@ SDK가 이 취소를 자동 재시도하는지는 `TransactionCanceledException`
 - 실제 Aurora와 실제 DynamoDB에서의 값은 NOT_RUN이다.
 - 회수 시각 사본 행의 적재·재비교·되돌리기 뒤 값 보존은 목록과 함께 적재한 시험으로 확인했다(위 문단). 실제 Aurora와 실제 DynamoDB에서는 NOT_RUN이다.
 - 출처 분리(사본 행 계정의 갱신 시각 차이)의 변이 검사는 NOT_RUN이다.
+
+### 3.18 대상 전용 계정 목록과 재비교 (RPL-565 G-5)
+
+설계 근거: `identity-migration-staging-and-backup-plan.md` §10 G-5, §4.2, §4.3, §5.2. 운영 테이블에는 회원 서비스가 만든, 원천에 없는 계정이 있을 수 있다. 전체 재비교는 그 계정 하나만 있어도 거짓 실패가 된다. 이 절은 적재 전에 그 계정들을 목록으로 남기고, 재비교가 목록과 정확히 같은 계정만 정상으로 보게 한다.
+
+**목록을 만드는 때.** 첫 적재(`load`, 진행 기록이 없을 때)의 쓰기 전이다. 순서는 다음과 같다.
+1. 적재 전 점검(`preloadCheck`)을 먼저 한다. 통과하지 못하면 목록을 쓰지 않고 쓰기 전에 거절한다.
+2. 원천 계정 번호 집합과 대상 계정 번호 집합(상태 표·대상 표 전체 읽기)을 읽는다. 대상 계정 번호 중 원천에 없는 것을 대상 전용 계정으로 한다.
+3. 대상 전용 계정마다 요약값을 만든다(아래). 실행 표식(`xferRunId`)이 붙은 계정이 하나라도 있으면 목록을 쓰지 않고 `TARGET_ONLY_RUN_MARKED`로 쓰기 전에 거절한다(방어 1).
+4. 진행 기록 표에 목록 조각을 쓴 뒤 머리 항목을 마지막에 한 번 쓴다. 머리 항목이 이미 있으면 덮어쓰지 않는다(조건부 쓰기).
+5. 머리와 조각을 다시 읽어 계정 번호·요약값 집합이 쓴 것과 같을 때만 적재를 시작한다. 같지 않으면 `TARGET_ONLY_LIST_NOT_SAVED`로 쓰기 전에 거절한다.
+- 이미 머리 항목이 있고 진행 기록(체크포인트)이 없으면(앞 시도가 목록만 남기고 멈춤), 다시 계산한 목록이 저장된 목록과 같을 때만 진행하고 다르면 `TARGET_ONLY_LIST_DIFFERS`로 거절한다.
+- 진행 기록이 있는 재개는 목록을 새로 만들지 않는다. 저장된 목록을 그대로 쓴다.
+- 준비용 첫 적재의 대상 전용 계정은 쓰기 전에 거절된다. 세 경로로 막는다. (1) 사본 목록에 없는 대상 전용 계정은 원천 밖의 잔여 항목이므로 0건 검사(`STAGING_NOT_EMPTY`)에 걸린다. (2) 사본 목록에 있는 원천 밖 계정은 `COPY_NOT_IN_SOURCE`로 거절된다(MAJOR-1 (b)). (3) 그래도 대상 전용 계정이 남으면 목록을 쓰기 전에 `TARGET_ONLY_IN_STAGING`(종료 2)으로 거절한다(MAJOR-1 (a)). 따라서 준비용에서 저장되는 목록은 항상 비어 있다. 저장 함수 수준의 시험은 한 건짜리 목록도 그대로 쓴다(함수 수준 계약). 운영 적재는 §7.2가 정해지기 전까지 거절한다.
+- 재비교 쪽 이중 방어(준비용 재비교에서 저장 목록이 비어 있지 않으면 실패로 세기)는 넣지 않았다. 저장 함수 수준 시험(`aSavedTargetOnlyListWithOneAccountMatchesTheRecheckOnTheLoadedState`)이 한 건짜리 목록에서 재비교 완료를 확인하므로 두 시험이 부딪힌다. 대신 저장 자체를 (1)~(3)으로 막는다.
+
+**저장 위치와 키(진행 기록 표 안, 실행 기록과 겹치지 않는 파티션).**
+| 항목 | 키 | 내용 |
+|---|---|---|
+| 머리 | `pk = RUN#TARGET_ONLY`, `sk = HEAD` | `targetId`(identity·account-status 표 이름), `count`(계정 수), `chunks`(조각 수), `writeId` |
+| 조각 | `pk = RUN#TARGET_ONLY`, `sk = LIST#<writeId>#nnnnnn` | `entries`: `계정 번호|요약값` 문자열 목록. 조각당 최대 `chunkSize`건(기본 100) |
+
+- 실행 ID는 UUID다. 실행 기록 파티션 `RUN#<실행 ID>`는 `TARGET_ONLY`와 같은 값이 될 수 없어 겹치지 않는다. 실행 기록을 `RUN#` 접두로 훑는 코드는 없다(실행 기록은 실행 ID를 지정해 읽는다). 목록 읽기는 `RUN#TARGET_ONLY` 파티션에서 머리의 `writeId`를 접두로 가진 조각만 읽는다.
+- `writeId`는 저장 시도마다 새 UUID다. 앞 시도가 남긴 조각은 다른 `writeId`라 읽히지 않으므로 다음 저장을 막지 않는다. 머리 항목만 조건부로 한 번 쓴다.
+- 읽을 때는 머리의 `writeId` 조각 수가 `chunks`와 맞고, `count`가 맞고, 형식이 맞고, 계정 번호가 중복되지 않고, 요약값이 `RUN_MARKED`가 아닐 때만 목록이다. 하나라도 어긋나면 목록이 없는 것으로 보고 재비교는 실패한다(fail-closed).
+- `targetId`가 지금의 대상 표 이름과 다르면 다른 대상의 목록이므로 실패한다.
+- 실행 기록 표의 키 제한: 이전 버전의 파티션 `TONLY`는 실행 기록 키 조건(`dynamodb:LeadingKeys`: `CHECKPOINT`, `LOCK`, `INDEX`, `RUN#*`) 밖이라 쓰기가 거절되어 적재가 시작되지 못했다. 키를 `RUN#TARGET_ONLY`로 바꿔 이 조건 안에 넣었다. IAM은 바꾸지 않았다.
+- 시험: 적재 흐름이 쓴 실행 기록 표의 모든 파티션 키가 `CHECKPOINT`, `LOCK`, `INDEX`, `RUN#<...>` 중 하나인지 확인한다(`everyRunStorePartitionWrittenByTheLoadFlowIsAnAllowedShape`). 요청을 가로채는 시험이 아니라 쓰기 뒤 표를 훑는 시험이다.
+
+**요약값.** 계정 하나에 속한 대상 항목(계정 묶음, `scanAccountGroups`)을 다음 정규형으로 적고, 이메일 색인 키 함수(`EmailIndexKeyer.indexKey`, HMAC, 비밀 키 사용)에 도메인 접두 `target-only-digest`를 붙여 넣는다. 결과는 값 자체를 담지 않는 요약값이며 목록에도 값은 없다.
+- 정규형: 항목마다 표 이름·키·속성 이름 순(정렬)으로 적는다. 모든 문자열은 `길이:내용`으로 적어 구분자(`|`, `=`)나 줄바꿈이 값에 있어도 다른 항목과 섞이지 않게 한다. 값 앞에는 종류 글자를 붙인다: `S` 문자열, `N` 숫자, `B` 불리언, `Z` 없음(null), `O` 그 밖(toString). 그래서 문자열 `"1"`과 숫자 `1`, 문자열 `"true"`와 불리언 `true`는 다른 요약값이 된다. 항목 줄은 정렬하고 줄 수를 앞에 적는다.
+- 시험: `theTargetOnlyDigestDoesNotCollideAcrossSeparatorsNewlinesOrValueTypes`(구분자, 줄바꿈, 종류 차이), `theTargetOnlyDigestChangesWithContentAndIsRunMarkedWhenMarked`(내용 변화, 표식).
+- 한계 1: 키 함수 이름이 이메일 색인용이므로 전용 함수보다 의미가 흐리다. 전용 함수는 identity 어댑터 변경이 필요해 이번에는 보류했다.
+- 한계 2: `O` 종류는 toString에 의존한다. 지금 항목 종류(문자열·숫자·불리언·없음)에서는 안정적이다. 바이트 배열 같은 값이 생기면 종류를 추가해야 한다.
+- **표식(`RUN_MARKED`).** 표식 속성 세 개(`xferRunId`, `xferWrittenVersion`, `xferStatusOrigin`) 중 하나라도 있으면 표식 계정이다. 실행기의 상수를 그대로 쓴다. 속성마다 시험이 있다(`aTargetOnlyAccountWithOnlyTheRunIdMarkerIsRunMarked`, `...WrittenVersionMarker...`, `...StatusOriginMarker...`). 이전 버전은 `xferRunId`만 봤다(MINOR-1).
+- **표식 정정(이전 버전).** 이전 버전은 "저장된 요약값은 HMAC이라 표식 계정과 절대 같지 않다"고 적었다. 이는 틀렸다. 표식 계정의 요약값은 저장 때와 재계산 때 모두 `RUN_MARKED`로 같아서 통과할 수 있었다. 그래서 두 방어로 막는다.
+  - 방어 1(저장 시): 표식 계정이 있으면 목록을 쓰지 않고 거절한다. 목록에 `RUN_MARKED`가 들어가는 것도 막는다.
+  - 방어 2(재비교 시): 표식 계정은 목록 값과 상관없이 항상 `TARGET_ONLY_RUN_MARKED`로 실패한다. 저장된 목록에 `RUN_MARKED`가 있으면 읽을 때 깨진 목록으로 본다(목록 없음 처리).
+  - 시험: 방어 1은 `aRunMarkedTargetOnlyAccountIsRefusedBeforeTheListIsWritten`, 방어 2는 식별자 수준 `aRunMarkedTargetOnlyAccountFailsEvenWhenTheListHoldsTheSameDigest`. 변이 검사: 방어 1을 끄면 앞 시험이, 방어 2를 끄면 뒤 시험이 실패했다(각 변이 뒤 파일을 원래 바이트로 복원해 확인했다).
+
+**재비교 판정(`recompare`, `reverse-compare`의 정방향 재비교).**
+- 목록이 없거나, 깨졌거나, 다른 대상의 것이면 `TARGET_ONLY_LIST_MISSING`으로 실패한다. 대상 전용 계정이 하나도 없어도 실패다.
+- 목록이 있으면 대상 전용 계정을 다음으로 나눈다. 계정 하나는 한 번만 센다.
+  - 표식이 붙은 계정: 목록과 상관없이 `TARGET_ONLY_RUN_MARKED`(실패).
+  - 목록의 계정이고 요약값이 같다: 정상(발견 없음).
+  - 목록에 없는 대상 전용 계정이다: `TARGET_ONLY_ACCOUNT`(실패). 늘어난 계정.
+  - 목록의 계정인데 요약값이 다르다: `TARGET_ONLY_CHANGED`(실패). 바뀐 계정.
+  - 목록의 계정인데 대상 전용이 아니다(없어졌거나 원천 계정이 됐다): `TARGET_ONLY_MISSING`(실패). 줄어든 계정.
+- 원천 계정의 누락, 값 차이, 추가 항목은 지금처럼 실패한다.
+- 한계 3: 정지 중에도 정상적으로 바뀔 수 있는 항목(예: 만료 삭제)이 있으면 그 계정은 `TARGET_ONLY_CHANGED`로 실패한다. 이 도구는 추측하지 않고 엄격하게 실패시킨다. 이 경우 사람이 확인하고 판단한다.
+- 한계 4: 요약값은 계정 묶음 안의 항목 변화만 본다. 계정 묶음 밖에 새로 생긴 항목은 `scanAccountGroups`가 계정을 묶지 못하므로 목록 비교로 잡히지 않는다(§5.2의 고아 항목 한계와 같다).
+
+**첫 적재 전 목록과 잠금(순서 분석).** 목록 저장은 적재 잠금(`LOCK`) 획득 전에 한다. 잠금은 실행기가 쓰기 직전에 잡는다. 분석 결과는 다음과 같다.
+- 두 적재가 동시에 시작되는 경우: 둘 다 목록을 계산한다. 먼저 쓴 쪽의 목록을 나중 쪽이 비교한다. 먼저 쓴 쪽이 쓰는 것은 원천 계정 복사뿐이라 목록 밖이므로 요약값이 그대로다. 그래서 나중 쪽도 목록 비교를 통과할 수 있고, 그 뒤 잠금에서 한쪽만 잡힌다(기존 잠금 규칙). 목록이 잘못 통과하는 경로는 없다. 대상 전용 계정이 바뀌면 재비교가 실패한다.
+- 목록 저장과 다른 실행의 종료가 겹치는 경우: 종료하는 실행이 쓰는 것도 원천 계정 복사뿐이라 목록 대상 밖이다. 목록이 낡아도 재비교가 실패로 닫힌다(fail-closed). 목록 저장 뒤 첫 쓰기 전에 생긴 대상 전용 계정은 쓰기 전에 거절되지 않고 재비교에서 실패한다.
+- 결론: 잘못된 목록으로 거짓 성공이 나는 경로는 찾지 못했다. 남은 한계는 위의 "쓰기 전이 아니라 재비교에서 잡힌다"이다. 잠금 안으로 목록 저장을 옮기면 이 간격도 없어지지만, 실행기 구조 변경이 필요해 이번 변경에서는 하지 않았다. 후속 후보로 남긴다.
+- 동시 적재 시험은 하지 않았다(NOT_RUN). 위 분석은 코드 읽기 기준이다.
+
+**되돌리기 뒤 재적재.** 되돌리기는 진행 기록(체크포인트)을 지우지만, 대상 전용 목록(`RUN#TARGET_ONLY`)은 건드리지 않는다(기존 규칙 유지). 그래서 되돌린 뒤 다시 `load`를 하면 진행 기록이 없으므로 첫 적재 경로를 탄다.
+- 저장된 목록과 지금 계산한 목록이 같으면 그대로 진행한다.
+- 다르면 `TARGET_ONLY_LIST_DIFFERS`로 쓰기 전에 거절한다(종료 2). 쓰인 것은 없다.
+- 운영자 조치: 거절되면 목록을 손으로 고치거나 지우지 않는다. 이 도구에는 목록을 지우는 명령이 없고, 이 저장 위치에는 삭제 권한이 없다(아래 권한). 차이의 원인(대상 전용 계정이 생겼는지, 사라졌는지, 바뀌었는지)을 확인하고 Owner에게 보고해 결정을 받는다. 목록을 새로 만드는 절차는 Owner가 승인한 방법으로만 한다. 이 변경에는 그런 명령이 없다.
+
+**되돌리기.** 전체 되돌리기가 대상 전용 계정을 건드리지 않는 기존 규칙은 그대로다. 되돌린 뒤 목록과 같은지 확인하는 읽기 단계는 이번 변경에 넣지 않았다(NOT_RUN, 구조를 바꾸지 않았다).
+
+**추가 비용(코드 읽기 기준, 측정하지 않았다).**
+- 첫 적재 한 번에 추가되는 것: 적재 전 점검이 두 번 돈다(목록 저장 전 1회, 실행기 안 1회). 원천 계정 전체 읽기 1회(`readAllSource`), 대상 계정 묶음 전체 스캔 1회(`scanAccountGroups`), 대상 계정 번호 전체 스캔 1회(`listAccountIds`, 상태 표와 대상 표), 저장 뒤 읽기 확인 1회(머리 1건과 조각 쿼리).
+- 재비교·역방향 재비교: 목록 읽기(머리 1건과 조각 쿼리 한 번 이상)가 추가된다. 기존 전체 스캔에는 변화가 없다.
+- 실제 호출 수와 시간은 측정하지 않았다(NOT_RUN).
+
+**권한.** 이 변경은 새 AWS 권한을 추가하지 않고 인프라 코드를 바꾸지 않았다. 검증한 사실은 platform-infra `08f35e2b`의 `environments/dev/identity-transfer-staging/main.tf`다.
+- 실행 기록 표의 키 조건(`dynamodb:LeadingKeys`)은 `CHECKPOINT`, `LOCK`, `INDEX`, `RUN#*`이다(줄 39, 76).
+- 쓰기·조회 허용(GetItem, PutItem, Query, UpdateItem)은 그 조건 안에 있다(줄 104, 143). 그래서 `RUN#TARGET_ONLY`의 머리·조각 쓰기와 읽기는 허용 범위다.
+- 삭제(DeleteItem)는 `LOCK`(줄 112), `LOCK`과 `CHECKPOINT`(줄 153) 조건뿐이다. 그래서 목록 항목을 지우는 권한은 없다. 이 변경은 목록을 지우는 코드를 넣지 않았다.
+- 실제 정책 시뮬레이션(`simulate-principal-policy`)은 하지 않았다(NOT_RUN). 위 내용은 파일을 읽은 결과다.
+
+**시험(완료 기준별).**
+- 기준 1(목록을 쓰기 전에 저장하고 저장 확인 뒤에만 적재): 적재 뒤 머리와 목록이 있고 대상 전용 계정은 0건이다(`theTargetOnlyListIsSavedBeforeTheFirstLoadAndHoldsNoValues`). 머리가 없으면 재비교가 실패한다(`aMissingTargetOnlyListMakesRecompareFail`). 머리가 이미 있으면 덮어쓰지 않는다(`aSavedTargetOnlyListIsNeverOverwritten`).
+- 기준 2(목록과 정확히 같으면 정상, 늘거나 줄거나 바뀌면 실패): 식별자 수준 시험 5개와 도구 수준 시험(`aTargetOnlyAccountAfterLoadMakesRecompareFail`). 저장 함수와 재비교를 실제로 잇는 시험(`aSavedTargetOnlyListWithOneAccountMatchesTheRecheckOnTheLoadedState`)이 있다.
+- 기준 3(표식 계정은 목록에 있어도 실패, 목록이 없거나 깨졌거나 다른 대상이면 실패, 원천 차이는 그대로 실패): 표식은 저장 시 방어와 재비교 방어 시험이 있다(위). 깨진 목록은 `aBrokenTargetOnlyListMakesRecompareFail`, 다른 대상은 `aTargetOnlyListOfAnotherTargetMakesRecompareFail`이다.
+- 기준 4(준비용 거절 유지, 운영 적재·되돌리기 거절 유지): 기존 시험이 그대로 통과한다.
+- 기준 5(되돌리기 기존 규칙): 기존 시험이 그대로 통과한다.
+- 조각 쓰기 식별자: `leftoverTargetOnlyChunksDoNotBlockTheNextSave`(남은 조각이 있어도 다음 저장과 재비교가 된다). 이 시험은 `writeId` 필터를 끄면 실패한다는 것을 추론으로만 확인했다(변이 검사는 하지 않았다).
+- 키 모양: `everyRunStorePartitionWrittenByTheLoadFlowIsAnAllowedShape`.
+
+**운영자가 알아야 할 고정 상태(N2, N3).**
+- N2: 목록 머리는 표마다 하나이고 지울 권한이 없다(설계상 의도). 두 경우는 같은 연습 번호로 회복되지 않는다. (가) `TARGET_ONLY_LIST_DIFFERS`가 한 번 나면 이후 적재가 계속 거절된다. (나) 목록 없이 시작된 옛 버전 체크포인트를 이어 쓰면 재비교가 계속 `TARGET_ONLY_LIST_MISSING`으로 실패한다. 둘 다 실패로 닫히므로 안전 문제는 아니다. 운영자 할 일: (가) 되돌리기 판정이 허용하는 경우 되돌리고, Owner가 승인한 새 연습 번호(표 이름이 달라짐)로 처음부터 다시 한다. (나) 옛 체크포인트를 이어 쓰지 않는다. 되돌리고 새 번호로 다시 적재한다. 어느 경우도 목록을 손으로 고치거나 지우지 않는다. 지우기 권한은 이 표에 없다.
+- N3: 요약값에는 키 식별자(`keyId#`)가 앞에 붙는다. 키를 회전하면 목록의 모든 계정이 `TARGET_ONLY_CHANGED`로 실패한다(실패로 닫힘). 운영자 할 일: 회전이 있었으면 그 목록으로 재비교하지 않는다. 같은 번호로 다시 적재하지 않고 N2의 절차를 따른다.
+- 이 절의 키 변경(`TONLY` → `RUN#TARGET_ONLY`)으로 이전 버전이 만든 목록은 같은 번호에 남지 않는다. 이전 버전으로 시작한 연습 번호는 N2(나)와 같이 다룬다.
+
+**변이 검사 결과(이번 라운드, 파일은 원래 바이트로 복원 확인).**
+- (b) `COPY_NOT_IN_SOURCE` 끄기: 실패 확인(aCopyListNamingAnAccountOutsideTheSourceIsRefusedBeforeAnyWrite). 파일 원래 바이트로 복원 확인.
+- (a) 준비용 거절 본문 끄기: 실패 확인(aStagingFirstLoadWithATargetOnlyAccountIsRefusedBeforeTheListIsWritten). 복원 확인.
+- (a) 준비용 거절 호출 제거: 잡히지 않음(NOT_DETECTED). 전체 DynamoLocal 시험 클래스가 모두 통과했다. 이유: 이 상황은 (b)와 0건 검사가 먼저 막으므로 도구 수준에서 (a)만 단독으로 일어나지 않는다. 함수 단위 시험은 본문만 본다. 후속 후보: 목록 쓰기 함수에 준비용 여부를 넘겨 호출 자체를 시험한다(미구현).
+- 조각 writeId 필터 끄기: 실패 확인(leftoverTargetOnlyChunksDoNotBlockTheNextSave). 복원 확인.
+
+**결과 표기.** 이 절의 시험 개수와 변이 검사 결과는 구현 보고(작업 보고와 PR 본문)에 적는다. 이 계약에는 실제 실행 결과를 적지 않는다.
