@@ -129,6 +129,11 @@ public final class IdentityTransferOperator {
 
         EmailIndexKeyer keyer();
 
+        /** 상태 테이블 쓰기 속도 상한(RPL-565 write pace). 운영·준비용 접점은 실제 시계를 쓴다. 시험은 끈 상태로 바꾼다. */
+        default StatusWritePacer pacer() {
+            return StatusWritePacer.realTime();
+        }
+
         /** 준비용 원천 접속 값(준비용 원천 만들기와 사본 행 넣기). 운영 접점은 환경 값에서 읽는다. */
         default RehearsalSourceGuard.Endpoint sourceEndpoint() {
             throw new Refused("준비용 원천 접속 값이 없다");
@@ -524,14 +529,15 @@ public final class IdentityTransferOperator {
                                 "체크포인트가 있는 재개에는 합성 사본 목록을 줄 수 없다");
                     }
                     if (store.load().isEmpty()) {
-                        // 계약 3.17: 첫 적재의 쓰기 전에 적재 전 점검을 통과하고, 대상 전용 계정 목록을 저장해 확인한 뒤에만 쓴다.
-                        PreloadCheck pre = runner(keyer, source, dynamo, names, store).preloadCheck(PreloadKind.STAGING, req.syntheticCopies());
+                        // 계약 3.18: 첫 적재의 쓰기 전에 적재 전 점검을 통과하고, 대상 전용 계정 목록을 저장해 확인한 뒤에만 쓴다.
+                        PreloadCheck pre = runner(keyer, source, dynamo, names, store, deps.pacer())
+                                .preloadCheck(PreloadKind.STAGING, req.syntheticCopies());
                         if (!pre.report().clear()) {
                             throw new RefusalBeforeWrite("PRELOAD_CHECK_FAILED", "적재 전 점검 실패: " + String.join(", ", pre.report().reasons()));
                         }
                         saveTargetOnlyListBeforeLoad(names, dynamo, deps, store, keyer);
                     }
-                    RunResult result = runner(keyer, source, dynamo, names, store).run(
+                    RunResult result = runner(keyer, source, dynamo, names, store, deps.pacer()).run(
                             Options.write(TOOL_VERSION, PreloadKind.STAGING, req.syntheticCopies()),
                             id -> out.println("실행 ID: " + id));
                     return report(result, out, "적재");
@@ -546,7 +552,7 @@ public final class IdentityTransferOperator {
                     List<MigratedItem> copies = copiesOf(store, req.runIds());
                     PreloadCheck check = new PreloadCheck(new PreloadCheckReport(false, 0L, 0L, 0L, 0L, 0L, 0L,
                             0L, 0L, 0L, 0L, 0L, 0L, 0L, List.of()), copies, true);
-                    WholeRollbackReport report = runner(keyer, source, dynamo, names, store)
+                    WholeRollbackReport report = runner(keyer, source, dynamo, names, store, deps.pacer())
                             .rollbackAllRuns(req.runIds(), check, source, IdentityTransferRunner.DEFAULT_PAGE_SIZE, true, false);
                     out.println("되돌리기 " + (report.complete() ? "완료" : "미완료") + ": 실행 " + report.runIdCount()
                             + "개, 지운 계정 " + report.rollback().accountsTargeted() + "건");
@@ -642,7 +648,7 @@ public final class IdentityTransferOperator {
             EmailIndexKeyer keyer = deps.keyer();
             Source source = deps.openSource();
             try {
-                PreloadCheck check = runner(keyer, source, dynamo, names, store).preloadCheck(kind, req.syntheticCopies());
+                PreloadCheck check = runner(keyer, source, dynamo, names, store, deps.pacer()).preloadCheck(kind, req.syntheticCopies());
                 boolean clear = check.report().clear();
                 List<String> reasons = check.report().reasons();
                 if (!clear) {
@@ -663,7 +669,7 @@ public final class IdentityTransferOperator {
             EmailIndexKeyer keyer = deps.keyer();
             Source source = deps.openSource();
             try {
-                RunResult result = runner(keyer, source, dynamo, names, store).run(Options.dryRun(TOOL_VERSION));
+                RunResult result = runner(keyer, source, dynamo, names, store, deps.pacer()).run(Options.dryRun(TOOL_VERSION));
                 boolean first = result.report().switchable();
                 j.println(first
                         ? "전환 판정: 4.4 첫 조건 통과(전체 재비교 recompare가 더 필요하다)"
@@ -726,9 +732,11 @@ public final class IdentityTransferOperator {
     }
 
     private static IdentityTransferRunner runner(EmailIndexKeyer keyer, Source source, DynamoDbClient dynamo, Names names,
-                                                 DynamoRunStore store) {
+                                                 DynamoRunStore store, StatusWritePacer pacer) {
         DynamoIdentityTransferTarget target = new DynamoIdentityTransferTarget(dynamo, names.identity(), names.accountStatus());
-        return new IdentityTransferRunner(keyer, source, target, store);
+        // 상태 테이블 쓰기·삭제 앞에만 속도 예약을 넣는다. 읽기와 결과는 그대로 위임한다(RPL-565 write pace).
+        IdentityTransferPorts.Target paced = new PacedIdentityTransferTarget(target, pacer);
+        return new IdentityTransferRunner(keyer, source, paced, store);
     }
 
     /** 실제 실행 접점. 자격 증명은 기본 체인을 쓰고, 접속 정보는 환경 변수에서 읽어 출력하지 않는다. */
@@ -833,8 +841,11 @@ public final class IdentityTransferOperator {
         }
         int written = 0;
         int same = 0;
+        StatusWritePacer pacer = deps.pacer();
         for (MigratedItem item : copies) {
             Map<String, AttributeValue> row = DynamoIdentityTransferTarget.statusRowOf(item);
+            // PutItem도 상태 테이블 쓰기다. 같은 간격을 쓴다(RPL-565 write pace).
+            pacer.reserve(1);
             try {
                 dynamo.putItem(PutItemRequest.builder().tableName(names.accountStatus()).item(row)
                         .conditionExpression("attribute_not_exists(#k)").expressionAttributeNames(Map.of("#k", "accountId"))
@@ -983,12 +994,12 @@ public final class IdentityTransferOperator {
     }
 
     /** 원천 계정 전부를 읽는다. 커서가 줄지 않으면 예외다(끝없는 읽기 방지). */
-    /** 실행 표식 속성(계약 3.17). 표식이 있는 대상 전용 계정은 요약값이 고정 문자열이라 목록과 같을 수 없다. */
+    /** 실행 표식 속성(계약 3.18). 표식이 있는 대상 전용 계정은 요약값이 고정 문자열이라 목록과 같을 수 없다. */
     static final String RUN_MARK_ATTR = "xferRunId";
     private static final String RUN_MARKED_DIGEST = "RUN_MARKED";
 
     /**
-     * 대상 전용 계정 하나의 요약값(계약 3.17). 계정 묶음을 표 이름·키·속성 순으로 정렬한 정규형을 만들고,
+     * 대상 전용 계정 하나의 요약값(계약 3.18). 계정 묶음을 표 이름·키·속성 순으로 정렬한 정규형을 만들고,
      * 이메일 색인 키 함수(HMAC, 비밀 키 사용)에 도메인 접두를 붙여 넣는다. 값 자체는 목록에 남지 않는다.
      */
     static String targetOnlyDigest(EmailIndexKeyer keyer, List<MigratedItem> items) {
@@ -1025,7 +1036,7 @@ public final class IdentityTransferOperator {
     }
 
     /**
-     * 첫 적재 전에 대상 전용 계정 목록을 만들어 보호된 저장소에 쓴다(계약 3.17). 저장을 확인하지 못하면 적재를 시작하지 않는다.
+     * 첫 적재 전에 대상 전용 계정 목록을 만들어 보호된 저장소에 쓴다(계약 3.18). 저장을 확인하지 못하면 적재를 시작하지 않는다.
      * 목록이 이미 있으면 다시 계산한 목록과 같을 때만 진행한다(앞 시도가 목록만 남기고 멈춘 경우).
      */
     private static void saveTargetOnlyListBeforeLoad(Names names, DynamoDbClient dynamo, Deps deps, DynamoRunStore store,

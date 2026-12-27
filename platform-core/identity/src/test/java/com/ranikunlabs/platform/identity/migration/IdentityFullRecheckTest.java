@@ -286,7 +286,7 @@ class IdentityFullRecheckTest {
         assertThat(report.complete()).isFalse();
     }
 
-    // 계약 3.17(G-5): 대상 전용 계정은 저장된 목록과 정확히 같은 요약값일 때만 정상이다.
+    // 계약 3.18(G-5): 대상 전용 계정은 저장된 목록과 정확히 같은 요약값일 때만 정상이다.
     private static final UUID DAVE = UUID.fromString("44444444-4444-4444-8444-444444444444");
     private static final UUID EVE = UUID.fromString("55555555-5555-4555-8555-555555555555");
 

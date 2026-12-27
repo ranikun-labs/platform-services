@@ -137,6 +137,10 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
 
         @Override
+        public StatusWritePacer pacer() {
+            return StatusWritePacer.unpaced();
+        }
+
         public EmailIndexKeyer keyer() {
             return TransferTestFixtures.KEYER;
         }
@@ -883,6 +887,10 @@ class IdentityTransferOperatorDynamoLocalTest {
             }
 
             @Override
+            public StatusWritePacer pacer() {
+                return StatusWritePacer.unpaced();
+            }
+
             public EmailIndexKeyer keyer() {
                 return real.keyer();
             }
@@ -969,6 +977,10 @@ class IdentityTransferOperatorDynamoLocalTest {
             }
 
             @Override
+            public StatusWritePacer pacer() {
+                return StatusWritePacer.unpaced();
+            }
+
             public EmailIndexKeyer keyer() {
                 keyerCalls.incrementAndGet();
                 return real.keyer();
@@ -1020,6 +1032,10 @@ class IdentityTransferOperatorDynamoLocalTest {
             }
 
             @Override
+            public StatusWritePacer pacer() {
+                return StatusWritePacer.unpaced();
+            }
+
             public EmailIndexKeyer keyer() {
                 return real.keyer();
             }
@@ -1288,6 +1304,10 @@ class IdentityTransferOperatorDynamoLocalTest {
             }
 
             @Override
+            public StatusWritePacer pacer() {
+                return StatusWritePacer.unpaced();
+            }
+
             public EmailIndexKeyer keyer() {
                 return TransferTestFixtures.KEYER;
             }
@@ -2151,7 +2171,7 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
     }
 
-    /** 계약 3.17 G-5 재현: 적재가 끝난 대상에 원천에 없는 계정이 생기면 재비교는 실패하고 그 계정을 한 건으로 센다. */
+    /** 계약 3.18 G-5 재현: 적재가 끝난 대상에 원천에 없는 계정이 생기면 재비교는 실패하고 그 계정을 한 건으로 센다. */
     @Test
     void aTargetOnlyAccountAfterLoadMakesRecompareFail() throws Exception {
         String rehearsal = "112";
@@ -2173,7 +2193,7 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
     }
 
-    /** 계약 3.17: 첫 적재의 쓰기 전에 목록 머리가 저장되고, 저장된 목록은 계정 번호와 요약값만 담는다. */
+    /** 계약 3.18: 첫 적재의 쓰기 전에 목록 머리가 저장되고, 저장된 목록은 계정 번호와 요약값만 담는다. */
     @Test
     void theTargetOnlyListIsSavedBeforeTheFirstLoadAndHoldsNoValues() throws Exception {
         String rehearsal = "113";
@@ -2194,7 +2214,7 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
     }
 
-    /** 계약 3.17: 목록 머리가 없으면 대상 전용 계정이 없어도 재비교는 실패한다. */
+    /** 계약 3.18: 목록 머리가 없으면 대상 전용 계정이 없어도 재비교는 실패한다. */
     @Test
     void aMissingTargetOnlyListMakesRecompareFail() throws Exception {
         String rehearsal = "114";
@@ -2214,7 +2234,7 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
     }
 
-    /** 계약 3.17: 건수가 머리와 다른 깨진 목록은 없는 것으로 보고 재비교는 실패한다. */
+    /** 계약 3.18: 건수가 머리와 다른 깨진 목록은 없는 것으로 보고 재비교는 실패한다. */
     @Test
     void aBrokenTargetOnlyListMakesRecompareFail() throws Exception {
         String rehearsal = "115";
@@ -2232,7 +2252,7 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
     }
 
-    /** 계약 3.17: 다른 대상의 목록은 정상으로 분류하지 않는다. */
+    /** 계약 3.18: 다른 대상의 목록은 정상으로 분류하지 않는다. */
     @Test
     void aTargetOnlyListOfAnotherTargetMakesRecompareFail() throws Exception {
         String rehearsal = "116";
@@ -2250,7 +2270,7 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
     }
 
-    /** 계약 3.17: 저장된 목록은 덮어쓰지 않는다. */
+    /** 계약 3.18: 저장된 목록은 덮어쓰지 않는다. */
     @Test
     void aSavedTargetOnlyListIsNeverOverwritten() throws Exception {
         String rehearsal = "117";
@@ -2272,7 +2292,7 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
     }
 
-    /** 계약 3.17: 요약값은 내용이 바뀌면 달라지고, 실행 표식이 붙으면 고정 문자열이다. */
+    /** 계약 3.18: 요약값은 내용이 바뀌면 달라지고, 실행 표식이 붙으면 고정 문자열이다. */
     @Test
     void theTargetOnlyDigestChangesWithContentAndIsRunMarkedWhenMarked() {
         var keyer = new com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer() {

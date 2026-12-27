@@ -322,7 +322,7 @@ public final class DynamoRunStore implements RunStore {
         return Optional.of(List.copyOf(copies));
     }
 
-    /** 대상 전용 계정 목록 머리(계약 3.17). 목록을 읽을 때 이 항목이 있어야 목록이 있는 것이다. */
+    /** 대상 전용 계정 목록 머리(계약 3.18). 목록을 읽을 때 이 항목이 있어야 목록이 있는 것이다. */
     private static final String TONLY_PK = "TONLY";
     private static final String TONLY_HEAD_SK = "HEAD";
     private static final String TONLY_LIST_PREFIX = "LIST#";
