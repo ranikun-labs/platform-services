@@ -52,8 +52,16 @@ public final class IdentityFullRecheck {
     private final TargetReader target;
 
     public IdentityFullRecheck(EmailIndexKeyer emailKeyer, Source source, TargetReader target) {
-        this.converter = new IdentityItemConverter(Objects.requireNonNull(emailKeyer, "emailKeyer"));
-        this.verifier = new IdentityMigrationVerifier(emailKeyer);
+        this(emailKeyer, source, target, IdentityFinanceEntitlement.UNKNOWN_SOURCE);
+    }
+
+    /** 회수 목록을 주입하는 재비교. 이관 실행에 쓴 입력과 같은 입력을 넣어야 거짓 실패가 나지 않는다. */
+    public IdentityFullRecheck(EmailIndexKeyer emailKeyer, Source source, TargetReader target,
+                               IdentityFinanceEntitlement.RevocationSource revocations) {
+        IdentityFinanceEntitlement.RevocationSource once = IdentityFinanceEntitlement.once(
+                Objects.requireNonNull(revocations, "revocations"));
+        this.converter = new IdentityItemConverter(Objects.requireNonNull(emailKeyer, "emailKeyer"), once);
+        this.verifier = new IdentityMigrationVerifier(emailKeyer, once);
         this.source = Objects.requireNonNull(source, "source");
         this.target = Objects.requireNonNull(target, "target");
     }

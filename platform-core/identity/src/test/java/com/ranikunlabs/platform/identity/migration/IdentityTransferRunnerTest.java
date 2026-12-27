@@ -967,6 +967,37 @@ class IdentityTransferRunnerTest {
     }
 
     @Test
+    void rr10_financeEntitlementItemCountsTowardTheGroupLimitAtTheBoundary() {
+        Snapshot base = sample();
+        List<IdentityMigrationModel.ExternalRow> rows = new java.util.ArrayList<>(base.externals());
+        rows.add(new IdentityMigrationModel.ExternalRow(ANN, IdentityFinanceEntitlement.PROVIDER, ANN.toString(), 1_700_000_300_500_000L));
+        Snapshot source = new Snapshot(base.accounts(), base.credentials(), rows);
+        IdentityFinanceEntitlement.RevocationSource complete = () -> IdentityFinanceEntitlement.RevocationList.complete(java.util.Map.of());
+
+        RunResult clean = new IdentityTransferRunner(KEYER, new MemorySource(source), new MemoryTarget(), new MemoryCheckpoint(),
+                IdentityTransferRunner.DEFAULT_MAX_GROUP_ITEMS, complete)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+        int annSize = (int) clean.createdItems().stream()
+                .filter(i -> IdentityTransferRunner.accountOf(i).equals(ANN.toString())).count();
+        assertThat(clean.createdItems()).anyMatch(i -> ENT_SK_FOR_TEST.equals(i.sk()) && IdentityTransferRunner.accountOf(i).equals(ANN.toString()));
+
+        // 자격 항목이 묶음 항목 수에 들어간다. 상한이 같으면 쓰고, 한 칸 작으면 그 계정만 GROUP_TOO_LARGE로 격리한다.
+        MemoryTarget atLimit = new MemoryTarget();
+        RunResult ok = new IdentityTransferRunner(KEYER, new MemorySource(source), atLimit, new MemoryCheckpoint(), annSize, complete)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+        assertThat(outcomeOf(ok, ANN)).isEqualTo(Outcome.WRITTEN);
+
+        MemoryTarget over = new MemoryTarget();
+        RunResult limited = new IdentityTransferRunner(KEYER, new MemorySource(source), over, new MemoryCheckpoint(), annSize - 1, complete)
+                .run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
+        assertThat(outcomeOf(limited, ANN)).isEqualTo(Outcome.REJECTED);
+        assertThat(reasonsOf(limited, ANN)).containsExactly("GROUP_TOO_LARGE");
+        assertThat(over.store.values().stream().noneMatch(i -> MemoryTarget.owns(i, ANN.toString()))).isTrue();
+    }
+
+    private static final String ENT_SK_FOR_TEST = "ENT#FINANCE_HARNESS";
+
+    @Test
     void rr9_accountWithoutMarkerIsSkippedNotDeleted() {
         Snapshot source = sample();
         MemoryTarget target = new MemoryTarget();

@@ -134,8 +134,8 @@ public final class IdentityMigrationModel {
         FINANCE_SUBJECT_MISMATCH,
         /** 한 계정에 Finance 자격 행이 둘 이상이다. */
         FINANCE_DUPLICATE,
-        /** 역변환에서 회수된 Finance 자격을 만났다. 되살리지 않고 계정을 제외한다. */
-        FINANCE_REVOKED_NOT_RESTORED
+        /** 회수된 Finance 자격 항목의 형식이 틀리다(회수 시각 없음, 알 수 없는 state 등). 이 계정은 역변환에서 제외한다. */
+        FINANCE_ENTITLEMENT_MALFORMED
     }
 
     /**

@@ -2,6 +2,8 @@ package com.ranikunlabs.platform.identity.migration;
 
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
+import com.ranikunlabs.platform.identity.migration.IdentityFinanceEntitlement.Answer;
+import com.ranikunlabs.platform.identity.migration.IdentityFinanceEntitlement.RevocationList;
 import com.ranikunlabs.platform.identity.migration.IdentityFinanceEntitlement.RevocationSource;
 import com.ranikunlabs.platform.identity.migration.IdentityFinanceEntitlement.Verdict;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.AccountRow;
@@ -91,11 +93,13 @@ public final class IdentityItemConverter {
             }
         }
 
+        // 회수 목록은 이 변환 호출에서 한 번만 읽는다. 계정 답은 모두 이 한 목록에서 나온다.
+        RevocationList list = financeRows.isEmpty() ? null : revocations.read();
         for (AccountRow account : source.accounts()) {
             List<ExternalRow> finance = financeRows.getOrDefault(account.id(), List.of());
-            Verdict verdict = finance.isEmpty() ? null : verdictOf(account.id());
+            Answer answer = finance.isEmpty() ? null : list.answerFor(account.id());
             List<Issue> own = validateAccount(account, credentials.get(account.id()));
-            own.addAll(validateFinance(account.id(), finance, verdict));
+            own.addAll(validateFinance(account.id(), finance, answer));
             if (!own.isEmpty()) {
                 issues.addAll(own);
                 rejected.add(account.id());
@@ -104,7 +108,7 @@ public final class IdentityItemConverter {
             String email = DevAiEmail.normalize(account.primaryEmail()).orElseThrow();
             items.addAll(accountItems(account, credentials.get(account.id()), email));
             if (!finance.isEmpty()) {
-                items.add(financeItem(account.id(), finance.get(0), verdict));
+                items.add(financeItem(account.id(), finance.get(0), answer));
             }
             accepted.add(account.id());
         }
@@ -196,17 +200,11 @@ public final class IdentityItemConverter {
         return out;
     }
 
-    /** 판정 입력이 null을 돌려주면 모름으로 본다(fail-closed). */
-    private Verdict verdictOf(UUID accountId) {
-        Verdict verdict = revocations.verdictFor(accountId);
-        return verdict == null ? Verdict.UNKNOWN : verdict;
-    }
-
     /**
      * Finance 자격 행 하나를 판정한다. 행이 둘 이상이거나, 주소가 계정 UUID와 다르거나, 판정이 모름이면 계정을 거부한다.
      * 계정 전체를 거부하는 이유: 자격만 빼고 옮기면 계정이 자격 없이 완성된 것처럼 보인다.
      */
-    private static List<Issue> validateFinance(UUID accountId, List<ExternalRow> rows, Verdict verdict) {
+    private static List<Issue> validateFinance(UUID accountId, List<ExternalRow> rows, Answer answer) {
         List<Issue> out = new ArrayList<>();
         if (rows.isEmpty()) {
             return out;
@@ -219,19 +217,26 @@ public final class IdentityItemConverter {
         if (!id.equals(rows.get(0).providerSubject())) {
             out.add(Issue.of(Code.FINANCE_SUBJECT_MISMATCH, "provider_subject", id));
         }
-        if (IdentityFinanceEntitlement.stateOf(verdict) == null) {
+        if (answer.verdict() == Verdict.UNKNOWN) {
             out.add(Issue.of(Code.FINANCE_REVOCATION_UNKNOWN, IdentityFinanceEntitlement.SK, id));
         }
         return out;
     }
 
-    /** 자격 항목 하나. 계정 키 아래 정렬 키 {@code ENT#FINANCE_HARNESS}에 쓴다(회원 서비스 읽기 코드와 같다). */
-    private static MigratedItem financeItem(UUID accountId, ExternalRow row, Verdict verdict) {
-        return new MigratedItem(Table.IDENTITY, "ACCT#" + id(accountId), IdentityFinanceEntitlement.SK, Map.of(
-                IdentityFinanceEntitlement.STATE, IdentityFinanceEntitlement.stateOf(verdict),
-                IdentityFinanceEntitlement.GRANTED_AT, floorSeconds(row.createdAtMicros()),
-                IdentityFinanceEntitlement.GRANTED_AT_MICROS, row.createdAtMicros(),
-                IdentityFinanceEntitlement.SOURCE_ATTRIBUTE, IdentityFinanceEntitlement.SOURCE));
+    /**
+     * 자격 항목 하나. 계정 키 아래 정렬 키 {@code ENT#FINANCE_HARNESS}에 쓴다(회원 서비스 읽기 코드와 같다).
+     * {@code REVOKED}일 때만 회수 시각을 쓴다. {@code GRANTED}에는 회수 시각 속성을 두지 않는다(명세 §1.2b).
+     */
+    private static MigratedItem financeItem(UUID accountId, ExternalRow row, Answer answer) {
+        Map<String, Object> attributes = new HashMap<>();
+        attributes.put(IdentityFinanceEntitlement.STATE, IdentityFinanceEntitlement.stateOf(answer.verdict()));
+        attributes.put(IdentityFinanceEntitlement.GRANTED_AT, floorSeconds(row.createdAtMicros()));
+        attributes.put(IdentityFinanceEntitlement.GRANTED_AT_MICROS, row.createdAtMicros());
+        attributes.put(IdentityFinanceEntitlement.SOURCE_ATTRIBUTE, IdentityFinanceEntitlement.SOURCE);
+        if (answer.verdict() == Verdict.REVOKED) {
+            attributes.put(IdentityFinanceEntitlement.REVOKED_AT, answer.revokedAtEpochSeconds());
+        }
+        return new MigratedItem(Table.IDENTITY, "ACCT#" + id(accountId), IdentityFinanceEntitlement.SK, attributes);
     }
 
     private List<MigratedItem> accountItems(AccountRow account, CredentialRow credential, String email) {

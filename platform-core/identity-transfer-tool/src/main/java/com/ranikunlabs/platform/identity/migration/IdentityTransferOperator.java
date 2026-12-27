@@ -942,7 +942,8 @@ public final class IdentityTransferOperator {
         List<MigratedItem> targetItems = target.scanAllItems();
         Snapshot source = readAllSource(deps);
         IdentityReverseItemConverter.ReverseResult reversed = new IdentityReverseItemConverter().reverse(targetItems);
-        ReverseComparison.Counts c = ReverseComparison.compare(source, reversed.snapshot(), copyOriginAccounts(targetItems));
+        ReverseComparison.Counts c = ReverseComparison.compare(source, reversed.snapshot(), copyOriginAccounts(targetItems),
+                reversed.revokedFinance());
         IdentityFullRecheck.RecheckReport recheck;
         Source forwardSource = deps.openSource();
         try {
@@ -964,6 +965,7 @@ public final class IdentityTransferOperator {
         out.println("빠진 행 " + c.missing() + "건, 남는 행 " + c.extra() + "건");
         out.println("값 차이 " + c.fieldDiffTotal() + "건: " + c.fieldDiffs());
         out.println("자격 증명 차이 " + c.credentialDiffs() + "건, 외부 계정 차이 " + c.externalDiffs() + "건");
+        out.println("회수로 빠진 Finance 자격 " + c.revokedFinanceOmitted() + "건(일치로 세지 않는다)");
         out.println("사본 행 계정의 갱신 시각 차이 " + c.copyUpdatedAtDiffs() + "건(따로 센다. 설계가 판정 규칙을 정하기 전이라 일치로 보지 않는다)");
         out.println("역변환 문제 " + (issueCounts.isEmpty() ? "없음" : issueCounts.toString()));
         out.println("되살리지 못하는 것: 이메일 대소문자 원문, 마이크로초 보조 속성이 없는 시각(초 단위로 읽힌다)");

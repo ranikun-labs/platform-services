@@ -5,6 +5,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Accoun
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.CredentialRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ExternalRow;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Snapshot;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -28,7 +29,8 @@ public final class ReverseComparison {
 
     /** 비교 결과 건수. {@link #fieldDiffs}의 키는 사람이 읽는 항목 이름이다. */
     public record Counts(int sourceAccounts, int targetAccounts, int missing, int extra,
-                         Map<String, Integer> fieldDiffs, int copyUpdatedAtDiffs, int credentialDiffs, int externalDiffs) {
+                         Map<String, Integer> fieldDiffs, int copyUpdatedAtDiffs, int credentialDiffs, int externalDiffs,
+                         int revokedFinanceOmitted) {
         public Counts {
             fieldDiffs = Map.copyOf(fieldDiffs);
         }
@@ -37,10 +39,13 @@ public final class ReverseComparison {
             return fieldDiffs.values().stream().mapToInt(Integer::intValue).sum();
         }
 
-        /** 빠진 행·남는 행·값·자격 증명·외부 계정·갱신 시각 차이가 모두 0이면 참이다. */
+        /**
+         * 빠진 행·남는 행·값·자격 증명·외부 계정·갱신 시각 차이와 회수로 빠진 Finance 자격이 모두 0이면 참이다.
+         * 회수로 빠진 자격은 일치로도 데이터 누락으로도 세지 않는다. 엄격한 쪽으로 불일치 취급한다(계약 §3.19).
+         */
         public boolean clean() {
             return missing == 0 && extra == 0 && fieldDiffTotal() == 0 && copyUpdatedAtDiffs == 0
-                    && credentialDiffs == 0 && externalDiffs == 0;
+                    && credentialDiffs == 0 && externalDiffs == 0 && revokedFinanceOmitted == 0;
         }
     }
 
@@ -49,6 +54,23 @@ public final class ReverseComparison {
      *                     그 밖의 계정의 갱신 시각 차이는 일반 값 차이("갱신 시각")로 센다.
      */
     public static Counts compare(Snapshot source, Snapshot target, Set<UUID> copyAccounts) {
+        return compare(source, target, copyAccounts, Set.of());
+    }
+
+    /**
+     * @param revokedFinance 역변환이 회수된 Finance 자격으로 보고한 계정. 이 계정의 원천 Finance 행은 대상에 없는 것이 정상이므로
+     *                       "회수로 빠짐"으로 따로 센다.
+     */
+    public static Counts compare(Snapshot source, Snapshot target, Set<UUID> copyAccounts, Set<UUID> revokedFinance) {
+        int revokedOmitted = 0;
+        List<ExternalRow> sourceExternals = new ArrayList<>();
+        for (ExternalRow row : source.externals()) {
+            if (IdentityFinanceEntitlement.PROVIDER.equals(row.provider()) && revokedFinance.contains(row.accountId())) {
+                revokedOmitted++;
+            } else {
+                sourceExternals.add(row);
+            }
+        }
         Map<UUID, AccountRow> src = new HashMap<>();
         for (AccountRow a : source.accounts()) {
             src.put(a.id(), a);
@@ -90,8 +112,9 @@ public final class ReverseComparison {
             }
         }
         int credentialDiffs = credentialDiffs(source.credentials(), target.credentials());
-        int externalDiffs = externalDiffs(source.externals(), target.externals());
-        return new Counts(src.size(), tgt.size(), missing, extra, fields, copyUpdated, credentialDiffs, externalDiffs);
+        int externalDiffs = externalDiffs(sourceExternals, target.externals());
+        return new Counts(src.size(), tgt.size(), missing, extra, fields, copyUpdated, credentialDiffs, externalDiffs,
+                revokedOmitted);
     }
 
     private static void bump(Map<String, Integer> fields, String name, boolean differs) {
