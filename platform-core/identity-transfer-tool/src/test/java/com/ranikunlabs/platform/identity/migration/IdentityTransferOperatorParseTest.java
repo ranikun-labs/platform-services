@@ -38,6 +38,10 @@ class IdentityTransferOperatorParseTest {
         }
 
         @Override
+        public StatusWritePacer pacer() {
+            return StatusWritePacer.unpaced();
+        }
+
         public EmailIndexKeyer keyer() {
             calls.incrementAndGet();
             throw new AssertionError("거절 경로에서 키를 읽었다");
