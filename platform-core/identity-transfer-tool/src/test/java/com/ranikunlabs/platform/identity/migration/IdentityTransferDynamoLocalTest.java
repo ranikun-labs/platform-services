@@ -1078,4 +1078,24 @@ class IdentityTransferDynamoLocalTest {
         assertThat(base.scanAccountGroups().values().stream().flatMap(List::stream)
                 .anyMatch(i -> i.attribute("xferRunId") != null)).isTrue();
     }
+
+    @Test
+    void a_minor1UnrelatedAccountRevokePendingRecordDoesNotBlockWholeRollbackOnRealEngine() {
+        Snapshot source = TransferTestFixtures.sample();
+        DynamoTransferTestTarget base = freshTarget();
+        String runId = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .run(Options.write(VERSION)).report().runId();
+        // 원천에 없는 계정의 철회 대기 기록. 실제 대상은 이 키의 UUID로 그 계정 묶음을 만든다.
+        UUID unrelated = UUID.fromString("44444444-4444-4444-8444-444444444444");
+        putRaw(base.identityTableName(), Map.of("pk", sv("REVOKE_PENDING#" + unrelated), "sk", sv("REVOKE"),
+                "createdAt", sv("1")));
+
+        IdentityTransferRunner.WholeRollbackReport report = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .rollbackAllRuns(List.of(runId), List.of(), new MemorySource(source), 2, true, true);
+
+        assertThat(report.reasons()).doesNotContain("UNKNOWN_OWNER_ITEM");
+        assertThat(report.complete()).isTrue();
+        assertThat(base.scanAccountGroups().values().stream().flatMap(List::stream)
+                .anyMatch(i -> ("REVOKE_PENDING#" + unrelated).equals(i.pk()))).isTrue();
+    }
 }
