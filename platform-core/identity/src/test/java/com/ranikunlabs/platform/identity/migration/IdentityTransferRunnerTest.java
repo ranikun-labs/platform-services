@@ -625,7 +625,7 @@ class IdentityTransferRunnerTest {
         outputs.add(result.report().toString());
         outputs.add(result.createdItems().toString());
         outputs.add(String.valueOf(checkpoint.saved));
-        outputs.add(new RollbackReport(false, 1, 7, 0, 0, false, 0).toString());
+        outputs.add(new RollbackReport(false, 1, 7, 0, 0, false, 0, 0).toString());
 
         String all = String.join("\n", outputs);
         for (String forbidden : List.of(ANN_EMAIL, "bob@example.test", CAROL_EMAIL, ANN_HASH, ANN_LOGIN,

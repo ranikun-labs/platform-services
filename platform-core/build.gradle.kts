@@ -33,7 +33,7 @@ val verifyModuleBoundaries by tasks.registering {
         val appProject = project(":app")
         // Operator-only tools are separate executables. They are not composed by app, have no bootJar, and are
         // checked below with their own rules. Only the allowlisted paths are exempt from the feature checks.
-        val operatorToolPaths = setOf(":dev-ai-grant-cli")
+        val operatorToolPaths = setOf(":dev-ai-grant-cli", ":identity-transfer-tool")
         // Foundation modules are reusable libraries shared by features. They are not composed by app and are not
         // features, so they are excluded from the feature set below. Classification is explicit: a module is
         // foundation only when listed here. A ":foundation-*" name alone is not enough, and an unlisted one fails.
