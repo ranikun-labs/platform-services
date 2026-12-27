@@ -218,10 +218,17 @@ final class TransferTestFixtures {
         }
 
         @Override
-        public void writeAllIfAbsent(List<MigratedItem> items) {
+        public void writeAllIfAbsent(List<MigratedItem> items, List<MigratedItem> copyChecks) {
             writeCalls++;
             if (writeCalls == failWriteAt) {
                 throw new IllegalStateException("injected write failure");
+            }
+            for (MigratedItem check : copyChecks) {
+                MigratedItem now = store.get(key(check));
+                if (now == null || !List.of("version", "accountStatus", "devAiAccess").stream()
+                        .allMatch(a -> Objects.equals(now.attribute(a), check.attribute(a)))) {
+                    throw new IdentityTransferPorts.WriteConditionFailed("copy row changed");
+                }
             }
             for (MigratedItem item : items) {
                 if (store.containsKey(key(item))) {

@@ -91,7 +91,17 @@ public final class IdentityTransferPorts {
          * 묶음 전체를 원자적으로 쓴다. 항목 하나라도 이미 있거나 쓰기가 실패하면 아무것도 쓰지 않고 예외를 던진다.
          * 예외가 나도 실제로는 써졌을 수 있다(응답 유실). 실행기는 이를 확정 실패로 보지 않고 재개 때 다시 비교한다.
          */
-        void writeAllIfAbsent(List<MigratedItem> items);
+        default void writeAllIfAbsent(List<MigratedItem> items) {
+            writeAllIfAbsent(items, List.of());
+        }
+
+        /**
+         * 묶음을 원자적으로 쓴다. {@code copyChecks}는 쓰지 않고 현재 값만 확인하는 조건이다(RPL-565 G-9).
+         * 사본 행({@code ACCOUNT_STATUS})의 세 값(version, accountStatus, devAiAccess)이 목록과 같을 때만 쓴다.
+         * 조건이 하나라도 어긋나면 아무것도 쓰지 않고 {@link WriteConditionFailed}를 던진다.
+         * 권한: 운영 구현은 조건 검사에 {@code dynamodb:ConditionCheckItem}이 필요하다(계약 3.6).
+         */
+        void writeAllIfAbsent(List<MigratedItem> items, List<MigratedItem> copyChecks);
 
         /**
          * 원자적으로: {@code expected}가 모두 현재 값과 같고, 계정 소속 항목이 {@code expected}와 정확히 같고,
@@ -136,6 +146,13 @@ public final class IdentityTransferPorts {
     }
 
     /** 실행 중단 예외. 메시지에는 고정 문구·검증 코드 이름·예외 클래스 이름만 담고(계정 UUID는 담지 않는다), 원인 예외는 연결하지 않는다. */
+    /** 사본 행 조건(또는 항목 부재 조건)이 어긋나 아무것도 쓰지 않았다. 실행기는 그 계정만 격리한다. */
+    public static final class WriteConditionFailed extends RuntimeException {
+        public WriteConditionFailed(String message) {
+            super(message);
+        }
+    }
+
     public static final class TransferException extends RuntimeException {
         public TransferException(String message) {
             super(message);

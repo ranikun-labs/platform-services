@@ -331,6 +331,19 @@ class ErasureTest(unittest.TestCase):
         self.assert_erased(me, before)
         self.assertEqual(self.verify(me, plan)[0], tool.OK)
 
+    def test_erases_account_whose_profile_carries_migration_marker_and_keeps_copy_row_rule(self):
+        # RPL-565 G-9: 이관 실행 표식은 PROFILE에도 붙는다(출처 표식 포함). 계정 삭제 도구는 표식을 접근 기록으로 보지 않고 지운다.
+        me = self.add(Person("me", tokens=45))
+        profile = self.db.get_item(TableName=T["identity"], Key={"pk": {"S": "ACCT#" + me.id}, "sk": {"S": "PROFILE"}})["Item"]
+        self.db.put_item(TableName=T["identity"], Item={
+            **profile, "xferRunId": {"S": str(uuid.uuid4())}, "xferStatusOrigin": {"S": "COPY"}})
+        before = self.dump()
+        plan = self.make_plan(me)
+        code, lines = self.run_tool(me, *self.execute_args(plan))
+        self.assertEqual((code, lines[0]["step"], lines[1]["remaining"], self.left(lines[1])), (tool.OK, "execute", 0, 0), lines)
+        self.assert_erased(me, before)
+        self.assertEqual(self.verify(me, plan)[0], tool.OK)
+
     def test_erases_unverified_account_without_revoke(self):
         me = self.add(Person("me", verified=False))
         before = self.dump()

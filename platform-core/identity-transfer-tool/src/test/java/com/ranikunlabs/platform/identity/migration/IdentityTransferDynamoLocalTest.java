@@ -258,6 +258,38 @@ class IdentityTransferDynamoLocalTest {
         assertThat(target.snapshot()).containsKey("ACCOUNT_STATUS|" + TransferTestFixtures.ANN + "|null");
     }
 
+    /** RPL-565 G-9: 사본 행이 있는 계정. 세 값이 같으면 식별 항목만 쓰고, 되돌리기는 식별 항목만 지우고 사본 행은 그대로 둔다. */
+    @Test
+    void copyRowAccountLoadsIdentityOnRealEngineAndRollbackKeepsTheCopyRow() {
+        Snapshot source = TransferTestFixtures.sample();
+        DynamoTransferTestTarget target = freshTarget();
+        MigratedItem planned = expectedStore(source).values().stream()
+                .filter(i -> i.table() == Table.ACCOUNT_STATUS && TransferTestFixtures.BOB.toString().equals(i.pk()))
+                .findFirst().orElseThrow();
+        Map<String, AttributeValue> copy = new HashMap<>();
+        planned.attributes().forEach((k, v) -> copy.put(k, v instanceof String str ? s(str) : n(((Number) v).longValue())));
+        copy.put("accountId", s(TransferTestFixtures.BOB.toString()));
+        copy.put("revokedAfter", n(1_700_000_300L));
+        putRaw(statusTableName(target), copy);
+        IdentityTransferRunner runner = runner(new MemorySource(source), target, new MemoryCheckpoint());
+
+        RunResult result = runner.run(Options.write(VERSION));
+
+        assertThat(result.report().count(Outcome.WRITTEN)).isEqualTo(3);
+        assertThat(result.report().complete()).isTrue();
+        MigratedItem profile = target.get(Table.IDENTITY, "ACCT#" + TransferTestFixtures.BOB, "PROFILE").orElseThrow();
+        assertThat(profile.attribute("xferStatusOrigin")).isEqualTo("COPY");
+        MigratedItem kept = target.get(Table.ACCOUNT_STATUS, TransferTestFixtures.BOB.toString(), null).orElseThrow();
+        assertThat(kept.has("xferRunId")).isFalse();
+        assertThat(kept.attribute("revokedAfter")).isNotNull();
+
+        IdentityTransferRunner.RollbackReport applied = runner.rollback(result.createdItems(), true);
+
+        assertThat(applied.complete()).isTrue();
+        assertThat(target.get(Table.IDENTITY, "ACCT#" + TransferTestFixtures.BOB, "PROFILE")).isEmpty();
+        assertThat(target.get(Table.ACCOUNT_STATUS, TransferTestFixtures.BOB.toString(), null)).contains(kept);
+    }
+
     private static Snapshot withExternals(int count) {
         Snapshot base = TransferTestFixtures.sample();
         List<ExternalRow> externals = new ArrayList<>();

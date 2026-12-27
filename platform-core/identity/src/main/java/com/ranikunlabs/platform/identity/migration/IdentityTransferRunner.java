@@ -16,6 +16,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Source;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.SourceTotals;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Target;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.WriteConditionFailed;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -78,12 +79,20 @@ public final class IdentityTransferRunner {
     /** 실행 표식 속성 이름. 상태 항목에만 붙는다. 런타임은 이름으로 읽으므로 모르는 속성을 무시한다. */
     static final String RUN_ID_ATTR = "xferRunId";
     static final String RUN_VERSION_ATTR = "xferWrittenVersion";
+    /** PROFILE에 붙이는 원천 상태 출처: 이관이 상태 행을 새로 만들었으면 CREATED, 사본 행을 그대로 두었으면 COPY (RPL-565 G-9). */
+    static final String ORIGIN_ATTR = "xferStatusOrigin";
+    static final String ORIGIN_CREATED = "CREATED";
+    static final String ORIGIN_COPY = "COPY";
+    /** 사본 행을 비교하는 세 값. 회수 시각(revokedAfter, mcpRevokedAfter)은 비교하지도 바꾸지도 않는다. */
+    static final List<String> COPY_CHECK_ATTRS = List.of("version", "accountStatus", "devAiAccess");
     /** DynamoDB 한 트랜잭션의 최대 항목 수. 계정 묶음이 이보다 크면 그 계정은 쓰지 않는다. */
     public static final int DEFAULT_MAX_GROUP_ITEMS = 100;
     private static final String REASON_GROUP_TOO_LARGE = "GROUP_TOO_LARGE";
     private static final String REASON_REVOCATION_UNMAPPED = "REVOCATION_UNMAPPED";
     private static final String REASON_PLANNED_DUPLICATE = "PLANNED_DUPLICATE_KEY";
     private static final String REASON_SOURCE_ONLY_REVOKED = "SOURCE_ONLY_REVOKED";
+    private static final String REASON_COPY_ROW_DIFFERS = "COPY_ROW_DIFFERS";
+    private static final String REASON_COPY_ROW_CHANGED = "COPY_ROW_CHANGED";
     /** 체크포인트·누적 맵에 함께 남는 원천 읽기 개수 키(결과 종류가 아니다). 계정마다 그 계정의 행 수를 더한다. */
     static final String READ_ACCOUNT = "READ_ACCOUNT";
     static final String READ_CREDENTIAL = "READ_CREDENTIAL";
@@ -417,11 +426,12 @@ public final class IdentityTransferRunner {
                     absent++;
                     continue;
                 }
-                if (current.stream().anyMatch(i -> isRevocationMarked(i) || isPendingFor(i, accountId))) {
+                List<MigratedItem> cmp = comparable(current, expected);
+                if (cmp.stream().anyMatch(i -> isRevocationMarked(i) || isPendingFor(i, accountId))) {
                     revocation++;
                     continue;
                 }
-                if (!sameItems(current, expected)) {
+                if (!sameItems(cmp, expected)) {
                     changed++;
                     continue;
                 }
@@ -470,6 +480,7 @@ public final class IdentityTransferRunner {
         if (sourceAccountIds != null) {
             checked.addAll(sourceAccountIds);
         }
+        Set<String> deleted = new HashSet<>(deletedAccounts);
         int count = 0;
         for (String id : checked) {
             List<MigratedItem> items = groups.getOrDefault(id, List.of());
@@ -477,7 +488,10 @@ public final class IdentityTransferRunner {
             // 다른 계정 소속 항목이 값에 이 계정 UUID를 가진 것만으로는 세지 않는다.
             boolean ownOrUnknown = items.stream().anyMatch(i -> accountOf(i) == null || id.equals(accountOf(i)));
             boolean ownStatus = items.stream().anyMatch(i -> i.table() == Table.ACCOUNT_STATUS && id.equals(accountOf(i)));
-            if (ownOrUnknown && !ownStatus) {
+            // 사본 행은 지우지 않으므로 상태 행이 남는 것은 정상이다. 이번 되돌리기가 지운 계정에 상태 행 밖의 항목이 남으면 미완료다.
+            boolean ownNonStatusAfterDelete = deleted.contains(id)
+                    && items.stream().anyMatch(i -> i.table() != Table.ACCOUNT_STATUS && id.equals(accountOf(i)));
+            if ((ownOrUnknown && !ownStatus) || ownNonStatusAfterDelete) {
                 count++;
             }
         }
@@ -540,7 +554,8 @@ public final class IdentityTransferRunner {
         for (Map.Entry<String, List<MigratedItem>> group : groups.entrySet()) {
             for (MigratedItem item : group.getValue()) {
                 // 후보는 상태 항목 자신의 계정이다. 묶음 키(값에 나온 UUID)로 고르면 다른 계정 UUID를 가진 상태 항목이 엉뚱한 계정을 후보로 만든다.
-                if (item.table() == Table.ACCOUNT_STATUS && runId.equals(item.attribute(RUN_ID_ATTR))) {
+                // 표식은 상태 항목(새로 만든 계정)이나 PROFILE(사본 행 계정)에 있다.
+                if (runId.equals(item.attribute(RUN_ID_ATTR))) {
                     candidates.add(accountOf(item));
                 }
             }
@@ -575,7 +590,8 @@ public final class IdentityTransferRunner {
                     unverifiable++;
                     continue;
                 }
-                List<MigratedItem> group = withRunMarker(conversion.items(), runId);
+                String origin = originOf(groups.get(id), runId);
+                List<MigratedItem> group = origin == null ? null : withRunMarker(conversion.items(), runId, origin);
                 if (group == null) {
                     unverifiable++;
                     continue;
@@ -649,7 +665,7 @@ public final class IdentityTransferRunner {
                 return new AccountResult(id, Outcome.WOULD_WRITE, List.of());
             }
             // 표식은 상태 항목에 함께 쓴다. 별도 항목이 없어서 묶음 크기가 늘지 않고 원자성도 그대로다.
-            List<MigratedItem> group = withRunMarker(planned, runId);
+            List<MigratedItem> group = withRunMarker(planned, runId, ORIGIN_CREATED);
             if (group == null) {
                 return new AccountResult(id, Outcome.REJECTED, List.of("STATUS_VERSION_MISSING"));
             }
@@ -669,6 +685,18 @@ public final class IdentityTransferRunner {
             Optional<MigratedItem> status = statusIndex < 0 ? Optional.empty() : current.get(statusIndex);
             if (status.isEmpty() || !REVOKED.equals(status.get().attribute("devAiAccess"))) {
                 return new AccountResult(id, Outcome.BLOCKED, List.of(REASON_SOURCE_ONLY_REVOKED));
+            }
+        }
+        int statusIndex = indexOfStatus(planned);
+        int profileIndex = indexOfProfile(planned);
+        if (statusIndex >= 0 && current.get(statusIndex).isPresent()) {
+            if (present == 1) {
+                return copyRowLoad(id, planned, current.get(statusIndex).get(), statusIndex, sourceRevoked,
+                        plannedKeys, options, runId, created);
+            }
+            if (profileIndex >= 0 && current.get(profileIndex).isPresent()
+                    && ORIGIN_COPY.equals(current.get(profileIndex).get().attribute(ORIGIN_ATTR))) {
+                return copyRowAlreadyLoaded(id, planned, current, statusIndex);
             }
         }
         boolean allEqual = present == planned.size();
@@ -713,23 +741,154 @@ public final class IdentityTransferRunner {
      * 계정 묶음의 상태 항목에 실행 표식을 붙인 묶음. 쓰기와 복구 기대 값이 같은 함수를 쓴다.
      * 상태 항목이나 버전이 없으면 null이다.
      */
-    static List<MigratedItem> withRunMarker(List<MigratedItem> planned, String runId) {
+    static List<MigratedItem> withRunMarker(List<MigratedItem> planned, String runId, String origin) {
         int statusIndex = indexOfStatus(planned);
-        if (statusIndex < 0) {
+        int profileIndex = indexOfProfile(planned);
+        if (statusIndex < 0 || profileIndex < 0) {
             return null;
         }
-        Object writtenVersion = planned.get(statusIndex).attribute("version");
+        MigratedItem status = planned.get(statusIndex);
+        Object writtenVersion = status.attribute("version");
         if (writtenVersion == null) {
             return null;
         }
         List<MigratedItem> group = new ArrayList<>(planned);
-        group.set(statusIndex, planned.get(statusIndex).with(RUN_ID_ATTR, runId).with(RUN_VERSION_ATTR, writtenVersion));
+        // 표식은 PROFILE에 항상 붙인다. 새로 만든 상태 행에는 같은 표식을 함께 붙인다. 사본 행은 쓰지 않으므로 세 값 조건만 남긴다.
+        group.set(profileIndex, planned.get(profileIndex).with(RUN_ID_ATTR, runId).with(ORIGIN_ATTR, origin));
+        if (ORIGIN_CREATED.equals(origin)) {
+            group.set(statusIndex, status.with(RUN_ID_ATTR, runId).with(RUN_VERSION_ATTR, writtenVersion));
+        } else if (ORIGIN_COPY.equals(origin)) {
+            group.set(statusIndex, copyCheckOf(status));
+        } else {
+            return null;
+        }
         return group;
     }
 
-    /** 실행 표식을 뺀 항목. 내용 비교(이미 같음, 재비교)에 쓴다. */
+    /** 실행 표식을 뺀 항목. 내용 비교(이미 같음, 재비교)에 쓴다. PROFILE의 출처 표식도 뺀다. */
     static MigratedItem withoutRunMarker(MigratedItem item) {
-        return item.without(RUN_ID_ATTR).without(RUN_VERSION_ATTR);
+        return item.without(RUN_ID_ATTR).without(RUN_VERSION_ATTR).without(ORIGIN_ATTR);
+    }
+
+    /** 사본 행의 세 값만 담은 항목. 사본 행 조건과 비교에 쓴다. 회수 시각은 담지 않는다. */
+    static MigratedItem copyCheckOf(MigratedItem status) {
+        Map<String, Object> attrs = new LinkedHashMap<>();
+        for (String name : COPY_CHECK_ATTRS) {
+            Object value = status.attribute(name);
+            if (value != null) {
+                attrs.put(name, value);
+            }
+        }
+        return new MigratedItem(Table.ACCOUNT_STATUS, status.pk(), null, attrs);
+    }
+
+    /** 상태 항목이 사본 행 조건인가. 이관이 쓴 상태 항목은 실행 표식을 가진다. */
+    static boolean isCopyCheck(MigratedItem item) {
+        return item.table() == Table.ACCOUNT_STATUS && !item.has(RUN_ID_ATTR);
+    }
+
+    static boolean copyRowMatches(MigratedItem planned, MigratedItem copy) {
+        return COPY_CHECK_ATTRS.stream().allMatch(a -> Objects.equals(planned.attribute(a), copy.attribute(a)));
+    }
+
+    static int indexOfProfile(List<MigratedItem> items) {
+        for (int i = 0; i < items.size(); i++) {
+            MigratedItem item = items.get(i);
+            if (item.table() == Table.IDENTITY && "PROFILE".equals(item.sk()) && item.pk() != null && item.pk().startsWith(ACCT)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** 이 실행이 만든 출처. PROFILE 표식을 우선하고, 표식이 없으면 상태 행의 실행 표식으로 CREATED를 안다. 둘 다 없으면 null. */
+    static String originOf(List<MigratedItem> group, String runId) {
+        if (group == null) {
+            return null;
+        }
+        boolean statusMarked = false;
+        for (MigratedItem item : group) {
+            if (item.table() == Table.ACCOUNT_STATUS && runId.equals(item.attribute(RUN_ID_ATTR))) {
+                statusMarked = true;
+            }
+            if (item.table() == Table.IDENTITY && "PROFILE".equals(item.sk()) && runId.equals(item.attribute(RUN_ID_ATTR))) {
+                Object origin = item.attribute(ORIGIN_ATTR);
+                if (origin != null) {
+                    return origin.toString();
+                }
+            }
+        }
+        return statusMarked ? ORIGIN_CREATED : null;
+    }
+
+    /**
+     * 되돌리기 비교용 현재 묶음. 기대 묶음에 사본 행 조건이 있으면 현재 상태 행(표식 없음)은 세 값만 남긴다.
+     * 사본 행의 회수 시각은 이관이 만든 것이 아니므로 비교·회수 판정에서 뺀다.
+     */
+    static List<MigratedItem> comparable(List<MigratedItem> current, List<MigratedItem> expected) {
+        if (expected.stream().noneMatch(IdentityTransferRunner::isCopyCheck)) {
+            return current;
+        }
+        List<MigratedItem> out = new ArrayList<>();
+        for (MigratedItem item : current) {
+            out.add(isCopyCheck(item) ? copyCheckOf(item) : item);
+        }
+        return out;
+    }
+
+    private AccountResult copyRowLoad(UUID id, List<MigratedItem> planned, MigratedItem copy, int statusIndex,
+                                             boolean sourceRevoked, Set<String> plannedKeys, Options options,
+                                             String runId, List<MigratedItem> created) {
+        if (sourceRevoked) {
+            return new AccountResult(id, Outcome.REJECTED, List.of(REASON_REVOCATION_UNMAPPED));
+        }
+        if (!copyRowMatches(planned.get(statusIndex), copy)) {
+            return new AccountResult(id, Outcome.MISMATCH, List.of(REASON_COPY_ROW_DIFFERS));
+        }
+        if (planned.size() > maxGroupItems) {
+            return new AccountResult(id, Outcome.REJECTED, List.of(REASON_GROUP_TOO_LARGE));
+        }
+        List<String> keys = new ArrayList<>();
+        for (int i = 0; i < planned.size(); i++) {
+            if (i != statusIndex) {
+                keys.add(keyOf(planned.get(i)));
+            }
+        }
+        if (new HashSet<>(keys).size() != keys.size() || keys.stream().anyMatch(plannedKeys::contains)) {
+            return new AccountResult(id, Outcome.REJECTED, List.of(REASON_PLANNED_DUPLICATE));
+        }
+        if (!options.writeEnabled()) {
+            plannedKeys.addAll(keys);
+            return new AccountResult(id, Outcome.WOULD_WRITE, List.of());
+        }
+        List<MigratedItem> group = withRunMarker(planned, runId, ORIGIN_COPY);
+        if (group == null) {
+            return new AccountResult(id, Outcome.REJECTED, List.of("STATUS_VERSION_MISSING"));
+        }
+        List<MigratedItem> writes = new ArrayList<>(group);
+        MigratedItem check = writes.remove(statusIndex);
+        try {
+            target.writeAllIfAbsent(writes, List.of(check));
+        } catch (WriteConditionFailed e) {
+            // 조건이 어긋나 아무것도 쓰지 않았다. 이 계정만 격리한다.
+            return new AccountResult(id, Outcome.MISMATCH, List.of(REASON_COPY_ROW_CHANGED));
+        } catch (RuntimeException e) {
+            throw new TransferException("쓰기 결과를 확인하지 못했다. 재개하면 다시 비교한다");
+        }
+        plannedKeys.addAll(keys);
+        created.addAll(group);
+        return new AccountResult(id, Outcome.WRITTEN, List.of());
+    }
+
+    private static AccountResult copyRowAlreadyLoaded(UUID id, List<MigratedItem> planned,
+                                                      List<Optional<MigratedItem>> current, int statusIndex) {
+        boolean same = copyRowMatches(planned.get(statusIndex), current.get(statusIndex).get());
+        for (int i = 0; same && i < planned.size(); i++) {
+            if (i != statusIndex) {
+                same = current.get(i).isPresent() && withoutRunMarker(current.get(i).get()).equals(planned.get(i));
+            }
+        }
+        return new AccountResult(id, same ? Outcome.ALREADY_LOADED : Outcome.MISMATCH, List.of());
     }
 
     static boolean isRevocationMarked(MigratedItem item) {

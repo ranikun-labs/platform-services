@@ -4,10 +4,12 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Migrat
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.Target;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
+import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.WriteConditionFailed;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
+import software.amazon.awssdk.services.dynamodb.model.ConditionCheck;
 import software.amazon.awssdk.services.dynamodb.model.Delete;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.Put;
@@ -70,6 +72,12 @@ public final class DynamoIdentityTransferTarget implements Target {
     public static final int MAX_TRANSACT_ITEMS = 100;
     static final List<String> REVOCATION_ATTRIBUTES = List.of("revokedAfter", "mcpRevokedAfter", "devAiAccess", "withdrawnAt");
     static final String RUN_ID_ATTR = "xferRunId";
+    static final List<String> COPY_CHECK_ATTRS = List.of("version", "accountStatus", "devAiAccess");
+
+    /** 실행 표식이 없는 상태 항목은 사본 행 조건이다(이관이 쓴 상태 항목은 표식을 가진다). */
+    static boolean isCopyCheck(MigratedItem item) {
+        return item.table() == Table.ACCOUNT_STATUS && !item.attributes().containsKey(RUN_ID_ATTR);
+    }
     private static final String ACCT = "ACCT#";
     private static final Pattern UUID_TEXT = Pattern.compile(
             "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
@@ -126,7 +134,7 @@ public final class DynamoIdentityTransferTarget implements Target {
     }
 
     @Override
-    public void writeAllIfAbsent(List<MigratedItem> items) {
+    public void writeAllIfAbsent(List<MigratedItem> items, List<MigratedItem> copyChecks) {
         Objects.requireNonNull(items, "items");
         if (items.isEmpty()) {
             return;
@@ -155,10 +163,16 @@ public final class DynamoIdentityTransferTarget implements Target {
                     .conditionExpression("attribute_not_exists(#k)")
                     .expressionAttributeNames(Map.of("#k", keyName)).build()).build());
         }
+        for (MigratedItem check : copyChecks) {
+            actions.add(TransactWriteItem.builder().conditionCheck(copyRowCondition(check)).build());
+        }
         try {
             client.transactWriteItems(TransactWriteItemsRequest.builder()
                     .transactItems(actions).clientRequestToken(token).build());
         } catch (TransactionCanceledException e) {
+            if (onlyConditionFailures(e) && !copyChecks.isEmpty()) {
+                throw new WriteConditionFailed("사본 행 조건이 어긋나 아무것도 쓰지 않았다");
+            }
             if (onlyConditionFailures(e)) {
                 // 키가 이미 있다. 실행기는 재실행 때 다시 비교하며, 여기서는 자동으로 다시 쓰지 않는다.
                 throw new TransferException("쓰기 조건이 어긋나 쓰지 않았다(항목이 이미 있다). 재실행하면 다시 비교한다");
@@ -228,6 +242,34 @@ public final class DynamoIdentityTransferTarget implements Target {
      * 스캔 때와 집합이 다르면(항목이 늘었거나 값이 다르면) 아무것도 지우지 않고 false다. {@code ACCT#} 구역 밖의 새 항목
      * (키에 계정이 없는 항목)은 이 검사로 막지 못한다. 그런 항목은 되돌리기 뒤 확인 스캔에서 찾는다.
      */
+    /** 사본 행 조건: 상태 행이 있고 세 값이 목록과 같다(목록에 없는 속성은 없어야 한다). 회수 속성은 보지 않는다. */
+    private ConditionCheck copyRowCondition(MigratedItem check) {
+        Map<String, String> names = new HashMap<>();
+        Map<String, AttributeValue> vals = new HashMap<>();
+        List<String> conds = new ArrayList<>();
+        names.put("#k", "accountId");
+        conds.add("attribute_exists(#k)");
+        int i = 0;
+        for (String name : COPY_CHECK_ATTRS) {
+            names.put("#a" + i, name);
+            if (check.has(name)) {
+                vals.put(":v" + i, av(check.attribute(name)));
+                conds.add("#a" + i + " = :v" + i);
+            } else {
+                conds.add("attribute_not_exists(#a" + i + ")");
+            }
+            i++;
+        }
+        ConditionCheck.Builder builder = ConditionCheck.builder().tableName(statusTable)
+                .key(Map.of("accountId", s(check.pk())))
+                .conditionExpression(String.join(" AND ", conds))
+                .expressionAttributeNames(names);
+        if (!vals.isEmpty()) {
+            builder.expressionAttributeValues(vals);
+        }
+        return builder.build();
+    }
+
     @Override
     public boolean deleteAccountGroupIfUnchanged(String accountId, List<MigratedItem> expected) {
         Objects.requireNonNull(accountId, "accountId");
@@ -235,10 +277,15 @@ public final class DynamoIdentityTransferTarget implements Target {
         if (expected.isEmpty()) {
             throw new TransferException("삭제 묶음이 비었다. 아무것도 지우지 않는다");
         }
+        // 사본 행 계정은 상태 행을 지우지 않는다. 구역 비교에서 상태 행은 빼고, 세 값 조건만 같은 트랜잭션에서 확인한다.
+        boolean copyKept = expected.stream().anyMatch(DynamoIdentityTransferTarget::isCopyCheck);
         List<MigratedItem> zoneNow = readZone(accountId);
+        if (copyKept) {
+            zoneNow = zoneNow.stream().filter(i -> i.table() != Table.ACCOUNT_STATUS).toList();
+        }
         Set<MigratedItem> zoneExpected = new HashSet<>();
         for (MigratedItem item : expected) {
-            if (inZone(item, accountId)) {
+            if (inZone(item, accountId) && !(copyKept && isCopyCheck(item))) {
                 zoneExpected.add(item);
             }
         }
@@ -248,6 +295,10 @@ public final class DynamoIdentityTransferTarget implements Target {
         String token = requestToken('d', expected);
         List<TransactWriteItem> actions = new ArrayList<>();
         for (MigratedItem item : expected) {
+            if (copyKept && isCopyCheck(item)) {
+                actions.add(TransactWriteItem.builder().conditionCheck(copyRowCondition(item)).build());
+                continue;
+            }
             Map<String, AttributeValue> key = new HashMap<>();
             Map<String, String> names = new HashMap<>();
             Map<String, AttributeValue> vals = new HashMap<>();
@@ -361,10 +412,14 @@ public final class DynamoIdentityTransferTarget implements Target {
         String runId = null;
         String accountId = null;
         for (MigratedItem item : group) {
+            // 표식은 PROFILE(사본 행 계정 포함)이나 상태 행에 있다. 표식이 없는 사본 행 조건은 실행 id를 바꾸지 않는다.
             if (item.table() == Table.ACCOUNT_STATUS) {
                 accountId = item.pk();
-                Object value = item.attribute(RUN_ID_ATTR);
-                runId = value instanceof String str ? str : null;
+            } else if (item.table() == Table.IDENTITY && "PROFILE".equals(item.sk()) && item.pk() != null && item.pk().startsWith("ACCT#")) {
+                accountId = item.pk().substring("ACCT#".length());
+            }
+            if (item.attribute(RUN_ID_ATTR) instanceof String str) {
+                runId = str;
             }
         }
         if (runId == null || accountId == null || runId.isBlank()) {
