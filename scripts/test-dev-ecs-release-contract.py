@@ -85,6 +85,32 @@ def main():
           "status MIGRATION_PATH_REGEX must match release-core's migration_path_regex")
     check(status_env.get("DB_APPLIED_SHA_CORE") == "${{ vars.DB_APPLIED_SHA_CORE }}",
           "status must read the same DB_APPLIED_SHA_CORE variable as release-core")
+    # RPL-249: the status job tells failure, cancel and test-skip apart, so it needs the test results and the event.
+    check(status_env.get("TEST_CORE_RESULT") == "${{ needs.test-core.result }}", "status must read the test-core result")
+    check(status_env.get("TEST_GATEWAY_RESULT") == "${{ needs.test-gateway.result }}",
+          "status must read the test-gateway result")
+    check(status_env.get("EVENT_NAME") == "${{ github.event_name }}", "status must read the event name")
+    check(status_env.get("DEPLOY_REQUESTED") == "${{ github.event_name == 'push' || inputs.deploy }}",
+          "status must read whether this run requested a deploy (publish-only manual runs are skipped, not failed)")
+    status_step_id = next((step.get("id") for step in status.get("steps", [])
+                           if "scripts/dev_release_status.py" in str(step.get("run", ""))), None)
+    check(status_step_id is not None, "status summary step must have an id so its outputs can be read")
+    check(status.get("outputs", {}).get("core_blocked") == f"${{{{ steps.{status_step_id}.outputs.core_blocked }}}}",
+          "status job must expose the core_blocked output from the summary step")
+
+    # RPL-249: a Core block makes the run fail through its own job, so the run is not green. The job name says it.
+    gate = jobs.get("core-blocked", {})
+    check(gate.get("name") == "Core DEV 배포 안 됨 (DB 변경 대기)",
+          "the Core block gate job must be named 'Core DEV 배포 안 됨 (DB 변경 대기)'")
+    gate_needs = gate.get("needs")
+    check((gate_needs if isinstance(gate_needs, list) else [gate_needs]) == ["status"],
+          "the Core block gate job must need only status")
+    check(gate.get("if") == "${{ always() && needs.status.outputs.core_blocked == 'true' }}",
+          "the Core block gate job must run only when status reports a Core block")
+    check(gate.get("permissions") == {"contents": "read"}, "the Core block gate job must be contents: read only")
+    gate_text = yaml.safe_dump(gate)
+    check("exit 1" in gate_text, "the Core block gate job must fail the run (exit 1)")
+    check("DB_APPLIED_SHA_CORE" in gate_text, "the Core block gate job must name the variable the Owner updates")
 
     dispatch = triggers.get("workflow_dispatch", {})
     inputs = dispatch.get("inputs", {})
@@ -133,6 +159,10 @@ def main():
 
     pr_ci = yaml.safe_load((ROOT / ".github/workflows/dev-ecs-release-pr-ci.yml").read_text(encoding="utf-8"))
     check(pr_ci[True]["pull_request"].get("branches") == ["dev"], "PR CI must target branches: [dev]")
+    # RPL-249: the status script and its self-test run in the PR CI, so their changes must trigger it.
+    pr_paths = pr_ci[True]["pull_request"].get("paths", [])
+    for required_path in ("scripts/dev_release_status.py", "scripts/test-dev-release-status.py"):
+        check(required_path in pr_paths, f"PR CI path filter must include {required_path}")
 
     if failures:
         for message in failures:
