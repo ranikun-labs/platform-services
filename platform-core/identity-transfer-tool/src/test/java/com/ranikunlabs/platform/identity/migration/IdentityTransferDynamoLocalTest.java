@@ -950,4 +950,73 @@ class IdentityTransferDynamoLocalTest {
             }
         }
     }
+
+    @Test
+    void g1RoundTripInterruptedRunThenResumedRunThenWholeRollbackIsCompleteOnRealEngine() {
+        Snapshot source = TransferTestFixtures.sample(); // ANN, BOB, CAROL
+        DynamoTransferTestTarget base = freshTarget();
+        MemoryCheckpoint checkpoint = new MemoryCheckpoint();
+        int[] writes = {0};
+        // R1: 두 번째 쓰기 요청에서 끊는다. 실행 id 목록은 체크포인트에 먼저 남아 있어야 한다.
+        DynamoDbClient hooked = instrument(new HashMap<>(), (request, real) -> {
+            if (++writes[0] == 2) {
+                throw SdkClientException.create("injected write failure");
+            }
+            return real.transactWriteItems(request);
+        }, null, null);
+        DynamoIdentityTransferTarget hookedTarget = new DynamoIdentityTransferTarget(hooked,
+                base.identityTableName(), base.statusTableName());
+        assertThatThrownBy(() -> new IdentityTransferRunner(TransferTestFixtures.KEYER, new MemorySource(source),
+                hookedTarget, checkpoint).run(Options.write(VERSION)))
+                .isInstanceOf(TransferException.class);
+        List<String> ids = new java.util.ArrayList<>(checkpoint.saved.runIds());
+        assertThat(ids).hasSize(1);
+
+        // R2: 같은 체크포인트로 이어 한다. 끝난 뒤 이 실행 id를 목록에 붙인다.
+        IdentityTransferRunner.RunResult resumed = runner(new MemorySource(source), base, checkpoint)
+                .run(Options.write(VERSION));
+        assertThat(resumed.report().resumed()).isTrue();
+        ids.add(resumed.report().runId());
+
+        // 전체 되돌리기: 목록으로 두 실행이 쓴 것을 모두 지우고, 원천 전체 확인과 판정을 한다.
+        IdentityTransferRunner.WholeRollbackReport report = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .rollbackAllRuns(ids, List.of(), new MemorySource(source), 2, true);
+
+        assertThat(report.complete()).isTrue();
+        assertThat(report.reasons()).isEmpty();
+        assertThat(base.scanAccountGroups()).isEmpty();
+
+        // 같은 입력으로 다시 해도 같은 판정이다.
+        IdentityTransferRunner.WholeRollbackReport again = runner(new MemorySource(source), base, new MemoryCheckpoint())
+                .rollbackAllRuns(ids, List.of(), new MemorySource(source), 2, true);
+        assertThat(again.complete()).isTrue();
+        assertThat(again.rollback().accountsTargeted()).isZero();
+    }
+
+    @Test
+    void g1RollbackRunWithMixedCopyAndCreatedAccountsDeletesOnlyTheRunItemsOnRealEngine() {
+        Snapshot source = TransferTestFixtures.sample();
+        DynamoTransferTestTarget target = freshTarget();
+        MigratedItem planned = expectedStore(source).values().stream()
+                .filter(i -> i.table() == Table.ACCOUNT_STATUS && TransferTestFixtures.BOB.toString().equals(i.pk()))
+                .findFirst().orElseThrow();
+        Map<String, AttributeValue> copy = new HashMap<>();
+        planned.attributes().forEach((k, v) -> copy.put(k, v instanceof String str ? s(str) : n(((Number) v).longValue())));
+        copy.put("accountId", s(TransferTestFixtures.BOB.toString()));
+        putRaw(statusTableName(target), copy);
+        MigratedItem kept = target.get(Table.ACCOUNT_STATUS, TransferTestFixtures.BOB.toString(), null).orElseThrow();
+        IdentityTransferRunner.RunResult run = runner(new MemorySource(source), target, new MemoryCheckpoint())
+                .run(Options.write(VERSION));
+        assertThat(run.report().complete()).isTrue();
+
+        IdentityTransferRunner.RecoveryReport report = runner(new MemorySource(source), target, new MemoryCheckpoint())
+                .rollbackRun(run.report().runId(), new MemorySource(source), 2, true);
+
+        assertThat(report.accountsWithMarker()).isEqualTo(3);
+        assertThat(report.fullyRolledBack()).isTrue();
+        assertThat(target.get(Table.IDENTITY, "ACCT#" + TransferTestFixtures.BOB, "PROFILE")).isEmpty();
+        assertThat(target.get(Table.ACCOUNT_STATUS, TransferTestFixtures.ANN.toString(), null)).isEmpty();
+        assertThat(target.get(Table.ACCOUNT_STATUS, TransferTestFixtures.CAROL.toString(), null)).isEmpty();
+        assertThat(target.get(Table.ACCOUNT_STATUS, TransferTestFixtures.BOB.toString(), null)).contains(kept);
+    }
 }
