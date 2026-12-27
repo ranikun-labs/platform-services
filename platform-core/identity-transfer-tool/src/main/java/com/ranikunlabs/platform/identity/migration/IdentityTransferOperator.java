@@ -32,6 +32,7 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.LinkOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ConversionResult;
@@ -499,7 +500,8 @@ public final class IdentityTransferOperator {
                 try {
                     IdentityFullRecheck.RecheckReport recheck = new IdentityFullRecheck(keyer, source,
                             new DynamoIdentityTransferTarget(dynamo, names.identity(), names.accountStatus()))
-                            .run(IdentityTransferRunner.DEFAULT_PAGE_SIZE);
+                            .run(IdentityTransferRunner.DEFAULT_PAGE_SIZE, expectedTargetOnly(store, names),
+                                    t -> targetOnlyDigest(keyer, t));
                     out.println("재비교 " + (recheck.complete() ? "완료(일치)" : "미완료") + ": 원천 계정 "
                             + recheck.accountsRead() + "건, 발견 " + recheck.findingLines());
                     if (!recheck.complete() && req.env() == Env.OPERATING) {
@@ -525,6 +527,19 @@ public final class IdentityTransferOperator {
                         // 계약 3.12: 합성 사본은 첫 적재에서만 쓴다. 재개에서 주면 쓰기 전에 거절한다.
                         throw new RefusalBeforeWrite("SYNTHETIC_COPIES_ON_RESUME",
                                 "체크포인트가 있는 재개에는 합성 사본 목록을 줄 수 없다");
+                    }
+                    if (store.load().isEmpty()) {
+                        // 계약 3.18: 첫 적재의 쓰기 전에 적재 전 점검을 통과하고, 대상 전용 계정 목록을 저장해 확인한 뒤에만 쓴다.
+                        PreloadCheck pre = runner(keyer, source, dynamo, names, store, deps.pacer())
+                                .preloadCheck(PreloadKind.STAGING, req.syntheticCopies());
+                        if (!pre.report().clear()) {
+                            // 사유 코드만 낸다(계정 식별자와 값은 없다). check와 같은 사유를 보여 준다.
+                            err.println("적재 전 점검 사유: " + String.join(", ", pre.report().reasons()));
+                            throw new RefusalBeforeWrite("PRELOAD_CHECK_FAILED", "적재 전 점검 실패: " + String.join(", ", pre.report().reasons()));
+                        }
+                        Map<String, String> digests = targetOnlyDigests(names, dynamo, deps, keyer);
+                        refuseStagingTargetOnly(digests);
+                        writeTargetOnlyList(names, store, digests);
                     }
                     RunResult result = runner(keyer, source, dynamo, names, store, deps.pacer()).run(
                             Options.write(TOOL_VERSION, PreloadKind.STAGING, req.syntheticCopies()),
@@ -931,7 +946,8 @@ public final class IdentityTransferOperator {
         IdentityFullRecheck.RecheckReport recheck;
         Source forwardSource = deps.openSource();
         try {
-            recheck = new IdentityFullRecheck(deps.keyer(), forwardSource, target).run(IdentityTransferRunner.DEFAULT_PAGE_SIZE);
+            recheck = new IdentityFullRecheck(deps.keyer(), forwardSource, target).run(IdentityTransferRunner.DEFAULT_PAGE_SIZE,
+                    expectedTargetOnly(store, names), t -> targetOnlyDigest(deps.keyer(), t));
         } finally {
             close(forwardSource);
         }
@@ -979,6 +995,132 @@ public final class IdentityTransferOperator {
             }
         }
         return out;
+    }
+
+    /** 실행 표식 속성 세 개(계약 3.18). 하나라도 있으면 실행이 쓴 계정이다. 실행기의 상수를 그대로 쓴다. */
+    static final List<String> RUN_MARK_ATTRS = List.of(IdentityTransferRunner.RUN_ID_ATTR,
+            IdentityTransferRunner.RUN_VERSION_ATTR, IdentityTransferRunner.ORIGIN_ATTR);
+    private static final String RUN_MARKED_DIGEST = IdentityFullRecheck.RUN_MARKED_DIGEST;
+
+    /**
+     * 대상 전용 계정 하나의 요약값(계약 3.18). 계정 묶음을 정규형으로 만든 뒤 HMAC 키 함수에 도메인 접두를 붙여 넣는다.
+     * 정규형은 모든 문자열을 길이 접두로 적고, 값의 종류(문자열·숫자·불리언·그 밖)도 앞에 붙인다.
+     * 그래서 구분자나 줄바꿈이 들어가도, 숫자와 같은 모양의 문자열이어도 서로 다른 항목이 같은 정규형이 되지 않는다.
+     */
+    static String targetOnlyDigest(EmailIndexKeyer keyer, List<MigratedItem> items) {
+        for (MigratedItem item : items) {
+            if (RUN_MARK_ATTRS.stream().anyMatch(attr -> item.attribute(attr) != null)) {
+                return RUN_MARKED_DIGEST;
+            }
+        }
+        List<String> lines = new ArrayList<>();
+        for (MigratedItem item : items) {
+            StringBuilder line = new StringBuilder();
+            line.append(encodeValue(item.table().name())).append(encodeValue(item.pk())).append(encodeValue(item.sk()));
+            Map<String, Object> attributes = new TreeMap<>(item.attributes());
+            line.append(attributes.size()).append('#');
+            attributes.forEach((name, value) -> line.append(encodeText(name)).append(encodeValue(value)));
+            lines.add(line.toString());
+        }
+        Collections.sort(lines);
+        StringBuilder canonical = new StringBuilder().append(lines.size()).append('#');
+        for (String line : lines) {
+            canonical.append(encodeText(line));
+        }
+        return keyer.indexKey("target-only-digest\u0000" + canonical);
+    }
+
+    private static String encodeText(String text) {
+        return text.length() + ":" + text;
+    }
+
+    /** 값의 종류를 앞에 붙인다. null은 Z다. 문자열 "1"과 숫자 1, 문자열 "true"와 불리언 true가 다른 값이 된다. */
+    private static String encodeValue(Object value) {
+        if (value == null) {
+            return "Z";
+        }
+        if (value instanceof String text) {
+            return "S" + encodeText(text);
+        }
+        if (value instanceof Boolean bool) {
+            return "B" + encodeText(bool.toString());
+        }
+        if (value instanceof Number number) {
+            return "N" + encodeText(number.toString());
+        }
+        return "O" + encodeText(String.valueOf(value));
+    }
+
+    static String targetId(Names names) {
+        return names.identity() + "|" + names.accountStatus();
+    }
+
+    /** 재비교에 쓸 저장된 목록. 없거나 깨졌거나 다른 대상의 것이면 null이다(재비교는 실패한다). 진행 기록 표가 없어도 null이다. */
+    static Map<String, String> expectedTargetOnly(DynamoRunStore store, Names names) {
+        try {
+            return store.loadTargetOnlyList()
+                    .filter(list -> list.targetId().equals(targetId(names)))
+                    .map(DynamoRunStore.TargetOnlyList::digests)
+                    .orElse(null);
+        } catch (software.amazon.awssdk.services.dynamodb.model.ResourceNotFoundException noTable) {
+            return null;
+        }
+    }
+
+    /**
+     * 첫 적재 전 대상 전용 계정 요약값을 계산한다(계약 3.18). 표식이 붙은 계정이 있으면 쓰기 전에 거절한다(방어 1).
+     */
+    static Map<String, String> targetOnlyDigests(Names names, DynamoDbClient dynamo, Deps deps, EmailIndexKeyer keyer) {
+        DynamoIdentityTransferTarget target = new DynamoIdentityTransferTarget(dynamo, names.identity(), names.accountStatus());
+        Map<String, List<MigratedItem>> groups = target.scanAccountGroups();
+        Set<String> sourceIds = new HashSet<>();
+        for (var account : readAllSource(deps).accounts()) {
+            sourceIds.add(account.id().toString());
+        }
+        Map<String, String> digests = new TreeMap<>();
+        for (String id : target.listAccountIds()) {
+            if (!sourceIds.contains(id)) {
+                digests.put(id, targetOnlyDigest(keyer, groups.getOrDefault(id, List.of())));
+            }
+        }
+        if (digests.containsValue(RUN_MARKED_DIGEST)) {
+            throw new RefusalBeforeWrite("TARGET_ONLY_RUN_MARKED", "실행 표식이 붙은 대상 전용 계정이 있다. 목록을 쓰지 않고 쓰기 전에 멈춘다");
+        }
+        return digests;
+    }
+
+    /**
+     * 준비용 첫 적재는 대상 전용 계정이 없어야 한다(계약 3.18, MAJOR-1 (a)). 있으면 목록을 쓰지 않고 쓰기 전에 거절한다.
+     * 저장 함수 자체는 이 검사를 하지 않는다(저장 함수 수준 시험은 목록을 그대로 쓴다).
+     */
+    static void refuseStagingTargetOnly(Map<String, String> digests) {
+        if (!digests.isEmpty()) {
+            throw new RefusalBeforeWrite("TARGET_ONLY_IN_STAGING",
+                    "준비용 첫 적재인데 대상 전용 계정이 있다. 목록을 쓰지 않고 쓰기 전에 멈춘다");
+        }
+    }
+
+    /** 시험과 저장 함수 수준용: 계산한 요약값을 목록으로 저장하고 확인한다(계약 3.18). */
+    static void saveTargetOnlyListBeforeLoad(Names names, DynamoDbClient dynamo, Deps deps, DynamoRunStore store,
+                                             EmailIndexKeyer keyer) {
+        writeTargetOnlyList(names, store, targetOnlyDigests(names, dynamo, deps, keyer));
+    }
+
+    /** 목록을 쓰고 다시 읽어 확인한다. 이미 있으면 같은지만 본다. 같지 않으면 쓰지 않고 거절한다(계약 3.18). */
+    static void writeTargetOnlyList(Names names, DynamoRunStore store, Map<String, String> digests) {
+        String id = targetId(names);
+        Optional<DynamoRunStore.TargetOnlyList> existing = store.loadTargetOnlyList();
+        if (existing.isPresent()) {
+            if (!existing.get().targetId().equals(id) || !existing.get().digests().equals(digests)) {
+                throw new RefusalBeforeWrite("TARGET_ONLY_LIST_DIFFERS", "저장된 대상 전용 계정 목록이 지금과 다르다. 쓰지 않는다");
+            }
+            return;
+        }
+        store.saveTargetOnlyList(id, digests);
+        Optional<DynamoRunStore.TargetOnlyList> saved = store.loadTargetOnlyList();
+        if (saved.isEmpty() || !saved.get().targetId().equals(id) || !saved.get().digests().equals(digests)) {
+            throw new RefusalBeforeWrite("TARGET_ONLY_LIST_NOT_SAVED", "대상 전용 계정 목록을 저장하지 못했다. 적재를 시작하지 않는다");
+        }
     }
 
     /** 원천 계정 전부를 읽는다. 커서가 줄지 않으면 예외다(끝없는 읽기 방지). */

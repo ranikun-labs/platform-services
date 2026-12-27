@@ -1627,8 +1627,13 @@ public final class IdentityTransferRunner {
         // 체크포인트가 없던 첫 실행에서 나온 목록만 되돌리기에 넘길 수 있다(rollbackAllRuns가 확인한다).
         boolean firstRun = saved.isEmpty();
         Set<String> copyKeys = new HashSet<>();
+        Set<String> copyIds = new HashSet<>();
         for (MigratedItem copy : syntheticCopies) {
             copyKeys.add(itemKey(copy));
+            String copyOwner = accountOf(copy);
+            if (copyOwner != null) {
+                copyIds.add(copyOwner);
+            }
         }
         List<MigratedItem> all = guarded("전체 항목 읽기", target::scanAllItems);
         Map<String, MigratedItem> targetIdentity = new HashMap<>();
@@ -1774,6 +1779,10 @@ public final class IdentityTransferRunner {
         }
         if (overlap > 0) {
             reasons.add("IDENTITY_KEY_OVERLAP");
+        }
+        // 계약 3.18(MAJOR-1 (b)): 사본 목록의 계정이 원천 계정 집합에 없으면 거절한다(사본 행만 남은 계정이 목록에 들어가는 것을 막는다).
+        if (copyIds.stream().anyMatch(id -> !sourceIds.contains(id))) {
+            reasons.add("COPY_NOT_IN_SOURCE");
         }
         if (sourceItems > 0) {
             reasons.add("SOURCE_ACCOUNT_ITEM");

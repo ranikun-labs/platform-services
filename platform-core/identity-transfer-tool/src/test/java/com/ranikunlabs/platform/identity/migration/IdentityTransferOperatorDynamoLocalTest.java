@@ -812,10 +812,12 @@ class IdentityTransferOperatorDynamoLocalTest {
         Source source = new TransferTestFixtures.MemorySource(TransferTestFixtures.sample());
         assertThat(run(new TestDeps(source, client), out, err, split(rehearsal, "check"))).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
         assertThat(out.toString()).contains("적재 전 검사 결과: 적재 불가").contains("STAGING_NOT_EMPTY");
+        // MAJOR-1(b): 사본 목록의 계정은 원천 계정이어야 한다. 이 id는 원천에 없으므로 사본 목록으로 판정이 바뀌어도 거절이다.
+        // 원천 계정 사본의 긍정 경로는 rehearsalProcedureEndToEnd가 덮는다.
         out.reset();
         assertThat(run(new TestDeps(source, client), out, err, split(rehearsal, "check", "--synthetic-copies", file.toString())))
-                .as(err.toString()).isEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
-        assertThat(out.toString()).contains("적재 전 검사 결과: 적재 가능");
+                .as(err.toString()).isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+        assertThat(out.toString()).contains("적재 전 검사 결과: 적재 불가").contains("COPY_NOT_IN_SOURCE");
     }
 
     /** 체크포인트가 있는 재개에서 점검에 합성 사본을 주면 쓰기 전에 거절한다(MINOR-B). */
@@ -1240,7 +1242,7 @@ class IdentityTransferOperatorDynamoLocalTest {
      * 준비용 첫 적재에서 합성 사본 목록을 주면 목록을 읽어 적재가 끝난다. 시험은 형식이 맞는 한 줄을 준다(MINOR-6).
      */
     @Test
-    void firstLoadAcceptsASyntheticCopyListOnStagingOnly(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+    void firstLoadRefusesASyntheticCopyListNamingAnAccountOutsideTheSource(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
             throws java.io.IOException {
         String rehearsal = "56";
         createStagingIdentityTables(rehearsal);
@@ -1251,8 +1253,9 @@ class IdentityTransferOperatorDynamoLocalTest {
         ByteArrayOutputStream err = new ByteArrayOutputStream();
         int code = run(new TestDeps(new TransferTestFixtures.MemorySource(TransferTestFixtures.sample()), client), out, err,
                 split(rehearsal, "load", "--confirm-write", "--synthetic-copies", copies.toString()));
-        assertThat(code).as(err.toString() + out).isZero();
-        assertThat(out.toString()).contains("적재 완료");
+        assertThat(code).as(err.toString() + out).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+        assertThat(out.toString() + err).contains("COPY_NOT_IN_SOURCE");
+        assertThat(runStoreItem(stagingNames(rehearsal), "HEAD")).isEmpty();
     }
 
     /** 엔드포인트는 빌더에 고정한다. 여기서 본 값은 awsDeps에 넘긴 맵이 아니라 빌더가 만든 클라이언트 설정이다(NOTE 2). */
@@ -2171,6 +2174,446 @@ class IdentityTransferOperatorDynamoLocalTest {
         }
     }
 
+    /** 계약 3.18 G-5 재현: 적재가 끝난 대상에 원천에 없는 계정이 생기면 재비교는 실패하고 그 계정을 한 건으로 센다. */
+    @Test
+    void aTargetOnlyAccountAfterLoadMakesRecompareFail() throws Exception {
+        String rehearsal = "112";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                addTargetOnlyStatusRow(names, java.util.UUID.randomUUID().toString());
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "recompare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString()).contains("재비교 미완료").contains("TARGET_ONLY_ACCOUNT=1");
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18: 첫 적재의 쓰기 전에 목록 머리가 저장되고, 저장된 목록은 계정 번호와 요약값만 담는다. */
+    @Test
+    void theTargetOnlyListIsSavedBeforeTheFirstLoadAndHoldsNoValues() throws Exception {
+        String rehearsal = "113";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                var list = store.loadTargetOnlyList().orElseThrow();
+                assertThat(list.targetId()).isEqualTo(names.identity() + "|" + names.accountStatus());
+                assertThat(list.digests()).isEmpty();
+                assertThat(runStoreItem(names, "HEAD").toString()).doesNotContain("@").doesNotContain("password");
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18: 목록 머리가 없으면 대상 전용 계정이 없어도 재비교는 실패한다. */
+    @Test
+    void aMissingTargetOnlyListMakesRecompareFail() throws Exception {
+        String rehearsal = "114";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                client.deleteItem(software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest.builder()
+                        .tableName(names.runStore()).key(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(),
+                                "sk", AttributeValue.builder().s("HEAD").build())).build());
+                assertRecompareListMissing(pg, rehearsal);
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18: 건수가 머리와 다른 깨진 목록은 없는 것으로 보고 재비교는 실패한다. */
+    @Test
+    void aBrokenTargetOnlyListMakesRecompareFail() throws Exception {
+        String rehearsal = "115";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                setTonlyHead(names, "count", AttributeValue.builder().n("5").build());
+                assertRecompareListMissing(pg, rehearsal);
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18: 다른 대상의 목록은 정상으로 분류하지 않는다. */
+    @Test
+    void aTargetOnlyListOfAnotherTargetMakesRecompareFail() throws Exception {
+        String rehearsal = "116";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                setTonlyHead(names, "targetId", AttributeValue.builder().s("other-identity|other-status").build());
+                assertRecompareListMissing(pg, rehearsal);
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18: 저장된 목록은 덮어쓰지 않는다. */
+    @Test
+    void aSavedTargetOnlyListIsNeverOverwritten() throws Exception {
+        String rehearsal = "117";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                String id = "00000000-0000-4000-8000-000000000001";
+                org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> store.saveTargetOnlyList(names.identity() + "|" + names.accountStatus(), Map.of(id, "d")))
+                        .isInstanceOf(IllegalStateException.class);
+                assertThat(store.loadTargetOnlyList().orElseThrow().digests()).isEmpty();
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18: 요약값은 내용이 바뀌면 달라지고, 실행 표식이 붙으면 고정 문자열이다. */
+    @Test
+    void theTargetOnlyDigestChangesWithContentAndIsRunMarkedWhenMarked() {
+        var keyer = new com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer() {
+            @Override
+            public String indexKey(String normalizedEmail) {
+                return "k#" + normalizedEmail;
+            }
+        };
+        MigratedItem active = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.of("accountStatus", "ACTIVE"));
+        MigratedItem inactive = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.of("accountStatus", "INACTIVE"));
+        MigratedItem marked = new MigratedItem(Table.ACCOUNT_STATUS, "A", null,
+                Map.of("accountStatus", "ACTIVE", "xferRunId", "run-1"));
+        assertThat(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(active)))
+                .isEqualTo(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(active)));
+        assertThat(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(active)))
+                .isNotEqualTo(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(inactive)));
+        assertThat(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(marked))).isEqualTo("RUN_MARKED");
+    }
+
+    /** 계약 3.18 방어 1(저장 시): 표식이 붙은 대상 전용 계정이 있으면 목록을 쓰지 않고 쓰기 전에 거절한다. 이 검사를 끄면 실패한다. */
+    @Test
+    void aRunMarkedTargetOnlyAccountIsRefusedBeforeTheListIsWritten() throws Exception {
+        String rehearsal = "118";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                client.deleteItem(software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest.builder()
+                        .tableName(names.runStore()).key(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(),
+                                "sk", AttributeValue.builder().s("HEAD").build())).build());
+                String id = java.util.UUID.randomUUID().toString();
+                client.putItem(software.amazon.awssdk.services.dynamodb.model.PutItemRequest.builder().tableName(names.accountStatus())
+                        .item(Map.of("accountId", AttributeValue.builder().s(id).build(),
+                                "accountStatus", AttributeValue.builder().s("ACTIVE").build(),
+                                "version", AttributeValue.builder().n("1").build(),
+                                "xferRunId", AttributeValue.builder().s("run-118").build()))
+                        .build());
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                var deps = pgDeps(pg, client);
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> IdentityTransferOperator.saveTargetOnlyListBeforeLoad(
+                                names, client, deps, store, deps.keyer()))
+                        .isInstanceOf(IdentityTransferPorts.RefusalBeforeWrite.class)
+                        .hasMessageContaining("실행 표식");
+                assertThat(runStoreItem(names, "HEAD")).isEmpty();
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18: 앞 시도가 남긴 조각(다른 writeId)이 있어도 머리가 없으면 다음 저장과 재비교가 된다. */
+    @Test
+    void leftoverTargetOnlyChunksDoNotBlockTheNextSave() throws Exception {
+        String rehearsal = "119";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                client.deleteItem(software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest.builder()
+                        .tableName(names.runStore()).key(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(),
+                                "sk", AttributeValue.builder().s("HEAD").build())).build());
+                client.putItem(software.amazon.awssdk.services.dynamodb.model.PutItemRequest.builder().tableName(names.runStore())
+                        .item(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(),
+                                "sk", AttributeValue.builder().s("LIST#00000000-0000-4000-8000-0000000000aa#000000").build(),
+                                "entries", AttributeValue.builder().l(AttributeValue.builder()
+                                        .s("00000000-0000-4000-8000-000000000001|digest-old").build()).build()))
+                        .build());
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                store.saveTargetOnlyList(names.identity() + "|" + names.accountStatus(), Map.of());
+                assertThat(store.loadTargetOnlyList().orElseThrow().digests()).isEmpty();
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "recompare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18: 요약값 정규형은 구분자·줄바꿈·값 종류가 달라도 서로 같아지지 않는다. */
+    @Test
+    void theTargetOnlyDigestDoesNotCollideAcrossSeparatorsNewlinesOrValueTypes() {
+        var keyer = new com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer() {
+            @Override
+            public String indexKey(String normalizedEmail) {
+                return "k#" + normalizedEmail;
+            }
+        };
+        MigratedItem bar = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("x", "1|y=2"));
+        MigratedItem twoAttrs = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("x", "1", "y", "2"));
+        MigratedItem newline = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("x", "a\nb"));
+        MigratedItem split = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("x", "a"));
+        MigratedItem stringOne = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("n", "1"));
+        MigratedItem numberOne = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("n", 1));
+        MigratedItem stringTrue = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("n", "true"));
+        MigratedItem boolTrue = new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("n", true));
+        assertThat(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(bar)))
+                .isNotEqualTo(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(twoAttrs)));
+        assertThat(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(newline)))
+                .isNotEqualTo(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(split)));
+        assertThat(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(stringOne)))
+                .isNotEqualTo(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(numberOne)));
+        assertThat(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(stringTrue)))
+                .isNotEqualTo(IdentityTransferOperator.targetOnlyDigest(keyer, List.of(boolTrue)));
+    }
+
+    /** 계약 3.18: 적재 흐름이 실행 기록 표에 쓴 모든 파티션 키는 허용된 모양(CHECKPOINT, LOCK, INDEX, RUN#...) 안에 있다. 쓰기 뒤 표를 훑어 확인한다(요청을 가로채지는 않는다). */
+    @Test
+    void everyRunStorePartitionWrittenByTheLoadFlowIsAnAllowedShape() throws Exception {
+        String rehearsal = "120";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                var items = client.scan(software.amazon.awssdk.services.dynamodb.model.ScanRequest.builder()
+                        .tableName(names.runStore()).build()).items();
+                assertThat(items).isNotEmpty();
+                for (Map<String, AttributeValue> item : items) {
+                    assertThat(item.get("pk").s()).matches("CHECKPOINT|LOCK|INDEX|RUN#.+");
+                }
+                assertThat(items.stream().anyMatch(item -> item.get("pk").s().equals("RUN#TARGET_ONLY"))).isTrue();
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18: 저장 함수 수준에서 실제 저장과 재비교를 잇는다. 대상 전용 계정 하나를 저장하고, 원천이 적재된 상태에서 재비교가 맞아야 한다. */
+    @Test
+    void aSavedTargetOnlyListWithOneAccountMatchesTheRecheckOnTheLoadedState() throws Exception {
+        String rehearsal = "121";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                loadedStaging(pg, rehearsal, client);
+                client.deleteItem(software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest.builder()
+                        .tableName(names.runStore()).key(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(),
+                                "sk", AttributeValue.builder().s("HEAD").build())).build());
+                addTargetOnlyStatusRow(names, java.util.UUID.randomUUID().toString());
+                DynamoRunStore store = new DynamoRunStore(client, names.runStore(), names.identity(), names.accountStatus());
+                var deps = pgDeps(pg, client);
+                IdentityTransferOperator.saveTargetOnlyListBeforeLoad(names, client, deps, store, deps.keyer());
+                assertThat(store.loadTargetOnlyList().orElseThrow().digests()).hasSize(1);
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "recompare")))
+                        .isEqualTo(IdentityTransferOperator.EXIT_COMPLETE);
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /**
+     * 계약 3.18(기존 규칙 확인): 원천 계정이 사본 목록에서 빠지면 그 계정의 대상 행은 목록 밖의 잔여 항목이다.
+     * 준비용 0건 검사(STAGING_NOT_EMPTY)가 막고, 적재는 쓰기 전에 거절된다. 규칙은 바꾸지 않는다.
+     */
+    @Test
+    void aSourceAccountLeftOutOfTheCopyListIsLeftoverAndRefusedBeforeAnyWrite(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        String rehearsal = "123";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                createSourceWithRehearsalCommand(pg, rehearsal);
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                java.nio.file.Path keyFile = dir.resolve("copies.tsv");
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", keyFile.toString()))).as(err.toString() + out).isZero();
+                List<String> lines = java.nio.file.Files.readAllLines(keyFile);
+                java.nio.file.Files.write(keyFile, lines.subList(1, lines.size()));
+                long before = countStagingItems(names);
+
+                out.reset();
+                err.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "check", "--synthetic-copies", keyFile.toString())))
+                        .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString() + err).contains("STAGING_NOT_EMPTY");
+
+                out.reset();
+                err.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "load", "--confirm-write",
+                        "--synthetic-copies", keyFile.toString()))).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+                assertThat(countStagingItems(names)).isEqualTo(before);
+                assertThat(runStoreItem(names, "HEAD")).isEmpty();
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /**
+     * 계약 3.18 MAJOR-1 재현: 사본 목록에 원천에 없는 계정이 있으면 점검·적재가 쓰기 전에 거절하고 두 표는 그대로다.
+     * 원천에서 계정을 지운 것과 같은 상태(원천에 없는 계정의 상태 행만 대상에 남음)를 만든다.
+     */
+    @Test
+    void aCopyListNamingAnAccountOutsideTheSourceIsRefusedBeforeAnyWrite(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        String rehearsal = "122";
+        createStagingIdentityTables(rehearsal);
+        createRunTable(rehearsal);
+        IdentityTransferOperator.Names names = stagingNames(rehearsal);
+        try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
+            try {
+                createSourceWithRehearsalCommand(pg, rehearsal);
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                ByteArrayOutputStream err = new ByteArrayOutputStream();
+                java.nio.file.Path keyFile = dir.resolve("copies.tsv");
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "rehearsal-copies", "--confirm-rehearsal",
+                        "--out", keyFile.toString()))).as(err.toString() + out).isZero();
+                String foreign = "00000000-0000-4000-8000-0000000000bb";
+                addTargetOnlyStatusRow(names, foreign);
+                java.nio.file.Files.writeString(keyFile, java.nio.file.Files.readString(keyFile)
+                        + "ACCOUNT_STATUS\t" + foreign + "\t-\n");
+                long before = countStagingItems(names);
+
+                out.reset();
+                err.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "check", "--synthetic-copies", keyFile.toString())))
+                        .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+                assertThat(out.toString() + err).contains("COPY_NOT_IN_SOURCE");
+
+                out.reset();
+                err.reset();
+                assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "load", "--confirm-write",
+                        "--synthetic-copies", keyFile.toString()))).isEqualTo(IdentityTransferOperator.EXIT_REFUSED);
+                assertThat(out.toString() + err).contains("COPY_NOT_IN_SOURCE");
+                assertThat(countStagingItems(names)).isEqualTo(before);
+                assertThat(runStoreItem(names, "HEAD")).isEmpty();
+            } finally {
+                dropSourceDatabase(pg);
+            }
+        }
+    }
+
+    /** 계약 3.18 MAJOR-1 (a) 단위 시험: 준비용 첫 적재는 대상 전용 계정이 하나라도 있으면 쓰기 전에 거절한다. 이 검사를 빼면 실패한다. */
+    @Test
+    void aStagingFirstLoadWithATargetOnlyAccountIsRefusedBeforeTheListIsWritten() {
+        IdentityTransferOperator.refuseStagingTargetOnly(Map.of());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> IdentityTransferOperator.refuseStagingTargetOnly(Map.of("id", "digest")))
+                .isInstanceOfSatisfying(IdentityTransferPorts.RefusalBeforeWrite.class,
+                        refused -> assertThat(refused.code()).isEqualTo("TARGET_ONLY_IN_STAGING"));
+    }
+
+    /** 계약 3.18 MINOR-1: 실행 표식 속성 세 개 각각만 있어도 표식 계정이다(속성마다 시험). */
+    @Test
+    void aTargetOnlyAccountWithOnlyTheRunIdMarkerIsRunMarked() {
+        assertThat(IdentityTransferOperator.targetOnlyDigest(markKeyer(), List.of(
+                new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("xferRunId", "run-1")))))
+                .isEqualTo("RUN_MARKED");
+    }
+
+    @Test
+    void aTargetOnlyAccountWithOnlyTheWrittenVersionMarkerIsRunMarked() {
+        assertThat(IdentityTransferOperator.targetOnlyDigest(markKeyer(), List.of(
+                new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("xferWrittenVersion", 3)))))
+                .isEqualTo("RUN_MARKED");
+    }
+
+    @Test
+    void aTargetOnlyAccountWithOnlyTheStatusOriginMarkerIsRunMarked() {
+        assertThat(IdentityTransferOperator.targetOnlyDigest(markKeyer(), List.of(
+                new MigratedItem(Table.ACCOUNT_STATUS, "A", null, Map.<String, Object>of("xferStatusOrigin", "COPY")))))
+                .isEqualTo("RUN_MARKED");
+    }
+
+    private static com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer markKeyer() {
+        return new com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer() {
+            @Override
+            public String indexKey(String normalizedEmail) {
+                return "k#" + normalizedEmail;
+            }
+        };
+    }
+
+    private static void addTargetOnlyStatusRow(IdentityTransferOperator.Names names, String id) {
+        client.putItem(software.amazon.awssdk.services.dynamodb.model.PutItemRequest.builder().tableName(names.accountStatus())
+                .item(Map.of("accountId", AttributeValue.builder().s(id).build(),
+                        "accountStatus", AttributeValue.builder().s("ACTIVE").build(),
+                        "version", AttributeValue.builder().n("1").build()))
+                .build());
+    }
+
+    private static Map<String, AttributeValue> runStoreItem(IdentityTransferOperator.Names names, String sk) {
+        return client.getItem(software.amazon.awssdk.services.dynamodb.model.GetItemRequest.builder()
+                .tableName(names.runStore()).consistentRead(true)
+                .key(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(), "sk", AttributeValue.builder().s(sk).build()))
+                .build()).item();
+    }
+
+    private static void setTonlyHead(IdentityTransferOperator.Names names, String attr, AttributeValue value) {
+        client.updateItem(software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest.builder()
+                .tableName(names.runStore())
+                .key(Map.of("pk", AttributeValue.builder().s("RUN#TARGET_ONLY").build(), "sk", AttributeValue.builder().s("HEAD").build()))
+                .updateExpression("SET #a = :v").expressionAttributeNames(Map.of("#a", attr))
+                .expressionAttributeValues(Map.of(":v", value)).build());
+    }
+
+    private static void assertRecompareListMissing(PostgresSourceFixture pg, String rehearsal) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        assertThat(run(pgDeps(pg, client), out, err, split(rehearsal, "recompare")))
+                .isEqualTo(IdentityTransferOperator.EXIT_INCOMPLETE);
+        assertThat(out.toString()).contains("재비교 미완료").contains("TARGET_ONLY_LIST_MISSING=1");
+    }
+
     /** 잠금이 잡혀 있으면(진행 중이거나 끊긴 실행) 일치로 답하지 않는다. */
     @Test
     void reverseCompareDoesNotMatchWhileALockIsHeld() throws Exception {
@@ -2479,7 +2922,7 @@ class IdentityTransferOperatorDynamoLocalTest {
                 // 정확한 건수 전체: 대상 상태 행 270개, 나머지 네 발견 각 299개, 그 밖의 발견 없음.
                 Map<String, Integer> found = new TreeMap<>();
                 java.util.regex.Matcher codes = Pattern.compile(
-                        "((?:MISSING|DIFFERS|TARGET_ONLY|REJECTED|VERIFY|EMAIL|LOGIN)\\S*?)=(\\d+)").matcher(mid);
+                        "([A-Z_]+(?:\\.[^=\\s,\\[\\]]+)?)=(\\d+)").matcher(mid);
                 while (codes.find()) {
                     found.merge(codes.group(1), Integer.parseInt(codes.group(2)), Integer::sum);
                 }
