@@ -7,6 +7,7 @@ import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * RPL-601 이관 실행 틀의 포트(경계 인터페이스)다. 실제 PostgreSQL·DynamoDB·저장소 구현은 여기에 없다(Owner Gate).
@@ -58,6 +59,12 @@ public final class IdentityTransferPorts {
          * 외부 계정 행을 찾지 못하는 구현은 되돌리기를 적용하면 안 된다.
          */
         List<MigratedItem> queryAccountItems(String accountId);
+
+        /**
+         * 대상에 항목이 있는 계정 UUID 문자열 전부(상태 항목과 ACCT# 항목 기준). 전체 재비교가 대상에만 있는 계정을 찾을 때 쓴다.
+         * 계약: 조회가 중간에 끊기거나 일부만 읽었으면 예외를 던진다. 일부 결과를 완전한 목록처럼 돌려주면 안 된다.
+         */
+        Set<String> listAccountIds();
     }
 
     /**

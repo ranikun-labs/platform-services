@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * 시험 전용 DynamoDB 대상 구현(RPL-601). 운영 연결 코드가 아니다. {@code src/test}에만 둔다.
@@ -35,6 +36,7 @@ final class DynamoTransferTestTarget implements Target {
 
     private static final String ACCT = "ACCT#";
     private static final String REVOKE_PENDING = "REVOKE_PENDING#";
+    private static final String LEDGER = "XFER#";
 
     private final DynamoDbClient client;
     private final String identityTable;
@@ -43,6 +45,8 @@ final class DynamoTransferTestTarget implements Target {
     int deleteCalls;
     /** n번째 writeAllIfAbsent 호출(1부터)에서 쓰기 전에 실패한다. -1이면 실패하지 않는다. */
     int failWriteAt = -1;
+    /** 되돌리기 삭제의 조건부 트랜잭션 직전에 호출된다. 조회·검사 뒤 값이 바뀌는 경우를 흉내 낸다. */
+    Runnable beforeDeleteTransact = () -> { };
 
     DynamoTransferTestTarget(DynamoDbClient client, String identityTable, String statusTable) {
         this.client = Objects.requireNonNull(client, "client");
@@ -105,11 +109,12 @@ final class DynamoTransferTestTarget implements Target {
         Map<String, AttributeValue> values = Map.of(
                 ":acct", s(ACCT + accountId),
                 ":id", s(accountId),
-                ":pend", s(REVOKE_PENDING + accountId));
+                ":pend", s(REVOKE_PENDING + accountId),
+                ":xfer", s(LEDGER + accountId));
         Map<String, AttributeValue> startKey = null;
         do {
             ScanRequest.Builder scan = ScanRequest.builder().tableName(identityTable)
-                    .filterExpression("begins_with(#pk, :acct) OR #acc = :id OR begins_with(#pk, :pend) OR begins_with(#sk, :pend)")
+                    .filterExpression("begins_with(#pk, :acct) OR #acc = :id OR begins_with(#pk, :pend) OR begins_with(#sk, :pend) OR #pk = :xfer")
                     .expressionAttributeNames(Map.of("#pk", "pk", "#sk", "sk", "#acc", "accountId"))
                     .expressionAttributeValues(values)
                     .consistentRead(true);
@@ -123,6 +128,21 @@ final class DynamoTransferTestTarget implements Target {
             startKey = page.hasLastEvaluatedKey() && !page.lastEvaluatedKey().isEmpty() ? page.lastEvaluatedKey() : null;
         } while (startKey != null);
         return out;
+    }
+
+    @Override
+    public Set<String> listAccountIds() {
+        Set<String> ids = new HashSet<>();
+        for (Map<String, AttributeValue> row : scanAll(statusTable)) {
+            ids.add(row.get("accountId").s());
+        }
+        for (Map<String, AttributeValue> row : scanAll(identityTable)) {
+            String pk = row.get("pk").s();
+            if (pk.startsWith(ACCT)) {
+                ids.add(pk.substring(ACCT.length()));
+            }
+        }
+        return ids;
     }
 
     @Override
@@ -169,6 +189,7 @@ final class DynamoTransferTestTarget implements Target {
             actions.add(TransactWriteItem.builder().delete(delete.build()).build());
         }
         try {
+            beforeDeleteTransact.run();
             client.transactWriteItems(TransactWriteItemsRequest.builder().transactItems(actions).build());
         } catch (TransactionCanceledException e) {
             return false;
