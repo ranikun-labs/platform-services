@@ -6,7 +6,10 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Connection details for one offline source inspection.
@@ -26,6 +29,17 @@ public final class JdbcSourceConfiguration {
             "oauthaccesstoken"
     );
 
+    /**
+     * 주소 쿼리에서 허용하는 이름(소문자로 비교). pgjdbc는 쿼리의 PGHOST·PGDBNAME·PGPORT·service 같은 이름으로
+     * 접속 대상을 바꾼다(RPL-565 확인: pgjdbc 42.7.5 parseURL은 PGDBNAME·PGHOST를 경로 값보다 우선해 담는다).
+     * 여기에는 실제로 쓰는 이름만 두고, 접속 대상을 바꾸지 않는 것만 허용한다.
+     */
+    private static final Set<String> ALLOWED_QUERY_NAMES = Set.of("applicationname", "sslmode");
+
+    /** 호스트(이름 또는 괄호 IPv6)와 DB 이름이 모두 있어야 한다. 쉼표(여러 호스트)와 쿼리로만 지정한 접속 대상은 없다. */
+    private static final Pattern TARGET_SHAPE = Pattern.compile(
+            "^jdbc:postgresql://(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9._-]+)(:[0-9]{1,5})?/([A-Za-z0-9._-]{1,63})(\\?([^#]*))?$");
+
     private final String logicalName;
     private final SourceKind sourceKind;
     private final String jdbcUrl;
@@ -43,6 +57,7 @@ public final class JdbcSourceConfiguration {
         this.sourceKind = Objects.requireNonNull(sourceKind, "sourceKind must not be null");
         this.jdbcUrl = requireText(jdbcUrl, "jdbcUrl");
         rejectCredentialBearingUrl(this.jdbcUrl);
+        rejectTargetChangingUrl(this.jdbcUrl);
         this.username = requireText(username, "username");
         this.password = Objects.requireNonNull(password, "password must not be null").clone();
     }
@@ -101,6 +116,30 @@ public final class JdbcSourceConfiguration {
             throw new IllegalArgumentException(field + " must not be blank");
         }
         return value;
+    }
+
+    /** 접속 대상을 바꿀 수 있는 주소는 접속 전에 거절한다. 메시지에는 주소를 넣지 않는다. */
+    private static void rejectTargetChangingUrl(String url) {
+        IllegalArgumentException rejected = new IllegalArgumentException(
+                "원천 주소 형식이 허용 목록과 다르다(주소는 기록하지 않는다)");
+        Matcher m = TARGET_SHAPE.matcher(url);
+        if (!m.matches()) {
+            throw rejected;
+        }
+        String query = m.group(5);
+        if (query == null || query.isEmpty()) {
+            return;
+        }
+        if (query.indexOf('%') >= 0) {
+            throw rejected;
+        }
+        for (String pair : query.split("&", -1)) {
+            int eq = pair.indexOf('=');
+            String name = eq < 0 ? pair : pair.substring(0, eq);
+            if (name.isEmpty() || !ALLOWED_QUERY_NAMES.contains(name.toLowerCase(Locale.ROOT))) {
+                throw rejected;
+            }
+        }
     }
 
     private static void rejectCredentialBearingUrl(String url) {

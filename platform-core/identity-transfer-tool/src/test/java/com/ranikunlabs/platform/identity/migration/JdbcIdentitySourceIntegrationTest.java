@@ -295,6 +295,7 @@ class JdbcIdentitySourceIntegrationTest {
         try (JdbcIdentitySource other = JdbcIdentitySource.open(pg.config(otherDb), pg.profile())) {
             assertThat(other.sourceIdentity()).isNotEqualTo(first);
             assertThat(first).startsWith("pg:").endsWith(":identity");
+            assertThat(first).matches("pg:[0-9a-f]{16}:[0-9a-f]{16}:identity");
             assertThat(first).doesNotContain(pg.password()).doesNotContain("postgres").doesNotContain("127.0.0.1")
                     .doesNotContain(mainDb).doesNotContain("@");
         }

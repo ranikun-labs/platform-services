@@ -358,6 +358,21 @@ public final class IdentityTransferRunner {
     }
 
     /**
+     * 되돌리기 전 확인. 체크포인트의 대상 식별값이 지금 대상과 다르면 거절한다. 대상이 없는 옛 형식 체크포인트는 막지 않는다.
+     * 되돌리기는 표를 직접 비교해 지우므로 체크포인트가 없어도 안전하고, 막으면 되돌리기가 영영 안 된다.
+     */
+    private void rejectRollbackAgainstOtherTarget() {
+        Optional<Checkpoint> saved = guarded("체크포인트 읽기", checkpoints::load);
+        if (saved.isEmpty() || saved.get().targetId() == null || saved.get().targetId().isBlank()) {
+            return;
+        }
+        String current = guarded("대상 식별값 읽기", target::targetIdentity);
+        if (!saved.get().targetId().equals(current)) {
+            throw new TransferException("체크포인트 대상이 달라 되돌리기를 거절한다. 아무것도 지우지 않았다");
+        }
+    }
+
+    /**
      * 되돌리기 본체. {@code firstScan}이 있으면 그 계정 묶음을 비교에 쓰고(스캔을 다시 하지 않는다), 없으면 한 번 읽는다.
      * {@code sourceAccountIds}가 있으면 적용 뒤 잔여 확인이 원천 계정 전체를 본다. 없으면 지운 계정만 본다.
      * 삭제 직전 확인은 어느 경우에도 {@link Target#deleteAccountGroupIfUnchanged}의 구역 재조회다.
@@ -366,6 +381,8 @@ public final class IdentityTransferRunner {
                                            Map<String, List<MigratedItem>> firstScan, Set<String> sourceAccountIds) {
         Objects.requireNonNull(created, "created");
         if (apply) {
+            // 저장된 체크포인트가 다른 대상에 묶였으면 아무것도 지우지 않고 거절한다.
+            rejectRollbackAgainstOtherTarget();
             // 첫 삭제 전에 체크포인트를 비운다. 되돌리기 중간에 끊겨도 다음 쓰기 실행은 처음부터 다시 비교한다.
             // 비우기가 실패하면 아무것도 지우지 않고 중단한다.
             guarded("체크포인트 초기화", () -> {
