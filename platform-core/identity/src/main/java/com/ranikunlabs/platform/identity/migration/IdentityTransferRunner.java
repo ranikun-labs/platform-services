@@ -26,6 +26,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -45,9 +46,9 @@ import java.util.function.Supplier;
  *       별도 항목을 만들지 않으므로 계정 삭제 도구가 모르는 행으로 보지 않고, 계정 삭제 때 함께 지워진다. 묶음 크기도 늘지 않는다.
  *       표식에는 계정 값(이메일·해시·subject·로그인 ID)을 담지 않는다. 표식은 되돌리기 판정과 원자적 쓰기에만 쓴다.
  *       계정 항목 묶음이 {@link #maxGroupItems}(기본 {@value #DEFAULT_MAX_GROUP_ITEMS})을 넘으면 그 계정은 쓰지 않고 {@code GROUP_TOO_LARGE}로 격리한다.</li>
- *   <li>되돌리기는 계정 단위다. 계정의 항목이 모두 이관 값과 같고(실행 기록 포함), 추가 항목과 회수 표식이 없을 때만 그 계정을 전부 지운다.
+ *   <li>되돌리기는 계정 단위다. 계정의 항목이 모두 이관 값과 같고(실행 표식 포함), 추가 항목과 회수 표식이 없을 때만 그 계정을 전부 지운다.
  *       조회와 삭제 사이에 바뀌면 조건부 삭제가 막고, 그 계정은 건너뛰어 결과에 드러낸다. 이미 지워진 계정은 {@code accountsAlreadyAbsent}로 센다.
- *       다른 실행의 기록이 붙은 계정은 실행 기록이 맞지 않아 건너뛴다.</li>
+ *       다른 실행의 표식이 붙은 계정은 표식이 맞지 않아 건너뛴다.</li>
  *   <li>보고서는 이번 실행의 결과와 체크포인트에 누적된 결과를 나눠 보여준다. 완료 뒤 재실행이 빈 결과로 성공처럼 보이지 않게 한다.</li>
  *   <li>완료는 {@link Report#complete()}만 판정한다(fail-closed). 원천 총수를 모르거나, 실행 도중 총수가 바뀌었거나,
  *       종류별 읽기 개수 또는 계정 처리 개수가 총수와 다르면 완료가 아니다.</li>
@@ -56,8 +57,8 @@ import java.util.function.Supplier;
  *
  * <p>한계(이번 범위에서 하지 않은 것):
  * <ul>
- *   <li>되돌리기 목록({@link RunResult#createdItems})은 메모리에만 있다. 실행 기록은 대상에 남지만, 실행 기록을 훑어 목록을 다시 만드는
- *       포트는 아직 없다. 실행 프로세스가 죽으면 되돌리기 목록을 잃고, 그 뒤에는 이 실행이 만든 계정을 자동으로 찾지 못한다.</li>
+ *   <li>되돌리기 목록({@link RunResult#createdItems})은 메모리에만 있다. 목록을 잃으면 {@link #rollbackRun}이 상태 항목의
+ *       실행 표식으로 계정을 다시 찾는다. 다만 원천 값으로 기대 묶음을 다시 만들므로, 이관 뒤 원천이 바뀐 계정은 건너뛴다.</li>
  *   <li>같은 이메일을 가진 두 계정 중 뒤의 계정만 불일치로 보고된다. 양쪽을 함께 보고하지 않는다.</li>
  *   <li>중단과 이어 하기 사이에 원천이 같은 수로 바뀌면 {@link Report#complete()}가 알아채지 못한다. 총수는 개수만 비교하고,
  *       이어 하기 실행은 앞 계정을 다시 읽지 않는다. 실제 연결 전에 원천 고정(스냅샷 시점 고정 또는 계정 단위 버전 확인)이 필요하다.</li>
@@ -354,6 +355,88 @@ public final class IdentityTransferRunner {
         return new RollbackReport(apply, accountsTargeted, itemsTargeted, changed, revocation, apply, absent);
     }
 
+    /** 메모리 목록 없이 되돌리기. 복구 결과: 표식으로 찾은 계정 수, 원천에 없는 계정 수, 다시 만들 수 없는 계정 수, 되돌리기 결과. */
+    public record RecoveryReport(int accountsWithMarker, int accountsNotInSource, int accountsUnverifiable,
+                                 RollbackReport rollback) {
+    }
+
+    /**
+     * 메모리 목록을 잃은 뒤(프로세스 중단)의 되돌리기. 상태 항목의 실행 표식({@code xferRunId})으로 이 실행이 쓴 계정을 찾고,
+     * 원천에서 같은 묶음을 다시 만들어 {@link #rollback}과 같은 안전 조건(전체 비교, 바뀐 계정 건너뛰기, 조건부 삭제)으로 되돌린다.
+     *
+     * <ul>
+     *   <li>실행 id가 비었으면 {@link IllegalArgumentException}이다. 아무것도 지우지 않는다.</li>
+     *   <li>대상 계정 열거나 조회가 끊기면 예외다. 일부만 보고 되돌리지 않는다.</li>
+     *   <li>표식 계정이 0건이면 예외다. "대상 0건"을 성공으로 보고하지 않는다.</li>
+     *   <li>원천에 없거나 원천 값으로 다시 만들 수 없는 표식 계정은 지우지 않고 수만 보고한다.</li>
+     * </ul>
+     */
+    public RecoveryReport rollbackRun(String runId, Source source, int pageSize, boolean apply) {
+        if (runId == null || runId.isBlank()) {
+            throw new IllegalArgumentException("실행 id가 비었다. 아무것도 지우지 않는다");
+        }
+        Objects.requireNonNull(source, "source");
+        if (pageSize <= 0) {
+            throw new IllegalArgumentException("pageSize must be positive");
+        }
+        // 1) 대상 계정을 전부 열거하고(끊기면 예외), 상태 항목의 표식이 이 실행인 계정만 고른다.
+        Set<String> ids = guarded("대상 계정 열거", target::listAccountIds);
+        Set<String> candidates = new TreeSet<>();
+        for (String id : ids) {
+            List<MigratedItem> owned = guarded("되돌리기 조회", () -> target.queryAccountItems(id));
+            for (MigratedItem item : owned) {
+                if (item.table() == Table.ACCOUNT_STATUS && runId.equals(item.attribute(RUN_ID_ATTR))) {
+                    candidates.add(id);
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
+            throw new TransferException("실행 표식이 붙은 계정이 없다. 대상 0건은 되돌리기 성공이 아니다");
+        }
+        // 2) 원천을 끝까지 읽어 표식 계정의 기대 묶음을 다시 만든다(되돌리기 비교의 기준).
+        Map<String, List<MigratedItem>> expectedByAccount = new TreeMap<>();
+        Set<String> seen = new HashSet<>();
+        int unverifiable = 0;
+        String cursor = "";
+        while (true) {
+            String from = cursor;
+            Snapshot page = guarded("원천 읽기", () -> source.readPage(from, pageSize));
+            validatePage(page, pageSize);
+            if (page.accounts().isEmpty()) {
+                break;
+            }
+            for (AccountRow account : page.accounts()) {
+                String id = account.id().toString();
+                if (id.compareTo(cursor) <= 0) {
+                    throw new TransferException("원천 정렬 위반: 계정 순서가 커서보다 뒤가 아니다");
+                }
+                cursor = id;
+                if (!candidates.contains(id)) {
+                    continue;
+                }
+                seen.add(id);
+                Snapshot single = new Snapshot(List.of(account), credentialsOf(page, account.id()), externalsOf(page, account.id()));
+                ConversionResult conversion = converter.convert(single);
+                if (!conversion.issues().isEmpty() || !verifier.verify(single, conversion).passed()) {
+                    unverifiable++;
+                    continue;
+                }
+                List<MigratedItem> group = withRunMarker(conversion.items(), runId);
+                if (group == null) {
+                    unverifiable++;
+                    continue;
+                }
+                expectedByAccount.put(id, group);
+            }
+        }
+        int notInSource = candidates.size() - seen.size();
+        // 3) 기대 묶음이 있는 계정만 기존 되돌리기에 넘긴다. 없는 계정은 건드리지 않는다.
+        List<MigratedItem> expected = new ArrayList<>();
+        expectedByAccount.values().forEach(expected::addAll);
+        RollbackReport rollback = rollback(expected, apply);
+        return new RecoveryReport(candidates.size(), notInSource, unverifiable, rollback);
+    }
+
     private AccountResult processAccount(AccountRow account, Snapshot page, Options options, String runId,
                                          Set<String> plannedKeys, List<MigratedItem> created) {
         UUID id = account.id();
@@ -406,14 +489,11 @@ public final class IdentityTransferRunner {
                 plannedKeys.addAll(keys);
                 return new AccountResult(id, Outcome.WOULD_WRITE, List.of());
             }
-            int statusIndex = indexOfStatus(planned);
-            Object writtenVersion = statusIndex < 0 ? null : planned.get(statusIndex).attribute("version");
-            if (writtenVersion == null) {
+            // 표식은 상태 항목에 함께 쓴다. 별도 항목이 없어서 묶음 크기가 늘지 않고 원자성도 그대로다.
+            List<MigratedItem> group = withRunMarker(planned, runId);
+            if (group == null) {
                 return new AccountResult(id, Outcome.REJECTED, List.of("STATUS_VERSION_MISSING"));
             }
-            // 표식은 상태 항목에 함께 쓴다. 별도 항목이 없어서 묶음 크기가 늘지 않고 원자성도 그대로다.
-            List<MigratedItem> group = new ArrayList<>(planned);
-            group.set(statusIndex, planned.get(statusIndex).with(RUN_ID_ATTR, runId).with(RUN_VERSION_ATTR, writtenVersion));
             try {
                 target.writeAllIfAbsent(group);
             } catch (RuntimeException e) {
@@ -468,6 +548,24 @@ public final class IdentityTransferRunner {
             }
         }
         return status && pending;
+    }
+
+    /**
+     * 계정 묶음의 상태 항목에 실행 표식을 붙인 묶음. 쓰기와 복구 기대 값이 같은 함수를 쓴다.
+     * 상태 항목이나 버전이 없으면 null이다.
+     */
+    static List<MigratedItem> withRunMarker(List<MigratedItem> planned, String runId) {
+        int statusIndex = indexOfStatus(planned);
+        if (statusIndex < 0) {
+            return null;
+        }
+        Object writtenVersion = planned.get(statusIndex).attribute("version");
+        if (writtenVersion == null) {
+            return null;
+        }
+        List<MigratedItem> group = new ArrayList<>(planned);
+        group.set(statusIndex, planned.get(statusIndex).with(RUN_ID_ATTR, runId).with(RUN_VERSION_ATTR, writtenVersion));
+        return group;
     }
 
     /** 실행 표식을 뺀 항목. 내용 비교(이미 같음, 재비교)에 쓴다. */

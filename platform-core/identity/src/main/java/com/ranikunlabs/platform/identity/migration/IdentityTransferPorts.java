@@ -54,7 +54,7 @@ public final class IdentityTransferPorts {
         /**
          * 계정 소속 항목 전부. 계약: 키 종류와 무관하게 이 계정 것으로 판정되는 모든 항목을 돌려준다.
          * 상태 항목은 실행 표식(xferRunId, xferWrittenVersion)을 포함한 모든 속성을 그대로 돌려준다.
-         * 표식이 없으면(런타임이 항목을 통째로 덮어쓴 경우) 되돌리기는 그 계정을 건너뛴다.
+         * 표식이 없으면 되돌리기는 그 계정을 건너뛴다(방어선. 실제 런타임 변경은 UpdateItem이라 표식을 남긴다).
          * 상태 항목(pk가 계정 UUID), ACCT# 키 항목(프로필·비밀번호 자격 증명·외부 계정 역참조),
          * 이메일 잠금 항목(pk가 EMAIL#&lt;HMAC&gt;, accountId 속성), LOGIN#&lt;로그인 ID&gt; 항목(accountId 속성),
          * accountId 속성을 가진 외부 계정 행(pk가 EXT#…), REVOKE_PENDING#&lt;계정 UUID&gt; 항목을 포함한다.
@@ -85,6 +85,7 @@ public final class IdentityTransferPorts {
          * 상태 항목은 {@code expected}에 없는 회수 관련 속성(revokedAfter, mcpRevokedAfter, devAiAccess, withdrawnAt)이 없어야 한다.
          * 이 조건은 조회와 삭제 사이에 속성이 추가되는 경우를 막는다. 새 항목이 생기는 경우는 조건으로 막을 수 없다(고아·신규 행).
          * 그래서 실제 이관 전에 쓰기 동결이 필요하다(계약 문서 F7).
+         * 이 조건식은 시험용 구현에만 있다. 운영 구현은 같은 조건식과 DynamoDB Local 계약 시험을 통과해야 한다(N2).
          */
         boolean deleteAccountGroupIfUnchanged(String accountId, List<MigratedItem> expected);
     }
