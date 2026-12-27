@@ -35,6 +35,8 @@ DEPLOYED_MODES = {
 }
 
 CORE_BLOCKED_JOB_NAME = "Core DEV 배포 안 됨 (DB 변경 대기)"
+CORE_UNKNOWN_JOB_NAME = "Core DEV 배포 확인 안 됨"
+GATEWAY_UNKNOWN_JOB_NAME = "Gateway DEV 배포 확인 안 됨"
 CORE_SHA_LINE = "Core 실제 배포 SHA: 확인 안 됨 (이 저장소 정보로는 AWS에 배포된 SHA를 알 수 없음)"
 
 ZERO_SHA = "0" * 40
@@ -129,7 +131,20 @@ def superseded(repo, deploy_ref, test_sha, api=None):
     return bool(SHA40.match(tip or "")) and tip != test_sha
 
 
-def write_summary(rows, core_state, core_reason, summary_path):
+def gate_flags(gateway_state, core_state):
+    """Outputs the gate jobs read. Blocked (막힘) and unverified (확인 안 됨) fail the run; every other state does not.
+
+    Failed (실패) needs no flag: the failed release job already makes the run red. Skipped (건너뜀) is a real,
+    planned or superseded outcome and stays green.
+    """
+    return {
+        "core_blocked": core_state == BLOCKED,
+        "core_unknown": core_state == UNKNOWN,
+        "gateway_unknown": gateway_state == UNKNOWN,
+    }
+
+
+def write_summary(rows, core_state, core_reason, gateway_state, gateway_reason, summary_path):
     lines = ["## DEV 배포 상태 (Core · Gateway)", ""]
     if core_state == BLOCKED:
         lines += [
@@ -139,6 +154,16 @@ def write_summary(rows, core_state, core_reason, summary_path):
             "적용된 SHA로 바꾸고 배포를 다시 실행합니다.",
             "",
         ]
+    for name, state, reason, job_name in (
+            ("Core", core_state, core_reason, CORE_UNKNOWN_JOB_NAME),
+            ("Gateway", gateway_state, gateway_reason, GATEWAY_UNKNOWN_JOB_NAME)):
+        if state == UNKNOWN:
+            lines += [
+                f"**{name}: 확인 안 됨** — 이유: {reason}.",
+                f"실행 결과: '{job_name}' 작업이 실패로 표시됩니다. 실행 전체가 성공으로 보이지 않습니다.",
+                f"다음 행동: 배포 작업 로그에서 {name} 배포 반영 여부를 확인한 뒤 배포를 다시 실행합니다.",
+                "",
+            ]
     lines += [CORE_SHA_LINE, "", "| 서비스 | 상태 | 이유 |", "| --- | --- | --- |"]
     for service, state, reason in rows:
         lines.append(f"| {service} | {state} | {reason} |")
@@ -174,17 +199,18 @@ def main():
         test_result=env.get("TEST_CORE_RESULT", ""), event=event, deploy_requested=deploy_requested,
     )
     rows = [("Gateway", gateway_state, gateway_reason), ("Core", core_state, core_reason)]
-    write_summary(rows, core_state, core_reason, env.get("GITHUB_STEP_SUMMARY", ""))
+    write_summary(rows, core_state, core_reason, gateway_state, gateway_reason, env.get("GITHUB_STEP_SUMMARY", ""))
 
-    core_blocked = core_state == BLOCKED
-    if core_blocked:
+    if core_state == BLOCKED:
         print(f"::warning title=DEV Core 배포 안 됨::{core_reason}. Core 배포가 되지 않았습니다. "
               "DB 마이그레이션을 먼저 적용한 뒤, Owner가 저장소 변수 DB_APPLIED_SHA_CORE를 적용된 SHA로 바꾸고 "
               "배포를 다시 실행해야 합니다.")
+    flags = gate_flags(gateway_state, core_state)
     out = env.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a", encoding="utf-8") as handle:
-            handle.write(f"core_blocked={'true' if core_blocked else 'false'}\n")
+            for key, value in flags.items():
+                handle.write(f"{key}={'true' if value else 'false'}\n")
     # Exit 0 for every state, including a Core block. The run fails through the core-blocked job, not here.
     return 0
 
