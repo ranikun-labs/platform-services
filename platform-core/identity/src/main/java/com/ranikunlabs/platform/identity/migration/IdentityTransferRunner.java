@@ -206,9 +206,9 @@ public final class IdentityTransferRunner {
         }
 
         /**
-         * 전환 가능 판정. 체크포인트 없이 처음부터 시작한 실행({@code readFromStart})이어야 하고, {@link #complete()}이고,
+         * 전환 가능 판정. 읽기 시작 위치가 처음({@code readFromStart}, 커서가 빈 값)이어야 하고, {@link #complete()}이고,
          * 모든 계정이 이미 같은 값으로 적재되어 있을 때만 참이다. dry-run 여부는 보지 않는다. 쓰기 실행이라도 쓸 것이 없었다면
-         * 참일 수 있고, dry-run도 {@link #complete()}가 참일 수 있다. 이어 하기 실행은 처음부터 시작하지 않았으므로 항상 거짓이다.
+         * 참일 수 있고, dry-run도 {@link #complete()}가 참일 수 있다. 커서가 남아 이어 읽는 실행은 항상 거짓이다.
          */
         public boolean switchable() {
             return readFromStart && complete() && cumulative(Outcome.ALREADY_LOADED) == declaredStart.get().accounts();
@@ -216,9 +216,10 @@ public final class IdentityTransferRunner {
     }
 
     /** 실행 결과. {@code createdItems}는 이 실행이 실제로 쓴 항목만 담는다(메모리 안에서만 쓴다, 영속 원장은 없다). */
-    public record RunResult(Report report, List<MigratedItem> createdItems) {
+    public record RunResult(Report report, List<MigratedItem> createdItems, Optional<PreloadCheck> preload) {
         public RunResult {
             createdItems = List.copyOf(createdItems);
+            Objects.requireNonNull(preload, "preload");
         }
     }
 
@@ -269,16 +270,27 @@ public final class IdentityTransferRunner {
      * 상태 항목의 표식을 찾아 되돌릴 수 있다. 이 id 외의 식별자(계정 값)는 알리지 않는다.
      */
     public RunResult run(Options options, Consumer<String> runIdListener) {
+        return run(options, runIdListener, preload -> { });
+    }
+
+    /**
+     * 실행한다. 적재 전 목록({@code preloadListener})은 실행 id보다 먼저, 첫 쓰기 전에 호출자에게 넘긴다.
+     * 넘기다 실패하면 체크포인트도 쓰기도 일어나지 않는다. 쓰기 실행의 결과에는 같은 목록이 담긴다.
+     */
+    public RunResult run(Options options, Consumer<String> runIdListener, Consumer<PreloadCheck> preloadListener) {
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(runIdListener, "runIdListener");
+        Objects.requireNonNull(preloadListener, "preloadListener");
         boolean write = options.writeEnabled();
+        PreloadCheck check = null;
         if (write) {
             // 쓰기 실행은 점검을 스스로 먼저 돌린다. 통과하지 못하면 실행 id·체크포인트·쓰기 모두 바뀌지 않는다.
-            PreloadCheck check = preloadCheck(options.kind(), options.syntheticCopies());
+            check = preloadCheck(options.kind(), options.syntheticCopies());
             if (!check.report().clear()) {
                 throw new TransferException("적재 전 점검 실패: " + String.join(", ", check.report().reasons())
                         + ". 아무것도 쓰지 않았다");
             }
+            preloadListener.accept(check);
         }
         // dry-run은 체크포인트를 읽지 않는다. 처음부터 끝까지 읽어야 전환 판정이 의미를 가진다.
         // 쓰기 실행은 원천·대상 식별값이 있어야 한다. 식별값은 체크포인트에 묶여, 다른 원천이나 다른 대상으로 재개하지 못한다.
@@ -389,7 +401,7 @@ public final class IdentityTransferRunner {
         Optional<SourceTotals> declaredEnd = guarded("원천 총수 읽기", source::declaredTotals);
         Report report = new Report(runId, !write, saved.isPresent(), readFromStart, reachedEnd, processedThisRun,
                 runCounts, cumulative, results, declaredStart, declaredEnd);
-        return new RunResult(report, created);
+        return new RunResult(report, created, Optional.ofNullable(check));
     }
 
     /**
@@ -670,12 +682,16 @@ public final class IdentityTransferRunner {
      * 적용 뒤 목록 밖 표식, 사본 행 집합, 원천 읽기 완료를 확인한다. 사유가 하나도 없을 때만 완료이며, 그때만 체크포인트 목록을 비운다.
      * 목록이 비었거나 빈 값을 담으면 예외이고 아무것도 지우지 않는다.
      */
-    public WholeRollbackReport rollbackAllRuns(List<String> runIds, List<MigratedItem> preloadCopies,
+    public WholeRollbackReport rollbackAllRuns(List<String> runIds, PreloadCheck check,
                                                Source source, int pageSize, boolean apply, boolean allowOperatorList) {
         if (runIds == null || runIds.isEmpty() || runIds.stream().anyMatch(id -> id == null || id.isBlank())) {
             throw new IllegalArgumentException("실행 id 목록이 비었거나 빈 값을 담았다. 아무것도 지우지 않는다");
         }
-        Objects.requireNonNull(preloadCopies, "preloadCopies");
+        Objects.requireNonNull(check, "check");
+        if (!check.firstRun()) {
+            throw new IllegalArgumentException("적재 전 목록이 체크포인트 없는 첫 실행에서 나온 것이 아니다. 아무것도 지우지 않는다");
+        }
+        List<MigratedItem> preloadCopies = check.preloadCopies();
         Objects.requireNonNull(source, "source");
         if (pageSize <= 0) {
             throw new IllegalArgumentException("pageSize must be positive");
@@ -1416,14 +1432,15 @@ public final class IdentityTransferRunner {
      * 점검 결과와 적재 전 사본 목록(다섯 값). 목록은 계정 번호를 담으므로 보고서와 분리해 두고 toString에 내용을 싣지 않는다.
      * 저장은 G-2에서 한다. 이 목록은 {@code rollbackAllRuns}의 적재 전 사본 입력으로 그대로 넣는다.
      */
-    public record PreloadCheck(PreloadCheckReport report, List<MigratedItem> preloadCopies) {
+    public record PreloadCheck(PreloadCheckReport report, List<MigratedItem> preloadCopies, boolean firstRun) {
         public PreloadCheck {
             preloadCopies = List.copyOf(preloadCopies);
         }
 
         @Override
         public String toString() {
-            return "PreloadCheck[report=" + report + ", preloadCopies=" + preloadCopies.size() + "]";
+            return "PreloadCheck[report=" + report + ", preloadCopies=" + preloadCopies.size()
+                    + ", firstRun=" + firstRun + "]";
         }
     }
 
@@ -1441,6 +1458,8 @@ public final class IdentityTransferRunner {
             listed.addAll(saved.get().runIds());
         }
         boolean stagingChecked = kind == PreloadKind.STAGING && saved.isEmpty();
+        // 체크포인트가 없던 첫 실행에서 나온 목록만 되돌리기에 넘길 수 있다(rollbackAllRuns가 확인한다).
+        boolean firstRun = saved.isEmpty();
         Set<String> copyKeys = new HashSet<>();
         for (MigratedItem copy : syntheticCopies) {
             copyKeys.add(itemKey(copy));
@@ -1479,7 +1498,11 @@ public final class IdentityTransferRunner {
             }
         }
 
-        // 원천을 끝까지 읽는다. 변환이 안 되는 계정이 있으면 적재를 막는다(완료 기준 4번: 건너뛴 계정이 있으면 미완료).
+        // 원천을 끝까지 읽는다. 변환이 안 되는 계정은 막지 않고 건수로만 센다(기존 REJECTED 처리와 맞춘다).
+        // 그 계정은 이관 실행에서 REJECTED가 되므로 완료로 나오지 않는다. 원천 총수와 어긋나면 SOURCE_INCOMPLETE로 막는다.
+        Optional<SourceTotals> declaredStart = guarded("원천 총수 읽기", source::declaredTotals);
+        long readCredentials = 0L;
+        long readExternals = 0L;
         Set<String> sourceIds = new HashSet<>();
         Set<String> plannedIdentityKeys = new HashSet<>();
         List<MigratedItem> copies = new ArrayList<>();
@@ -1507,9 +1530,16 @@ public final class IdentityTransferRunner {
                 sourceIds.add(id);
                 Snapshot single = new Snapshot(List.of(account), credentialsOf(page, account.id()),
                         externalsOf(page, account.id()));
+                readCredentials += single.credentials().size();
+                readExternals += single.externals().size();
                 SourceConversion converted = convertSource(single);
                 if (!converted.conversion().issues().isEmpty() || !converted.verified()) {
                     unconvertible++;
+                    // 변환이 안 된 계정의 사본 행도 목록 앞부분에 넣는다. 빠지면 되돌리기가 COPY_UNLISTED로 막는다.
+                    MigratedItem unconvertedStatus = targetStatus.get(id);
+                    if (unconvertedStatus != null && unconvertedStatus.attribute(RUN_ID_ATTR) == null) {
+                        copies.add(fiveValueCopy(id, unconvertedStatus));
+                    }
                     continue;
                 }
                 MigratedItem plannedStatus = null;
@@ -1550,14 +1580,21 @@ public final class IdentityTransferRunner {
                 }
             }
         }
-        long targetOnly = 0L;
+        // 대상에만 있는 계정(상태 행만 있거나 identity 항목만 있는 계정)은 세기만 한다. 적재 전 목록에는 넣지 않는다.
+        // 넣으면 되돌리기가 남의 계정이 바뀐 것을 막는 사유가 된다.
+        Set<String> targetOnlyIds = new HashSet<>();
         for (MigratedItem item : all) {
-            if (item.table() == Table.ACCOUNT_STATUS && item.pk() != null && !sourceIds.contains(item.pk())
-                    && item.attribute(RUN_ID_ATTR) == null) {
-                targetOnly++;
-                copies.add(fiveValueCopy(item.pk(), item));
+            String owner = accountOf(item);
+            if (owner != null && !sourceIds.contains(owner)) {
+                targetOnlyIds.add(owner);
             }
         }
+        long targetOnly = targetOnlyIds.size();
+        Optional<SourceTotals> declaredEnd = guarded("원천 총수 읽기", source::declaredTotals);
+        boolean sourceIncomplete = declaredStart.isEmpty() || !declaredStart.equals(declaredEnd)
+                || declaredStart.get().accounts() != sourceAccounts
+                || declaredStart.get().credentials() != readCredentials
+                || declaredStart.get().externals() != readExternals;
 
         List<String> reasons = new ArrayList<>();
         if (stagingChecked && leftover > 0) {
@@ -1581,10 +1618,13 @@ public final class IdentityTransferRunner {
         if (copyMismatch > 0) {
             reasons.add("COPY_ROW_MISMATCH");
         }
+        if (sourceIncomplete) {
+            reasons.add("SOURCE_INCOMPLETE");
+        }
         PreloadCheckReport report = new PreloadCheckReport(stagingChecked, all.size(), leftover, keyless, markers,
                 xfer, sourceAccounts, unconvertible, overlap, sourceItems, duplicates, copyCompared, copyMismatch,
                 targetOnly, reasons);
-        return new PreloadCheck(report, copies);
+        return new PreloadCheck(report, copies, firstRun);
     }
 
     private static boolean isOurs(MigratedItem item, Set<String> listed, Set<String> listedAccounts) {
