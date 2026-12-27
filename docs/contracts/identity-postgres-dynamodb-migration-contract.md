@@ -179,15 +179,19 @@
 ### 3.9 PostgreSQL 원천 읽기 (RPL-565)
 
 - 구현: `identity-transfer-tool`의 `JdbcIdentitySource`(운영자 전용 모듈, 서비스 산출물에 없다). 진입점, 접속 설정, DB 주소는 없다. 호출자가 설정과 프로파일을 넘긴다.
-- 재사용: `JdbcSourceInspector.inspect`(구조·Migration 이력 확인), `ReadOnlyJdbcConnection`(세션 열기·닫기). 추가한 것은 `openRepeatableRead`(첫 문장에서 REPEATABLE READ, READ ONLY로 트랜잭션을 연다)와 `prepareSelect`(SELECT 문만 받는다)뿐이다.
-- 읽기 전용은 두 겹이다. 코드는 쓰기 문을 세션 입구에서 거절한다. DB는 읽기 전용 트랜잭션이 쓰기를 거부한다(시험: `transaction_read_only`가 on, UPDATE 거절).
+- 재사용: `JdbcSourceInspector.inspect`(구조·Migration 이력 확인), `ReadOnlyJdbcConnection`(세션 열기·닫기). 추가한 것은 `openRepeatableRead`(첫 문장에서 REPEATABLE READ, READ ONLY로 트랜잭션을 연다)와 `prepareSelect`뿐이다. `prepareSelect`는 SELECT 문만 받고, `;`(문장 분리)·잠금 절(`FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE`)·`INTO`를 거절한다. 이 코드 검사는 보조 장치일 뿐이고, 실제 보장은 DB의 읽기 전용 트랜잭션이다.
+- 읽기 전용은 두 겹이다. 코드 검사는 쓰기·잠금 문을 세션 입구에서 거절하는 보조 장치다. 실제 보장은 DB 읽기 전용 트랜잭션이며, 쓰기는 SQLState `25006`으로 거절된다(시험: `transaction_read_only`가 on, UPDATE가 25006으로 거절).
 - 스냅샷: 전 페이지를 같은 트랜잭션에서 읽는다. 읽는 도중 다른 세션의 변경과 새 계정은 보이지 않는다(시험 `snapshotDoesNotShowChangesMadeByOthersWhileReadingAndTotalsStayTheSame`).
 - 페이지: 계정 UUID 순서(`ORDER BY id`, `WHERE id > ?`). 자격 증명과 외부 계정 행은 그 페이지 계정의 것만 읽는다(`= ANY(?)`). 페이지 경계는 크기 1·2·3·10으로 시험한다.
-- 구조 거절: 열기 전에 구조와 이력을 확인하고, 기대와 다르면 행을 한 줄도 읽지 않고 예외다(시험: V1~V5만 적용된 DB).
+- 구조 거절: 열기 전에 구조와 이력을 확인하고, 기대와 다르면 행을 한 줄도 읽지 않고 예외다(시험: V1~V5만 적용된 DB). 프로파일 스키마가 리더가 읽는 스키마(`identity`)와 다르면 세션을 열기 전에 거절한다.
+- 구조 확인과 스냅샷은 별도 세션이다. 구조 확인 세션은 Migration 이력과 구조만 보고 닫는다. 스냅샷 세션은 그 뒤에 따로 열며, 두 세션 사이의 변경은 스냅샷 세션이 보지 않는다. 그래서 구조 확인 통과가 스냅샷 시점의 구조를 보증하지는 않는다.
 - 끊김: 읽기 중 세션이 끊기면 그 세션은 손상 표시가 되고, 이후 호출은 모두 예외다. 끊긴 뒤 이어 읽지 않는다(시험 `brokenSnapshotStopsReadingAndNeverContinuesAndNeverLeaksConnectionText`).
-- 오류 보고: 원래 예외는 원인으로 붙이지 않는다. 메시지에는 예외 클래스 이름과 SQLState만 남긴다. 접속 URL과 비밀번호는 메시지에 없다.
+- 오류 보고: 구조 확인·세션 열기·읽기·닫기의 모든 실패(`SQLException`과 `SourceInspectionException` 모두)는 `TransferException`으로 바꾼다. 원래 예외는 원인으로 붙이지 않는다. 메시지에는 예외 분류(클래스 이름, SQLState 등)만 남긴다. 접속 URL과 비밀번호는 메시지에 없다.
 - 원천 프로파일: 시험은 `SourceInspectionProfile.canonicalTarget()`(identity 스키마, 체크인 Migration V1~V6)을 쓴다. 실제 원본이 어느 프로파일과 맞는지는 Owner 확인이 필요하다(platform-legacy, carelog-legacy 중 하나일 수 있다). 프로파일을 코드에 고정하지 않았다.
 - 시험 환경: T12 왕복은 Testcontainers PostgreSQL 16을 쓴다. 환경 변수 `RPL565_PG_URL`을 주면 그 서버를 쓴다. 합성 데이터만 넣는다.
+- 재개(resume): 재개는 새 스냅샷이다. 이전 실행이 읽은 페이지와 이어 읽는 것은 같은 시점의 원천이 아니다. 재개 실행 중에도 원천에 쓰기가 가능하면 전환 근거가 되지 못한다. 전환(cutover) 근거는 처음부터 다시 끝까지 읽은 실행만 인정한다. 전환 전에는 원천 쓰기를 멈추는(write freeze) 것이 필요하다.
+- 이메일 정규화: 적재 시 이메일은 정규화된다(trim·NFC·소문자, `DevAiEmail.normalize`). 되돌린 이메일은 원천의 원래 대소문자·공백과 같지 않을 수 있고, 같아야 하는 값은 정규화된 값이다(시험은 정규화된 값과 비교한다).
+- 옮기지 않는 원천 항목(근거를 찾지 못했다, Owner 결정 필요): 표 `refresh_token`, `shared_signup`, `carelog_registration_operation`, `product_clients`. 열 `external_identities.email_snapshot`, `external_identities.updated_at`, `password_credentials.created_at`, `password_credentials.updated_at`. 매핑 명세와 이 계약 어디에도 제외 이유가 없다. 이 목록을 확정하기 전에는 이관이 전체 완료라고 말할 수 없다. 이 실행 보고서는 위 목록 밖의 읽은 열과 표만 다룬다.
 - 한계: 원천에 없는 계정의 고아 항목은 여전히 찾지 못한다(3.8). 읽기 전용 DB 역할의 권한 부여는 운영 설정 대상이며 이 코드가 만들지 않는다.
 
 ## 4. M2 시험 목록과 통과 기준

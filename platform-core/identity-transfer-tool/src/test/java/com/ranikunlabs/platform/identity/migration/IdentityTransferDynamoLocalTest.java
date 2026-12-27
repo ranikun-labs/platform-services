@@ -4,6 +4,7 @@ import com.amazonaws.services.dynamodbv2.local.main.ServerRunner;
 import com.amazonaws.services.dynamodbv2.local.server.DynamoDBProxyServer;
 import com.ranikunlabs.platform.identity.migration.IdentityFullRecheck.RecheckReport;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.ExternalRow;
+import com.ranikunlabs.platform.identity.core.DevAiEmail;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.MigratedItem;
 import com.ranikunlabs.platform.identity.migration.IdentityMigrationModel.Table;
 import com.ranikunlabs.platform.identity.migration.IdentityTransferPorts.TransferException;
@@ -850,14 +851,32 @@ class IdentityTransferDynamoLocalTest {
     @Test
     void roundTripFromPostgresSourceThroughDynamoLocalAndRollback() throws Exception {
         try (PostgresSourceFixture pg = new PostgresSourceFixture()) {
-            pg.createDatabase("source_roundtrip");
-            pg.migrate("source_roundtrip", null);
-            pg.seed("source_roundtrip", TransferTestFixtures.sample());
+            String db = pg.createDatabase("source_roundtrip");
+            pg.migrate(db, null);
+            Snapshot seeded = TransferTestFixtures.sample();
+            pg.seed(db, seeded);
             DynamoTransferTestTarget base = freshTarget();
-            try (JdbcIdentitySource source = JdbcIdentitySource.open(pg.config("source_roundtrip"), pg.profile())) {
+            try (JdbcIdentitySource source = JdbcIdentitySource.open(pg.config(db), pg.profile())) {
                 RunResult run = new IdentityTransferRunner(TransferTestFixtures.KEYER, source, base,
                         new MemoryCheckpoint()).run(Options.write(VERSION));
+                // 적재 보고서: 원천을 끝까지 읽었고, 세 계정 모두 쓰였고, 거절·건너뜀이 없다.
+                assertThat(run.report().reachedEnd()).isTrue();
+                assertThat(run.report().results()).hasSize(3)
+                        .allMatch(r -> r.outcome() == IdentityTransferRunner.Outcome.WRITTEN);
                 assertThat(base.snapshot()).hasSize(17);
+                // 역변환: 대상 항목을 원천 형태로 되돌리면 끝까지 읽은 원천 값과 필드까지 같다.
+                IdentityReverseItemConverter.ReverseResult back = new IdentityReverseItemConverter()
+                        .reverse(run.createdItems());
+                assertThat(back.passed()).isTrue();
+                // 필드 단위 비교(AccountRow.toString은 값을 가리므로 튜플로 비교한다).
+                // 이메일은 이관 시 정규화된다(trim·NFC·소문자). 되돌린 값은 정규화된 원천 값과 같아야 한다.
+                assertThat(back.snapshot().accounts().stream().map(a -> List.of(a.id(), a.status(), a.primaryEmail(),
+                        a.createdAtMicros(), a.updatedAtMicros(), a.version(), String.valueOf(a.devAiAccess()))).toList())
+                        .containsExactlyInAnyOrderElementsOf(seeded.accounts().stream().map(a -> List.of(a.id(), a.status(),
+                                DevAiEmail.normalize(a.primaryEmail()).orElseThrow(), a.createdAtMicros(), a.updatedAtMicros(),
+                                a.version(), String.valueOf(a.devAiAccess()))).toList());
+                assertThat(back.snapshot().credentials()).containsExactlyInAnyOrderElementsOf(seeded.credentials());
+                assertThat(back.snapshot().externals()).containsExactlyInAnyOrderElementsOf(seeded.externals());
                 IdentityTransferRunner.RollbackReport rolled = new IdentityTransferRunner(TransferTestFixtures.KEYER,
                         source, base, new MemoryCheckpoint()).rollback(run.createdItems(), true);
                 assertThat(rolled.accountsTargeted()).isEqualTo(3);
