@@ -94,7 +94,7 @@ final class TransferTestFixtures {
     /** 깨끗한 한 번 실행 뒤의 내용. 실행 표식은 실행마다 달라 뺀다(표식은 rr1에서 따로 본다). */
     static Map<String, MigratedItem> cleanRunStore(Snapshot source) {
         MemoryTarget clean = new MemoryTarget();
-        runner(source, clean, new MemoryCheckpoint()).run(Options.write(VERSION));
+        runner(source, clean, new MemoryCheckpoint()).run(Options.write(VERSION, IdentityTransferRunner.PreloadKind.OPERATING, List.of()));
         return withoutRunMarkers(clean.store);
     }
 
@@ -241,6 +241,11 @@ final class TransferTestFixtures {
             if (writeCalls == failAfterWriteAt) {
                 throw new IllegalStateException("response lost");
             }
+        }
+
+        @Override
+        public List<MigratedItem> scanAllItems() {
+            return List.copyOf(store.values());
         }
 
         @Override
