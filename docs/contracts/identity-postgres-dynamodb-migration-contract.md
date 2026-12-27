@@ -192,13 +192,14 @@
 - 재개(resume): 재개는 새 스냅샷이다. 이전 실행이 읽은 페이지와 이어 읽는 것은 같은 시점의 원천이 아니다. 재개 실행 중에도 원천에 쓰기가 가능하면 전환 근거가 되지 못한다. 전환(cutover) 근거는 처음부터 다시 끝까지 읽은 실행만 인정한다. 전환 전에는 원천 쓰기를 멈추는(write freeze) 것이 필요하다.
 - 이메일 정규화: 적재 시 이메일은 정규화된다(trim·NFC·소문자, `DevAiEmail.normalize`). 되돌린 이메일은 원천의 원래 대소문자·공백과 같지 않을 수 있고, 같아야 하는 값은 정규화된 값이다. 시험 기대값은 리터럴이다(BOB 원천 `  Bob@Example.TEST ` → `bob@example.test`).
 - 역방향 한계: 전환 뒤 DynamoDB에서 PostgreSQL로 되옮기면 원래 이메일 표기(대소문자·공백)는 복원할 수 없다. 설계 7.2의 "손실 없이 왕복 가능"은 이메일 표기에는 적용되지 않는다. 되옮김 계약을 세우기 전에 Owner 확인이 필요하다.
-- 옮기지 않는 원천 항목 (8개 모두 Owner 결정 필요). 근거는 대상 설계 문서 `docs/architecture/backend-service-foundation/identity-dynamodb-transition-design.md`(harness-foundation-docs `origin/dev`)의 추천안이다. 이 문서 상태는 **Proposed**(Owner 설계 승인 전)이며, 추천에 대한 승인 기록은 찾지 못했다.
-  - 표 `refresh_token`: 추천은 이전하지 않음, 전환 때 재로그인 1회(설계 7.2, 14절 D-6 추천).
-  - 표 `shared_signup`: 추천은 `SIGNUP#` 항목으로 옮김, IN_PROGRESS 항목이 있으면 Cutover 연기(설계 7.2). 이 도구는 아직 옮기지 않으므로 설계와 다르다.
-  - 표 `product_clients`: 추천은 설정 파일 또는 `CLIENT#` 항목으로 참조 데이터 처리(설계 7.2). 이 도구 밖에서 다룬다.
-  - 표 `carelog_registration_operation`: 추천은 이전하지 않음(Carelog 등록 경로 유지 시 JPA 유지)(설계 7.2).
-  - 열 `external_identities.email_snapshot`: 설계 4.2와 auth 계약 L.5는 Google 행에 `emailSnapshot`을 쓰지 않는다고 정한다. 이것은 대상 설계의 사실이며, 원천 열을 옮기지 않는 근거로 충분하지 않다.
-  - 열 `external_identities.updated_at`, `password_credentials.created_at`, `password_credentials.updated_at`: 근거를 찾지 못했다.
+- 옮기지 않는 원천 항목 (Owner 결정 필요 7개). 항목마다 근거가 다르므로 근거와 상태를 따로 적는다.
+  - 표 `refresh_token`: **결정됨.** DEC-185 B-3(2026-12-22 Owner 결정, accepted): 기존 세션은 옮기지 않고 사용자가 다시 로그인한다. 계약 발효(main 병합, DEC-179)와 실제 이전·전환 승인은 별개다(DEC-185 "승인하지 않은 것"). 이 항목은 결정 필요 목록에서 뺀다.
+  - 표 `shared_signup`: 결정 필요. DEC-154(`proposed`, 계약 개정 초안, 발효 전 효력 없음)의 초안은 `SIGNUP#` 항목으로 옮기고 IN_PROGRESS 항목이 있으면 Cutover를 연기한다. 확정이 아니다. 이 도구는 아직 옮기지 않으므로 설계와 다르다.
+  - 표 `product_clients`: 결정 필요. DEC-188의 "제안"(Owner 확인 대기)은 계정 표 5개의 PostgreSQL 보관을 임시 단계로 본다. 확정이 아니다. DEC-069는 product-client registry를 Identity 소유로만 정했고 이전 방식은 정하지 않았다. 설계 7.2 추천은 설정 파일 또는 `CLIENT#` 항목이며 이 도구 밖에서 다룬다.
+  - 표 `carelog_registration_operation`: 결정 필요. 결정 기록을 찾지 못했다. 설계 7.2 추천은 이전하지 않음(Carelog 등록 경로 유지 시 JPA 유지)이다.
+  - 제품 연결 참고: DEC-185 B-2(accepted)는 제품 연결 항목을 제품 식별자 연결에만 쓴다고 정했고, DEC-188은 Finance를 먼저 연결한다고 정했다. 둘 다 `product_clients` 이전 방식을 정하지 않는다.
+  - 열 `external_identities.email_snapshot`: 결정 필요. DEC-167은 `EXT#` `emailSnapshot`의 평문 처리를 UNKNOWN으로 남겼다. 설계 4.2와 auth 계약 L.5는 Google 행에 `emailSnapshot`을 쓰지 않는다고 정한다. 이것은 대상 설계의 사실이며, 원천 열을 옮기지 않는 근거는 아니다.
+  - 열 `external_identities.updated_at`, `password_credentials.created_at`, `password_credentials.updated_at`: 결정 필요. 결정 기록을 찾지 못했다.
   - 이 목록이 확정되기 전에는 이관이 전체 완료라고 말할 수 없다. 이 실행 보고서는 위 목록 밖의 읽은 열과 표만 다룬다.
 - 한계: 원천에 없는 계정의 고아 항목은 여전히 찾지 못한다(3.8). 읽기 전용 DB 역할의 권한 부여는 운영 설정 대상이며 이 코드가 만들지 않는다.
 
