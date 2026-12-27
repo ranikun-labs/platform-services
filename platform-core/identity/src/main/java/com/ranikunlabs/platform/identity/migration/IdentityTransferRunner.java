@@ -423,8 +423,11 @@ public final class IdentityTransferRunner {
         int count = 0;
         for (String id : checked) {
             List<MigratedItem> items = groups.getOrDefault(id, List.of());
-            // 이 계정 자신의 상태 항목이 없을 때만 잔여다. 다른 계정의 상태 항목이 값에 이 계정 UUID를 가져도 그 계정은 세지 않는다.
-            if (!items.isEmpty() && items.stream().noneMatch(i -> i.table() == Table.ACCOUNT_STATUS && id.equals(accountOf(i)))) {
+            // 잔여는 이 계정 소속이거나 소속을 알 수 없는 항목이 있고, 이 계정 자신의 상태 항목이 없을 때다.
+            // 다른 계정 소속 항목이 값에 이 계정 UUID를 가진 것만으로는 세지 않는다.
+            boolean ownOrUnknown = items.stream().anyMatch(i -> accountOf(i) == null || id.equals(accountOf(i)));
+            boolean ownStatus = items.stream().anyMatch(i -> i.table() == Table.ACCOUNT_STATUS && id.equals(accountOf(i)));
+            if (ownOrUnknown && !ownStatus) {
                 count++;
             }
         }
