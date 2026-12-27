@@ -128,7 +128,7 @@ class DynamoDocumentHubStoreIntegrationTest {
                 .updateDocument(update(document.id(), 1, content("늦음"), LIMITS)));
         assertFails(VERSION_CONFLICT, () -> storeAfterChecks(() ->
                 store.updateDocument(update(document.id(), 2, content("둘째"), LIMITS)))
-                .deleteDocument(account, document.id(), 2));
+                .deleteDocument(account, document.id(), 2, NOW));
         assertThat(store.findDocument(account, document.id()).orElseThrow().content()).isEqualTo("둘째");
         assertConsistent();
     }
@@ -136,13 +136,66 @@ class DynamoDocumentHubStoreIntegrationTest {
     @Test
     void deletionAfterTheCheckIsReportedAsNotFound() {
         Document first = document("a");
-        assertFails(DOCUMENT_NOT_FOUND, () -> storeAfterChecks(() -> store.deleteDocument(account, first.id(), 1))
+        assertFails(DOCUMENT_NOT_FOUND, () -> storeAfterChecks(() -> store.deleteDocument(account, first.id(), 1, NOW))
                 .updateDocument(update(first.id(), 1, content("늦음"), LIMITS)));
         Document second = store.createDocument(create(first.categoryId(), "t", "b", "k2", LIMITS)).value();
-        assertFails(DOCUMENT_NOT_FOUND, () -> storeAfterChecks(() -> store.deleteDocument(account, second.id(), 1))
-                .deleteDocument(account, second.id(), 1));
+        assertFails(DOCUMENT_NOT_FOUND, () -> storeAfterChecks(() -> store.deleteDocument(account, second.id(), 1, NOW))
+                .deleteDocument(account, second.id(), 1, NOW));
         assertThat(store.findUsage(account)).isEqualTo(new StorageUsage(0, 0, 1, false));
         assertConsistent();
+    }
+
+    // ---- 지움 표시(계약 §10.1). Docker가 필요하므로 로컬에서는 실행하지 않고 CI에서 확인한다. ----
+
+    @Test
+    void deletionLeavesExactlyOneMarkerInTheSameTransaction() {
+        Document document = document("지울 본문");
+        store.deleteDocument(account, document.id(), 1, NOW);
+
+        assertThat(LocalDocumentHubTable.get(DocumentHubItems.deletionMarkerKey(account, document.id())))
+                .isEqualTo(DocumentHubItems.deletionMarker(account, document.id(), NOW));
+        assertThat(markers(account)).hasSize(1);
+        assertThat(store.findDocuments(account)).isEmpty();
+        assertThat(store.findUsage(account)).isEqualTo(new StorageUsage(0, 0, 1, false));
+        assertConsistent();
+    }
+
+    @Test
+    void repeatedDeletionKeepsTheFirstMarkerTime() {
+        Document document = document("b");
+        store.deleteDocument(account, document.id(), 1, NOW);
+        assertFails(DOCUMENT_NOT_FOUND, () -> store.deleteDocument(account, document.id(), 1, NOW.plusSeconds(60)));
+
+        assertThat(LocalDocumentHubTable.get(DocumentHubItems.deletionMarkerKey(account, document.id())))
+                .isEqualTo(DocumentHubItems.deletionMarker(account, document.id(), NOW));
+        assertThat(markers(account)).hasSize(1);
+    }
+
+    @Test
+    void failedDeletionLeavesNoMarker() {
+        Document document = document("b");
+        assertFails(VERSION_CONFLICT, () -> storeAfterChecks(() -> store.updateDocument(
+                update(document.id(), 1, content("늦은 수정"), LIMITS)))
+                .deleteDocument(account, document.id(), 1, NOW));
+
+        assertThat(markers(account)).isEmpty();
+        assertThat(store.findDocument(account, document.id())).isPresent();
+        assertConsistent();
+    }
+
+    @Test
+    void anotherAccountsDeletionLeavesNoMarker() {
+        Document document = document("b");
+        AccountId stranger = new AccountId(UUID.randomUUID());
+        assertFails(DOCUMENT_NOT_FOUND, () -> store.deleteDocument(stranger, document.id(), 1, NOW));
+
+        assertThat(markers(account)).isEmpty();
+        assertThat(markers(stranger)).isEmpty();
+    }
+
+    private static List<Map<String, AttributeValue>> markers(AccountId owner) {
+        return LocalDocumentHubTable.items(owner).stream()
+                .filter(item -> item.get("sk").s().startsWith("DEL#")).toList();
     }
 
     @Test
@@ -200,7 +253,7 @@ class DynamoDocumentHubStoreIntegrationTest {
                 late -> late.updateDocument(update(document.id(), 1, content("늘어난 내용"), LIMITS)),
                 late -> late.updateDocument(update(document.id(), 1, content(""), LIMITS)),
                 late -> late.updateDocument(update(document.id(), 1, move(empty), LIMITS)),
-                late -> late.deleteDocument(account, document.id(), 1));
+                late -> late.deleteDocument(account, document.id(), 1, NOW));
         for (Write write : writes) {
             LocalDocumentHubTable.set(DocumentHubItems.usageKey(account), "status", AttributeValue.fromS("OPEN"));
             var before = LocalDocumentHubTable.items(account).size();
@@ -267,7 +320,7 @@ class DynamoDocumentHubStoreIntegrationTest {
             return engine.call();
         });
         assertFails(VERSION_CONFLICT, () -> counted.updateDocument(update(document.id(), 2, content("x"), LIMITS)));
-        assertFails(VERSION_CONFLICT, () -> counted.deleteDocument(account, document.id(), 2));
+        assertFails(VERSION_CONFLICT, () -> counted.deleteDocument(account, document.id(), 2, NOW));
         assertFails(VERSION_CONFLICT, () -> counted.renameCategory(rename(document.categoryId(), 2, "x")));
         assertThat(transactions).hasValue(0);
     }
@@ -307,10 +360,10 @@ class DynamoDocumentHubStoreIntegrationTest {
         assertConsistent();
 
         settlesUnlessTheResendIsLostToo(losses, () -> {
-            losing(losses).deleteDocument(account, document.id(), 2);
+            losing(losses).deleteDocument(account, document.id(), 2, NOW);
             return null;
         });
-        assertFails(DOCUMENT_NOT_FOUND, () -> store.deleteDocument(account, document.id(), 2));
+        assertFails(DOCUMENT_NOT_FOUND, () -> store.deleteDocument(account, document.id(), 2, NOW));
         assertThat(store.findUsage(account)).isEqualTo(new StorageUsage(0, 0, 1, false));
         assertConsistent();
     }
@@ -451,7 +504,7 @@ class DynamoDocumentHubStoreIntegrationTest {
         Document document = document("b");
         LocalDocumentHubTable.remove(DocumentHubItems.bodyKey(account, document.id()));
         assertFails(TEMPORARILY_UNAVAILABLE, () -> store.findDocument(account, document.id()));
-        store.deleteDocument(account, document.id(), 1);
+        store.deleteDocument(account, document.id(), 1, NOW);
         assertThat(store.findUsage(account)).isEqualTo(new StorageUsage(0, 0, 1, false));
         assertConsistent();
     }
@@ -480,7 +533,7 @@ class DynamoDocumentHubStoreIntegrationTest {
         LocalDocumentHubTable.set(DocumentHubItems.categoryKey(account, document.categoryId()), "documentCount",
                 AttributeValue.fromN("0"));
         CategoryId other = category("다른 곳");
-        assertFails(TEMPORARILY_UNAVAILABLE, () -> store.deleteDocument(account, document.id(), 1));
+        assertFails(TEMPORARILY_UNAVAILABLE, () -> store.deleteDocument(account, document.id(), 1, NOW));
         assertFails(TEMPORARILY_UNAVAILABLE,
                 () -> store.updateDocument(update(document.id(), 1, move(other), LIMITS)));
         assertThat(store.findDocument(account, document.id()).orElseThrow().document()).isEqualTo(document);
@@ -508,7 +561,7 @@ class DynamoDocumentHubStoreIntegrationTest {
                             Optional.of(DisplayText.documentTitle(next)), Optional.empty(),
                             Optional.of(MarkdownContent.of("body-" + next, LIMITS))), LIMITS));
                 }
-                store.deleteDocument(account, document.id(), 60);
+                store.deleteDocument(account, document.id(), 60, NOW);
                 return 0;
             } finally {
                 finished.set(true);
@@ -589,7 +642,7 @@ class DynamoDocumentHubStoreIntegrationTest {
             case 7, 8 -> store.updateDocument(update(document.id(), document.version(), content(body), limits));
             case 9 -> store.updateDocument(update(document.id(), document.version(), move(category.id()), limits));
             case 10 -> store.updateDocument(update(document.id(), document.version(), title("제목" + step), limits));
-            default -> store.deleteDocument(account, document.id(), document.version());
+            default -> store.deleteDocument(account, document.id(), document.version(), NOW);
         }
     }
 

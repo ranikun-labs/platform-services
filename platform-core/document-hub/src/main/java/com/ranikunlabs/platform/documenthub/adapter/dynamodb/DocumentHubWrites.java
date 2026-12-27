@@ -176,6 +176,11 @@ record DocumentHubWrites(String table, AccountId accountId) {
                 e.compare(VERSION, "=", expectedVersion));
     }
 
+    /** 같은 문서 번호의 표시가 이미 있으면 거래가 실패한다. 삭제 거래의 마지막 항목이다. */
+    TransactWriteItem deletionMarkerIsAdded(DocumentId documentId, Instant deletedAt) {
+        return putNew(DocumentHubItems.deletionMarker(accountId, documentId, deletedAt));
+    }
+
     /** 본문이 이미 없는 깨진 문서도 지울 수 있게 조건을 걸지 않는다. */
     TransactWriteItem bodyIsDeleted(DocumentId documentId) {
         return TransactWriteItem.builder()

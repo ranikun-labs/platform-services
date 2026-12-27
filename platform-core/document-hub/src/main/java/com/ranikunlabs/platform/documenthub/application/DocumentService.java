@@ -81,7 +81,8 @@ public final class DocumentService {
     public void delete(AccountId accountId, DocumentId documentId, int expectedVersion) {
         Objects.requireNonNull(accountId, "accountId");
         ServiceSupport.require(documentId, "documentId");
-        store.deleteDocument(accountId, documentId, ServiceSupport.requireVersion(expectedVersion));
+        var expected = ServiceSupport.requireVersion(expectedVersion);
+        store.deleteDocument(accountId, documentId, expected, ServiceSupport.now(clock));
     }
 
     /** 새 문서 요청. */

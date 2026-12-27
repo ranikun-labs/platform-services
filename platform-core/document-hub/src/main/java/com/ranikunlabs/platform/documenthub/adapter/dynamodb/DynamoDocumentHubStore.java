@@ -321,14 +321,16 @@ public final class DynamoDocumentHubStore implements DocumentHubStore {
     }
 
     @Override
-    public void deleteDocument(AccountId accountId, DocumentId documentId, int expectedVersion) {
+    public void deleteDocument(AccountId accountId, DocumentId documentId, int expectedVersion, Instant deletedAt) {
         Document document = deletable(accountId, documentId, expectedVersion);
         DocumentHubWrites writes = writes(accountId);
+        // 지움 표시는 맨 뒤에 둔다. 앞 네 항목의 순서와 취소 사유 해석은 그대로다.
         switch (commit(List.of(
                 writes.usageRemovesDocument(document.sizeBytes()),
                 writes.documentIsDeleted(documentId, expectedVersion),
                 writes.categoryLosesDocument(document.categoryId()),
-                writes.bodyIsDeleted(documentId)))) {
+                writes.bodyIsDeleted(documentId),
+                writes.deletionMarkerIsAdded(documentId, deletedAt)))) {
             case COMMITTED -> {
                 return;
             }

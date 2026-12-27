@@ -172,7 +172,7 @@ public final class InMemoryDocumentHubStore implements DocumentHubStore {
     }
 
     @Override
-    public void deleteDocument(AccountId accountId, DocumentId documentId, int expectedVersion) {
+    public void deleteDocument(AccountId accountId, DocumentId documentId, int expectedVersion, Instant deletedAt) {
         Account account = account(accountId);
         synchronized (account) {
             account.usage.requireOpen();
@@ -183,6 +183,18 @@ public final class InMemoryDocumentHubStore implements DocumentHubStore {
             account.categories.put(category.id(), category.withDocumentCountChangedBy(-1));
             account.documents.remove(documentId);
             account.contents.remove(documentId);
+            // 시험용 흉내. 실제 표시에는 제목과 본문이 없지만 여기서는 시각만 기록한다.
+            if (account.deletionMarkers.putIfAbsent(documentId, deletedAt) != null) {
+                throw new DuplicateIdException();
+            }
+        }
+    }
+
+    /** 지움 표시가 남았는지 확인하는 시험용 조회. 포트에는 없는 동작이다. */
+    public Optional<Instant> deletionMarker(AccountId accountId, DocumentId documentId) {
+        Account account = account(accountId);
+        synchronized (account) {
+            return Optional.ofNullable(account.deletionMarkers.get(documentId));
         }
     }
 
@@ -217,6 +229,7 @@ public final class InMemoryDocumentHubStore implements DocumentHubStore {
         private final Map<CategoryId, Category> categories = new HashMap<>();
         private final Map<DocumentId, Document> documents = new HashMap<>();
         private final Map<DocumentId, String> contents = new HashMap<>();
+        private final Map<DocumentId, Instant> deletionMarkers = new HashMap<>();
         private final Map<String, Guarded<CategoryId>> categoryKeys = new HashMap<>();
         private final Map<String, Guarded<DocumentId>> documentKeys = new HashMap<>();
         private final Map<String, Guarded<DocumentId>> recentContents = new HashMap<>();

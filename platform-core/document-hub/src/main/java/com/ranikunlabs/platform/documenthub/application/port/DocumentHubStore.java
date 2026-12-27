@@ -8,6 +8,7 @@ import com.ranikunlabs.platform.documenthub.domain.DocumentId;
 import com.ranikunlabs.platform.documenthub.domain.DocumentWithContent;
 import com.ranikunlabs.platform.documenthub.domain.StorageUsage;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -72,6 +73,13 @@ public interface DocumentHubStore {
      */
     Document updateDocument(UpdateDocumentCommand command);
 
-    /** 순서: DOCUMENT_HUB_CLOSED → DOCUMENT_NOT_FOUND → VERSION_CONFLICT. */
-    void deleteDocument(AccountId accountId, DocumentId documentId, int expectedVersion);
+    /**
+     * 순서: DOCUMENT_HUB_CLOSED → DOCUMENT_NOT_FOUND → VERSION_CONFLICT.
+     *
+     * <p>성공하면 같은 거래에서 지움 표시를 남긴다(계약 §10.1). 표시에는 문서 번호와 {@code deletedAt}만 들어간다.
+     * 거래가 실패하면 표시도 남지 않는다.
+     *
+     * @param deletedAt 서버가 정한 지운 시각. 호출하는 쪽이 정한다.
+     */
+    void deleteDocument(AccountId accountId, DocumentId documentId, int expectedVersion, Instant deletedAt);
 }
