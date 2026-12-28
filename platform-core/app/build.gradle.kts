@@ -115,6 +115,9 @@ rootProject.subprojects {
     tasks.withType<Jar>().configureEach {
         isPreserveFileTimestamps = false
         isReproducibleFileOrder = true
+        // 안쪽 jar의 권한도 고정한다. 빌드 프로세스의 umask(022/077)에 따라 해시가 달라지는 것을 막는다.
+        dirPermissions { unix(493) } // 0755
+        filePermissions { unix(420) } // 0644
     }
 }
 // LambdaZipMailTemplateTest opens the built zip. LambdaZipReproducibleTest checks the zip layout set above.
