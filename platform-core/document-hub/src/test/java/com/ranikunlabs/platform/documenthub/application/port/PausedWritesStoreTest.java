@@ -21,11 +21,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 class PausedWritesStoreTest {
 
     /** 포트에 쓰기 메서드가 새로 생기면 이 목록이 자라지 않아도 아래 시험이 빠짐을 잡는다. */
-    private static final List<String> WRITE_PREFIXES = List.of("create", "rename", "delete", "update");
+    private static final List<String> WRITE_PREFIXES = List.of("create", "rename", "delete", "update", "replay");
 
     @ParameterizedTest
     @ValueSource(strings = {"createCategory", "renameCategory", "deleteCategory", "createDocument", "updateDocument",
-            "deleteDocument"})
+            "deleteDocument", "replayDocument", "createDefaultCategory"})
     void everyWriteIsRefusedBeforeTheInnerStoreIsTouched(String name) {
         var calls = new ArrayList<String>();
         var paused = new PausedWritesStore(recording(calls));
@@ -60,7 +60,7 @@ class PausedWritesStoreTest {
     @Test
     void everyWriteMethodOfThePortIsCoveredByTheWrapper() {
         var covered = List.of("createCategory", "renameCategory", "deleteCategory", "createDocument",
-                "updateDocument", "deleteDocument");
+                "updateDocument", "deleteDocument", "replayDocument", "createDefaultCategory");
         List<String> ports = java.util.Arrays.stream(DocumentHubStore.class.getMethods())
                 .map(Method::getName)
                 .filter(name -> WRITE_PREFIXES.stream().anyMatch(name::startsWith))

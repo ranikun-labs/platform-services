@@ -673,6 +673,47 @@ public abstract class DocumentHubStoreContractTest {
         return store().findCategories(account).getFirst();
     }
 
+    /** 기본 문서함은 이름으로 하나만 생긴다. 같은 이름의 두 번째 생성은 이름 충돌이다(계약 §3.1). */
+    @Test
+    void defaultCategoryIsUniqueByName() {
+        store().createDefaultCategory(account, Category.create(new CategoryId(UUID.randomUUID()),
+                DisplayText.categoryName("내 문서"), NOW), LIMITS);
+        assertFails(CATEGORY_NAME_CONFLICT, () -> store().createDefaultCategory(account,
+                Category.create(new CategoryId(UUID.randomUUID()), DisplayText.categoryName(" 내  문서 "), NOW), LIMITS));
+        assertThat(store().findCategories(account)).hasSize(1);
+        assertConsistent();
+    }
+
+    /** 기본 문서함 생성도 카테고리 한도와 닫힌 계정을 먼저 확인하고, 실패하면 아무것도 남기지 않는다. */
+    @Test
+    void defaultCategoryRespectsTheLimitAndTheClosedAccount() {
+        var limits = new DocumentHubLimits(10_485_760L, 1, 200, 102_400);
+        store().createCategory(create("다른 곳", "fill", limits));
+        assertFails(CATEGORY_LIMIT_REACHED, () -> store().createDefaultCategory(account,
+                Category.create(new CategoryId(UUID.randomUUID()), DisplayText.categoryName("내 문서"), NOW), limits));
+        assertThat(store().findCategories(account)).hasSize(1);
+
+        close(account);
+        assertFails(DOCUMENT_HUB_CLOSED, () -> store().createDefaultCategory(account,
+                Category.create(new CategoryId(UUID.randomUUID()), DisplayText.categoryName("내 문서"), NOW), LIMITS));
+    }
+
+    /** 재전송 확인은 앞선 문서를 돌려주고, 지문이 다르면 거부하고, 없는 키는 비어 있다. */
+    @Test
+    void replayReturnsTheEarlierDocumentOnlyForTheSameRequest() {
+        Category category = store().createCategory(create("메모", "rc", LIMITS)).value();
+        var command = create(category.id(), "재전송", "본문", "replay-key", LIMITS);
+        Document document = store().createDocument(command).value();
+
+        assertThat(store().replayDocument(account, command.duplicateGuard(), NOW))
+                .isEqualTo(Optional.of(new Created<>(document, true)));
+        assertFails(IDEMPOTENCY_KEY_REUSED, () -> store().replayDocument(account,
+                new DuplicateGuard(command.duplicateGuard().keyHash(), "다른 지문",
+                        command.duplicateGuard().expiresAt()), NOW));
+        assertThat(store().replayDocument(account,
+                new DuplicateGuard("hash-of-unused", "x", NOW.plus(Duration.ofHours(24))), NOW)).isEmpty();
+    }
+
     private CreateCategoryCommand create(String name, String key, DocumentHubLimits limits) {
         return createCategory(account, name, key, limits);
     }

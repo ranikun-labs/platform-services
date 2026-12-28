@@ -19,6 +19,7 @@ import com.ranikunlabs.platform.documenthub.domain.CategoryId;
 import com.ranikunlabs.platform.documenthub.domain.Document;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubException;
+import com.ranikunlabs.platform.documenthub.domain.DocumentHubLimits;
 import com.ranikunlabs.platform.documenthub.domain.DocumentId;
 import com.ranikunlabs.platform.documenthub.domain.DocumentWithContent;
 import com.ranikunlabs.platform.documenthub.domain.StorageUsage;
@@ -149,6 +150,26 @@ public final class DynamoDocumentHubStore implements DocumentHubStore {
     }
 
     @Override
+    public void createDefaultCategory(AccountId accountId, Category category, DocumentHubLimits limits) {
+        String nameHash = DocumentHubItems.nameHash(category.name());
+        DocumentHubWrites writes = writes(accountId);
+        // 첫 쓰기면 빈 사용량을 먼저 만든다. 닫힌 계정이면 아무것도 쓰지 않는다.
+        usageForCreate(accountId).requireOpen();
+        switch (commit(List.of(
+                writes.usageAddsCategory(limits),
+                writes.nameIsTaken(nameHash, category.id()),
+                writes.categoryIsCreated(new CategoryRow(category, nameHash))))) {
+            case COMMITTED -> { }
+            case 0 -> {
+                reader.findUsage(accountId).requireOpen();
+                throw new DocumentHubException(DocumentHubErrorCode.CATEGORY_LIMIT_REACHED);
+            }
+            case 1 -> throw new DocumentHubException(DocumentHubErrorCode.CATEGORY_NAME_CONFLICT);
+            default -> throw new DuplicateIdException();
+        }
+    }
+
+    @Override
     public Category renameCategory(RenameCategoryCommand command) {
         AccountId accountId = command.accountId();
         CategoryRow current = renamable(command);
@@ -266,6 +287,12 @@ public final class DynamoDocumentHubStore implements DocumentHubStore {
             }
         }
         throw unavailable();
+    }
+
+    @Override
+    public Optional<Created<Document>> replayDocument(AccountId accountId, DuplicateGuard guard, Instant now) {
+        return earlierResult(accountId, Operation.DOCUMENT_CREATE, guard, now,
+                id -> requireDocument(accountId, new DocumentId(id)).document());
     }
 
     private Optional<Created<Document>> earlierDocument(CreateDocumentCommand command) {

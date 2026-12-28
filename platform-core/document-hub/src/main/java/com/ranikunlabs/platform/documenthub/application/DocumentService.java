@@ -6,6 +6,7 @@ import com.ranikunlabs.platform.documenthub.application.port.DocumentHubStore;
 import com.ranikunlabs.platform.documenthub.application.port.IdGenerator;
 import com.ranikunlabs.platform.documenthub.application.port.UpdateDocumentCommand;
 import com.ranikunlabs.platform.documenthub.domain.AccountId;
+import com.ranikunlabs.platform.documenthub.domain.Category;
 import com.ranikunlabs.platform.documenthub.domain.CategoryId;
 import com.ranikunlabs.platform.documenthub.domain.DisplayText;
 import com.ranikunlabs.platform.documenthub.domain.Document;
@@ -30,6 +31,12 @@ public final class DocumentService {
     /** AI가 새 키로 같은 내용을 다시 저장하는 일을 막는 시간. */
     private static final Duration MCP_SAME_CONTENT_WINDOW = Duration.ofMinutes(10);
 
+    /** 웹 기본 문서함의 이름(작성자 구체화, 계약 §3.1). */
+    static final String DEFAULT_LIBRARY_NAME = "내 문서";
+    /** 생략 요청의 지문 표시. 카테고리 번호(UUID)와 겹치지 않는다. */
+    private static final String OMITTED_CATEGORY = "생략";
+    private static final int DEFAULT_LIBRARY_ATTEMPTS = 2;
+
     private final DocumentHubStore store;
     private final IdGenerator ids;
     private final Clock clock;
@@ -51,6 +58,9 @@ public final class DocumentService {
 
     public Created<Document> create(AccountId accountId, NewDocument request, String idempotencyKey) {
         Objects.requireNonNull(accountId, "accountId");
+        if (request.categoryId() == null && request.source() == DocumentSource.WEB) {
+            return createInDefaultLibrary(accountId, request, idempotencyKey);
+        }
         var title = DisplayText.documentTitle(request.title());
         var categoryId = ServiceSupport.require(request.categoryId(), "categoryId");
         var source = Objects.requireNonNull(request.source(), "source");
@@ -63,6 +73,75 @@ public final class DocumentService {
         return ServiceSupport.withFreshIdRetry(() -> store.createDocument(new CreateDocumentCommand(accountId,
                 Document.create(new DocumentId(ids.newId()), title, categoryId, content, source, now),
                 content, guard, sameContentUntil, limits)));
+    }
+
+    /**
+     * 웹 문서를 카테고리 없이 저장한다(계약 §3.1). 순서: 앞선 결과 → 닫힌 계정·문서 수·용량 → 기본 문서함 찾기 또는 만들기
+     * → 저장. 기본 문서함 이름이 바뀌었거나 지워졌어도 같은 키의 앞선 결과가 먼저다. 내부 카테고리 생성에는 이용자의 키를 쓰지 않는다.
+     */
+    private Created<Document> createInDefaultLibrary(AccountId accountId, NewDocument request, String idempotencyKey) {
+        var title = DisplayText.documentTitle(request.title());
+        var content = MarkdownContent.of(request.content(), limits);
+        var now = ServiceSupport.now(clock);
+        var guard = ServiceSupport.duplicateGuard(idempotencyKey, now, "document.create", title.value(),
+                OMITTED_CATEGORY, content.value());
+        var earlier = store.replayDocument(accountId, guard, now);
+        if (earlier.isPresent()) {
+            return earlier.get();
+        }
+        // 문서 수와 용량이 찼으면 기본 문서함을 만들지 않는다. 이 확인은 완전하지 않아 빈 문서함이 남을 수 있다.
+        var usage = store.findUsage(accountId);
+        usage.requireOpen();
+        usage.addDocument(title.utf8Bytes() + content.utf8Bytes(), limits);
+        for (int attempt = 0; attempt < DEFAULT_LIBRARY_ATTEMPTS; attempt++) {
+            var categoryId = defaultLibrary(accountId, now);
+            try {
+                return ServiceSupport.withFreshIdRetry(() -> store.createDocument(new CreateDocumentCommand(accountId,
+                        Document.create(new DocumentId(ids.newId()), title, categoryId, content, DocumentSource.WEB, now),
+                        content, guard, Optional.empty(), limits)));
+            } catch (DocumentHubException refused) {
+                // 찾은 뒤 저장 전에 지워졌다. 한 번 더 찾거나 만든다.
+                if (refused.code() != DocumentHubErrorCode.CATEGORY_NOT_FOUND) {
+                    throw refused;
+                }
+            }
+        }
+        throw new DocumentHubException(DocumentHubErrorCode.TEMPORARILY_UNAVAILABLE);
+    }
+
+    /** 이름이 같은 보통 카테고리를 찾고, 없으면 만든다. 이름이 겹치거나 한도가 찼어도 다시 찾아 있으면 그것을 쓴다. */
+    private CategoryId defaultLibrary(AccountId accountId, Instant now) {
+        var existing = findDefaultLibrary(accountId);
+        if (existing.isPresent()) {
+            return existing.get();
+        }
+        var name = DisplayText.categoryName(DEFAULT_LIBRARY_NAME);
+        var id = new CategoryId(ids.newId());
+        try {
+            store.createDefaultCategory(accountId, Category.create(id, name, now), limits);
+            return id;
+        } catch (DocumentHubException refused) {
+            if (refused.code() != DocumentHubErrorCode.CATEGORY_NAME_CONFLICT
+                    && refused.code() != DocumentHubErrorCode.CATEGORY_LIMIT_REACHED) {
+                throw refused;
+            }
+            var again = findDefaultLibrary(accountId);
+            if (again.isPresent()) {
+                return again.get();
+            }
+            if (refused.code() == DocumentHubErrorCode.CATEGORY_LIMIT_REACHED) {
+                throw refused;
+            }
+            throw new DocumentHubException(DocumentHubErrorCode.TEMPORARILY_UNAVAILABLE);
+        }
+    }
+
+    private Optional<CategoryId> findDefaultLibrary(AccountId accountId) {
+        var normalized = DisplayText.categoryName(DEFAULT_LIBRARY_NAME).normalized();
+        return store.findCategories(accountId).stream()
+                .filter(category -> category.name().normalized().equals(normalized))
+                .map(Category::id)
+                .findFirst();
     }
 
     /** 보낸 항목만 바꾼다. 카테고리를 보내면 이동이다. 한 번에 여러 항목을 보내도 함께 반영된다. */

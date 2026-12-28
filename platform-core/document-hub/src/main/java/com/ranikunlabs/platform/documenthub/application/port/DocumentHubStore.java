@@ -1,6 +1,7 @@
 package com.ranikunlabs.platform.documenthub.application.port;
 
 import com.ranikunlabs.platform.documenthub.domain.AccountId;
+import com.ranikunlabs.platform.documenthub.domain.DocumentHubLimits;
 import com.ranikunlabs.platform.documenthub.domain.Category;
 import com.ranikunlabs.platform.documenthub.domain.CategoryId;
 import com.ranikunlabs.platform.documenthub.domain.Document;
@@ -66,6 +67,20 @@ public interface DocumentHubStore {
      * 같은 키를 다시 보낸 것은 앞선 요청의 재전송이므로, 그 문서가 수정됐어도 지금의 문서를 돌려준다.
      */
     Created<Document> createDocument(CreateDocumentCommand command);
+
+    /**
+     * 웹 기본 문서함 생략 요청의 앞선 결과를 찾는다. 같은 키가 없으면 비어 있다. 기본 문서함을 찾거나 만들기 전에 부른다.
+     * 쓰기 경로의 재전송 확인이므로 쓰기 중단 중에는 거부된다.
+     *
+     * <p>순서: 지문이 다르면 IDEMPOTENCY_KEY_REUSED → 만든 문서가 지워졌으면 DOCUMENT_NOT_FOUND. 카테고리 상태와 무관하다.
+     */
+    Optional<Created<Document>> replayDocument(AccountId accountId, DuplicateGuard guard, Instant now);
+
+    /**
+     * 이용자 키 없이 기본 문서함 카테고리를 만든다. 멱등 기록을 남기지 않는다.
+     * 순서: DOCUMENT_HUB_CLOSED → CATEGORY_LIMIT_REACHED → CATEGORY_NAME_CONFLICT.
+     */
+    void createDefaultCategory(AccountId accountId, Category category, DocumentHubLimits limits);
 
     /**
      * 순서: DOCUMENT_HUB_CLOSED → DOCUMENT_NOT_FOUND → STORAGE_QUOTA_EXCEEDED(늘어날 때만) → VERSION_CONFLICT
