@@ -32,6 +32,8 @@ platform:
       max-categories: ${PLATFORM_DOCUMENT_HUB_MAX_CATEGORIES:}
       max-documents: ${PLATFORM_DOCUMENT_HUB_MAX_DOCUMENTS:}
       max-content-bytes: ${PLATFORM_DOCUMENT_HUB_MAX_CONTENT_BYTES:}
+    # Required. Exactly enabled or paused. paused refuses every web and MCP write before DynamoDB and keeps reads.
+    writes: ${PLATFORM_DOCUMENT_HUB_WRITES:}
     request-limits:
       reads-per-minute: ${PLATFORM_DOCUMENT_HUB_READS_PER_MINUTE:}
       web-writes-per-minute: ${PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_MINUTE:}

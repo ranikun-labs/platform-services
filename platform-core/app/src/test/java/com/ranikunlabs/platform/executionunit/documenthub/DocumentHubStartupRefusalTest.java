@@ -95,7 +95,8 @@ class DocumentHubStartupRefusalTest {
             "--platform.document-hub.request-limits.web-writes-per-minute=20",
             "--platform.document-hub.request-limits.web-writes-per-day=500",
             "--platform.document-hub.request-limits.ai-creates-per-minute=10",
-            "--platform.document-hub.request-limits.ai-creates-per-day=100"};
+            "--platform.document-hub.request-limits.ai-creates-per-day=100",
+            "--platform.document-hub.writes=enabled"};
 
     private static String[] args(String... base) {
         var all = new java.util.ArrayList<>(java.util.List.of(base));

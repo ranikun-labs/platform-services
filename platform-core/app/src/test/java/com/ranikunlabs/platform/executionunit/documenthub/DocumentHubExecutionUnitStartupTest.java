@@ -53,7 +53,8 @@ import software.amazon.awssdk.services.lambda.model.InvokeResponse;
                 "platform.document-hub.request-limits.web-writes-per-minute=20",
                 "platform.document-hub.request-limits.web-writes-per-day=500",
                 "platform.document-hub.request-limits.ai-creates-per-minute=10",
-                "platform.document-hub.request-limits.ai-creates-per-day=100"
+                "platform.document-hub.request-limits.ai-creates-per-day=100",
+                "platform.document-hub.writes=enabled"
         })
 @AutoConfigureMockMvc
 @ActiveProfiles("lambda-document-hub")
