@@ -34,11 +34,16 @@ class DocumentHubLambdaLogTest {
     private static final String UNQUOTED_BODY = "SENTINELBODY20AA";
     private static final String TOKEN = "SENTINEL-TOKEN-5e07";
     private static final String BODY = "SENTINEL-BODY-20aa";
+    private static final String ORIGIN = "https://hub.example.test";
     private static final String CLIENT_IP = "203.0.113.9";
     private static final String AGENT = "SENTINEL-AGENT-7d31 Mozilla/5.0";
     private static final String FUNCTION = "arn:aws:lambda:ap-northeast-2:123456789012:function:dev-platform-document-hub";
 
     private ListAppender<ILoggingEvent> logs;
+    private final ByteArrayOutputStream stdout = new ByteArrayOutputStream();
+    private final ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+    private java.io.PrintStream originalOut;
+    private java.io.PrintStream originalErr;
 
     @BeforeAll
     static void environment() throws ClassNotFoundException {
@@ -56,6 +61,7 @@ class DocumentHubLambdaLogTest {
         System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE", "10");
         System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY", "100");
         System.setProperty("PLATFORM_DOCUMENT_HUB_WRITES", "enabled");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_CORS_ALLOWED_ORIGINS", ORIGIN);
         // 핸들러 첫 초기화(Spring 문맥 시작) 때 Boot가 로그 설정을 다시 잡아, 시험 중에 붙인 수집기가 떨어진다.
         // 수집기를 붙이기 전에 미리 초기화해 두어야 로그 시험이 실제로 로그를 본다.
         Class.forName("com.ranikunlabs.platform.executionunit.documenthub.DocumentHubLambdaHandler");
@@ -73,10 +79,16 @@ class DocumentHubLambdaLogTest {
         logs = new ListAppender<>();
         logs.start();
         ((Logger) LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME)).addAppender(logs);
+        originalOut = System.out;
+        originalErr = System.err;
+        System.setOut(new java.io.PrintStream(stdout, true, StandardCharsets.UTF_8));
+        System.setErr(new java.io.PrintStream(stderr, true, StandardCharsets.UTF_8));
     }
 
     @AfterEach
     void releaseLogs() {
+        System.setOut(originalOut);
+        System.setErr(originalErr);
         ((Logger) LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME)).detachAppender(logs);
     }
 
@@ -150,6 +162,48 @@ class DocumentHubLambdaLogTest {
         assertNoMarkers(UNQUOTED_BODY, QUERY);
     }
 
+    @Test
+    void aBrokenPercentEscapeBeforeTheIdAnswersInvalidRequestAndLogsNoPath() throws Exception {
+        String reply = invoke(FUNCTION + ":web", webGet("/api/v1/document-hub/documents/%zzPREMARK"));
+
+        assertNoMarkers("PREMARK");
+        assertThat(reply).doesNotContain("PREMARK").contains("\"statusCode\":400").contains("INVALID_REQUEST");
+    }
+
+    @Test
+    void aBrokenPercentEscapeAfterTheIdAnswersInvalidRequestAndLogsNoPath() throws Exception {
+        String reply = invoke(FUNCTION + ":web", webGet("/api/v1/document-hub/documents/12345678-%zzPOSTMARK"));
+
+        assertNoMarkers("POSTMARK");
+        assertThat(reply).doesNotContain("POSTMARK").contains("\"statusCode\":400").contains("INVALID_REQUEST");
+    }
+
+    @Test
+    void aDotDotPathAnswersInvalidRequestAndLogsNoPath() throws Exception {
+        String reply = invoke(FUNCTION + ":web", webGet("/api/v1/document-hub/documents/../DOTMARK"));
+
+        assertThat(reply).doesNotContain("DOTMARK");
+        assertNoMarkers("DOTMARK");
+    }
+
+    @Test
+    void aBrokenEscapeRefusalKeepsTheCorsHeaderForAnAllowedOrigin() throws Exception {
+        String event = webGet("/api/v1/document-hub/documents/%zzORIGINMARK").replace("\"headers\":{",
+                "\"headers\":{\"Origin\":\"" + ORIGIN + "\",");
+
+        String reply = invoke(FUNCTION + ":web", event);
+
+        assertNoMarkers("ORIGINMARK");
+        assertThat(reply).contains("\"statusCode\":400").contains("INVALID_REQUEST").contains("Access-Control-Allow-Origin");
+    }
+
+    private static String webGet(String path) {
+        return "{\"resource\":\"/{proxy+}\",\"path\":\"" + path + "\",\"httpMethod\":\"GET\","
+                + "\"headers\":{\"Accept\":\"application/json\"},"
+                + "\"requestContext\":{\"identity\":{\"sourceIp\":\"" + CLIENT_IP + "\"}},"
+                + "\"body\":null,\"isBase64Encoded\":false}";
+    }
+
     private List<String> formattedLogLines() {
         return logs.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
     }
@@ -165,6 +219,8 @@ class DocumentHubLambdaLogTest {
         }).toList();
         for (String marker : markers) {
             assertThat(seen).as("log text containing a marker").noneMatch(text -> text.contains(marker));
+            assertThat(stdout.toString(StandardCharsets.UTF_8)).as("stdout").doesNotContain(marker);
+            assertThat(stderr.toString(StandardCharsets.UTF_8)).as("stderr").doesNotContain(marker);
         }
     }
 
