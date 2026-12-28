@@ -15,6 +15,9 @@ on:
       - scripts/test-dev-ai-account-erasure.py
       - scripts/dev_ai_restore_markers.py
       - scripts/test-dev-ai-restore-markers.py
+      # RPL-633: the re-delete tool after restore (PR 230). Its test runs inside test-dev-ai-account-erasure.py.
+      - scripts/dev_ai_account_restore_redelete.py
+      - scripts/test-dev-ai-account-restore-redelete.py
       - gateway-app/**
       - platform-core/**
       - gradle/**
