@@ -38,9 +38,15 @@ def job(name, conclusion):
 
 
 def fake_api(runs, jobs_by_run):
-    """Return a gh_json stand-in that serves the runs list and each run's jobs list."""
+    """Return a gh_json stand-in that serves the runs list and each run's jobs list.
+
+    The runs list honors the `status=` query like the GitHub API: status=success returns only successful runs,
+    status=completed returns every finished run. A run with a failed Core deploy therefore has no `success` conclusion.
+    """
     def gh_json(path):
         if "/actions/workflows/" in path:
+            if "status=success" in path:
+                return {"workflow_runs": [run for run in runs if run.get("conclusion") == "success"]}
             return {"workflow_runs": runs}
         run_id = int(path.split("/actions/runs/")[1].split("/")[0])
         return {"jobs": jobs_by_run.get(run_id, [])}
@@ -146,10 +152,37 @@ def main():
         failures.append("prefix or near-name match must not be a baseline")
 
     # A recorded deploy is the baseline. The newest matching run wins.
-    recorded = [{"id": 3, "head_sha": NEW}, {"id": 2, "head_sha": OLD}]
+    recorded = [{"id": 3, "head_sha": NEW, "conclusion": "success"}, {"id": 2, "head_sha": OLD, "conclusion": "success"}]
     recorded_jobs = {3: [job(RECORD, "failure")], 2: [job(RECORD, "success")]}
     if baseline_for(recorded, recorded_jobs) != OLD:
         failures.append("a failed record job must be skipped; the older successful record is the baseline")
+
+    # RPL-249 / RPL-651 regression: the newest run failed because Core was blocked (the run conclusion is failure),
+    # but its Gateway record job succeeded. The baseline must still be that run, or Gateway is redeployed every time.
+    core_blocked_run = [{"id": 4, "head_sha": NEW, "conclusion": "failure"}]
+    core_blocked_jobs = {4: [job(RECORD, "success"), job("Core DEV 배포 안 됨 (DB 변경 대기)", "failure")]}
+    if baseline_for(core_blocked_run, core_blocked_jobs) != NEW:
+        failures.append("a failed run (Core blocked) with a successful Gateway record must be the Gateway baseline")
+
+    # The query must read completed runs, not only successful ones.
+    seen_paths = []
+    original_api = dev_release_plan.gh_json
+
+    def recording_api(path):
+        seen_paths.append(path)
+        return fake_api(core_blocked_run, core_blocked_jobs)(path)
+    dev_release_plan.gh_json = recording_api
+    try:
+        last_success_sha("ranikun-labs/platform-services")
+    finally:
+        dev_release_plan.gh_json = original_api
+    if not any("status=completed" in path for path in seen_paths):
+        failures.append("baseline lookup must query status=completed, not status=success")
+
+    # A failed run whose record job did not succeed (Gateway not recorded) is not a baseline.
+    not_recorded = [{"id": 5, "head_sha": NEW, "conclusion": "failure"}]
+    if baseline_for(not_recorded, {5: [job(RECORD, "skipped")]}) is not None:
+        failures.append("a failed run without a successful record job must not be a baseline")
 
     ancestry_cases()
 

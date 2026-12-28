@@ -235,8 +235,9 @@ jobs:
       # Flyway migrations of the only Flyway-enabled module (identity).
       migration_path_regex: '^platform-core/identity/src/main/resources/db/migration/'
 
-  # Summary only (RPL-651): shows Core and Gateway as deployed, skipped, blocked or unknown. It never fails the run and
-  # does not change any deploy condition. A Core skip caused by the DB migration gate is a blocker (warning), not success.
+  # Summary (RPL-651, RPL-249): shows Core and Gateway as deployed, failed, blocked, skipped or unknown. It does not
+  # change any deploy condition. Core blocked by the DB migration gate is shown here and fails the run in the
+  # core-blocked job below (Owner decision 2026-12-27: a blocked deploy must not look like success).
   status:
     name: DEV release status
     needs: [plan, test-gateway, test-core, release-gateway, release-core]
@@ -245,6 +246,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      core_blocked: ${{ steps.summary.outputs.core_blocked }}
+      core_unknown: ${{ steps.summary.outputs.core_unknown }}
+      gateway_unknown: ${{ steps.summary.outputs.gateway_unknown }}
     steps:
       - name: Check out head SHA with history
         # Full history: the DB migration check diffs db_applied_sha..test_sha, and test_sha is on this history.
@@ -254,15 +259,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Summarize DEV release status
+        id: summary
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          # Publish-only manual runs (deploy=false) are not deploy failures.
+          DEPLOY_REQUESTED: ${{ github.event_name == 'push' || inputs.deploy }}
           DEPLOY_REF: dev
           PLAN_GATEWAY: ${{ needs.plan.outputs.gateway }}
           PLAN_CORE: ${{ needs.plan.outputs.core }}
+          TEST_GATEWAY_RESULT: ${{ needs.test-gateway.result }}
           GATEWAY_RESULT: ${{ needs.release-gateway.result }}
           GATEWAY_MODE: ${{ needs.release-gateway.outputs.deploy_mode }}
           GATEWAY_TEST_SHA: ${{ needs.test-gateway.outputs.test_sha }}
+          TEST_CORE_RESULT: ${{ needs.test-core.result }}
           CORE_RESULT: ${{ needs.release-core.result }}
           CORE_MODE: ${{ needs.release-core.outputs.deploy_mode }}
           CORE_TEST_SHA: ${{ needs.test-core.outputs.test_sha }}
@@ -270,3 +281,49 @@ jobs:
           # Same regex as release-core's migration_path_regex (the contract test checks that they match).
           MIGRATION_PATH_REGEX: '^platform-core/identity/src/main/resources/db/migration/'
         run: python3 scripts/dev_release_status.py
+
+  # RPL-249: fails the run when the DB migration gate blocks the Core deploy, so a blocked Core is never shown as a
+  # green run. The job name says what happened. The status job above only reports and stays green.
+  core-blocked:
+    name: Core DEV 배포 안 됨 (DB 변경 대기)
+    needs: [status]
+    if: ${{ always() && needs.status.outputs.core_blocked == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Fail because Core was not deployed
+        run: |
+          echo "::error title=Core DEV 배포 안 됨::Core: 배포 안 됨(DB 변경 대기). DB 마이그레이션을 먼저 적용한 뒤 Owner가 저장소 변수 DB_APPLIED_SHA_CORE를 적용된 SHA로 바꾸고 배포를 다시 실행해야 합니다."
+          exit 1
+
+  # RPL-249 follow-up: a deploy whose outcome cannot be confirmed (확인 안 됨) fails the run, so it never looks green.
+  # Blocked (막힘) and unverified (확인 안 됨) have separate job names. Planned or superseded skips stay green.
+  core-unknown:
+    name: Core DEV 배포 확인 안 됨
+    needs: [status]
+    if: ${{ always() && needs.status.outputs.core_unknown == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Fail because Core deploy could not be confirmed
+        run: |
+          echo "::error title=Core DEV 배포 확인 안 됨::Core 배포 반영 여부를 확인할 수 없습니다. 배포 작업 로그를 확인한 뒤 배포를 다시 실행해야 합니다."
+          exit 1
+
+  gateway-unknown:
+    name: Gateway DEV 배포 확인 안 됨
+    needs: [status]
+    if: ${{ always() && needs.status.outputs.gateway_unknown == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Fail because Gateway deploy could not be confirmed
+        run: |
+          echo "::error title=Gateway DEV 배포 확인 안 됨::Gateway 배포 반영 여부를 확인할 수 없습니다. 배포 작업 로그를 확인한 뒤 배포를 다시 실행해야 합니다."
+          exit 1

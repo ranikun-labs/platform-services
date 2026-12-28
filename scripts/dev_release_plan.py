@@ -12,10 +12,12 @@ Rules (any doubt means deploy):
   (empty DB_APPLIED_SHA_CORE or pending migrations), so a successful Core run is not proof that the code is deployed.
   Core skipping is therefore not implemented (recorded as a limitation in the PR body).
 
-The Gateway baseline is the head SHA of the last successful push run of this workflow on dev whose
+The Gateway baseline is the head SHA of the last completed push run of this workflow on dev whose
 "Record Gateway DEV deploy" job concluded success. That record job runs only when the shared release job reported
 a real deploy (deploy_mode live, dormant or woken). The shared workflow also reports success when it skipped the
 deploy (deploy_mode skipped), so the release job's own conclusion is not used as proof.
+The run's own conclusion is not used either: a run fails when Core is blocked (RPL-249), and the Gateway deploy in
+that run may still have succeeded. Only the record job is checked.
 
 Run the self-test with: python3 scripts/test-dev-release-plan.py
 """
@@ -119,8 +121,12 @@ def pick_baseline(runs, jobs_for):
 
 
 def last_success_sha(repo):
-    """Baseline for the Gateway (see pick_baseline). Raises on an API error; the caller treats that as deploy."""
-    runs = gh_json(f"repos/{repo}/actions/workflows/dev-ecs-release.yml/runs?branch=dev&event=push&status=success&per_page=30")
+    """Baseline for the Gateway (see pick_baseline). Raises on an API error; the caller treats that as deploy.
+
+    Reads every completed push run (not only successful ones), so a run that failed on Core still counts.
+    If no record is found in the newest 30 runs, the result is None and the caller deploys the Gateway.
+    """
+    runs = gh_json(f"repos/{repo}/actions/workflows/dev-ecs-release.yml/runs?branch=dev&event=push&status=completed&per_page=30")
     return pick_baseline(
         runs.get("workflow_runs", []),
         lambda run_id: gh_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100").get("jobs", []),
