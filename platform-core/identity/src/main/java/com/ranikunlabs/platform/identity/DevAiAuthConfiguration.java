@@ -191,6 +191,16 @@ public class DevAiAuthConfiguration {
         return new DevAiAuthServices(signup, verification, session, signingKeys);
     }
 
+    /** 이메일 가입 스위치(RPL-673). 이메일 로그인 설정은 읽기만 한다. 적용된 값을 기동 로그 한 줄로 남긴다. */
+    @Bean
+    DevAiEmailSignupSwitch devAiEmailSignupSwitch(
+            @Value("${" + DevAiEmailSignupSwitch.SIGNUP + ":false}") boolean emailSignup,
+            @Value("${" + DevAiEmailSignupSwitch.LOGIN + ":false}") boolean emailLogin) {
+        var applied = DevAiEmailSignupSwitch.of(emailSignup, emailLogin);
+        LOG.info("dev-ai email signup applied: {}", applied.enabled() ? "on" : "off");
+        return applied;
+    }
+
     /**
      * Dev AI IP 단위 제한 저장소(RPL-450). 기존 identity 테이블을 쓰고, 주소 HMAC 키는 이메일 키 Secret을 재사용한다(도메인 접두로 분리).
      * 제한이 꺼져 있으면 항상 허용한다. 이 경우 Secret을 읽지 않는다.
