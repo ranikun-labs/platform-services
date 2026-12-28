@@ -32,6 +32,8 @@ class DocumentHubLambdaLogTest {
     private static final String QUERY = "SENTINEL-QUERY-91c2";
     private static final String TOKEN = "SENTINEL-TOKEN-5e07";
     private static final String BODY = "SENTINEL-BODY-20aa";
+    private static final String CLIENT_IP = "203.0.113.9";
+    private static final String AGENT = "SENTINEL-AGENT-7d31 Mozilla/5.0";
     private static final String FUNCTION = "arn:aws:lambda:ap-northeast-2:123456789012:function:dev-platform-document-hub";
 
     private ListAppender<ILoggingEvent> logs;
@@ -109,6 +111,30 @@ class DocumentHubLambdaLogTest {
 
         assertThat(reply).contains("\"statusCode\":503").doesNotContain(TOKEN).doesNotContain(QUERY);
         assertNoMarkers(TOKEN, QUERY);
+    }
+
+    @Test
+    void aWebRequestLogsNoDocumentIdClientIpOrBrowserText() throws Exception {
+        String documentId = UUID.randomUUID().toString();
+        String event = "{\"resource\":\"/{proxy+}\",\"path\":\"/api/v1/document-hub/documents/" + documentId + "\","
+                + "\"httpMethod\":\"GET\",\"headers\":{\"Accept\":\"application/json\",\"User-Agent\":\"" + AGENT + "\"},"
+                + "\"multiValueHeaders\":{\"User-Agent\":[\"" + AGENT + "\"]},"
+                + "\"requestContext\":{\"identity\":{\"sourceIp\":\"" + CLIENT_IP + "\",\"userAgent\":\"" + AGENT + "\"}},"
+                + "\"body\":null,\"isBase64Encoded\":false}";
+
+        String reply = invoke(FUNCTION + ":web", event);
+
+        assertThat(reply).contains("\"statusCode\"");
+        List<String> lines = formattedLogLines();
+        assertThat(lines).as("logged lines").noneMatch(line -> line.contains(documentId)
+                || line.contains(CLIENT_IP) || line.contains(AGENT));
+        assertThat(lines).as("operational access line")
+                .anyMatch(line -> line.matches(
+                        "access method=GET path=/api/v1/document-hub/documents/\\{documentId} status=401 elapsedMs=\\d+"));
+    }
+
+    private List<String> formattedLogLines() {
+        return logs.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
     }
 
     /** 모든 로그 문장과 예외 메시지를 모아 표식이 없는지 본다. */
