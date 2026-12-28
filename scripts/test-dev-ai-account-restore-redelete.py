@@ -60,6 +60,24 @@ class FakeRestore:
         return {"ContinuousBackupsDescription": {"PointInTimeRecoveryDescription": {"PointInTimeRecoveryStatus": self.pitr}}}
 
 
+class ThrottledTransactions:
+    """처음 몇 번의 거래 쓰기만 제한 오류를 낸다. 오류가 난 요청은 반영되지 않은 것으로 본다."""
+
+    def __init__(self, base, errors):
+        self.base, self.errors = base, list(errors)
+
+    def __getattr__(self, name):
+        attribute = getattr(self.base, name)
+        if name != "transact_write_items":
+            return attribute
+
+        def call(**arguments):
+            if self.errors:
+                raise self.errors.pop(0)
+            return attribute(**arguments)
+        return call
+
+
 def typed(value):
     if isinstance(value, int):
         return {"N": str(value)}
@@ -329,6 +347,21 @@ class RedeleteTest(unittest.TestCase):
             with self.subTest(table=params.get("TableName")):
                 self.assertEqual(params.get("Select"), "SPECIFIC_ATTRIBUTES")
                 self.assertTrue(params.get("ProjectionExpression"))
+
+    # ----- 제한 오류는 기다렸다가 다시 한다(RPL-633) -----
+
+    def test_throttled_transactions_are_waited_out_and_the_delete_still_completes(self):
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        self.put(NEW, *self.acct_rows(acct, doc))
+        self.put(OLD, self.mark(acct, doc))
+        sleeps = []
+        throttle = tool.ClientError({"Error": {"Code": "ThrottlingException", "Message": "시험"}}, "TransactWriteItems")
+        waiting = tool.WaitingClient(ThrottledTransactions(self.wrap(), [throttle] * 5),
+                                     tool.ThrottleWait(sleep=sleeps.append, random_value=lambda: 1.0))
+        code, _, _ = self.run_tool(waiting, self.argv(execute=True, confirm=self.confirm(1)))
+        self.assertEqual(code, tool.OK)
+        self.assertEqual(len(sleeps), 5)
+        self.assertIsNone(redelete.get(self.real, NEW, acct, "DOC#" + doc))
 
     # ----- 점검과 실행 -----
 
