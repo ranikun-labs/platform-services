@@ -119,10 +119,13 @@ public class DevAiAuthConfiguration {
             ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
             ObjectProvider<SesV2Client> sesProvider,
             ObjectProvider<com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing> timingProvider,
-            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin
+            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin,
+            @Value("${PLATFORM_IDENTITY_DEVAIAUTH_EMAILLOGIN_ENABLED:false}") boolean emailLoginEnabled
     ) {
         properties.requireCompleteWhenEnabled();
         accountStatus.requireCompleteWhenEnabled();
+        // 이메일 로그인 스위치가 적용된 값을 기동 로그 한 줄로 남긴다(켜짐·꺼짐만, 이메일이나 설정 비밀은 쓰지 않는다).
+        LOG.info("dev-ai email login applied: {}", emailLoginEnabled ? "on" : "off");
         if (properties.signupEnabled()) {
             requireSignupNoticeUsable(properties.verificationMinResponseMillis());
         }
@@ -181,10 +184,10 @@ public class DevAiAuthConfiguration {
 
         var session = new DevAiSessionService(
                 new DynamoCredentialAdapter(dynamo, identity, passwordEncoder, clock,
-                        properties.loginFailureLimit(), properties.loginLockoutSeconds(), emailKeys), entitlement,
+                        properties.loginFailureLimit(), properties.loginLockoutSeconds(), emailKeys, hmac), entitlement,
                 new DynamoRefreshTokenAdapter(dynamo, identity, statusTable, clock, CONFLICT_RETRY_DELAY_MILLIS),
                 new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock),
-                new DynamoDevAiAccountDirectory(dynamo, identity, hmac), clock, floor);
+                new DynamoDevAiAccountDirectory(dynamo, identity, hmac), clock, floor, emailLoginEnabled);
         return new DevAiAuthServices(signup, verification, session, signingKeys);
     }
 

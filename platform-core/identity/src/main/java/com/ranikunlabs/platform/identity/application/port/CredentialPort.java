@@ -25,4 +25,12 @@ public interface CredentialPort {
     /** Clears the attempts counted by {@link #verify}. Adapters without an attempt limit do nothing. */
     default void loginCompleted(AuthenticatedIdentity identity) {
     }
+
+    /**
+     * Verifies a normalized email and password through the verified email owner row (RPL-673). The default
+     * refuses every attempt, so an adapter that does not implement email login can never grant access.
+     */
+    default AuthenticatedIdentity verifyEmail(String normalizedEmail, String password) throws InvalidCredentialsException {
+        throw new InvalidCredentialsException();
+    }
 }
