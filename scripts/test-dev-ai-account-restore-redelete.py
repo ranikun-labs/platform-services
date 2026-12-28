@@ -66,13 +66,25 @@ def typed(value):
     return {"S": value}
 
 
+HUB_READS = []
+
+
+def record_hub_read(params, **_kwargs):
+    """문서 허브 표를 읽는 Scan·Query 요청을 실제 전송 전에 기록한다. 읽는 항목을 요청에 명시했는지 확인하는 데 쓴다."""
+    if params.get("TableName") in (OLD, NEW):
+        HUB_READS.append(dict(params))
+
+
 class RedeleteTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.real = boto3.client("dynamodb", region_name="ap-northeast-2", endpoint_url=ENDPOINT,
                                 aws_access_key_id="local", aws_secret_access_key="local")
+        for operation in ("Scan", "Query"):
+            cls.real.meta.events.register(f"before-parameter-build.dynamodb.{operation}", record_hub_read)
 
     def setUp(self):
+        HUB_READS.clear()
         for name in self.real.list_tables()["TableNames"]:
             if name in (OLD, NEW, STATUS):
                 self.real.delete_table(TableName=name)
@@ -299,6 +311,22 @@ class RedeleteTest(unittest.TestCase):
         self.add_ledger(acct)
         self.withdrawn_status(acct, state="ACTIVE", devAccess="ALLOWED")
         self.assertEqual(self.stop_code(self.wrap(), self.argv()), "LEDGER_STATUS_MISMATCH")
+
+    # ----- 문서 허브 읽기 요청은 읽는 항목을 명시한다 -----
+
+    def test_every_hub_scan_and_query_names_the_attributes_it_reads(self):
+        """허브 표의 모든 Scan·Query에 Select=SPECIFIC_ATTRIBUTES와 ProjectionExpression이 함께 있어야 한다.
+        둘 중 하나라도 빠지면 이 시험이 실패한다. 제목·이름·본문 속성이 응답에 섞이지 않게 하는 요구다."""
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        self.put(NEW, *self.acct_rows(acct, doc))
+        self.put(OLD, self.mark(acct, doc))
+        self.run_tool(self.wrap(), self.argv())
+        self.run_tool(self.wrap(), self.argv(execute=True, confirm=self.confirm(1)))
+        self.assertTrue(HUB_READS, "허브 읽기 요청이 하나도 기록되지 않았다")
+        for params in HUB_READS:
+            with self.subTest(table=params.get("TableName")):
+                self.assertEqual(params.get("Select"), "SPECIFIC_ATTRIBUTES")
+                self.assertTrue(params.get("ProjectionExpression"))
 
     # ----- 점검과 실행 -----
 
