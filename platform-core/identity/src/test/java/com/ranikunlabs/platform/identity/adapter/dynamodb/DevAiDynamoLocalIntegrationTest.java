@@ -252,6 +252,41 @@ class DevAiDynamoLocalIntegrationTest {
         });
     }
 
+    /** 아이디 없는 가입(RPL-673): 표식 저장, 표식이 맞을 때만 확인, 확인 거래의 표식 비우기가 실제 엔진에서 통과한다. */
+    @Test
+    void emailSignupIsConfirmedOnlyWithItsOwnMarkerOnTheRealEngine() {
+        withServices((services, clock) -> {
+            String email = unique("mail") + "@example.com";
+            String marker = emailSignup(services, email);
+            String repeated = emailSignup(services, email);
+            assertThat(services.verification().requestForSignup(email, repeated)).isEqualTo(RequestResult.ACCEPTED);
+            assertThat(DevMailboxes.of(services).sentCount(email)).isZero();
+            assertThat(services.verification().requestForSignup(email, marker)).isEqualTo(RequestResult.ACCEPTED);
+            String code = DevMailboxes.of(services).peek(email).orElseThrow();
+
+            Map<String, AttributeValue> login = client.scanPaginator(r -> r.tableName(IDENTITY).consistentRead(true)).items().stream()
+                    .filter(row -> row.containsKey("serverIssued")).reduce((a, b) -> b).orElseThrow();
+            Map<String, AttributeValue> markerKey = Map.of("pk", s("ACCT#" + login.get("accountId").s()), "sk", s("SIGNUPMARKER"));
+            Map<String, AttributeValue> statusKey = Map.of("accountId", login.get("accountId"));
+            assertThat(item(IDENTITY, markerKey)).containsOnlyKeys("pk", "sk", "markerHash", "expiresAt");
+
+            String loginId = login.get("pk").s().substring("LOGIN#".length());
+            assertThat(services.verification().confirm(loginId, code)).isEqualTo(ConfirmOutcome.REJECTED);
+            assertThat(services.verification().confirmForSignup(email, repeated, code)).isEqualTo(ConfirmOutcome.REJECTED);
+            assertThat(item(STATUS, statusKey).get("accountStatus").s()).isEqualTo("INACTIVE");
+
+            assertThat(services.verification().confirmForSignup(email, marker, code)).isEqualTo(ConfirmOutcome.CONFIRMED);
+            assertThat(item(STATUS, statusKey).get("accountStatus").s()).isEqualTo("ACTIVE");
+            assertThat(item(IDENTITY, markerKey)).containsOnlyKeys("pk", "sk", "ttl");
+            assertThat(services.verification().confirmForSignup(email, marker, code)).isEqualTo(ConfirmOutcome.REJECTED);
+        });
+    }
+
+    private static String emailSignup(DevAiAuthServices services, String email) {
+        return ((DevAiSignupService.EmailSignupAccepted) services.signup()
+                .signupWithEmail(email, "correct-horse", DevMailboxes.AGREED)).signupMarker();
+    }
+
     @Test
     void concurrentVerificationAndOperatorRevokeAlwaysEndRevokedOnTheRealEngine() {
         withServices((services, clock) -> {

@@ -9,10 +9,13 @@ import com.ranikunlabs.platform.identity.application.port.devai.EmailSendQuota;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore.ConfirmResult;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore.PendingCode;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailVerificationStore.SignupMarker;
 import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeHasher;
 import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeSender;
 import com.ranikunlabs.platform.identity.core.AccountStatus;
+import com.ranikunlabs.platform.identity.core.DevAiEmail;
 import com.ranikunlabs.platform.identity.core.DevAiLoginId;
+import com.ranikunlabs.platform.identity.core.DevAiSignupMarker;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 
 import org.slf4j.Logger;
@@ -37,6 +40,8 @@ public class DevAiEmailVerificationService {
     private static final Logger LOG = LoggerFactory.getLogger(DevAiEmailVerificationService.class);
 
     public static final int CODE_DIGITS = 6;
+    /** 표식이 없는 계정의 비교 상대. 어떤 표식의 해시도 아니다(길이만 같다). */
+    private static final String NO_MARKER_HASH = "-".repeat(64);
     private static final Pattern CODE = Pattern.compile("[0-9]{" + CODE_DIGITS + "}");
 
     public enum RequestResult { ACCEPTED, INVALID_INPUT }
@@ -93,28 +98,67 @@ public class DevAiEmailVerificationService {
         this.floor = Objects.requireNonNull(floor);
     }
 
+    /** 확인할 계정과, 그 계정에서 비울 가입 표식의 해시(표식 없이 확인하는 계정은 null). */
+    private record Target(UUID accountId, String markerHash) {
+    }
+
     /** 모든 분기를 같은 응답 하한 뒤에 돌려준다(RPL-446). 처리 로직은 {@link #requestBody}에 그대로 둔다. */
     public RequestResult request(String loginId) {
         long start = floor.begin();
         try {
-            return requestBody(loginId);
+            return requestBody(byLoginId(loginId));
         } finally {
             floor.finish(start);
         }
     }
 
-    private RequestResult requestBody(String loginId) {
-        Optional<String> normalized = DevAiLoginId.normalize(loginId);
-        if (normalized.isEmpty()) {
+    /**
+     * 아이디 없이 가입한 계정의 코드 요청(RPL-673). 이메일과 가입 표식을 함께 받는다. 표식이 맞지 않으면 그 계정에 아무것도 하지 않고 같은 결과를 돌려준다.
+     */
+    public RequestResult requestForSignup(String email, String signupMarker) {
+        long start = floor.begin();
+        try {
+            return requestBody(bySignupMarker(email, signupMarker));
+        } finally {
+            floor.finish(start);
+        }
+    }
+
+    /** 이용자가 정한 로그인 ID로 계정을 찾는다. 형식이 틀리면 빈 값이다(저장소를 읽지 않는다). */
+    private Optional<Supplier<Optional<Target>>> byLoginId(String loginId) {
+        return DevAiLoginId.normalize(loginId).map(normalized -> () ->
+                require("VERIFICATION_LOOKUP_UNAVAILABLE", () -> directory.accountIdByLoginId(normalized))
+                        .map(id -> new Target(id, null)));
+    }
+
+    /** 이메일 소유 계정을 찾고, 그 계정의 표식과 맞을 때만 돌려준다. 형식이 틀리면 빈 값이다(저장소를 읽지 않는다). */
+    private Optional<Supplier<Optional<Target>>> bySignupMarker(String email, String signupMarker) {
+        if (!DevAiSignupMarker.wellFormed(signupMarker)) {
+            return Optional.empty();
+        }
+        return DevAiEmail.normalize(email).map(normalized -> () -> {
+            Optional<UUID> owner = require("VERIFICATION_LOOKUP_UNAVAILABLE", () -> directory.accountIdByEmail(normalized));
+            // 계정이 없어도 같은 읽기와 비교를 한다.
+            UUID id = owner.orElseGet(UUID::randomUUID);
+            var stored = require("VERIFICATION_MARKER_READ_UNAVAILABLE", () -> store.readSignupMarker(id));
+            boolean same = DevAiSignupMarker.matches(stored.map(SignupMarker::markerHash).orElse(NO_MARKER_HASH), signupMarker);
+            boolean live = stored.isPresent() && clock.instant().getEpochSecond() < stored.get().expiresAt();
+            return owner.isPresent() && same && live
+                    ? Optional.of(new Target(id, stored.get().markerHash())) : Optional.empty();
+        });
+    }
+
+    private RequestResult requestBody(Optional<Supplier<Optional<Target>>> lookup) {
+        if (lookup.isEmpty()) {
             return RequestResult.INVALID_INPUT;
         }
         requireDependencies();
-        Optional<UUID> accountId = require("VERIFICATION_LOOKUP_UNAVAILABLE", () -> directory.accountIdByLoginId(normalized.get()));
-        if (accountId.isEmpty()) {
+        Optional<Target> target = lookup.get().get();
+        if (target.isEmpty()) {
             return RequestResult.ACCEPTED;
         }
         try {
-            return issueAndSend(accountId.get());
+            return issueAndSend(target.get().accountId());
         } catch (RuntimeException failure) {
             // 계정별 단계의 실패는 발송 실패와 같이 다룬다. 응답은 같고 운영자는 로그의 코드로 안다.
             logFailure("VERIFICATION_REQUEST_STEP_FAILED", failure);
@@ -177,30 +221,39 @@ public class DevAiEmailVerificationService {
     public ConfirmOutcome confirm(String loginId, String code) {
         long start = floor.begin();
         try {
-            return confirmBody(loginId, code);
+            return confirmBody(byLoginId(loginId), code);
         } finally {
             floor.finish(start);
         }
     }
 
-    private ConfirmOutcome confirmBody(String loginId, String code) {
-        Optional<String> normalized = DevAiLoginId.normalize(loginId);
-        if (normalized.isEmpty() || code == null || !CODE.matcher(code).matches()) {
+    /** 아이디 없이 가입한 계정의 코드 확인(RPL-673). 표식이 맞지 않으면 시도 횟수를 쓰지 않고 거절한다. */
+    public ConfirmOutcome confirmForSignup(String email, String signupMarker, String code) {
+        long start = floor.begin();
+        try {
+            return confirmBody(bySignupMarker(email, signupMarker), code);
+        } finally {
+            floor.finish(start);
+        }
+    }
+
+    private ConfirmOutcome confirmBody(Optional<Supplier<Optional<Target>>> lookup, String code) {
+        if (lookup.isEmpty() || code == null || !CODE.matcher(code).matches()) {
             return ConfirmOutcome.INVALID_INPUT;
         }
         requireDependencies();
-        Optional<UUID> accountId = require("VERIFICATION_LOOKUP_UNAVAILABLE", () -> directory.accountIdByLoginId(normalized.get()));
-        if (accountId.isEmpty()) {
+        Optional<Target> target = lookup.get().get();
+        if (target.isEmpty()) {
             return ConfirmOutcome.REJECTED;
         }
-        UUID id = accountId.get();
+        UUID id = target.get().accountId();
         Optional<String> matched = matchCodeOrReject(id, code);
         if (matched.isEmpty()) {
             return ConfirmOutcome.REJECTED;
         }
         // 맞는 코드를 낸 요청만 여기에 온다. 저장 실패는 503으로 알려 같은 코드로 다시 시도할 수 있게 한다.
         return require("VERIFICATION_CONFIRM_WRITE_UNAVAILABLE",
-                () -> store.confirm(id, matched.get(), settings.maxAttempts())) == ConfirmResult.CONFIRMED
+                () -> store.confirm(id, matched.get(), settings.maxAttempts(), target.get().markerHash())) == ConfirmResult.CONFIRMED
                 ? ConfirmOutcome.CONFIRMED : ConfirmOutcome.REJECTED;
     }
 

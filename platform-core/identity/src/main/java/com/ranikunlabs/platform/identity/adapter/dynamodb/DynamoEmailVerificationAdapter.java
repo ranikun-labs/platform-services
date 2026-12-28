@@ -27,7 +27,10 @@ import java.util.UUID;
  * (codeHash·issuedAt·expiresAt·attempts·consumedAt). 원문 코드는 저장하지 않는다.
  *
  * <p>확인 Transact 항목 순서(고정): [0] 코드 소비 [1] account-status INACTIVE→ACTIVE(version+1, Open Beta 자격)
- * [2] EMAIL# 잠금 verifiedAt [3] 감사 [4] 회수 미완료 표식 없음 확인(자격을 줄 때만). 하나라도 조건이 어긋나면 전부 쓰지 않는다.
+ * [2] EMAIL# 잠금 verifiedAt [3] 감사 [4] 회수 미완료 표식 없음 확인(자격을 줄 때만) [마지막] 가입 표식 비우기(표식으로 확인할 때만).
+ * 하나라도 조건이 어긋나면 전부 쓰지 않는다.
+ *
+ * <p>가입 표식(RPL-673)은 해시와 만료 시각을 속성째 지우고, 값이 없는 행은 {@code ttl}로 정리한다. 이 역할에는 DeleteItem 권한이 없다.
  *
  * <p>Open Beta(RPL-446, 2026-12-22 Owner 결정): 인증 완료와 같은 갱신에서 {@code devAiAccess=GRANTED}를 쓴다.
  * 값이 이미 있거나(REVOKED·알 수 없는 값) 회수 미완료 표식이 열려 있으면 인증만 완료하고 자격은 그대로 둔다.
@@ -74,6 +77,25 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
         } catch (RuntimeException malformed) {
             throw new AccountStatusStoreException("email code row is malformed", malformed);
         }
+    }
+
+    @Override
+    public Optional<SignupMarker> readSignupMarker(UUID accountId) {
+        Map<String, AttributeValue> item = get(identityTable, markerKey(accountId));
+        AttributeValue hash = item.get(DynamoAccountRegistrationAdapter.MARKER_HASH);
+        AttributeValue expiresAt = item.get(DynamoAccountRegistrationAdapter.MARKER_EXPIRES_AT);
+        if (hash == null || hash.s() == null || expiresAt == null || expiresAt.n() == null) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(new SignupMarker(hash.s(), Long.parseLong(expiresAt.n())));
+        } catch (NumberFormatException malformed) {
+            return Optional.empty();
+        }
+    }
+
+    private static Map<String, AttributeValue> markerKey(UUID accountId) {
+        return Map.of("pk", s("ACCT#" + accountId), "sk", s(DynamoAccountRegistrationAdapter.SIGNUP_MARKER_SK));
     }
 
     @Override
@@ -151,15 +173,15 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
     private static final int REVOKE_PENDING_INDEX = 4;
 
     @Override
-    public ConfirmResult confirm(UUID accountId, String codeHash, int maxAttempts) {
-        return tryConfirm(accountId, codeHash, maxAttempts)
-                .or(() -> tryConfirm(accountId, codeHash, maxAttempts))
+    public ConfirmResult confirm(UUID accountId, String codeHash, int maxAttempts, String markerHash) {
+        return tryConfirm(accountId, codeHash, maxAttempts, markerHash)
+                .or(() -> tryConfirm(accountId, codeHash, maxAttempts, markerHash))
                 .orElseThrow(() -> new AccountStatusStoreException(
                         "email verification kept racing with account changes", new IllegalStateException("race")));
     }
 
     /** 한 번 읽고 판정해 쓴다. 읽은 뒤 계정 상태·자격·회수 표식이 바뀌어 취소됐으면 빈 값이다(아무것도 쓰지 않음). */
-    private Optional<ConfirmResult> tryConfirm(UUID accountId, String codeHash, int maxAttempts) {
+    private Optional<ConfirmResult> tryConfirm(UUID accountId, String codeHash, int maxAttempts, String markerHash) {
         Map<String, AttributeValue> profile = get(identityTable, Map.of("pk", s("ACCT#" + accountId), "sk", s("PROFILE")));
         Map<String, AttributeValue> status = get(accountStatusTable, Map.of("accountId", s(accountId.toString())));
         if (profile.isEmpty() || status.isEmpty() || profile.get("primaryEmail") == null
@@ -213,11 +235,19 @@ public class DynamoEmailVerificationAdapter implements EmailVerificationStore {
         if (grant) {
             items.add(DynamoAccountStatusStoreAdapter.pendingCheck(identityTable, accountId));
         }
+        if (markerHash != null) {
+            items.add(DynamoTransactions.update(identityTable, markerKey(accountId),
+                    "REMOVE #mh, #me SET #ttl = :now",
+                    "#mh = :marker AND #me > :now",
+                    Map.of("#mh", DynamoAccountRegistrationAdapter.MARKER_HASH, "#me", DynamoAccountRegistrationAdapter.MARKER_EXPIRES_AT,
+                            "#ttl", "ttl"),
+                    Map.of(":marker", s(markerHash), ":now", n(now))));
+        }
         return switch (transactions.executeWithRetry(items, SecureTokenGenerator.uuidV4().toString())) {
             case DynamoTransactions.Committed ignored -> Optional.of(ConfirmResult.CONFIRMED);
             case DynamoTransactions.ConditionFailed failed
-                    when failed.index() == STATUS_INDEX || failed.index() == REVOKE_PENDING_INDEX -> Optional.empty();
-            // 코드(소비·만료·불일치·횟수)나 이메일 잠금, 감사 키가 맞지 않았다. 다시 판정하지 않는다.
+                    when failed.index() == STATUS_INDEX || grant && failed.index() == REVOKE_PENDING_INDEX -> Optional.empty();
+            // 코드(소비·만료·불일치·횟수)나 이메일 잠금, 감사 키, 가입 표식이 맞지 않았다. 다시 판정하지 않는다.
             case DynamoTransactions.ConditionFailed ignored -> Optional.of(ConfirmResult.REJECTED);
             case DynamoTransactions.Conflict ignored ->
                     throw new AccountStatusStoreException("email verification kept conflicting", new IllegalStateException("conflict"));

@@ -6,7 +6,11 @@ import java.util.UUID;
 /** Dev AI 가입 계정 조회(ConsistentRead). 저장소 장애는 AccountStatusStoreException이다. */
 public interface DevAiAccountDirectory {
 
+    /** 이용자가 정한 로그인 ID의 계정. 서버가 만든 로그인 ID(RPL-673)는 없는 아이디와 같이 빈 값이다. */
     Optional<UUID> accountIdByLoginId(String normalizedLoginId);
+
+    /** 이메일 소유 행(EMAIL#)의 계정. 소유만 알려 주며 인증 여부는 보지 않는다. 이 값만으로 인증을 진행하지 않는다(RPL-673). */
+    Optional<UUID> accountIdByEmail(String normalizedEmail);
 
     /** 정규화된 이메일. 인증 코드 발송에만 쓴다. */
     Optional<String> primaryEmail(UUID accountId);

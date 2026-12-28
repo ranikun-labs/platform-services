@@ -29,13 +29,25 @@ public class DynamoDevAiAccountDirectory implements DevAiAccountDirectory {
     @Override
     public Optional<UUID> accountIdByLoginId(String normalizedLoginId) {
         Map<String, AttributeValue> item = get("LOGIN#" + normalizedLoginId, "OWNER");
-        if (item.isEmpty() || item.get("accountId") == null || item.get("accountId").s() == null) {
+        if (item.isEmpty() || item.get("accountId") == null || item.get("accountId").s() == null
+                || item.containsKey(DynamoAccountRegistrationAdapter.SERVER_ISSUED)) {
             return Optional.empty();
         }
         try {
             return Optional.of(UUID.fromString(item.get("accountId").s()));
         } catch (IllegalArgumentException malformed) {
             throw new AccountStatusStoreException("login item has a malformed accountId", malformed);
+        }
+    }
+
+    @Override
+    public Optional<UUID> accountIdByEmail(String normalizedEmail) {
+        AttributeValue owner = get("EMAIL#" + emailKeyer.indexKey(normalizedEmail), "OWNER").get("accountId");
+        try {
+            return owner == null || owner.s() == null ? Optional.empty() : Optional.of(UUID.fromString(owner.s()));
+        } catch (IllegalArgumentException malformed) {
+            // 한 행이 깨졌다고 그 이메일만 다른 응답을 받지 않게 한다.
+            return Optional.empty();
         }
     }
 
