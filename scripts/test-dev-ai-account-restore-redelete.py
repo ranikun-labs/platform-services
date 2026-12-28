@@ -320,8 +320,10 @@ class RedeleteTest(unittest.TestCase):
         acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
         self.put(NEW, *self.acct_rows(acct, doc))
         self.put(OLD, self.mark(acct, doc))
-        self.run_tool(self.wrap(), self.argv())
-        self.run_tool(self.wrap(), self.argv(execute=True, confirm=self.confirm(1)))
+        dry_code, _, _ = self.run_tool(self.wrap(), self.argv())
+        exec_code, _, _ = self.run_tool(self.wrap(), self.argv(execute=True, confirm=self.confirm(1)))
+        self.assertEqual(dry_code, tool.OK)  # 도구가 중간에 멈춰도 읽기 요청 검사만 통과하는 일을 막는다
+        self.assertEqual(exec_code, tool.OK)
         self.assertTrue(HUB_READS, "허브 읽기 요청이 하나도 기록되지 않았다")
         for params in HUB_READS:
             with self.subTest(table=params.get("TableName")):
