@@ -1,25 +1,30 @@
 package com.ranikunlabs.platform.executionunit.documenthub;
 
 import com.amazonaws.serverless.exceptions.ContainerInitializationException;
+import com.amazonaws.serverless.proxy.LogFormatter;
+import com.amazonaws.serverless.proxy.internal.servlet.AwsHttpServletResponse;
 import com.amazonaws.serverless.proxy.model.AwsProxyRequest;
 import com.amazonaws.serverless.proxy.model.AwsProxyResponse;
 import com.amazonaws.serverless.proxy.spring.SpringBootLambdaContainerHandler;
 import com.amazonaws.services.lambda.runtime.Context;
 import com.amazonaws.services.lambda.runtime.RequestStreamHandler;
-import com.amazonaws.serverless.proxy.LogFormatter;
 import com.ranikunlabs.platform.documenthub.adapter.ai.DocumentHubAiEntry;
-import tools.jackson.core.JacksonException;
-import tools.jackson.core.JsonParser;
-import tools.jackson.core.json.JsonFactory;
-import com.amazonaws.serverless.proxy.internal.servlet.AwsHttpServletResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.core.SecurityContext;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.web.context.support.WebApplicationContextUtils;
 import org.springframework.web.servlet.HandlerMapping;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * 문서 허브 Lambda 진입점. 핸들러 이름은 {@code com.ranikunlabs.platform.executionunit.documenthub.DocumentHubLambdaHandler::handleRequest}.
@@ -41,6 +46,9 @@ public class DocumentHubLambdaHandler implements RequestStreamHandler {
     static final String WEB_ALIAS = "web";
     static final String MCP_ALIAS = "mcp";
 
+    private static final Logger LOG = LoggerFactory.getLogger(DocumentHubLambdaHandler.class);
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final String INVALID_REQUEST_BODY = "{\"error\":\"INVALID_REQUEST\"}";
     private static final ThreadLocal<Long> STARTED_AT_NANOS = new ThreadLocal<>();
 
     private static final SpringBootLambdaContainerHandler<AwsProxyRequest, AwsProxyResponse> HANDLER;
@@ -62,7 +70,14 @@ public class DocumentHubLambdaHandler implements RequestStreamHandler {
         if (WEB_ALIAS.equals(alias)) {
             STARTED_AT_NANOS.set(System.nanoTime());
             try {
-                HANDLER.proxyStream(new ByteArrayInputStream(wellFormedEvent(input)), output, context);
+                byte[] event = input.readAllBytes();
+                JsonNode root = wellFormedEvent(event);
+                if (!escapesAreValid(root)) {
+                    // 컨테이너는 깨진 퍼센트 부호에서 요청을 만들지 못하고 주소를 로그에 남긴다. 컨테이너에 넘기지 않고 거절한다.
+                    refuseBrokenEscape(root, output);
+                    return;
+                }
+                HANDLER.proxyStream(new ByteArrayInputStream(event), output, context);
             } finally {
                 STARTED_AT_NANOS.remove();
             }
@@ -77,18 +92,92 @@ public class DocumentHubLambdaHandler implements RequestStreamHandler {
 
     /**
      * 컨테이너는 이벤트 JSON 파싱 실패 때 파서 메시지를 그대로 로그에 남긴다. 그 메시지에는 잘못된 토큰 원문이 들어간다.
-     * 그래서 파싱을 컨테이너 앞에서 끝내고, 실패하면 원문 없이 거절한다.
+     * 그래서 JSON 문법만 컨테이너 앞에서 먼저 확인한다. 항목 형식까지 확인하지는 않는다. 실패하면 원문 없이 거절한다.
      */
-    static byte[] wellFormedEvent(InputStream input) throws IOException {
-        byte[] bytes = input.readAllBytes();
-        try (JsonParser parser = JsonFactory.builder().build().createParser(bytes)) {
-            while (parser.nextToken() != null) {
-                // 끝까지 읽기만 한다. 값은 쓰지 않는다.
-            }
+    static JsonNode wellFormedEvent(byte[] bytes) throws IOException {
+        try {
+            return JSON.readTree(bytes);
         } catch (JacksonException e) {
             throw new IllegalArgumentException("Document hub event is not well-formed JSON");
         }
-        return bytes;
+    }
+
+    /** 경로와 질의 값에 깨진 퍼센트 부호({@code %}와 뒤의 16진수 두 글자)가 있는지 본다. */
+    static boolean escapesAreValid(JsonNode root) {
+        return valuesAreValid(root.path("path"))
+                && valuesAreValid(root.path("queryStringParameters"))
+                && valuesAreValid(root.path("multiValueQueryStringParameters"));
+    }
+
+    private static boolean valuesAreValid(JsonNode node) {
+        if (node.isString()) {
+            return percentEscapesAreWhole(node.asString());
+        }
+        for (JsonNode child : node) {
+            if (!valuesAreValid(child)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean percentEscapesAreWhole(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) != '%') {
+                continue;
+            }
+            if (i + 2 >= text.length() || !isHex(text.charAt(i + 1)) || !isHex(text.charAt(i + 2))) {
+                return false;
+            }
+            i += 2;
+        }
+        return true;
+    }
+
+    private static boolean isHex(char c) {
+        return c < 128 && Character.digit(c, 16) >= 0;
+    }
+
+    /** API Gateway 형식의 400 응답. 본문은 계약의 INVALID_REQUEST 그대로다. CORS 머리말과 접근 로그 한 줄을 남긴다. */
+    private static void refuseBrokenEscape(JsonNode root, OutputStream output) throws IOException {
+        long started = System.nanoTime();
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", "application/json");
+        headers.putAll(corsHeaders(originOf(root)));
+        output.write(JSON.writeValueAsBytes(Map.of(
+                "statusCode", 400,
+                "headers", headers,
+                "body", INVALID_REQUEST_BODY,
+                "isBase64Encoded", false)));
+        LOG.info("access method={} path=UNMATCHED status=400 elapsedMs={}",
+                methodOf(root), (System.nanoTime() - started) / 1_000_000);
+    }
+
+    private static Map<String, String> corsHeaders(String origin) {
+        if (origin == null || !allowedOrigins().contains(origin)) {
+            return Map.of();
+        }
+        return Map.of("Access-Control-Allow-Origin", origin, "Vary", "Origin");
+    }
+
+    private static List<String> allowedOrigins() {
+        return WebApplicationContextUtils.getRequiredWebApplicationContext(HANDLER.getServletContext())
+                .getBean(DocumentHubUnitSettings.class).allowedOrigins();
+    }
+
+    private static String originOf(JsonNode root) {
+        for (Map.Entry<String, JsonNode> header : root.path("headers").properties()) {
+            if (header.getKey().equalsIgnoreCase("Origin") && header.getValue().isString()) {
+                return header.getValue().asString();
+            }
+        }
+        return null;
+    }
+
+    /** 로그에는 HTTP 메서드 이름만 남긴다. 알 수 없는 값은 UNKNOWN으로 쓴다. */
+    private static String methodOf(JsonNode root) {
+        String method = root.path("httpMethod").asString("");
+        return method.matches("[A-Z]{3,7}") ? method : "UNKNOWN";
     }
 
     private static DocumentHubAiEntry aiEntry() {
