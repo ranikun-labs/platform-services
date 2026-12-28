@@ -2,6 +2,7 @@
 """dev_ai_account_erasure.py 시험. DynamoDB Local에만 연결한다. AWS는 호출하지 않는다.
 
 실행: DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:8000 python3 scripts/test-dev-ai-account-erasure.py
+(탈퇴 문서 삭제 기한 확인 도구 시험 test-dev-ai-withdrawal-deadline-check.py도 같은 실행에서 돈다, RPL-633)
 """
 import argparse
 import contextlib
@@ -1815,12 +1816,19 @@ class ErasureTest(unittest.TestCase):
 if __name__ == "__main__":
     if not ENDPOINT:
         sys.exit("DYNAMODB_LOCAL_ENDPOINT가 필요하다. 시험은 DynamoDB Local에만 연결한다.")
-    # CI는 이 파일만 실행한다. 복원 뒤 재삭제 도구의 시험도 같은 실행에 넣어, 그 시험이 실패하면 전체가 실패하게 한다.
+    # CI는 이 파일만 실행한다. 복원 뒤 재삭제 도구의 시험과 탈퇴 문서 삭제 기한 확인 도구의 시험도 같은 실행에 넣어,
+    # 그 시험이 실패하면 전체가 실패하게 한다(RPL-633).
     import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "test_dev_ai_account_restore_redelete", ROOT / "scripts/test-dev-ai-account-restore-redelete.py")
-    restore_tests = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(restore_tests)
+
+    def load(name, file):
+        spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / file)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    restore_tests = load("test_dev_ai_account_restore_redelete", "test-dev-ai-account-restore-redelete.py")
+    deadline_tests = load("test_dev_ai_withdrawal_deadline_check", "test-dev-ai-withdrawal-deadline-check.py")
     suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ErasureTest),
-                                unittest.defaultTestLoader.loadTestsFromTestCase(restore_tests.RedeleteTest)])
+                                unittest.defaultTestLoader.loadTestsFromTestCase(restore_tests.RedeleteTest),
+                                unittest.defaultTestLoader.loadTestsFromTestCase(deadline_tests.DeadlineTest)])
     sys.exit(0 if unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful() else 1)

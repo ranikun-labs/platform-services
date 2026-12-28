@@ -286,3 +286,74 @@ DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:8000 python3 scripts/test-dev-ai-accoun
 ```
 
 dev 대상 PR에서도 실행된다(`Test Dev AI account erasure tool`). 서비스 코드가 identity 테이블이나 문서 허브 표에 새 종류의 행을 쓰면 이 시험이 실패한다. 연결 서버(oh-my-ai)의 키가 바뀌면 도구를 함께 검토한다.
+
+## 9. 탈퇴 문서 삭제 기한 매일 확인 (RPL-633)
+
+상태: **아직 배포되지 않았고 매일 실행도 없다.** 도구와 시험만 있다. 매일 실행(EventBridge Scheduler), 실행 역할, 경보는 플랫폼 팀이 따로 만든다. 7일은 법률 확인 전 잠정값이다(문서 허브 계약 §10.0·§10.2).
+
+도구: `scripts/dev_ai_withdrawal_deadline_check.py`(Python 3.11 이상, `boto3==1.40.0`). 읽기만 한다. 아무것도 지우거나 쓰지 않는다.
+
+**무엇을 확인하나.** 상태가 `WITHDRAWN`인 계정마다 `withdrawnAt` 뒤 7일 안에 문서 허브의 자료(글, 본문, 카테고리, 이름 기록, 중복 방지 기록, 요청 횟수, 지움 표시)가 0건인지 본다. 사용량이 `OPEN`이면 자료가 남은 것으로 본다.
+
+| 분류 | 뜻 |
+|---|---|
+| `DONE` | 남은 자료 0건(사용량 없음 또는 `CLOSED`) |
+| `PENDING` | 자료가 남았고 기한 전. 기한까지 하루 이하면 `due_soon`에도 든다 |
+| `OVERDUE` | 자료가 남았고 `now >= withdrawnAt + 7일`. 기한을 넘겼다 |
+| `UNREADABLE` | 확인하지 못했다. 시각이 없거나 읽을 수 없거나 미래로 크게 찍힘, 모르는 행, 조회 실패, 시간 부족. **0건으로 세지 않는다** |
+
+**명령.** 환경 변수 두 개를 먼저 준다. 값은 출력하지 않는다.
+
+```bash
+DEV_AI_ACCOUNT_STATUS_TABLE=<계정 상태 표 이름> \
+DEV_AI_DOCUMENT_HUB_TABLE=<문서 허브 표 이름> \
+python3 scripts/dev_ai_withdrawal_deadline_check.py
+```
+
+Lambda에서는 `handler(event, context)`를 쓴다. 같은 판정 함수를 쓰고, event 내용은 읽지도 기록하지도 않는다. 두 환경 변수는 형식이 틀리거나 비었으면 멈춘다(종료 코드 2). 이름이 같아도 멈춘다.
+
+**종료 코드.**
+
+| 코드 | 뜻 |
+|---|---|
+| 0 | 모두 확인했고 넘긴 계정 없음 |
+| 10 | 넘긴 계정 있음(`OVERDUE`가 1 이상) |
+| 11 | 일부 또는 전부 확인하지 못함. 표 없음(`HUB_TABLE_MISSING`)도 여기에 든다. 넘긴 건수가 있으면 출력에 함께 남는다 |
+| 2 | 환경 변수나 인자 오류 |
+
+Lambda에서는 11이면 예외로 끝나 Lambda Errors에 잡힌다.
+
+**지표(EMF 로그, 네임스페이스 `DevAI/DocumentHub`).** PutMetricData 권한은 필요 없다.
+
+| 이름 | 뜻 | 나오는 조건 |
+|---|---|---|
+| `WithdrawalCheckCompleted` | 확인 끝 | 모든 확인이 끝난 마지막에 한 번만 1. 실패·일부 확인 불가·시간 초과면 나오지 않는다 |
+| `WithdrawalOverdueAccounts` | 기한 넘긴 계정 수 | 상태 표를 끝까지 읽은 뒤 |
+| `WithdrawalDueSoonAccounts` | 하루 안에 기한이 끝나는 계정 수 | 상태 표를 끝까지 읽은 뒤 |
+| `WithdrawalUnreadableAccounts` | 확인하지 못한 계정 수 | 상태 표를 끝까지 읽은 뒤 |
+
+**권장 경보 두 개(플랫폼 팀이 만든다).**
+
+1. `WithdrawalCheckCompleted`의 24시간 합계가 1 미만이면 위반. 누락(missing)을 위반으로 본다. 실행이 안 됐거나 중간에 끝난 것이다.
+2. `WithdrawalOverdueAccounts` > 0이면 위반. 기한을 넘긴 계정이 있다.
+
+**읽는 표와 속성(읽기만).**
+
+| 표 | 호출 | 속성 |
+|---|---|---|
+| 계정 상태 표 | `Scan`(강한 일관 읽기, 끝까지 페이지) | `ProjectionExpression`으로 `accountId`, `accountStatus`, `withdrawnAt`만 |
+| 문서 허브 표 | `DescribeTable`, `Query`(계정 파티션 `ACCT#<id>`와 `RL#<id>#READ`·`WEB_WRITE`·`AI_CREATE`, 강한 일관 읽기) | `pk`, `sk`, `type`, `schemaVersion`, `status` |
+
+호출하는 API는 `Scan`, `Query`, `DescribeTable` 셋뿐이다. 시험이 쓰기 API 호출 0회를 확인한다.
+
+**최소 권한(읽기만, 적용하지 않음).** `dynamodb:Scan`은 계정 상태 표에만 준다. `dynamodb:DescribeTable`과 `dynamodb:Query`는 문서 허브 표에만 준다. 허브 `Query`는 `dynamodb:LeadingKeys`를 `ACCT#*`, `RL#*`로 제한하고 `dynamodb:Attributes`를 위 다섯 속성으로 제한한다. 쓰기 권한과 SSM 권한은 주지 않는다. 표 이름은 환경 변수로 받는다.
+
+**넘겼을 때 할 일.** 기한을 넘긴 계정은 §1-1 문서 허브 절차를 따른다. 본인 확인과 접수 번호를 먼저 하고, `plan`과 `execute`로 남은 자료를 지운 뒤 0건을 확인한다. 이 확인 도구는 지우지 않는다. 기한 초과는 대장에 `DOC_DELETE_OVERDUE`로 남기고 Owner에게 알린다(계약 §10.2 7번). 실패를 완료로 바꾸지 않는다.
+
+**시험.**
+
+```bash
+DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:8000 python3 scripts/test-dev-ai-account-erasure.py
+```
+
+이 명령이 `scripts/test-dev-ai-withdrawal-deadline-check.py`도 함께 돈다. 다른 방법으로 따로 돌리려면 이 시험 파일을 직접 실행한다(같은 `DYNAMODB_LOCAL_ENDPOINT`를 준다).
