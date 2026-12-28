@@ -10,6 +10,7 @@ import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.Env;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiLoginFailureUniformityTest.Seen;
 import com.ranikunlabs.platform.identity.adapter.http.DevAiAuthController;
+import com.ranikunlabs.platform.identity.application.devai.DevAiSessionService;
 import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
 import com.ranikunlabs.platform.identity.core.DevAiSignupMarker;
 import jakarta.servlet.Filter;
@@ -23,7 +24,10 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.time.Clock;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +49,23 @@ class DevAiEmailSignupHttpTest {
     }
 
     private final Env env = new Env();
+    /** 읽기를 실패시킬 행. pk 접두사나 sk 이름이다. */
+    private String unreadable;
+
+    private DynamoDbClient client() {
+        return (DynamoDbClient) Proxy.newProxyInstance(DynamoDbClient.class.getClassLoader(), new Class<?>[] {DynamoDbClient.class},
+                (proxy, method, args) -> {
+                    if (unreadable != null && args != null && args[0] instanceof GetItemRequest get && get.key().containsKey("sk")
+                            && (get.key().get("pk").s().startsWith(unreadable) || get.key().get("sk").s().equals(unreadable))) {
+                        throw InMemoryDynamoDb.sdkFailure("store down");
+                    }
+                    try {
+                        return method.invoke(env.db, args);
+                    } catch (InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+    }
 
     /** 스위치가 켜진 서버. */
     private void withOn(Body body) {
@@ -52,9 +73,10 @@ class DevAiEmailSignupHttpTest {
     }
 
     private void with(Body body, String... properties) {
+        DynamoDbClient client = client();
         new WebApplicationContextRunner()
                 .withUserConfiguration(DevAiLoginFailureUniformityTest.Wiring.class)
-                .withBean(DynamoDbClient.class, () -> env.db, definition -> definition.setDestroyMethodName(""))
+                .withBean(DynamoDbClient.class, () -> client, definition -> definition.setDestroyMethodName(""))
                 .withBean(PasswordEncoder.class, () -> new BCryptPasswordEncoder(4))
                 .withBean(Clock.class, () -> env.clock)
                 .withBean(ResponseTimeFloor.Timing.class, () -> env.timing)
@@ -102,6 +124,18 @@ class DevAiEmailSignupHttpTest {
             Seen seen = signup(email, password);
             assertThat(seen.status()).isEqualTo(201);
             return JsonPath.read(seen.body(), "$.signupMarker");
+        }
+
+        Seen request(String email, String marker) throws Exception {
+            return timed(DevAiAuthController.VERIFY_REQUEST, marked(email, marker) + "}");
+        }
+
+        Seen confirm(String email, String marker, String code) throws Exception {
+            return timed(DevAiAuthController.VERIFY_CONFIRM, marked(email, marker) + ",\"code\":\"" + code + "\"}");
+        }
+
+        String code(String email) {
+            return mail.peek(email).orElseThrow();
         }
     }
 
@@ -208,5 +242,214 @@ class DevAiEmailSignupHttpTest {
             assertThat(seen.body()).isEqualTo("{\"error\":\"INVALID_REQUEST\"}");
             assertThat(env.db.itemCount(IDENTITY)).isZero();
         }, DevAiEmailSignupSwitchTest.LOGIN_ON);
+    }
+
+    // ---- 인증 ----------------------------------------------------------------------
+
+    @Test
+    void theSignupMarkerAndTheMailedCodeTogetherActivateTheAccount() {
+        withOn(http -> {
+            String marker = http.marker(EMAIL, PASSWORD);
+            Seen requested = http.request(" Mina@Example.com ", marker);
+            assertThat(requested.status()).isEqualTo(202);
+            assertThat(requested.body()).isEqualTo("{\"status\":\"accepted\"}");
+            assertThat(http.confirm(EMAIL, marker, wrong(http.code(EMAIL))).status()).as("표식만으로는 안 된다").isEqualTo(400);
+            assertThat(status()).isEqualTo("INACTIVE");
+
+            Seen confirmed = http.confirm(EMAIL, marker, http.code(EMAIL));
+            assertThat(confirmed.status()).isEqualTo(200);
+            assertThat(confirmed.body()).isEqualTo("{\"status\":\"verified\"}");
+            assertThat(status()).isEqualTo("ACTIVE");
+            assertThat(rows("SIGNUPMARKER")).singleElement().satisfies(row -> {
+                assertThat(row).as("해시와 만료 시각이 남지 않는다").containsOnlyKeys("pk", "sk", "ttl");
+                assertThat(Long.parseLong(row.get("ttl").n())).isLessThanOrEqualTo(env.clock.now.getEpochSecond());
+            });
+            assertThat(loginRow().get("serverIssued").bool()).as("서버가 만든 아이디 표시는 남는다").isTrue();
+            assertThat(http.confirm(EMAIL, marker, http.code(EMAIL)).status()).isEqualTo(400);
+        });
+    }
+
+    /** 자격을 이미 가진 계정처럼 거래의 항목 수가 다른 경우에도 표식을 비운다. */
+    @Test
+    void theMarkerIsClearedAlsoWhenAccessIsNotGranted() {
+        withOn(http -> {
+            String marker = http.marker(EMAIL, PASSWORD);
+            http.request(EMAIL, marker);
+            env.db.setAttribute(STATUS, Map.of("accountId", loginRow().get("accountId")), "devAiAccess", DevAiAuthFlowTest.s("REVOKED"));
+            assertThat(http.confirm(EMAIL, marker, http.code(EMAIL)).status()).isEqualTo(200);
+            assertThat(rows("SIGNUPMARKER").get(0)).doesNotContainKeys("markerHash", "expiresAt");
+        });
+    }
+
+    @Test
+    void verificationFinishesOnlyFromTheRequestThatStartedTheSignup() {
+        withOn(http -> {
+            String first = http.marker(EMAIL, "first-password");
+            String second = http.marker(EMAIL, "second-password");
+            assertThat(http.request(EMAIL, second).status()).isEqualTo(202);
+            assertThat(http.mail.sentCount(EMAIL)).isZero();
+            http.request(EMAIL, first);
+            assertThat(http.confirm(EMAIL, second, http.code(EMAIL)).status()).isEqualTo(400);
+
+            assertThat(status()).isEqualTo("INACTIVE");
+            String loginId = loginRow().get("pk").s().substring("LOGIN#".length());
+            for (String password : List.of("first-password", "second-password")) {
+                assertThat(http.services.session().login(loginId, password))
+                        .isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
+            }
+            assertThat(http.confirm(EMAIL, first, http.code(EMAIL)).status()).isEqualTo(200);
+        });
+    }
+
+    @Test
+    void aMarkerThatDoesNotMatchLooksTheSameAsAnyOtherAndChangesNothing() {
+        withOn(http -> {
+            String expired = http.marker("late@example.com", PASSWORD);
+            env.clock.now = env.clock.now.plusSeconds(86_400);
+            String verified = http.marker("done@example.com", PASSWORD);
+            http.request("done@example.com", verified);
+            http.confirm("done@example.com", verified, http.code("done@example.com"));
+            String mine = http.marker(EMAIL, PASSWORD);
+            String repeated = http.marker(EMAIL, PASSWORD);
+            http.request(EMAIL, mine);
+            String code = http.code(EMAIL);
+            env.clock.now = env.clock.now.plusSeconds(5);
+
+            var before = env.db.items(IDENTITY);
+            Seen requested = http.request("nobody@example.com", DevAiSignupMarker.issue());
+            Seen confirmed = http.confirm("nobody@example.com", DevAiSignupMarker.issue(), code);
+            assertThat(requested.status()).isEqualTo(202);
+            assertThat(confirmed.status()).isEqualTo(400);
+            for (int round = 0; round < 4; round++) {
+                for (var pair : List.of(
+                        Map.entry(EMAIL, repeated), Map.entry(EMAIL, DevAiSignupMarker.issue()), Map.entry(EMAIL, verified),
+                        Map.entry("late@example.com", expired), Map.entry("done@example.com", verified),
+                        Map.entry("nobody@example.com", mine))) {
+                    assertThat(http.request(pair.getKey(), pair.getValue())).as(pair.getKey()).isEqualTo(requested);
+                    assertThat(http.confirm(pair.getKey(), pair.getValue(), code)).as(pair.getKey()).isEqualTo(confirmed);
+                }
+            }
+            assertThat(env.db.items(IDENTITY)).as("시도·발송 횟수와 코드가 그대로다").containsExactlyInAnyOrderElementsOf(before);
+            assertThat(http.mail.sentCount(EMAIL)).isEqualTo(1);
+            // 맞는 표식의 요청도 밖에서는 같은 모양이고, 기존 코드는 계속 쓸 수 있다.
+            assertThat(http.confirm(EMAIL, mine, wrong(code))).isEqualTo(confirmed);
+            assertThat(http.confirm(EMAIL, mine, code).status()).isEqualTo(200);
+        });
+    }
+
+    @Test
+    void theMarkerExpiresWithThePendingWindow() {
+        withOn(http -> {
+            String marker = http.marker(EMAIL, PASSWORD);
+            env.clock.now = env.clock.now.plusSeconds(86_399);
+            http.request(EMAIL, marker);
+            assertThat(http.mail.sentCount(EMAIL)).isEqualTo(1);
+            env.clock.now = env.clock.now.plusSeconds(1);
+            assertThat(http.confirm(EMAIL, marker, http.code(EMAIL)).status()).isEqualTo(400);
+            assertThat(status()).isEqualTo("INACTIVE");
+        });
+    }
+
+    @Test
+    void missingOrMalformedMarkersAreRefusedForEveryEmail() {
+        withOn(http -> {
+            String marker = http.marker(EMAIL, PASSWORD);
+            for (String email : List.of(EMAIL, "nobody@example.com")) {
+                for (String fields : List.of(
+                        "\"email\":\"" + email + "\"",
+                        "\"email\":\"" + email + "\",\"signupMarker\":\"\"",
+                        "\"email\":\"" + email + "\",\"signupMarker\":\"" + marker + "A\"",
+                        "\"email\":\"" + email + "\",\"signupMarker\":null",
+                        "\"loginId\":\"mina.dev\",\"email\":\"" + email + "\",\"signupMarker\":\"" + marker + "\"")) {
+                    for (Seen seen : List.of(http.send(DevAiAuthController.VERIFY_REQUEST, "{" + fields + "}"),
+                            http.send(DevAiAuthController.VERIFY_CONFIRM, "{" + fields + ",\"code\":\"123456\"}"))) {
+                        assertThat(seen.status()).as(fields).isEqualTo(400);
+                        assertThat(seen.body()).isEqualTo("{\"error\":\"INVALID_REQUEST\"}");
+                    }
+                }
+            }
+            assertThat(http.mail.sentCount(EMAIL)).isZero();
+        });
+    }
+
+    /** 서버가 만든 아이디는 표식이 지워지거나 만료된 뒤에도, 스위치를 꺼도 아이디 방식으로 인증되지 않는다. */
+    @Test
+    void aServerIssuedLoginIdIsNeverAcceptedByTheLoginIdWay() {
+        withOn(http -> {
+            http.request(EMAIL, http.marker(EMAIL, PASSWORD));
+            assertLoginIdWayRefused(http, http.code(EMAIL));
+            env.db.remove(IDENTITY, Map.of("pk", rows("SIGNUPMARKER").get(0).get("pk"), "sk", DevAiAuthFlowTest.s("SIGNUPMARKER")));
+            assertLoginIdWayRefused(http, http.code(EMAIL));
+        });
+        with(http -> assertLoginIdWayRefused(http, "123456"));
+    }
+
+    private void assertLoginIdWayRefused(Http http, String code) throws Exception {
+        String loginId = loginRow().get("pk").s().substring("LOGIN#".length());
+        var before = env.db.items(IDENTITY);
+        assertThat(http.timed(DevAiAuthController.VERIFY_REQUEST, "{\"loginId\":\"" + loginId + "\"}"))
+                .isEqualTo(http.timed(DevAiAuthController.VERIFY_REQUEST, "{\"loginId\":\"nobody.dev\"}"));
+        assertThat(http.timed(DevAiAuthController.VERIFY_CONFIRM, "{\"loginId\":\"" + loginId + "\",\"code\":\"" + code + "\"}"))
+                .isEqualTo(http.timed(DevAiAuthController.VERIFY_CONFIRM, "{\"loginId\":\"nobody.dev\",\"code\":\"" + code + "\"}"));
+        assertThat(env.db.items(IDENTITY)).containsExactlyInAnyOrderElementsOf(before);
+        assertThat(status()).isEqualTo("INACTIVE");
+    }
+
+    @Test
+    void anAccountWithAChosenLoginIdKeepsTheLoginIdWayOnly() {
+        withOn(http -> {
+            http.send(DevAiAuthController.SIGNUP,
+                    "{\"loginId\":\"mina.dev\",\"email\":\"" + EMAIL + "\",\"password\":\"" + PASSWORD + "\"" + CONSENT);
+            assertThat(http.request(EMAIL, DevAiSignupMarker.issue()).status()).isEqualTo(202);
+            assertThat(http.mail.sentCount(EMAIL)).as("이메일만으로는 인증이 시작되지 않는다").isZero();
+
+            assertThat(http.send(DevAiAuthController.VERIFY_REQUEST, "{\"loginId\":\"mina.dev\"}").status()).isEqualTo(202);
+            String code = http.code(EMAIL);
+            assertThat(http.confirm(EMAIL, DevAiSignupMarker.issue(), code).status()).isEqualTo(400);
+            assertThat(http.send(DevAiAuthController.VERIFY_CONFIRM, "{\"loginId\":\"mina.dev\",\"code\":\"" + code + "\"}").status())
+                    .isEqualTo(200);
+        });
+    }
+
+    @Test
+    void theEmailWayIsRefusedAsBeforeWhileTheSwitchIsOff() {
+        with(http -> {
+            assertThat(http.send(DevAiAuthController.VERIFY_REQUEST, marked(EMAIL, DevAiSignupMarker.issue()) + "}").status()).isEqualTo(400);
+            assertThat(http.send(DevAiAuthController.VERIFY_CONFIRM,
+                    marked(EMAIL, DevAiSignupMarker.issue()) + ",\"code\":\"123456\"}").status()).isEqualTo(400);
+        }, DevAiEmailSignupSwitchTest.LOGIN_ON);
+    }
+
+    /** 새로 읽는 두 행 중 하나라도 읽지 못하면 이메일이나 표식과 무관하게 같은 503이다. */
+    @Test
+    void aStoreFailureAnswersTheSameForEveryRequest() {
+        withOn(http -> {
+            String marker = http.marker(EMAIL, PASSWORD);
+            http.request(EMAIL, marker);
+            String code = http.code(EMAIL);
+            for (String key : List.of("EMAIL#", "SIGNUPMARKER")) {
+                unreadable = key;
+                Seen down = http.request("nobody@example.com", DevAiSignupMarker.issue());
+                assertThat(down.status()).isEqualTo(503);
+                for (String candidate : List.of(marker, DevAiSignupMarker.issue())) {
+                    assertThat(http.request(EMAIL, candidate)).as(key).isEqualTo(down);
+                    assertThat(http.confirm(EMAIL, candidate, code)).as(key).isEqualTo(down);
+                }
+            }
+            unreadable = null;
+            assertThat(http.confirm(EMAIL, marker, code).status()).isEqualTo(200);
+        });
+    }
+
+    private String status() {
+        return env.db.item(STATUS, Map.of("accountId", loginRow().get("accountId"))).get("accountStatus").s();
+    }
+
+    private static String wrong(String code) {
+        return code.equals("000000") ? "000001" : "000000";
+    }
+
+    private static String marked(String email, String marker) {
+        return "{\"email\":\"" + email + "\",\"signupMarker\":\"" + marker + "\"";
     }
 }

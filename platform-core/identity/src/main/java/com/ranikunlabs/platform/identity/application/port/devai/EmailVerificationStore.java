@@ -19,6 +19,13 @@ public interface EmailVerificationStore {
 
     Optional<PendingCode> read(UUID accountId);
 
+    /** 저장된 가입 표식(RPL-673). 원문은 없다. */
+    record SignupMarker(String markerHash, long expiresAt) {
+    }
+
+    /** 이 계정의 가입 표식. 이용자가 로그인 ID를 정한 계정, 인증을 마친 계정, 읽을 수 없는 행은 빈 값이다. */
+    Optional<SignupMarker> readSignupMarker(UUID accountId);
+
     /**
      * 코드를 새로 쓴다(이전 코드는 대체). 누적 시도 횟수는 보통 되돌리지 않고 읽은 값({@code expectedAttempts})을 이어받는다
      * (재발급으로 시도 상한을 우회하지 못하게 한다). 임시 제한 시간이 지난 뒤에만 서비스가 {@code writtenAttempts}를 0으로 낮춘다.
@@ -54,7 +61,16 @@ public interface EmailVerificationStore {
      */
     boolean reserveEmailAttempt(String email, long now, int limit, long windowSeconds);
 
-    ConfirmResult confirm(UUID accountId, String codeHash, int maxAttempts);
+    /** 가입 표식이 없는 계정(이용자가 로그인 ID를 정한 계정)의 확인. */
+    default ConfirmResult confirm(UUID accountId, String codeHash, int maxAttempts) {
+        return confirm(accountId, codeHash, maxAttempts, null);
+    }
+
+    /**
+     * @param markerHash 확인을 마칠 가입 표식의 해시. 같은 Transact에서 저장된 표식이 이 값이고 만료 전인지 다시 보고, 해시와 만료 시각을 지운다.
+     *                   null이면 표식을 다루지 않는다
+     */
+    ConfirmResult confirm(UUID accountId, String codeHash, int maxAttempts, String markerHash);
 
     enum ConfirmResult {
         CONFIRMED,

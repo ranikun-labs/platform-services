@@ -126,8 +126,14 @@ public class DevAiAuthController {
             // 가입용 코드 발송도 가입 스위치에 묶는다. 계정 유무와 무관하게 같은 응답이다.
             return signupClosed();
         }
-        Map<String, String> in = strict(body, Set.of("loginId"));
-        return switch (verification.request(in.get("loginId"))) {
+        DevAiEmailVerificationService.RequestResult result;
+        if (usesSignupMarker(body)) {
+            Map<String, String> in = strict(body, Set.of("email", "signupMarker"));
+            result = verification.requestForSignup(in.get("email"), in.get("signupMarker"));
+        } else {
+            result = verification.request(strict(body, Set.of("loginId")).get("loginId"));
+        }
+        return switch (result) {
             // 계정이 없거나 이미 인증됐거나 쿨다운 중이어도 같은 응답이다.
             case ACCEPTED -> response(HttpStatus.ACCEPTED, Map.of("status", "accepted"));
             case INVALID_INPUT -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
@@ -146,12 +152,24 @@ public class DevAiAuthController {
 
     @PostMapping(value = VERIFY_CONFIRM, consumes = MediaType.APPLICATION_JSON_VALUE)
     ResponseEntity<Object> confirmVerification(@RequestBody Map<String, Object> body) {
-        Map<String, String> in = strict(body, Set.of("loginId", "code"));
+        DevAiEmailVerificationService.ConfirmOutcome outcome;
+        if (usesSignupMarker(body)) {
+            Map<String, String> in = strict(body, Set.of("email", "signupMarker", "code"));
+            outcome = verification.confirmForSignup(in.get("email"), in.get("signupMarker"), in.get("code"));
+        } else {
+            Map<String, String> in = strict(body, Set.of("loginId", "code"));
+            outcome = verification.confirm(in.get("loginId"), in.get("code"));
+        }
         // 인증 실패 코드 이름은 UNKNOWN이라 INVALID_REQUEST를 재사용한다. 만료·횟수 초과·불일치를 구분하지 않는다.
-        return switch (verification.confirm(in.get("loginId"), in.get("code"))) {
+        return switch (outcome) {
             case CONFIRMED -> response(HttpStatus.OK, Map.of("status", "verified"));
             case REJECTED, INVALID_INPUT -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
         };
+    }
+
+    /** 아이디 없는 가입의 인증 요청인지. 스위치가 꺼져 있으면 항상 기존 모양만 받는다. */
+    private boolean usesSignupMarker(Map<String, Object> body) {
+        return emailSignupEnabled && body != null && !body.containsKey("loginId");
     }
 
     @PostMapping(value = LOGIN, consumes = MediaType.APPLICATION_JSON_VALUE)
