@@ -1813,6 +1813,104 @@ class ErasureTest(unittest.TestCase):
             "PROFILE", "REVOKE", "LOGINFAIL", "EMAILCODE", "TOKEN", *tool.EMAIL_COUNTERS, *tool.SHORT_LIVED_ACCOUNT_ROWS})
 
 
+class ThrottleBase:
+    """실제 DynamoDB 없이 성공한 호출만 센다."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def query(self, **_arguments):
+        self.calls += 1
+        return {"Items": []}
+
+    def transact_write_items(self, **_arguments):
+        self.calls += 1
+        return {}
+
+    def delete_item(self, **_arguments):
+        self.calls += 1
+        return {}
+
+
+class FlakyClient:
+    """지정한 작업의 앞부분만 오류를 낸 뒤 기본 클라이언트로 넘긴다. 오류가 난 호출은 반영되지 않은 것으로 본다."""
+
+    def __init__(self, base, operation, errors):
+        self.base, self.operation, self.errors = base, operation, list(errors)
+
+    def __getattr__(self, name):
+        attribute = getattr(self.base, name)
+        if name != self.operation:
+            return attribute
+
+        def call(**arguments):
+            if self.errors:
+                raise self.errors.pop(0)
+            return attribute(**arguments)
+        return call
+
+
+def client_error(code, operation, reasons=None):
+    response = {"Error": {"Code": code, "Message": "시험"}}
+    if reasons is not None:
+        response["CancellationReasons"] = reasons
+    return tool.ClientError(response, operation)
+
+
+THROTTLE = "ThrottlingException"
+
+
+class ThrottleTest(unittest.TestCase):
+    """제한 오류만 기다려 다시 한다. 실제로 기다리지 않도록 sleep을 주입한다(RPL-633)."""
+
+    def wait_client(self, operation, errors, max_seconds=900, random_value=lambda: 1.0):
+        sleeps, base = [], ThrottleBase()
+        waiter = tool.ThrottleWait(max_seconds=max_seconds, sleep=sleeps.append, random_value=random_value)
+        return tool.WaitingClient(FlakyClient(base, operation, errors), waiter), sleeps, base
+
+    def test_five_throttles_then_the_request_succeeds_once(self):
+        client, sleeps, base = self.wait_client("query", [client_error(THROTTLE, "Query")] * 5)
+        self.assertEqual(client.query(TableName="t"), {"Items": []})
+        self.assertEqual(len(sleeps), 5)
+        self.assertEqual(base.calls, 1)
+
+    def test_waits_grow_and_stay_under_the_cap(self):
+        client, sleeps, _ = self.wait_client("query", [client_error(THROTTLE, "Query")] * 8)
+        client.query(TableName="t")
+        self.assertEqual(sleeps, sorted(sleeps))
+        self.assertLessEqual(max(sleeps), tool.THROTTLE_CAP_SECONDS)
+
+    def test_total_wait_limit_stops_with_a_rerun_code(self):
+        client, sleeps, _ = self.wait_client("query", [client_error(THROTTLE, "Query")] * 1000, max_seconds=1.0)
+        with self.assertRaises(tool.Stop) as raised:
+            client.query(TableName="t")
+        self.assertEqual((raised.exception.code, raised.exception.exit_code), ("THROTTLE_LIMIT_REACHED", tool.LEFTOVER))
+        self.assertLessEqual(sum(sleeps), 1.0)
+
+    def test_transaction_with_mixed_reasons_is_not_retried(self):
+        reasons = [{"Code": "ThrottlingError"}, {"Code": "ConditionalCheckFailed"}]
+        client, sleeps, _ = self.wait_client("transact_write_items",
+                                             [client_error("TransactionCanceledException", "TransactWriteItems", reasons)])
+        with self.assertRaises(tool.ClientError):
+            client.transact_write_items(TransactItems=[])
+        self.assertEqual(sleeps, [])
+
+    def test_transaction_with_only_throttling_reasons_is_retried(self):
+        reasons = [{"Code": "ThrottlingError"}, {"Code": "ThrottlingError"}]
+        client, sleeps, base = self.wait_client(
+            "transact_write_items", [client_error("TransactionCanceledException", "TransactWriteItems", reasons)] * 2)
+        client.transact_write_items(TransactItems=[])
+        self.assertEqual((len(sleeps), base.calls), (2, 1))
+
+    def test_results_unknown_or_conditional_errors_are_not_retried(self):
+        for code in ("InternalServerError", "ServiceUnavailable", "RequestTimeout", "ConditionalCheckFailedException"):
+            with self.subTest(code=code):
+                client, sleeps, _ = self.wait_client("delete_item", [client_error(code, "DeleteItem")])
+                with self.assertRaises(tool.ClientError):
+                    client.delete_item(TableName="t", Key={})
+                self.assertEqual(sleeps, [])
+
+
 if __name__ == "__main__":
     if not ENDPOINT:
         sys.exit("DYNAMODB_LOCAL_ENDPOINT가 필요하다. 시험은 DynamoDB Local에만 연결한다.")
@@ -1829,6 +1927,7 @@ if __name__ == "__main__":
     restore_tests = load("test_dev_ai_account_restore_redelete", "test-dev-ai-account-restore-redelete.py")
     deadline_tests = load("test_dev_ai_withdrawal_deadline_check", "test-dev-ai-withdrawal-deadline-check.py")
     suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ErasureTest),
+                                unittest.defaultTestLoader.loadTestsFromTestCase(ThrottleTest),
                                 unittest.defaultTestLoader.loadTestsFromTestCase(restore_tests.RedeleteTest),
                                 unittest.defaultTestLoader.loadTestsFromTestCase(deadline_tests.DeadlineTest)])
     sys.exit(0 if unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful() else 1)

@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import re
 import secrets
 import stat
@@ -107,6 +108,78 @@ class Stop(Exception):
         self.code, self.exit_code = code, exit_code
 
 
+# ---------- 제한 오류 기다림 (운영자 도구만) ----------
+
+THROTTLE_CODES = ("ThrottlingException", "ProvisionedThroughputExceededException", "RequestLimitExceeded")
+THROTTLE_DEFAULT_MINUTES = 15  # 한 번 실행에서 기다리는 전체 상한. 넘으면 멈추고, 다시 실행하면 이어진다.
+THROTTLE_BASE_SECONDS, THROTTLE_CAP_SECONDS = 0.1, 5.0
+WAITING_OPERATIONS = ("transact_write_items", "delete_item", "put_item", "update_item", "get_item", "query", "scan")
+
+
+def throttle_minutes(value):
+    if not re.fullmatch(r"[0-9]{1,2}", value) or not 1 <= int(value) <= 60:
+        raise argparse.ArgumentTypeError("1~60분이어야 한다")
+    return int(value)
+
+
+def throttled_only(error):
+    """요청이 반영되지 않았다고 확실히 말할 수 있는 제한 오류만 본다. 시간 초과·5xx처럼 결과를 모르는 오류는 여기 없다."""
+    response = error.response or {}
+    code = response.get("Error", {}).get("Code")
+    if code in THROTTLE_CODES:
+        return True
+    if code == "TransactionCanceledException":
+        reasons = response.get("CancellationReasons") or []
+        return bool(reasons) and all(reason.get("Code") == "ThrottlingError" for reason in reasons)
+    return False
+
+
+class ThrottleWait:
+    """제한 오류만 기다렸다가 다시 한다. 기다림은 점점 늘고 무작위가 섞인다. 전체 기다림이 상한을 넘으면 멈춘다.
+    sleep과 random_value는 시험에서 바꿔 실제로 기다리지 않게 한다."""
+
+    def __init__(self, max_seconds=THROTTLE_DEFAULT_MINUTES * 60, sleep=time.sleep, random_value=random.random):
+        self.max_seconds, self.sleep, self.random_value = max_seconds, sleep, random_value
+        self.waited = 0.0
+
+    def run(self, operation, arguments):
+        attempt = 0
+        while True:
+            try:
+                return operation(**arguments)
+            except ClientError as error:
+                if not throttled_only(error):
+                    raise
+                delay = min(THROTTLE_CAP_SECONDS, THROTTLE_BASE_SECONDS * 2 ** attempt) * (0.5 + 0.5 * self.random_value())
+                if self.waited + delay > self.max_seconds:
+                    raise Stop("THROTTLE_LIMIT_REACHED", LEFTOVER) from None
+                self.waited += delay
+                self.sleep(delay)
+                attempt += 1
+
+
+class WaitingClient:
+    """DynamoDB 클라이언트를 감싼다. 허브 요청의 제한 오류만 ThrottleWait로 기다린다. 나머지는 그대로 넘긴다.
+    connect()(운영자 도구)에서만 감싼다. 확인 도구는 감싸지 않으므로 기다리지 않는다."""
+
+    def __init__(self, client, waiter):
+        self._client, self._waiter = client, waiter
+
+    def __getattr__(self, name):
+        attribute = getattr(self._client, name)
+        if name not in WAITING_OPERATIONS:
+            return attribute
+
+        def call(**arguments):
+            return self._waiter.run(attribute, arguments)
+        return call
+
+
+def throttle_waiter(args):
+    return ThrottleWait(max_seconds=getattr(args, "throttle_max_minutes", THROTTLE_DEFAULT_MINUTES) * 60,
+                        sleep=getattr(args, "throttle_sleep", time.sleep))
+
+
 # ---------- 대상 확인 ----------
 
 class Target:
@@ -151,7 +224,7 @@ def connect(args):
         client = boto3.client("dynamodb", endpoint_url=args.local_endpoint, aws_access_key_id="local",
                               aws_secret_access_key="local", **options)
         given |= require_hub_table(client, args.document_hub_table, LOCAL_DOCUMENT_HUB)
-        return Target(client, given, "local", "local")
+        return Target(WaitingClient(client, throttle_waiter(args)), given, "local", "local")
     if any(name.startswith("AWS_ENDPOINT_URL") for name in os.environ):
         raise Stop("ENDPOINT_OVERRIDE_NOT_ALLOWED", REFUSED)
     if not re.fullmatch(r"[0-9]{12}", args.aws_account_id or ""):
@@ -179,7 +252,7 @@ def connect(args):
         raise Stop("CALLER_NOT_A_ROLE", REFUSED)
     client = boto3.client("dynamodb", **options)
     given |= require_hub_table(client, args.document_hub_table, DOCUMENT_HUB_TABLE)
-    return Target(client, given, args.aws_account_id, role[1])
+    return Target(WaitingClient(client, throttle_waiter(args)), given, args.aws_account_id, role[1])
 
 
 # ---------- 행 읽기와 분류 ----------
@@ -1185,6 +1258,8 @@ def parser():
     common.add_argument("--document-hub-table", help="문서 허브 표가 있는 환경에서는 필수다. 빼먹으면 거부한다")
     common.add_argument("--aws-account-id", help="호출자의 AWS 계정과 같아야 한다")
     common.add_argument("--local-endpoint", help="시험 전용. 이 컴퓨터의 DynamoDB Local 주소만 받는다")
+    common.add_argument("--throttle-max-minutes", type=throttle_minutes, default=THROTTLE_DEFAULT_MINUTES,
+                        help="제한 오류를 기다리는 전체 상한(분, 1~60). 넘으면 멈춘다. 다시 실행하면 이어진다")
     root = QuietParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     commands = root.add_subparsers(dest="command", required=True, parser_class=QuietParser)
     for name, run in (("inventory", run_inventory), ("start", run_start), ("plan", run_plan), ("execute", run_execute),

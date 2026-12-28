@@ -599,6 +599,8 @@ def parser():
     root.add_argument("--execute", action="store_true")
     root.add_argument("--confirm")
     root.add_argument("--local-endpoint", help="시험용 DynamoDB Local 주소(루프백만). 실제 AWS에는 쓰지 않는다.")
+    root.add_argument("--throttle-max-minutes", type=tool.throttle_minutes, default=tool.THROTTLE_DEFAULT_MINUTES,
+                      help="제한 오류를 기다리는 전체 상한(분, 1~60). 넘으면 멈춘다. 다시 실행하면 이어진다")
     return root
 
 
@@ -614,7 +616,8 @@ def main(argv=None, target=None):
             target = tool.connect(argparse.Namespace(
                 region=args.region, identity_table=args.identity_table, account_status_table=args.account_status_table,
                 handoff_table=args.handoff_table, oauth_table=args.oauth_table, document_hub_table=args.old_table,
-                local_endpoint=args.local_endpoint, aws_account_id=args.aws_account_id))
+                local_endpoint=args.local_endpoint, aws_account_id=args.aws_account_id,
+                throttle_max_minutes=args.throttle_max_minutes))
         return run(target, args)
     except tool.Stop as stop:
         say(stopped=stop.code, human_checks=HUMAN_CHECKS)
