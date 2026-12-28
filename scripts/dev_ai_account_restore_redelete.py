@@ -51,7 +51,9 @@ DRY_RUN_CHECKED = ["RESTORED_FROM_OLD_TABLE", "OLD_TABLE_TTL_DISABLED", "RESTORE
                    "LEDGER_MATCHES_ACCOUNT_STATUS", "OLD_MARKS_READ_TO_THE_END"]
 EXECUTE_CHECKED = [*DRY_RUN_CHECKED, "LEDGER_ACCOUNTS_HAVE_NO_ROWS", "MARKED_DOCUMENTS_AND_BODIES_ABSENT", "MARKS_WRITTEN",
                    "USAGE_MATCHES_ROWS_IN_MARKED_ACCOUNTS", "UNTARGETED_DOCUMENTS_AND_BODIES_UNCHANGED"]
-NOT_CHECKED = ["USAGE_OF_ACCOUNTS_WITHOUT_MARKS", "BODIES_WITHOUT_DOCUMENT_OR_MARK", "RESTORED_CATEGORY_NAMES_AND_OLD_CONTENT"]
+# LEDGER_MATCHES_ACCOUNT_STATUS는 대장에 적힌 계정의 상태만 본다. 대장 밖의 탈퇴 계정과 열린 계정은 보지 않는다.
+NOT_CHECKED = ["USAGE_OF_ACCOUNTS_WITHOUT_MARKS", "BODIES_WITHOUT_DOCUMENT_OR_MARK", "RESTORED_CATEGORY_NAMES_AND_OLD_CONTENT",
+               "WITHDRAWN_ACCOUNTS_NOT_IN_LEDGER", "LEDGER_MATCHES_ACCOUNT_STATUS_SCOPE_LEDGER_ACCOUNTS_ONLY"]
 
 
 def S(value):
@@ -260,8 +262,9 @@ def require_open(usage):
 
 def redelete_items(table, acct, doc, document, now_s):
     """허브의 deleteDocument와 같은 거래(항목, 조건, 증감). 본문이 없는 깨진 문서도 지우도록 본문에는 조건이 없다."""
-    size, cat, version = nv(document, "sizeBytes"), sv(document, "categoryId"), nv(document, "version")
-    if size is None or size < 0 or version is None or not cat:  # 크기가 없거나 음수면 사용량을 망가뜨리므로 멈춘다
+    cat = sv(document, "categoryId")
+    size, version = nv(document, "sizeBytes"), nv(document, "version")
+    if bad_document_fields(document) or not cat:
         raise tool.Stop("DOCUMENT_ROW_UNREADABLE", tool.REFUSED)
     return [
         {"Update": {"TableName": table, "Key": key(acct, "USAGE"),
@@ -309,6 +312,12 @@ def redelete_one(client, table, acct, doc, now_s):
     raise tool.Stop("REDELETE_CONFLICT", tool.LEFTOVER)
 
 
+def bad_document_fields(document):
+    """크기와 버전은 있어야 하고 음수면 안 된다. 사용량 계산과 삭제 조건이 이 값에 기대므로 없거나 음수면 멈춘다."""
+    size, version = nv(document, "sizeBytes"), nv(document, "version")
+    return size is None or size < 0 or version is None or version < 0
+
+
 def recount(client, table, acct):
     """계정 파티션 전체를 실제 항목으로 다시 센다. 제목·본문 속성은 읽지 않는다(projection).
 
@@ -316,11 +325,12 @@ def recount(client, table, acct):
     허브는 사용량이 없으면 0으로 읽고, 첫 쓰기 때 "없을 때만" 조건으로 만든다(findUsage, usageForCreate).
     """
     rows, start = [], {}
+    # #v(version)은 숫자 버전만 읽는다. 제목·이름·본문은 여전히 읽지 않는다.
     names = {"#p": "pk", "#k": "sk", "#t": "type", "#z": "sizeBytes", "#c": "categoryId", "#d": "documentCount",
-             "#u": "usedBytes", "#g": "categoryCount", "#s": "status"}
+             "#u": "usedBytes", "#g": "categoryCount", "#s": "status", "#v": "version"}
     while True:
         page = client.query(TableName=table, ConsistentRead=True, KeyConditionExpression="#p = :p",
-                            ProjectionExpression="#p, #k, #t, #z, #c, #d, #u, #g, #s", ExpressionAttributeNames=names,
+                            ProjectionExpression="#p, #k, #t, #z, #c, #d, #u, #g, #s, #v", ExpressionAttributeNames=names,
                             ExpressionAttributeValues={":p": S("ACCT#" + acct)}, **start)
         rows.extend(page.get("Items", []))
         if "LastEvaluatedKey" not in page:
@@ -333,7 +343,7 @@ def recount(client, table, acct):
         require_open(usage)
     elif any(sv(r, "sk").startswith(("DOC#", "BODY#", "CAT#", "CATNAME#")) for r in rows):
         raise tool.Stop("USAGE_MISSING", tool.REFUSED)
-    if any(nv(d, "sizeBytes") is None or nv(d, "sizeBytes") < 0 for d in docs):
+    if any(bad_document_fields(d) for d in docs):
         raise tool.Stop("DOCUMENT_ROW_UNREADABLE", tool.REFUSED)
     per_cat = Counter(sv(d, "categoryId") for d in docs)
     cat_counts = {sv(c, "sk")[4:]: per_cat.get(sv(c, "sk")[4:], 0) for c in cats}
@@ -492,12 +502,17 @@ def redelete(target, args, accounts, book, now):
     if review:
         say(step="review", unverified_or_other=review, human_check="UNVERIFIED_ACCOUNTS_BY_HUMAN")
         raise tool.Stop("LEDGER_ENTRY_NEEDS_REVIEW", tool.REFUSED)
-    closed_outside_ledger(client, args.restored_table, set(last))  # 드라이런에서도 쓰기 전에 멈춘다
+    # 옛 표와 복원 표 모두에서 닫힌 계정을 찾는다. 옛 표에서만 닫힌 계정도 대장에 없으면 멈춘다. 드라이런도 쓰기 전에 멈춘다.
+    closed_outside_ledger(client, old, set(last))
+    closed_outside_ledger(client, args.restored_table, set(last))
     # 대장에 있어도 지우지 않은 계정은 살아 있을 수 있다. 일반 계정처럼 표시가 가리키는 문서만 다시 지운다.
     kept_report = {"accounts": kept, "handling": "ACCOUNT_NOT_ERASED_MARKED_DOCUMENTS_ONLY"}
     marks = read_marks(client, old)
     account_marks = [(a, d) for a, d in marks if a not in modes]
     excluded = len(marks) - len(account_marks)
+    touched = sorted({account for account, _ in account_marks})
+    for account in touched:  # 표시가 있는 계정 전체의 크기·버전·카테고리를 대장 정리와 시작 기록 전에 확인한다
+        recount(client, args.restored_table, account)
     confirm = f"REDELETE {args.ticket} {len(modes)} {len(account_marks)}"
     if not args.execute:
         say(step="redelete", mode="dry-run", accounts=len(modes), marks=len(account_marks), excluded_by_ledger=excluded,
@@ -522,7 +537,6 @@ def redelete(target, args, accounts, book, now):
         if error:
             raise error
     # 2) 옛 표의 지움 표시가 가리키는 문서 (대장 계정의 표시는 1)에서 이미 정리했으므로 제외)
-    touched = sorted({account for account, _ in account_marks})
     # 저장된 사용량이 실제보다 작으면 삭제 거래의 조건이 계속 실패한다. 지우기 전에도 맞춘다.
     fixed = sum(settle(client, args.restored_table, account) for account in touched)
     results = Counter(redelete_one(client, args.restored_table, account, doc, now) for account, doc in account_marks)

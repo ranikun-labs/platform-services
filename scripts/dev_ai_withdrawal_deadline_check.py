@@ -299,11 +299,16 @@ def run_from_environment(client, local, ssm, remaining_ms=None):
     return run_check(client, status, hub, remaining_ms=remaining_ms)
 
 
+class QuietParser(argparse.ArgumentParser):
+    def error(self, _message):  # 기본 메시지는 잘못 붙여 넣은 값을 그대로 되풀이한다. 여기서는 코드만 낸다.
+        raise erase.Stop("ARGUMENT_ERROR", USAGE)
+
+
 def main(argv=None, client=None, ssm=None, local=None):
     """client, ssm, local은 시험용이다. 운영 실행은 셋 다 주지 않는다. local은 기본으로 client를 주입했는지 본다."""
-    parser = argparse.ArgumentParser(description="탈퇴 계정의 문서 삭제 기한 확인(읽기만). 표 이름은 환경 변수로 받는다.")
-    parser.parse_args(argv)  # 인자는 받지 않는다. 있으면 2로 끝난다.
+    parser = QuietParser(description="탈퇴 계정의 문서 삭제 기한 확인(읽기만). 표 이름은 환경 변수로 받는다.")
     try:
+        parser.parse_args(argv)  # 인자는 받지 않는다. 있으면 ARGUMENT_ERROR(종료 2)로 끝난다.
         local = client is not None if local is None else local
         if ssm is None and not local:
             ssm = ssm_client()

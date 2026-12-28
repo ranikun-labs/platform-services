@@ -914,6 +914,52 @@ class RedeleteTest(unittest.TestCase):
         self.assertTrue(any(e["step"] == "done" for e in entries))
         self.assertNotIn(acct, self.run_ledger.read_text(encoding="utf-8"))
 
+    # ----- 238 후속: 옛 표의 닫힘 확인, 표시 계정 전체 선검사, 확인 범위 -----
+
+    def test_closed_in_old_table_but_open_in_restored_and_outside_ledger_stops_before_any_write(self):
+        """옛 표에서는 닫혔고 복원 표에서는 열린 계정이 대장에 없으면, 점검과 실행 모두 쓰기 전에 멈춘다."""
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        self.put(NEW, *self.acct_rows(acct, doc))
+        self.put(OLD, {"pk": "ACCT#" + acct, "sk": "USAGE", "type": "USAGE", "schemaVersion": 1, "status": "CLOSED",
+                       "usedBytes": 0, "documentCount": 0, "categoryCount": 0}, self.mark(acct, doc))
+        before = self.rows(NEW)
+        self.assertEqual(self.stop_code(self.wrap(), self.argv()), "CLOSED_ACCOUNT_NOT_IN_LEDGER")
+        self.assertEqual(self.stop_code(self.wrap(), self.argv(execute=True, confirm=self.confirm(1))),
+                         "CLOSED_ACCOUNT_NOT_IN_LEDGER")
+        self.assertEqual(self.rows(NEW), before)
+
+    def test_bad_row_in_a_second_marked_account_stops_before_the_first_is_touched(self):
+        """표시가 있는 계정 전체를 대장 정리와 점검 기록 전에 확인한다. 둘째 계정의 문제로 첫째 계정은 바뀌지 않는다."""
+        for label, change in (("negative_size", {"sizeBytes": -7}), ("missing_version", {"version": None}),
+                              ("negative_version", {"version": -1})):
+            with self.subTest(case=label):
+                self.setUp()
+                first, second = str(uuid.uuid4()), str(uuid.uuid4())
+                doc1, doc2 = str(uuid.uuid4()), str(uuid.uuid4())
+                self.put(NEW, *self.acct_rows(first, doc1))
+                rows2 = self.acct_rows(second, doc2)
+                doc_row = next(r for r in rows2 if r["sk"] == "DOC#" + doc2)
+                for name, value in change.items():
+                    if value is None:
+                        del doc_row[name]
+                    else:
+                        doc_row[name] = value
+                self.put(NEW, *rows2)
+                self.put(OLD, self.mark(first, doc1), self.mark(second, doc2))
+                before = self.rows(NEW)
+                self.assertEqual(self.stop_code(self.wrap(), self.argv()), "DOCUMENT_ROW_UNREADABLE")
+                self.assertEqual(self.stop_code(self.wrap(), self.argv(execute=True, confirm=self.confirm(2))),
+                                 "DOCUMENT_ROW_UNREADABLE")
+                self.assertEqual(self.rows(NEW), before)
+
+    def test_output_says_which_withdrawn_accounts_outside_the_ledger_are_not_checked(self):
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        self.put(NEW, *self.acct_rows(acct, doc))
+        self.put(OLD, self.mark(acct, doc))
+        code, lines, _ = self.run_tool(self.wrap(), self.argv())
+        self.assertEqual(code, tool.OK, lines)
+        self.assertIn("WITHDRAWN_ACCOUNTS_NOT_IN_LEDGER", lines[-1]["not_checked"])
+
 
 HUB_SOURCE = Path(__file__).resolve().parent.parent / "platform-core/document-hub/src/main/java/com/ranikunlabs/platform/documenthub"
 
