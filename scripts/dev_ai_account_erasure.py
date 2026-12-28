@@ -115,6 +115,15 @@ THROTTLE_DEFAULT_MINUTES = 15  # 한 번 실행에서 기다리는 전체 상한
 THROTTLE_REASON_CODES = ("ThrottlingError", "ProvisionedThroughputExceeded")  # 거래 취소 사유 중 제한에 해당하는 것
 THROTTLE_BASE_SECONDS, THROTTLE_CAP_SECONDS = 0.1, 5.0
 TOKEN_SAFE_SECONDS = 8 * 60  # 거래 번호는 10분 동안만 같은 요청으로 본다. 여유를 두고 8분을 넘기지 않는다.
+TRANSACTION_TOKEN_SECONDS = 10 * 60  # 거래 번호의 유효 기간(DynamoDB)
+DYNAMO_CONNECT_SECONDS, DYNAMO_READ_SECONDS, DYNAMO_RETRIES = 5, 10, 4  # 재시도 4회 = 첫 시도 뒤 최대 4번 다시 보내 총 5회
+BOTO_MAX_BACKOFF_SECONDS = 20  # botocore standard 재시도의 최대 대기
+
+
+def worst_send_seconds(retries, connect_seconds, read_seconds, max_backoff=BOTO_MAX_BACKOFF_SECONDS):
+    """한 번 보낼 때 botocore가 내부 재시도까지 합쳐 기다릴 수 있는 최대 시간(초). 재시도 대기는 2^n초의 상한까지 본다."""
+    backoff = sum(min(max_backoff, 2 ** n) for n in range(retries))
+    return (retries + 1) * (connect_seconds + read_seconds) + backoff
 WAITING_OPERATIONS = ("transact_write_items", "delete_item", "put_item", "update_item", "get_item", "query", "scan")
 
 
@@ -222,8 +231,10 @@ def connect(args):
              "handoff": args.handoff_table, "oauth": args.oauth_table}
     if args.region != REGION:
         raise Stop("REGION_NOT_ALLOWED", REFUSED)
+    # 연결 5초, 읽기 10초. 1MB 페이지 한 장은 보통 수백 밀리초 안에 와서 10초는 넉넉하다(추정, 실측 아님).
     options = {"region_name": REGION, "config": Config(
-        retries={"mode": "standard", "max_attempts": 4}, ignore_configured_endpoint_urls=True)}
+        retries={"mode": "standard", "max_attempts": DYNAMO_RETRIES}, connect_timeout=DYNAMO_CONNECT_SECONDS,
+        read_timeout=DYNAMO_READ_SECONDS, ignore_configured_endpoint_urls=True)}
     if args.local_endpoint:
         url = urlsplit(args.local_endpoint)
         if url.scheme != "http" or url.hostname not in ("127.0.0.1", "localhost") or url.username:
