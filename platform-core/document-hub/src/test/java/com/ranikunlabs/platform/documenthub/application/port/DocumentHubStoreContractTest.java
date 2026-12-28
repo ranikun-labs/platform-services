@@ -822,6 +822,29 @@ public abstract class DocumentHubStoreContractTest {
         assertConsistent();
     }
 
+    /**
+     * 같은 요청 번호와 같은 지문이라도 계정이 다르면 별개 요청이다. 상대 계정의 결과를 재전송으로 돌려주지 않고,
+     * 각자 자기 문서를 새로 만든다. 이 확인이 없으면 한 계정의 키가 다른 계정의 쓰기를 가로챌 수 있다.
+     */
+    @Test
+    void theSameRequestKeyIsIsolatedPerAccount() {
+        var other = new AccountId(UUID.randomUUID());
+        Category mine = store().createCategory(create("A 카테고리", "iso-cat", LIMITS)).value();
+        Category theirs = store().createCategory(createCategory(other, "B 카테고리", "iso-cat", LIMITS)).value();
+        var mineCommand = create(mine.id(), "같은 제목", "같은 본문", "iso-doc", LIMITS);
+        Document myDocument = store().createDocument(mineCommand).value();
+
+        // 계정 B가 같은 키로 보내면 A의 재전송이 아니므로 빈 결과다.
+        assertThat(store().replayDocument(other, mineCommand.duplicateGuard(), NOW)).isEmpty();
+        // 계정 B가 같은 키로 쓰면 새 문서가 생기고, A의 문서는 그대로 남는다.
+        Created<Document> theirDocument = store().createDocument(create(other, theirs.id(), "같은 제목", "같은 본문",
+                "iso-doc", LIMITS, NOW, Optional.empty()));
+        assertThat(theirDocument.replayed()).isFalse();
+        assertThat(theirDocument.value().id()).isNotEqualTo(myDocument.id());
+        assertThat(store().findDocument(account, myDocument.id())).isPresent();
+        assertConsistent();
+    }
+
     private CreateCategoryCommand create(String name, String key, DocumentHubLimits limits) {
         return createCategory(account, name, key, limits);
     }
