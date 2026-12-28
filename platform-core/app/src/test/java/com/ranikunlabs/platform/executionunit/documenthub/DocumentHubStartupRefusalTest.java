@@ -40,7 +40,7 @@ class DocumentHubStartupRefusalTest {
      */
     @Test
     void refusesToStartWithoutItsOwnProfileWithTheProfileMessage() {
-        assertThatThrownBy(() -> plain().run(SERVER_PORT, TABLE, ALIAS, RELATIONAL_EXCLUDE))
+        assertThatThrownBy(() -> plain().run(args(SERVER_PORT, TABLE, ALIAS, RELATIONAL_EXCLUDE)))
                 .satisfies(e -> assertThat(rootMessage(e)).contains("The document hub unit starts only with profile "
                         + DocumentHubExecutionUnitConfiguration.PROFILE));
     }
@@ -48,29 +48,29 @@ class DocumentHubStartupRefusalTest {
     @Test
     void refusesToStartTogetherWithLambdaOrAnotherUnitProfile() {
         assertThatThrownBy(() -> plain().profiles(DocumentHubExecutionUnitConfiguration.PROFILE, "lambda")
-                .run(SERVER_PORT, TABLE, ALIAS))
+                .run(args(SERVER_PORT, TABLE, ALIAS)))
                 .satisfies(e -> assertThat(rootMessage(e)).contains("Mutually exclusive"));
         assertThatThrownBy(() -> plain().profiles(DocumentHubExecutionUnitConfiguration.PROFILE, "lambda-shared-ai")
-                .run(SERVER_PORT, TABLE, ALIAS))
+                .run(args(SERVER_PORT, TABLE, ALIAS)))
                 .satisfies(e -> assertThat(rootMessage(e)).contains("Mutually exclusive"));
     }
 
     @Test
     void aMissingTableFailsStartupAndNamesTheVariable() {
-        assertThatThrownBy(() -> builder().run(SERVER_PORT, ALIAS))
+        assertThatThrownBy(() -> builder().run(args(SERVER_PORT, ALIAS)))
                 .satisfies(e -> assertThat(rootMessage(e)).contains("PLATFORM_DOCUMENT_HUB_TABLE"));
     }
 
     @Test
     void aMissingIdentityAliasFailsStartupAndNamesTheVariable() {
-        assertThatThrownBy(() -> builder().run(SERVER_PORT, TABLE))
+        assertThatThrownBy(() -> builder().run(args(SERVER_PORT, TABLE)))
                 .satisfies(e -> assertThat(rootMessage(e)).contains("PLATFORM_DOCUMENT_HUB_IDENTITY_ALIAS_ARN"));
     }
 
     @Test
     void anIdentityArnWithAnotherAliasFailsStartup() {
-        assertThatThrownBy(() -> builder().run(SERVER_PORT, TABLE,
-                "--platform.document-hub.identity-alias-arn=arn:aws:lambda:ap-northeast-2:123456789012:function:test-identity:live"))
+        assertThatThrownBy(() -> builder().run(args(SERVER_PORT, TABLE,
+                "--platform.document-hub.identity-alias-arn=arn:aws:lambda:ap-northeast-2:123456789012:function:test-identity:live")))
                 .satisfies(e -> assertThat(rootMessage(e)).contains("PLATFORM_DOCUMENT_HUB_IDENTITY_ALIAS_ARN"));
     }
 
@@ -83,6 +83,24 @@ class DocumentHubStartupRefusalTest {
     /** 이 단위의 프로필만 켠 실행. */
     private static SpringApplicationBuilder builder() {
         return plain().profiles(DocumentHubExecutionUnitConfiguration.PROFILE);
+    }
+
+    /** 승인값의 한도 설정. 값이 없으면 기동이 멈추므로 모든 시험에 함께 넣는다. */
+    private static final String[] LIMITS = {
+            "--platform.document-hub.limits.max-storage-bytes=10485760",
+            "--platform.document-hub.limits.max-categories=30",
+            "--platform.document-hub.limits.max-documents=200",
+            "--platform.document-hub.limits.max-content-bytes=102400",
+            "--platform.document-hub.request-limits.reads-per-minute=60",
+            "--platform.document-hub.request-limits.web-writes-per-minute=20",
+            "--platform.document-hub.request-limits.web-writes-per-day=500",
+            "--platform.document-hub.request-limits.ai-creates-per-minute=10",
+            "--platform.document-hub.request-limits.ai-creates-per-day=100"};
+
+    private static String[] args(String... base) {
+        var all = new java.util.ArrayList<>(java.util.List.of(base));
+        all.addAll(java.util.List.of(LIMITS));
+        return all.toArray(String[]::new);
     }
 
     private static String rootMessage(Throwable failure) {

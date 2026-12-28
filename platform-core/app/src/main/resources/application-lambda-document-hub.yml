@@ -24,3 +24,17 @@ platform:
     cors:
       # Optional. Comma-separated exact origins. Empty allows no origin.
       allowed-origins: ${PLATFORM_DOCUMENT_HUB_CORS_ALLOWED_ORIGINS:}
+  # Required, no code default. Each value must be a positive decimal integer within the approved ceiling
+  # (limits 1..approved max; request limits 1..approved max). A missing or out-of-range value refuses startup.
+  # The approved values are the ceiling, not the deployed value. Actual per-environment values are a separate Gate.
+    limits:
+      max-storage-bytes: ${PLATFORM_DOCUMENT_HUB_MAX_STORAGE_BYTES:}
+      max-categories: ${PLATFORM_DOCUMENT_HUB_MAX_CATEGORIES:}
+      max-documents: ${PLATFORM_DOCUMENT_HUB_MAX_DOCUMENTS:}
+      max-content-bytes: ${PLATFORM_DOCUMENT_HUB_MAX_CONTENT_BYTES:}
+    request-limits:
+      reads-per-minute: ${PLATFORM_DOCUMENT_HUB_READS_PER_MINUTE:}
+      web-writes-per-minute: ${PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_MINUTE:}
+      web-writes-per-day: ${PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_DAY:}
+      ai-creates-per-minute: ${PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE:}
+      ai-creates-per-day: ${PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY:}

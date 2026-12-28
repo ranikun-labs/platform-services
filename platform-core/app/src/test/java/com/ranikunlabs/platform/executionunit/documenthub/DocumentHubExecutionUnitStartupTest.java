@@ -44,7 +44,16 @@ import software.amazon.awssdk.services.lambda.model.InvokeResponse;
                 "platform.document-hub.table=test-document-hub",
                 "platform.document-hub.identity-alias-arn="
                         + "arn:aws:lambda:ap-northeast-2:123456789012:function:test-identity:document-hub",
-                "platform.document-hub.cors.allowed-origins=https://fe.example.test"
+                "platform.document-hub.cors.allowed-origins=https://fe.example.test",
+                "platform.document-hub.limits.max-storage-bytes=10485760",
+                "platform.document-hub.limits.max-categories=30",
+                "platform.document-hub.limits.max-documents=200",
+                "platform.document-hub.limits.max-content-bytes=102400",
+                "platform.document-hub.request-limits.reads-per-minute=60",
+                "platform.document-hub.request-limits.web-writes-per-minute=20",
+                "platform.document-hub.request-limits.web-writes-per-day=500",
+                "platform.document-hub.request-limits.ai-creates-per-minute=10",
+                "platform.document-hub.request-limits.ai-creates-per-day=100"
         })
 @AutoConfigureMockMvc
 @ActiveProfiles("lambda-document-hub")

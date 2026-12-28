@@ -8,7 +8,7 @@ package com.ranikunlabs.platform.documenthub.domain;
  */
 public record DocumentHubLimits(long maxStorageBytes, int maxCategories, int maxDocuments, int maxContentBytes) {
 
-    public static final DocumentHubLimits DEFAULT = new DocumentHubLimits(10_485_760L, 30, 200, 102_400);
+    public static final DocumentHubLimits APPROVED_CEILING = new DocumentHubLimits(10_485_760L, 30, 200, 102_400);
 
     public DocumentHubLimits {
         if (maxStorageBytes < 1 || maxCategories < 1 || maxDocuments < 1 || maxContentBytes < 1) {

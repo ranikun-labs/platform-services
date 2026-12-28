@@ -48,7 +48,7 @@ import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 class DocumentHubServicesTest {
 
-    private static final DocumentHubLimits LIMITS = DocumentHubLimits.DEFAULT;
+    private static final DocumentHubLimits LIMITS = DocumentHubLimits.APPROVED_CEILING;
 
     private final AccountId account = new AccountId(UUID.randomUUID());
     private final InMemoryDocumentHubStore store = new InMemoryDocumentHubStore();

@@ -13,7 +13,7 @@ import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 class TextRulesTest {
 
-    private static final DocumentHubLimits LIMITS = DocumentHubLimits.DEFAULT;
+    private static final DocumentHubLimits LIMITS = DocumentHubLimits.APPROVED_CEILING;
 
     @ParameterizedTest
     @ValueSource(strings = {"", "abc", "é", "가나다", "😀", "a\r\nb", "\u07ff\u0800\uffff"})
