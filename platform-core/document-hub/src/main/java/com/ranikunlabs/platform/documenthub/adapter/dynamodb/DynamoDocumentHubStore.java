@@ -155,18 +155,29 @@ public final class DynamoDocumentHubStore implements DocumentHubStore {
         DocumentHubWrites writes = writes(accountId);
         // 첫 쓰기면 빈 사용량을 먼저 만든다. 닫힌 계정이면 아무것도 쓰지 않는다.
         usageForCreate(accountId).requireOpen();
-        switch (commit(List.of(
+        List<TransactWriteItem> items = List.of(
                 writes.usageAddsCategory(limits),
                 writes.nameIsTaken(nameHash, category.id()),
-                writes.categoryIsCreated(new CategoryRow(category, nameHash))))) {
-            case COMMITTED -> { }
-            case 0 -> {
-                reader.findUsage(accountId).requireOpen();
-                throw new DocumentHubException(DocumentHubErrorCode.CATEGORY_LIMIT_REACHED);
+                writes.categoryIsCreated(new CategoryRow(category, nameHash)));
+        for (int attempt = 0; attempt < CREATE_ATTEMPTS; attempt++) {
+            switch (commit(items)) {
+                case COMMITTED -> {
+                    return;
+                }
+                case 0 -> {
+                    // 사용량 조건이 실패했다. 판정 시점의 값이 아니라 지금 읽은 값으로 닫힘과 한도를 정한다.
+                    // 그 사이 카테고리가 줄었으면 한 번 더 쓴다.
+                    StorageUsage now = reader.findUsage(accountId);
+                    now.requireOpen();
+                    if (now.categoryCount() >= limits.maxCategories()) {
+                        throw new DocumentHubException(DocumentHubErrorCode.CATEGORY_LIMIT_REACHED);
+                    }
+                }
+                case 1 -> throw new DocumentHubException(DocumentHubErrorCode.CATEGORY_NAME_CONFLICT);
+                default -> throw new DuplicateIdException();
             }
-            case 1 -> throw new DocumentHubException(DocumentHubErrorCode.CATEGORY_NAME_CONFLICT);
-            default -> throw new DuplicateIdException();
         }
+        throw unavailable();
     }
 
     @Override

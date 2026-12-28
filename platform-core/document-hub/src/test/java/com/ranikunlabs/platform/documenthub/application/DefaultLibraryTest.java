@@ -36,6 +36,7 @@ class DefaultLibraryTest {
     private static final String NAME = DocumentService.DEFAULT_LIBRARY_NAME;
 
     private final AccountId account = new AccountId(UUID.randomUUID());
+    private final Document[] racedFirst = new Document[1];
     private final InMemoryDocumentHubStore store = new InMemoryDocumentHubStore();
     private final Clock clock = Clock.fixed(Instant.parse("2026-12-28T03:00:00Z"), ZoneOffset.UTC);
 
@@ -182,6 +183,68 @@ class DefaultLibraryTest {
         assertThat(deletedOnce[0]).isTrue();
         assertThat(saved.categoryId()).isNotEqualTo(stale);
         assertThat(libraries()).hasSize(1);
+    }
+
+    /**
+     * 같은 키의 두 요청이 겹쳤다. 뒤의 요청이 앞선 결과를 읽기 전에 앞선 요청이 저장을 끝냈고, 뒤의 요청은 이제 가득 찬 계정을 본다.
+     * 업무 거절이 아니라 이미 저장된 결과를 돌려줘야 한다.
+     */
+    @Test
+    void aSameKeyRequestRacingTheFirstSaveGetsTheSavedDocumentNotALimitError() {
+        var limits = new DocumentHubLimits(10_485_760L, 30, 1, 102_400);
+        var raced = new boolean[] {false};
+        DocumentHubStore racing = (DocumentHubStore) Proxy.newProxyInstance(
+                DocumentHubStore.class.getClassLoader(), new Class<?>[]{DocumentHubStore.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("replayDocument") && !raced[0]) {
+                        raced[0] = true;
+                        // 뒤 요청의 앞선 결과 확인 직후, 앞선 요청이 같은 키로 저장을 끝낸다.
+                        Document first = documents(store, limits).create(account, web("같은 글"), "k1").value();
+                        racedFirst[0] = first;
+                        return java.util.Optional.empty();
+                    }
+                    try {
+                        return method.invoke(store, args);
+                    } catch (java.lang.reflect.InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+
+        var result = documents(racing, limits).create(account, web("같은 글"), "k1");
+
+        assertThat(result.replayed()).isTrue();
+        assertThat(result.value().id()).isEqualTo(racedFirst[0].id());
+        assertThat(store.findDocuments(account)).hasSize(1);
+    }
+
+    /** 카테고리를 준 같은 키의 경쟁도 같은 결과를 돌려준다. 저장소가 확인과 거절을 한 거래 안에서 다시 본다. */
+    @Test
+    void anExplicitCategoryRequestRacingTheFirstSaveGetsTheSavedDocument() {
+        var limits = new DocumentHubLimits(10_485_760L, 30, 1, 102_400);
+        CategoryId category = new CategoryService(store, UUID::randomUUID, clock, LIMITS)
+                .create(account, "직접", "c1").value().id();
+        var raced = new boolean[] {false};
+        DocumentHubStore racing = (DocumentHubStore) Proxy.newProxyInstance(
+                DocumentHubStore.class.getClassLoader(), new Class<?>[]{DocumentHubStore.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("createDocument") && !raced[0]) {
+                        // 저장 직전에 같은 키의 앞선 요청이 끝난다. 저장소의 거래는 앞선 결과를 먼저 본다.
+                        raced[0] = true;
+                        racedFirst[0] = documents(store, limits).create(account,
+                                new NewDocument("같은 글", category, "", DocumentSource.WEB), "k2").value();
+                    }
+                    try {
+                        return method.invoke(store, args);
+                    } catch (java.lang.reflect.InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+
+        var result = documents(racing, limits).create(account,
+                new NewDocument("같은 글", category, "", DocumentSource.WEB), "k2");
+
+        assertThat(result.replayed()).isTrue();
+        assertThat(result.value().id()).isEqualTo(racedFirst[0].id());
     }
 
     /** 기본 문서함은 계정마다 따로 생긴다. */

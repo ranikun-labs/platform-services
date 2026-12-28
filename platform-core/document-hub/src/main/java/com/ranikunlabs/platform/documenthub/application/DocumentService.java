@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.documenthub.application;
 import com.ranikunlabs.platform.documenthub.application.port.CreateDocumentCommand;
 import com.ranikunlabs.platform.documenthub.application.port.Created;
 import com.ranikunlabs.platform.documenthub.application.port.DocumentHubStore;
+import com.ranikunlabs.platform.documenthub.application.port.DuplicateGuard;
 import com.ranikunlabs.platform.documenthub.application.port.IdGenerator;
 import com.ranikunlabs.platform.documenthub.application.port.UpdateDocumentCommand;
 import com.ranikunlabs.platform.documenthub.domain.AccountId;
@@ -89,6 +90,23 @@ public final class DocumentService {
         if (earlier.isPresent()) {
             return earlier.get();
         }
+        try {
+            return saveInDefaultLibrary(accountId, title, content, guard, now);
+        } catch (DocumentHubException refused) {
+            if (refused.code() == DocumentHubErrorCode.TEMPORARILY_UNAVAILABLE) {
+                throw refused;
+            }
+            // 업무 거절을 받았다. 같은 키의 요청이 그 사이 저장됐을 수 있으므로 기록을 다시 보고, 있으면 그 결과를 돌려준다.
+            var saved = store.replayDocument(accountId, guard, now);
+            if (saved.isPresent()) {
+                return saved.get();
+            }
+            throw refused;
+        }
+    }
+
+    private Created<Document> saveInDefaultLibrary(AccountId accountId, DisplayText title, MarkdownContent content,
+                                                   DuplicateGuard guard, Instant now) {
         // 문서 수와 용량이 찼으면 기본 문서함을 만들지 않는다. 이 확인은 완전하지 않아 빈 문서함이 남을 수 있다.
         var usage = store.findUsage(accountId);
         usage.requireOpen();

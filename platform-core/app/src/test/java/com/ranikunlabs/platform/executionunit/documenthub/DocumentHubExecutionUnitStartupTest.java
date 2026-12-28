@@ -15,6 +15,8 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.ranikunlabs.platform.documenthub.adapter.ai.DocumentHubAiEntry;
 import com.ranikunlabs.platform.documenthub.adapter.http.DocumentHubController;
+import com.ranikunlabs.platform.documenthub.application.port.DocumentHubStore;
+import com.ranikunlabs.platform.documenthub.application.port.PausedWritesStore;
 import java.util.UUID;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
@@ -107,6 +109,8 @@ class DocumentHubExecutionUnitStartupTest {
         }
         assertThat(context.getBeanNamesForType(DataSource.class)).isEmpty();
         assertThat(context.getBeanNamesForType(RedisConnectionFactory.class)).isEmpty();
+        // writes=enabled이면 쓰기 중단 감싸개가 연결되지 않는다.
+        assertThat(context.getBean(DocumentHubStore.class)).isNotInstanceOf(PausedWritesStore.class);
     }
 
     @Test

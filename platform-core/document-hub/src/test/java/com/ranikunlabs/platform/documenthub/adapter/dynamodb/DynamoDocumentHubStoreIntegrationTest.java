@@ -670,6 +670,39 @@ class DynamoDocumentHubStoreIntegrationTest {
         }
     }
 
+    // ---- 웹 기본 문서함: 실제 엔진에서 동시 저장 ----
+
+    /** 카테고리 없이 동시에 저장해도 기본 문서함은 하나이고, 모든 문서가 그 안에 저장된다. */
+    @Test
+    void concurrentWebSavesWithoutCategoryShareOneLibraryOnTheRealEngine() throws Exception {
+        var documents = new com.ranikunlabs.platform.documenthub.application.DocumentService(store, UUID::randomUUID,
+                java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC), LIMITS);
+        var pool = Executors.newFixedThreadPool(10);
+        CyclicBarrier start = new CyclicBarrier(10);
+        List<Future<Boolean>> results = new java.util.ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            int n = i;
+            results.add(pool.submit(() -> {
+                start.await();
+                documents.create(account, new com.ranikunlabs.platform.documenthub.application.DocumentService.NewDocument(
+                        "문서" + n, null, "", com.ranikunlabs.platform.documenthub.domain.DocumentSource.WEB), "dl-" + n);
+                return true;
+            }));
+        }
+        for (Future<Boolean> result : results) {
+            assertThat(result.get()).isTrue();
+        }
+        pool.shutdownNow();
+
+        var libraries = store.findCategories(account).stream()
+                .filter(category -> category.name().normalized()
+                        .equals(com.ranikunlabs.platform.documenthub.domain.DisplayText.categoryName("내 문서").normalized()))
+                .toList();
+        assertThat(libraries).hasSize(1);
+        assertThat(store.findDocuments(account)).hasSize(10)
+                .allMatch(document -> document.categoryId().equals(libraries.getFirst().id()));
+    }
+
     // ---- 도우미 ----
 
     private interface Write {
