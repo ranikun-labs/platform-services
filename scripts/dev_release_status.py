@@ -28,11 +28,16 @@ BLOCKED = "막힘"
 SKIPPED = "건너뜀"
 UNKNOWN = "확인 안 됨"
 
-DEPLOYED_MODES = {
-    "live": "live: 롤아웃이 확인된 배포",
-    "dormant": "dormant: 유휴 서비스에 새 리비전만 등록 (실행 중 아님, 다음 기동 때 반영)",
-    "woken": "woken: 배포 중 서비스를 깨움 (공유 워크플로가 검증하지 않음)",
-}
+# Registered (dormant) and woken services are not verified as running, so they are never DEPLOYED. They keep the
+# run green as before (only UNKNOWN fails the run through gate_flags). Their own labels keep them out of the
+# deployed count and out of the UNKNOWN gate on purpose.
+REGISTERED = "확인 안 됨 (등록만 됨)"
+WOKEN_UNVERIFIED = "확인 안 됨 (깨움, 미검증)"
+NOT_VERIFIED_STATES = (REGISTERED, WOKEN_UNVERIFIED)
+LIVE_REASON = "live: 롤아웃이 확인된 배포"
+REGISTERED_REASON = ("dormant: 유휴 서비스에 새 리비전만 등록됨 (실행 확인 안 됨, 다음 기동 때 반영). "
+                     "배포됨으로 세지 않음")
+WOKEN_REASON = "woken: 배포 중 서비스를 깨웠지만 공유 워크플로가 실행 여부를 확인하지 않음. 배포됨으로 세지 않음"
 
 CORE_BLOCKED_JOB_NAME = "Core DEV 배포 안 됨 (DB 변경 대기)"
 CORE_UNKNOWN_JOB_NAME = "Core DEV 배포 확인 안 됨"
@@ -69,8 +74,12 @@ def classify(service, plan, release_result, mode, migration_blocked, superseded,
         return UNKNOWN, "배포 작업이 건너뜀, 이유를 확인할 수 없음"
     if release_result != "success":
         return UNKNOWN, f"배포 작업 결과가 success가 아님 ({release_result or '없음'})"
-    if mode in DEPLOYED_MODES:
-        return f"{DEPLOYED} ({mode})", DEPLOYED_MODES[mode]
+    if mode == "live":
+        return f"{DEPLOYED} (live)", LIVE_REASON
+    if mode == "dormant":
+        return REGISTERED, REGISTERED_REASON
+    if mode == "woken":
+        return WOKEN_UNVERIFIED, WOKEN_REASON
     if mode == "skipped":
         # Same order as the shared workflow: the DB gate is checked after the stale-commit gate there. A DB
         # blocker is shown first because it needs a person to act, and a superseded run is covered by the newer run.
@@ -132,7 +141,9 @@ def superseded(repo, deploy_ref, test_sha, api=None):
 
 
 def gate_flags(gateway_state, core_state):
-    """Outputs the gate jobs read. Blocked (막힘) and unverified (확인 안 됨) fail the run; every other state does not.
+    """Outputs the gate jobs read. Blocked (막힘) and unverified (exactly 확인 안 됨) fail the run; every other state does
+    not. Registered and woken labels (확인 안 됨 (...)) are not the exact UNKNOWN value, so they keep the run green as
+    before (RPL-249: no change to the run result).
 
     Failed (실패) needs no flag: the failed release job already makes the run red. Skipped (건너뜀) is a real,
     planned or superseded outcome and stays green.
@@ -154,6 +165,15 @@ def write_summary(rows, core_state, core_reason, gateway_state, gateway_reason, 
             "적용된 SHA로 바꾸고 배포를 다시 실행합니다.",
             "",
         ]
+    for name, state, reason in (("Core", core_state, core_reason), ("Gateway", gateway_state, gateway_reason)):
+        if state in NOT_VERIFIED_STATES:
+            lines += [
+                f"**{name}: 확인 안 됨** — 이유: {reason}.",
+                "배포됨으로 세지 않습니다.",
+                "전체 실행 결과: 이 상태만으로는 전체 실행이 실패로 표시되지 않습니다 (기존 동작 유지).",
+                f"다음 행동: {name} 서비스가 새 버전으로 실행 중인지 확인합니다.",
+                "",
+            ]
     for name, state, reason, job_name in (
             ("Core", core_state, core_reason, CORE_UNKNOWN_JOB_NAME),
             ("Gateway", gateway_state, gateway_reason, GATEWAY_UNKNOWN_JOB_NAME)):
