@@ -74,7 +74,8 @@ EMAIL_COUNTERS = ("CODESENDS", "CODEATTEMPTS", "PWRESETATTEMPTS", "PWRESETSENDS"
 SHORT_LIVED_PARTITIONS = {"GSIGNUP#": "terms_pending"}
 
 # 인증 계약 부록 N.2의 기록 종류별 표와 맞춘다. 이 계정 번호가 든 행이 여기 없는 종류면 지우지 않고 멈춘다.
-ACCOUNT_ROWS = {"PROFILE": "profile", "CRED#PASSWORD": "password", "LOGINFAIL": "login_failures", "EMAILCODE": "email_code"}
+ACCOUNT_ROWS = {"PROFILE": "profile", "CRED#PASSWORD": "password", "LOGINFAIL": "login_failures", "EMAILCODE": "email_code",
+                "SIGNUPMARKER": "signup_marker"}  # 아이디 없는 가입의 표식(RPL-673). 인증 뒤에는 값이 없는 행이다.
 ACCOUNT_ROW_PREFIXES = {"AUDIT#": "audit", "RFAM#": "login_family", "EXT#google#": "google_link",
                         TERMS_CONSENT_PREFIX: "terms_consent"}
 LOCKS = {"LOGIN#": "login_id_lock", "EMAIL#": "email_lock", "EXT#google#": "google_lock"}
@@ -83,7 +84,7 @@ TOKEN_KINDS = frozenset({"Grant", "AccessToken", "RefreshToken", "AuthorizationC
 OAUTH_KINDS = TOKEN_KINDS | {
     "Consent", "AuthTx", "GrantHistory", "RevokedChain", "RevokeRetry", "Session", "Interaction", "LoginOnce",
     "DisconnectInteraction", "DisconnectOp", "LoginInteraction"}
-SIGNUP = frozenset({"profile", "password", "login_failures", "email_code", "google_link", "terms_consent", *LOCKS.values()})
+SIGNUP = frozenset({"profile", "password", "login_failures", "email_code", "signup_marker", "google_link", "terms_consent", *LOCKS.values()})
 HISTORY = frozenset({"login_family", "audit", "access_marker"})
 FINAL = frozenset({"oauth_DisconnectOp", "oauth_LoginInteraction"})
 # 활성화된 적이 없는 계정에 있을 수 없는 기록. 하나라도 있으면 사람이 확인한다(N.3 U5·U6).
