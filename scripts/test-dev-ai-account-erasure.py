@@ -1785,12 +1785,11 @@ class ErasureTest(unittest.TestCase):
         base = ROOT / "platform-core/document-hub/src/main/java/com/ranikunlabs/platform/documenthub"
         source = (base / "adapter/dynamodb/DocumentHubItems.java").read_text(encoding="utf-8")
         types = re.search(r"enum Type \{([^}]*)\}", source)[1].replace(" ", "").split(",")
-        # 삭제 도구가 허브보다 먼저 아는 종류는 DEL 하나다(계약 §10.1 배포 순서). 허브가 DEL을 쓰기 시작하면
-        # 이 목록을 비운다. 이 밖의 차이는 여전히 실패다.
-        self.assertEqual(set(types), set(tool.HUB_ROWS) - {"DEL"})
-        self.assertEqual(set(tool.HUB_ROWS) - set(types), {"DEL"})
+        # 허브가 쓰는 종류와 삭제 도구가 아는 종류가 정확히 같아야 한다. 허브가 새 종류를 쓰기 시작하면 이 단언이
+        # 실패하고, 그때 삭제 도구도 함께 고친다. 예외 목록은 두지 않는다(계약 §10.1 배포 순서).
+        self.assertEqual(set(types), set(tool.HUB_ROWS))
         self.assertEqual(set(re.findall(r'"([A-Z]+#[^"]*)"', source)),
-                         {"ACCT#", "RL#", "CAT#", "CATNAME#", "DOC#", "BODY#", "IDEM#", "IDEM#mcp-fp#"})
+                         {"ACCT#", "RL#", "CAT#", "CATNAME#", "DOC#", "BODY#", "DEL#", "IDEM#", "IDEM#mcp-fp#"})
         self.assertEqual(set(re.findall(r'[A-Z_]+\("([a-z]+\.[a-z]+)"\)', source)), {"category.create", "document.create"})
         self.assertIn(f"CURRENT_SCHEMA_VERSION = {tool.HUB_SCHEMA_VERSION};", source)
         kinds = re.search(r"enum RequestKind \{([^}]*)\}", (base / "domain/RequestKind.java").read_text())[1]
