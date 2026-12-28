@@ -36,8 +36,16 @@ public interface AccountRegistrationPort {
      * 자격증명 해시는 이미 만들어진 값이다. 원문 비밀번호는 이 포트에 오지 않는다.
      *
      * @param consent 가입과 함께 남길 동의 기록. 같은 Transact라서 기록을 못 쓰면 계정도 생기지 않는다
+     * @param signupMarkerHash 서버가 로그인 ID를 만든 가입(RPL-673)의 표식 해시. 이용자가 정한 로그인 ID면 null이다.
+     *                         값이 있으면 같은 Transact에서 로그인 ID에 서버 생성 표시를 하고, 해시를 인증 대기 기한까지만 유효하게 저장한다
      */
-    record NewPasswordAccount(UUID accountId, String email, String loginId, String passwordHash, TermsConsent consent) {
+    record NewPasswordAccount(UUID accountId, String email, String loginId, String passwordHash, TermsConsent consent,
+                              String signupMarkerHash) {
+
+        /** 이용자가 로그인 ID를 정한 가입. */
+        public NewPasswordAccount(UUID accountId, String email, String loginId, String passwordHash, TermsConsent consent) {
+            this(accountId, email, loginId, passwordHash, consent, null);
+        }
 
         public NewPasswordAccount {
             Objects.requireNonNull(accountId);

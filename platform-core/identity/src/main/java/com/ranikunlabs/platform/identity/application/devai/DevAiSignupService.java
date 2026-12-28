@@ -2,12 +2,15 @@ package com.ranikunlabs.platform.identity.application.devai;
 
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort;
 import com.ranikunlabs.platform.identity.application.port.AccountRegistrationPort.NewPasswordAccount;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailSendQuota;
 import com.ranikunlabs.platform.identity.application.port.devai.PasswordHashPort;
 import com.ranikunlabs.platform.identity.application.port.devai.TermsConsent;
 import com.ranikunlabs.platform.identity.application.port.devai.VerificationCodeSender;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
+import com.ranikunlabs.platform.identity.core.DevAiInternalLoginId;
 import com.ranikunlabs.platform.identity.core.DevAiLoginId;
+import com.ranikunlabs.platform.identity.core.DevAiSignupMarker;
 import com.ranikunlabs.platform.identity.core.TermsCatalog;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import org.slf4j.Logger;
@@ -17,7 +20,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * Dev AI 가입(계약 §3.10 가입 원자성). 입력 경계에서 로그인 ID·이메일을 정규화하고, 한 Transact로 유일성 잠금과 계정을 쓴다.
@@ -36,10 +41,22 @@ public class DevAiSignupService {
     /** BCrypt 입력 상한. 기존 자격증명 어댑터와 같다. */
     public static final int MAX_PASSWORD_BYTES = 72;
 
-    public sealed interface Result permits Created, InvalidInput, Conflict, ConsentRequired, TermsChanged, Unavailable {
+    public sealed interface Result permits Created, EmailSignupAccepted, InvalidInput, Conflict, ConsentRequired, TermsChanged, Unavailable {
     }
 
     public record Created(UUID accountId) implements Result {
+    }
+
+    /**
+     * 아이디 없는 가입을 받았다. 새 가입과 중복 가입이 같은 결과다(호출자도 구분할 수 없다).
+     *
+     * @param signupMarker 가입 응답에만 쓰는 표식 원문. 로그에 남기지 않는다
+     */
+    public record EmailSignupAccepted(String signupMarker) implements Result {
+        @Override
+        public String toString() {
+            return "EmailSignupAccepted[]";
+        }
     }
 
     public record InvalidInput() implements Result {
@@ -64,6 +81,9 @@ public class DevAiSignupService {
     public record Agreement(boolean ageConfirmed, boolean termsAgreed, String termsVersion) {
     }
 
+    /** 서버가 만든 로그인 ID가 겹쳤을 때 새 값으로 다시 시도하는 횟수. */
+    static final int LOGIN_ID_RETRIES = 5;
+
     private final TermsCatalog terms;
     private final Clock clock;
     private final AccountRegistrationPort registration;
@@ -71,9 +91,17 @@ public class DevAiSignupService {
     private final VerificationCodeSender notifier;
     private final EmailSendQuota noticeQuota;
     private final ResponseTimeFloor floor;
+    private final Supplier<String> loginIds;
 
     public DevAiSignupService(AccountRegistrationPort registration, PasswordHashPort passwordHash, VerificationCodeSender notifier,
                               TermsCatalog terms, Clock clock, EmailSendQuota noticeQuota, ResponseTimeFloor floor) {
+        this(registration, passwordHash, notifier, terms, clock, noticeQuota, floor, DevAiInternalLoginId::generate);
+    }
+
+    /** @param loginIds 서버가 만드는 로그인 ID의 출처. 시험이 충돌을 만들 때만 바꾼다 */
+    DevAiSignupService(AccountRegistrationPort registration, PasswordHashPort passwordHash, VerificationCodeSender notifier,
+                       TermsCatalog terms, Clock clock, EmailSendQuota noticeQuota, ResponseTimeFloor floor, Supplier<String> loginIds) {
+        this.loginIds = Objects.requireNonNull(loginIds);
         this.terms = Objects.requireNonNull(terms);
         this.clock = Objects.requireNonNull(clock);
         this.registration = Objects.requireNonNull(registration);
@@ -93,20 +121,52 @@ public class DevAiSignupService {
         }
     }
 
+    /** 아이디를 정하지 않는 가입(RPL-673). 로그인 ID는 서버가 만들고 밖으로 내보내지 않는다. 나머지 규칙은 {@link #signup}과 같다. */
+    public Result signupWithEmail(String email, String password, Agreement agreement) {
+        long start = floor.begin();
+        try {
+            return emailSignupBody(email, password, agreement);
+        } finally {
+            floor.finish(start);
+        }
+    }
+
+    private Result emailSignupBody(String email, String password, Agreement agreement) {
+        prepareMail();
+        Instant now = clock.instant();
+        Optional<Result> refused = refusedByTerms(agreement, now);
+        if (refused.isPresent()) {
+            return refused.get();
+        }
+        var normalizedEmail = DevAiEmail.normalize(email);
+        if (normalizedEmail.isEmpty() || !passwordAcceptable(password)) {
+            return new InvalidInput();
+        }
+        // 중복이면 이 표식은 어디에도 저장되지 않는다.
+        String marker = DevAiSignupMarker.issue();
+        String markerHash = DevAiSignupMarker.hash(marker);
+        String hashedPassword = passwordHash.hash(password);
+        for (int attempt = 0; attempt <= LOGIN_ID_RETRIES; attempt++) {
+            var result = registration.register(new NewPasswordAccount(
+                    SecureTokenGenerator.uuidV4(), normalizedEmail.get(), loginIds.get(), hashedPassword,
+                    consent(agreement, now), markerHash));
+            if (result instanceof AccountRegistrationPort.DuplicateLoginId) {
+                continue;
+            }
+            if (result instanceof AccountRegistrationPort.DuplicateEmail) {
+                notCreated(normalizedEmail.get());
+            }
+            return new EmailSignupAccepted(marker);
+        }
+        throw new AccountStatusStoreException("generated login id kept colliding", null);
+    }
+
     private Result signupBody(String loginId, String email, String password, Agreement agreement) {
         prepareMail();
         Instant now = clock.instant();
-        switch (terms.check(agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion(), now)) {
-            case ACCEPTED -> { }
-            case CONSENT_REQUIRED -> {
-                return new ConsentRequired();
-            }
-            case TERMS_CHANGED -> {
-                return new TermsChanged();
-            }
-            case UNAVAILABLE -> {
-                return new Unavailable();
-            }
+        Optional<Result> refused = refusedByTerms(agreement, now);
+        if (refused.isPresent()) {
+            return refused.get();
         }
         var normalizedLogin = DevAiLoginId.normalize(loginId);
         var normalizedEmail = DevAiEmail.normalize(email);
@@ -116,12 +176,25 @@ public class DevAiSignupService {
         UUID accountId = SecureTokenGenerator.uuidV4();
         var result = registration.register(new NewPasswordAccount(
                 accountId, normalizedEmail.get(), normalizedLogin.get(), passwordHash.hash(password),
-                new TermsConsent(agreement.termsVersion(), terms.privacyNoticeVersion(), TermsConsent.EMAIL, true, now.getEpochSecond())));
+                consent(agreement, now)));
         return switch (result) {
             case AccountRegistrationPort.Registered registered -> new Created(registered.accountId());
             case AccountRegistrationPort.DuplicateEmail ignored -> notCreated(normalizedEmail.get());
             case AccountRegistrationPort.DuplicateLoginId ignored -> notCreated(normalizedEmail.get());
         };
+    }
+
+    private Optional<Result> refusedByTerms(Agreement agreement, Instant now) {
+        return switch (terms.check(agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion(), now)) {
+            case ACCEPTED -> Optional.empty();
+            case CONSENT_REQUIRED -> Optional.of(new ConsentRequired());
+            case TERMS_CHANGED -> Optional.of(new TermsChanged());
+            case UNAVAILABLE -> Optional.of(new Unavailable());
+        };
+    }
+
+    private TermsConsent consent(Agreement agreement, Instant now) {
+        return new TermsConsent(agreement.termsVersion(), terms.privacyNoticeVersion(), TermsConsent.EMAIL, true, now.getEpochSecond());
     }
 
     /** 결과가 갈리기 전에 메일 준비를 끝낸다. 준비가 실패해도 가입 결과는 바뀌지 않는다. */

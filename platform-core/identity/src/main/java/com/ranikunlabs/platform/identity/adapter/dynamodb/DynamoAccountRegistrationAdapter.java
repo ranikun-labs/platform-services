@@ -11,6 +11,8 @@ import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import java.text.Normalizer;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.UUID;
 import java.util.List;
 import java.util.Locale;
@@ -21,8 +23,8 @@ import java.util.Objects;
  * {@link AccountRegistrationPort}의 DynamoDB 구현(YOU-CORE 항목 2).
  *
  * <p>항목 순서는 고정이다. [0] EMAIL# 잠금, [1] LOGIN# 잠금, [2] PROFILE, [3] CRED#PASSWORD,
- * [4] account-status(INACTIVE, version 1), [5] 감사, [6] 약관 동의 기록. 취소 인덱스 0은 이메일 중복, 1은 로그인 ID 중복이다.
- * 2~6은 무작위 키 충돌이므로 409가 아니라 장애(503)로 끝낸다.
+ * [4] account-status(INACTIVE, version 1), [5] 감사, [6] 약관 동의 기록, [7] 가입 표식(서버가 로그인 ID를 만든 가입만).
+ * 취소 인덱스 0은 이메일 중복, 1은 로그인 ID 중복이다. 2~7은 무작위 키 충돌이므로 409가 아니라 장애(503)로 끝낸다.
  *
  * <p>인증 전 잠금은 {@code pendingExpiresAt}이 지난 뒤에만 인수할 수 있다. 인증된 잠금
  * ({@code verifiedAt} 존재)은 시간이 지나도 인수하지 않는다. 이메일 소유의 판정 원천은 EMAIL# 항목의
@@ -31,6 +33,12 @@ import java.util.Objects;
 public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort {
 
     static final int SCHEMA_VERSION = 1;
+    /** 가입 표식 행의 sk(pk는 ACCT#). 해시와 만료 시각만 두고 원문은 저장하지 않는다(RPL-673). */
+    static final String SIGNUP_MARKER_SK = "SIGNUPMARKER";
+    static final String MARKER_HASH = "markerHash";
+    static final String MARKER_EXPIRES_AT = "expiresAt";
+    /** LOGIN# 행의 표시. 서버가 만든 로그인 ID에만 있고, 표식이 지워진 뒤에도 남는다. */
+    static final String SERVER_ISSUED = "serverIssued";
 
     private final DynamoDbClient dynamo;
     private final String identityTable;
@@ -84,7 +92,14 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
         long now = clock.instant().getEpochSecond();
         String auditSk = "AUDIT#" + clock.instant() + "#" + SecureTokenGenerator.uuidV4();
 
-        List<TransactWriteItem> items = List.of(
+        boolean serverIssued = account.signupMarkerHash() != null;
+        Map<String, AttributeValue> login = new HashMap<>(Map.of(
+                "pk", s("LOGIN#" + account.loginId()), "sk", s("OWNER"), "accountId", s(accountId.toString())));
+        if (serverIssued) {
+            login.put(SERVER_ISSUED, AttributeValue.builder().bool(true).build());
+        }
+
+        List<TransactWriteItem> items = new ArrayList<>(List.of(
                 // [0] 이메일 잠금: 없거나, 인증 전이고 pending이 만료된 경우에만 인수한다.
                 DynamoTransactions.put(identityTable, Map.of(
                                 "pk", s("EMAIL#" + emailKeyer.indexKey(emailKey)), "sk", s("OWNER"),
@@ -95,10 +110,7 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
                         Map.of("#pk", "pk", "#va", "verifiedAt", "#pe", "pendingExpiresAt"),
                         Map.of(":now", n(now))),
                 // [1] 로그인 ID 잠금
-                DynamoTransactions.put(identityTable, Map.of(
-                                "pk", s("LOGIN#" + account.loginId()), "sk", s("OWNER"),
-                                "accountId", s(accountId.toString())),
-                        "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()),
+                DynamoTransactions.put(identityTable, login, "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()),
                 // [2] 프로필
                 DynamoTransactions.put(identityTable, Map.of(
                                 "pk", s(accountKey), "sk", s("PROFILE"),
@@ -127,7 +139,15 @@ public class DynamoAccountRegistrationAdapter implements AccountRegistrationPort
                                 "at", n(now)),
                         "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()),
                 // [6] 연령 확인과 약관 동의(부록 O.6)
-                DynamoTermsConsent.put(identityTable, accountId, account.consent()));
+                DynamoTermsConsent.put(identityTable, accountId, account.consent())));
+        if (serverIssued) {
+            // [7] 가입 표식. 만료는 이메일 잠금의 인증 대기 기한과 같다.
+            items.add(DynamoTransactions.put(identityTable, Map.of(
+                            "pk", s(accountKey), "sk", s(SIGNUP_MARKER_SK),
+                            MARKER_HASH, s(account.signupMarkerHash()),
+                            MARKER_EXPIRES_AT, n(now + pendingWindow.getSeconds())),
+                    "attribute_not_exists(#pk)", Map.of("#pk", "pk"), Map.of()));
+        }
 
         // 같은 요청을 재시도할 때 같은 토큰을 쓴다. DynamoDB가 중복 생성을 막는다.
         String token = SecureTokenGenerator.uuidV4().toString();

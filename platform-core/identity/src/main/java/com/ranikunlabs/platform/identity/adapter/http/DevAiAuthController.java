@@ -51,6 +51,7 @@ public class DevAiAuthController {
     private final DevAiOriginPolicy origins;
     private final DevAiRefreshCookie cookie;
     private final boolean signupEnabled;
+    private final boolean emailSignupEnabled;
 
     public DevAiAuthController(
             DevAiSignupService signup, DevAiEmailVerificationService verification, DevAiSessionService session,
@@ -65,6 +66,17 @@ public class DevAiAuthController {
     public DevAiAuthController(
             DevAiSignupService signup, DevAiEmailVerificationService verification, DevAiSessionService session,
             DevAiOriginPolicy origins, DevAiRefreshCookie cookie, boolean signupEnabled) {
+        this(signup, verification, session, origins, cookie, signupEnabled, false);
+    }
+
+    /**
+     * @param emailSignupEnabled true면 {@code loginId}가 없는 가입과, 이메일과 가입 표식을 함께 내는 인증 요청·확인도 받는다(RPL-673).
+     *                           false면 두 모양 모두 기존처럼 400이다.
+     */
+    public DevAiAuthController(
+            DevAiSignupService signup, DevAiEmailVerificationService verification, DevAiSessionService session,
+            DevAiOriginPolicy origins, DevAiRefreshCookie cookie, boolean signupEnabled, boolean emailSignupEnabled) {
+        this.emailSignupEnabled = emailSignupEnabled;
         this.signup = Objects.requireNonNull(signup);
         this.verification = Objects.requireNonNull(verification);
         this.session = Objects.requireNonNull(session);
@@ -81,17 +93,27 @@ public class DevAiAuthController {
         if (body == null) {
             throw new InvalidBodyException();
         }
-        // 확인 필드는 불리언이 섞여 있어 따로 읽는다. 나머지 필드 규칙(정확히 세 개, 모두 문자열)은 그대로다.
+        // 확인 필드는 불리언이 섞여 있어 따로 읽는다. 나머지 필드 규칙(정해진 필드만, 모두 문자열)은 그대로다.
         DevAiAgreementBody agreement = DevAiAgreementBody.from(body);
         java.util.HashMap<String, Object> rest = new java.util.HashMap<>(body);
         rest.keySet().removeAll(DevAiAgreementBody.FIELDS);
-        Map<String, String> in = strict(rest, Set.of("loginId", "email", "password"));
-        return switch (signup.signup(in.get("loginId"), in.get("email"), in.get("password"), new DevAiSignupService.Agreement(
-                agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion()))) {
+        var agreed = new DevAiSignupService.Agreement(agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion());
+        DevAiSignupService.Result result;
+        if (emailSignupEnabled && !rest.containsKey("loginId")) {
+            Map<String, String> in = strict(rest, Set.of("email", "password"));
+            result = signup.signupWithEmail(in.get("email"), in.get("password"), agreed);
+        } else {
+            Map<String, String> in = strict(rest, Set.of("loginId", "email", "password"));
+            result = signup.signup(in.get("loginId"), in.get("email"), in.get("password"), agreed);
+        }
+        return switch (result) {
             case DevAiSignupService.ConsentRequired ignored -> error(HttpStatus.BAD_REQUEST, "SIGNUP_CONSENT_REQUIRED");
             case DevAiSignupService.TermsChanged ignored -> error(HttpStatus.CONFLICT, "TERMS_CHANGED");
             case DevAiSignupService.Unavailable ignored -> signupClosed();
             case DevAiSignupService.Created ignored -> response(HttpStatus.CREATED, Map.of("status", "verification_required"));
+            // 표식 원문이 나가는 곳은 이 응답 한 곳뿐이다. 새 가입과 중복 가입의 모양이 같다.
+            case DevAiSignupService.EmailSignupAccepted accepted -> response(HttpStatus.CREATED,
+                    Map.of("status", "verification_required", "signupMarker", accepted.signupMarker()));
             case DevAiSignupService.InvalidInput ignored -> error(HttpStatus.BAD_REQUEST, "INVALID_REQUEST");
             // 이메일·로그인 ID가 이미 있어도 새 가입과 같은 응답이다(계정 존재를 드러내지 않는다). 겹침은 이메일 안내로만 전달한다.
             case DevAiSignupService.Conflict ignored -> response(HttpStatus.CREATED, Map.of("status", "verification_required"));
