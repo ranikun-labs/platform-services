@@ -104,9 +104,31 @@ val lambdaZip by tasks.registering(Zip::class) {
     into("lib") {
         from(configurations.named("lambdaRuntimeClasspath"))
     }
+    // 같은 입력이면 같은 바이트가 나오게 한다. 파일 시각을 보존하면 빌드 때마다 SHA-256이 달라진다(RPL-633).
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+    dirPermissions { unix(493) } // 0755
+    filePermissions { unix(420) } // 0644
 }
-// LambdaZipMailTemplateTest opens the built zip.
+// lambdaZip에 든 프로젝트 jar(identity, document-hub 등)도 같은 입력이면 같은 바이트가 되어야 zip 해시가 재현된다.
+rootProject.subprojects {
+    tasks.withType<Jar>().configureEach {
+        isPreserveFileTimestamps = false
+        isReproducibleFileOrder = true
+    }
+}
+// LambdaZipMailTemplateTest opens the built zip. LambdaZipReproducibleTest checks the zip layout set above.
+// 파일 시각 보존이나 순서 고정이 빠지면 이 검사가 실패한다(시험 실행 전에 막는다).
+val lambdaZipSettingsCheck by tasks.registering {
+    doLast {
+        val zip = lambdaZip.get()
+        check(!zip.isPreserveFileTimestamps && zip.isReproducibleFileOrder) {
+            "lambdaZip must not preserve file times and must keep a fixed file order (RPL-633)"
+        }
+    }
+}
 lambdaTestTask {
+    dependsOn(lambdaZipSettingsCheck)
     inputs.files(lambdaZip)
     val zipPath = lambdaZip.flatMap { it.archiveFile }.map { it.asFile.path }
     jvmArgumentProviders.add(CommandLineArgumentProvider { listOf("-Dplatform.lambda.zip=${zipPath.get()}") })
