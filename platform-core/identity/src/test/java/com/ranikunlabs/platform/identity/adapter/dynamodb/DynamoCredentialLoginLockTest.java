@@ -54,6 +54,28 @@ class DynamoCredentialLoginLockTest {
                 "loginId", s("alice"), "passwordHash", s(hash)));
     }
 
+    /** 아이디와 이메일 실패가 한 계정 카운터에 합쳐지고, 상한에서 멈춘다(RPL-673). 잠금 중에는 어느 쪽으로도 늘지 않는다. */
+    @Test
+    void idAndEmailFailuresShareOneCounterAndStopAtTen() {
+        var keyer = new com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer(keys(SHARED_KEY));
+        var withEmail = new DynamoCredentialAdapter(db, IDENTITY, encoder, clock, 10, 900, keys(SHARED_KEY), keyer);
+        db.putRaw(IDENTITY, Map.of("pk", s("EMAIL#" + keyer.indexKey("alice@example.com")), "sk", s("OWNER"),
+                "accountId", s(account.toString()), "verifiedAt", AttributeValue.builder().n(Long.toString(T0)).build()));
+        db.putRaw(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("PROFILE"), "primaryEmail", s("alice@example.com")));
+        for (int i = 0; i < 5; i++) {
+            assertThatThrownBy(() -> withEmail.verify("alice", "wrong-password-1")).isExactlyInstanceOf(InvalidCredentialsException.class);
+            assertThatThrownBy(() -> withEmail.verifyEmail("alice@example.com", "wrong-password-1"))
+                    .isExactlyInstanceOf(InvalidCredentialsException.class);
+        }
+        assertThat(failureCount()).isEqualTo("10");
+        for (int i = 0; i < 3; i++) {
+            assertThatThrownBy(() -> withEmail.verify("alice", "wrong-password-1")).isExactlyInstanceOf(InvalidCredentialsException.class);
+            assertThatThrownBy(() -> withEmail.verifyEmail("alice@example.com", "wrong-password-1"))
+                    .isExactlyInstanceOf(InvalidCredentialsException.class);
+        }
+        assertThat(failureCount()).as("잠금 중에는 어느 경로로도 늘지 않는다").isEqualTo("10");
+    }
+
     @Test
     void correctLoginResetsTheConsecutiveFailureCount() {
         wrongTimes(9);

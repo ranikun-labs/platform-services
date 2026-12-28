@@ -156,7 +156,7 @@ public class DynamoCredentialAdapter implements CredentialPort {
     /**
      * 이메일 로그인(RPL-673). 이메일 소유 행(EMAIL#, OWNER)을 찾고, verifiedAt이 있고 계정의 현재 이메일과 같을 때만
      * 그 계정의 비밀번호 행과 비교한다. 자격 비교는 계정 ID 기준이며, 실패 카운터는 아이디 로그인과 같은 계정 행을 쓴다.
-     * 찾지 못한 경우에도 같은 3회 읽기와 같은 더미 비교를 한다. 실패는 모두 같은 예외다.
+     * 찾지 못한 경우에도 같은 횟수의 저장소 읽기와 같은 더미 비교를 한다. 실패는 모두 같은 예외다.
      */
     @Override
     public AuthenticatedIdentity verifyEmail(String normalizedEmail, String password) throws InvalidCredentialsException {

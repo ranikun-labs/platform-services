@@ -124,6 +124,10 @@ class DevAiDynamoLocalIntegrationTest {
 
     /** 시험마다 새 컨텍스트와 시계를 쓴다. 사용자 이름은 시험이 고유하게 정한다(테이블은 공유). */
     private static void withServices(Body body) {
+        withServices(body, false);
+    }
+
+    private static void withServices(Body body, boolean emailLogin) {
         MutableClock clock = new MutableClock(Instant.now());
         byte[] signing = SecureTokenGenerator.bytes(48);
         byte[] email = SecureTokenGenerator.bytes(48);
@@ -159,7 +163,8 @@ class DevAiDynamoLocalIntegrationTest {
                         "platform.identity.dev-ai-auth.pending-window-seconds=86400",
                         "platform.identity.dev-ai-auth.code-ttl-seconds=600",
                         "platform.identity.dev-ai-auth.max-attempts=3",
-                        "platform.identity.dev-ai-auth.resend-cooldown-seconds=1")
+                        "platform.identity.dev-ai-auth.resend-cooldown-seconds=1",
+                        "PLATFORM_IDENTITY_DEVAIAUTH_EMAILLOGIN_ENABLED=" + emailLogin)
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     try {
@@ -176,6 +181,53 @@ class DevAiDynamoLocalIntegrationTest {
 
     private static String unique(String prefix) {
         return prefix + "." + UUID.randomUUID().toString().substring(0, 8);
+    }
+
+    /** 가입·인증을 끝낸 계정을 만든다(이메일 로그인 시험용). */
+    private static String verifiedAccount(DevAiAuthServices services, String loginId, String email) {
+        assertThat(services.signup().signup(loginId, email, "correct-horse", DevMailboxes.AGREED)).isInstanceOf(DevAiSignupService.Created.class);
+        assertThat(services.verification().request(loginId)).isEqualTo(RequestResult.ACCEPTED);
+        assertThat(services.verification().confirm(loginId, DevMailboxes.of(services).peek(email).orElseThrow()))
+                .isEqualTo(ConfirmOutcome.CONFIRMED);
+        return loginId;
+    }
+
+    @Test
+    void emailLoginSucceedsOnTheRealEngine() {
+        withServices((services, clock) -> {
+            String loginId = unique("mail");
+            String email = loginId + "@example.com";
+            verifiedAccount(services, loginId, email);
+            assertThat(services.session().login(email, "correct-horse")).isInstanceOf(LoginSuccess.class);
+        }, true);
+    }
+
+    @Test
+    void emailWrongPasswordIsRefusedOnTheRealEngine() {
+        withServices((services, clock) -> {
+            String loginId = unique("mailwrong");
+            String email = loginId + "@example.com";
+            verifiedAccount(services, loginId, email);
+            assertThat(services.session().login(email, "wrong-password"))
+                    .isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
+        }, true);
+    }
+
+    @Test
+    void mixedIdAndEmailFailuresLockTheAccountOnTheRealEngine() {
+        withServices((services, clock) -> {
+            String loginId = unique("mixlock");
+            String email = loginId + "@example.com";
+            verifiedAccount(services, loginId, email);
+            for (int i = 0; i < 5; i++) {
+                assertThat(services.session().login(loginId, "wrong-password")).isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
+                assertThat(services.session().login(email, "wrong-password")).isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
+            }
+            UUID account = accountOf(loginId);
+            assertThat(item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("LOGINFAIL"))).get("failCount").n()).isEqualTo("10");
+            assertThat(services.session().login(email, "correct-horse")).isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
+            assertThat(services.session().login(loginId, "correct-horse")).isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
+        }, true);
     }
 
     @Test

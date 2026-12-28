@@ -124,6 +124,8 @@ public class DevAiAuthConfiguration {
     ) {
         properties.requireCompleteWhenEnabled();
         accountStatus.requireCompleteWhenEnabled();
+        // 이메일 로그인 스위치가 적용된 값을 기동 로그 한 줄로 남긴다(켜짐·꺼짐만, 이메일이나 설정 비밀은 쓰지 않는다).
+        LOG.info("dev-ai email login applied: {}", emailLoginEnabled ? "on" : "off");
         if (properties.signupEnabled()) {
             requireSignupNoticeUsable(properties.verificationMinResponseMillis());
         }
