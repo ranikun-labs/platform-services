@@ -15,6 +15,7 @@ import com.ranikunlabs.platform.identity.application.port.devai.RefreshFamilySto
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshMaterial;
 import com.ranikunlabs.platform.identity.application.port.devai.RefreshTokenLifetime;
 import com.ranikunlabs.platform.identity.application.port.devai.SessionOpening;
+import com.ranikunlabs.platform.identity.core.DevAiEmail;
 import com.ranikunlabs.platform.identity.core.DevAiLoginId;
 import com.ranikunlabs.platform.identity.core.LoginEvidence;
 import com.ranikunlabs.platform.identity.core.MaskedEmail;
@@ -94,11 +95,22 @@ public class DevAiSessionService {
     private final DevAiAccountDirectory directory;
     private final Clock clock;
     private final ResponseTimeFloor loginFailureFloor;
+    /** 이메일 로그인(RPL-673) 기능 스위치. 꺼져 있으면 '@'가 든 입력은 지금과 같이 400이다. */
+    private final boolean emailLoginEnabled;
 
     /** @param loginFailureFloor 비밀번호 로그인 실패(LoginUnauthenticated)에만 쓰는 최소 응답 시간. 성공은 늦추지 않는다. */
     public DevAiSessionService(
             CredentialPort credentials, DevAiEntitlementService entitlement, RefreshFamilyPort families,
             DevAiAccessTokenPort accessTokens, DevAiAccountDirectory directory, Clock clock, ResponseTimeFloor loginFailureFloor) {
+        this(credentials, entitlement, families, accessTokens, directory, clock, loginFailureFloor, false);
+    }
+
+    /** @param emailLoginEnabled 이메일 로그인 기능 스위치(RPL-673). false면 이메일 입력을 400으로 거부한다. */
+    public DevAiSessionService(
+            CredentialPort credentials, DevAiEntitlementService entitlement, RefreshFamilyPort families,
+            DevAiAccessTokenPort accessTokens, DevAiAccountDirectory directory, Clock clock, ResponseTimeFloor loginFailureFloor,
+            boolean emailLoginEnabled) {
+        this.emailLoginEnabled = emailLoginEnabled;
         this.directory = Objects.requireNonNull(directory);
         this.credentials = Objects.requireNonNull(credentials);
         this.entitlement = Objects.requireNonNull(entitlement);
@@ -118,12 +130,16 @@ public class DevAiSessionService {
 
     /** @param interactionUid 이 로그인을 시작하게 한 연결 요청(형식 검증을 끝낸 값). 일반 로그인은 null. 판정과 응답에는 영향이 없다. */
     public LoginResult login(String loginId, String password, String interactionUid) {
-        Optional<String> normalized = DevAiLoginId.normalize(loginId);
+        // '@'가 있으면 이메일 로그인이다. 아이디 규칙에는 '@'가 없어 두 입력은 겹치지 않는다.
+        boolean byEmail = loginId != null && loginId.indexOf('@') >= 0;
+        Optional<String> normalized = byEmail
+                ? (emailLoginEnabled ? DevAiEmail.normalize(loginId) : Optional.empty())
+                : DevAiLoginId.normalize(loginId);
         if (normalized.isEmpty() || password == null) {
             return new LoginInvalidInput();
         }
         long start = loginFailureFloor.begin();
-        LoginResult result = passwordLogin(normalized.get(), password, interactionUid);
+        LoginResult result = passwordLogin(normalized.get(), password, interactionUid, byEmail);
         if (result instanceof LoginUnauthenticated) {
             // 이유와 식별자는 남기지 않는다. 실패 로그는 여기 한 곳뿐이다.
             LOG.warn("Identity login failed");
@@ -132,10 +148,10 @@ public class DevAiSessionService {
         return result;
     }
 
-    private LoginResult passwordLogin(String loginId, String password, String interactionUid) {
+    private LoginResult passwordLogin(String loginId, String password, String interactionUid, boolean byEmail) {
         AuthenticatedIdentity identity;
         try {
-            identity = credentials.verify(loginId, password);
+            identity = byEmail ? credentials.verifyEmail(loginId, password) : credentials.verify(loginId, password);
         } catch (InvalidCredentialsException invalid) {
             // 자격 판정과 같은 조회를 한 번 한다. 처리량과 저장소 장애 때의 응답(503)을 맞춘다.
             return entitlement.ensureGranted(UUID.randomUUID()) == DevAiEntitlementService.Result.UNAVAILABLE

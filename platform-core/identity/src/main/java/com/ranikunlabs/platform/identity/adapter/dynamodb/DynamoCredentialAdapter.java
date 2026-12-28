@@ -4,6 +4,7 @@ import com.ranikunlabs.platform.identity.application.port.AuthenticatedIdentity;
 import com.ranikunlabs.platform.identity.application.port.CredentialPort;
 import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
 import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyProvider;
+import com.ranikunlabs.platform.identity.application.port.devai.EmailIndexKeyer;
 import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.support.SecureTokenGenerator;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -71,6 +72,8 @@ public class DynamoCredentialAdapter implements CredentialPort {
     private final long lockoutSeconds;
     /** 없는 로그인 ID 카운터 키의 출처(이메일 인덱스 HMAC 키). 없으면 생성자가 거부한다(fail-closed). */
     private final EmailIndexKeyProvider anonymousKeys;
+    /** 이메일 로그인의 EMAIL# 키 출처. null이면 이메일 로그인은 모두 거부한다. */
+    private final EmailIndexKeyer emailIndex;
 
     /**
      * @param encoder 운영에서는 cost 10 BCrypt를 넣는다. 더미 해시도 같은 encoder로 만들어 비용을 맞춘다.
@@ -81,6 +84,16 @@ public class DynamoCredentialAdapter implements CredentialPort {
     public DynamoCredentialAdapter(DynamoDbClient dynamo, String identityTable, PasswordEncoder encoder,
                                    Clock clock, int failureLimit, long lockoutSeconds,
                                    EmailIndexKeyProvider anonymousKeys) {
+        this(dynamo, identityTable, encoder, clock, failureLimit, lockoutSeconds, anonymousKeys, null);
+    }
+
+    /**
+     * @param emailIndex 이메일 소유 행(EMAIL#) 키의 출처. null이면 이메일 로그인({@link #verifyEmail})을 모두 거부한다(RPL-673).
+     */
+    public DynamoCredentialAdapter(DynamoDbClient dynamo, String identityTable, PasswordEncoder encoder,
+                                   Clock clock, int failureLimit, long lockoutSeconds,
+                                   EmailIndexKeyProvider anonymousKeys, EmailIndexKeyer emailIndex) {
+        this.emailIndex = emailIndex;
         this.dynamo = Objects.requireNonNull(dynamo);
         this.anonymousKeys = Objects.requireNonNull(anonymousKeys, "anonymous counter key source is required");
         this.identityTable = Objects.requireNonNull(identityTable);
@@ -137,6 +150,43 @@ public class DynamoCredentialAdapter implements CredentialPort {
             return new AuthenticatedIdentity(candidate, loginId, numberOrZero(credential, VERSION));
         }
         // 여기서는 기록하지 않는다. 실패 로그는 Use Case가 이유 구분 없이 한 곳에서 남긴다(RPL-627).
+        throw new InvalidCredentialsException();
+    }
+
+    /**
+     * 이메일 로그인(RPL-673). 이메일 소유 행(EMAIL#, OWNER)을 찾고, verifiedAt이 있고 계정의 현재 이메일과 같을 때만
+     * 그 계정의 비밀번호 행과 비교한다. 자격 비교는 계정 ID 기준이며, 실패 카운터는 아이디 로그인과 같은 계정 행을 쓴다.
+     * 찾지 못한 경우에도 같은 3회 읽기와 같은 더미 비교를 한다. 실패는 모두 같은 예외다.
+     */
+    @Override
+    public AuthenticatedIdentity verifyEmail(String normalizedEmail, String password) throws InvalidCredentialsException {
+        if (emailIndex == null || normalizedEmail == null || normalizedEmail.isEmpty()
+                || password == null || password.isEmpty() || password.getBytes(StandardCharsets.UTF_8).length > MAX_PASSWORD_BYTES) {
+            throw new InvalidCredentialsException();
+        }
+        Map<String, AttributeValue> owner = getItem("EMAIL#" + emailIndex.indexKey(normalizedEmail), "OWNER");
+        boolean owned = owner.containsKey("verifiedAt") && owner.get("accountId") != null;
+        UUID candidate = owned ? parseAccountId(owner) : null;
+        UUID target = owned ? candidate : DUMMY_ACCOUNT;
+        Map<String, AttributeValue> profile = getItem("ACCT#" + target, "PROFILE");
+        Map<String, AttributeValue> credential = getItem("ACCT#" + target, CREDENTIAL_SK);
+        // 키는 계정 존재 여부와 무관하게 항상 읽는다(아이디 로그인과 같은 규칙).
+        String anonymousPk = ANON_FAILURE_PREFIX + anonymousId(normalizedEmail);
+        boolean matched = owned && normalizedEmail.equals(optionalString(profile, "primaryEmail"))
+                && !credential.isEmpty() && optionalString(credential, "passwordHash") != null;
+        String hash = matched ? requiredString(credential, "passwordHash") : dummyHash;
+        // 로그인 조건을 모두 만족한 이메일만 계정 카운터를 쓴다. 나머지(없는 이메일, 인증 전, Google 전용)는 이메일별 익명 카운터다.
+        String counterPk = matched ? "ACCT#" + candidate : anonymousPk;
+        long now = clock.instant().getEpochSecond();
+
+        if (!reserve(counterPk, now)) {
+            encoder.matches(password, dummyHash);
+            throw new InvalidCredentialsException();
+        }
+        boolean passwordOk = encoder.matches(password, hash);
+        if (matched && passwordOk) {
+            return new AuthenticatedIdentity(candidate, optionalString(credential, "loginId"), numberOrZero(credential, VERSION));
+        }
         throw new InvalidCredentialsException();
     }
 
