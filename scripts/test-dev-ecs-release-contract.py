@@ -183,6 +183,15 @@ def main():
     pr_paths = pr_ci[True]["pull_request"].get("paths", [])
     for required_path in ("scripts/dev_release_status.py", "scripts/test-dev-release-status.py"):
         check(required_path in pr_paths, f"PR CI path filter must include {required_path}")
+    # RPL-633: the account re-delete tool after restore (PR 230) and its test run inside the account-erasure-tool job.
+    # If their paths are missing from the filter, a change to only those files never starts that job.
+    for required_path in ("scripts/dev_ai_account_restore_redelete.py",
+                          "scripts/test-dev-ai-account-restore-redelete.py"):
+        check(required_path in pr_paths, f"PR CI path filter must include {required_path}")
+    # Every dev AI account / restore tool or test under scripts/ must be in the filter, present now or added later.
+    for tool_path in sorted(list((ROOT / "scripts").glob("dev_ai_*.py")) + list((ROOT / "scripts").glob("test-dev-ai-*.py"))):
+        relative = tool_path.relative_to(ROOT).as_posix()
+        check(relative in pr_paths, f"PR CI path filter must include {relative}")
 
     if failures:
         for message in failures:
