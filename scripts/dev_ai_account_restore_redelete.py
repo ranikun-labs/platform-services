@@ -202,8 +202,8 @@ def read_marks(client, old):
     marks, start = [], {}
     names = {"#p": "pk", "#k": "sk", "#t": "type", "#v": "schemaVersion"}
     while True:
-        page = client.scan(TableName=old, ConsistentRead=True, ProjectionExpression="#p, #k, #t, #v",
-                           ExpressionAttributeNames=names, **start)
+        page = client.scan(TableName=old, ConsistentRead=True, Select="SPECIFIC_ATTRIBUTES",
+                           ProjectionExpression="#p, #k, #t, #v", ExpressionAttributeNames=names, **start)
         for item in page.get("Items", []):
             if nv(item, "schemaVersion") != tool.HUB_SCHEMA_VERSION:
                 raise tool.Stop("DOCUMENT_HUB_UNKNOWN_ROWS", tool.REFUSED)
@@ -330,7 +330,8 @@ def recount(client, table, acct):
              "#u": "usedBytes", "#g": "categoryCount", "#s": "status", "#v": "version"}
     while True:
         page = client.query(TableName=table, ConsistentRead=True, KeyConditionExpression="#p = :p",
-                            ProjectionExpression="#p, #k, #t, #z, #c, #d, #u, #g, #s, #v", ExpressionAttributeNames=names,
+                            Select="SPECIFIC_ATTRIBUTES", ProjectionExpression="#p, #k, #t, #z, #c, #d, #u, #g, #s, #v",
+                            ExpressionAttributeNames=names,
                             ExpressionAttributeValues={":p": S("ACCT#" + acct)}, **start)
         rows.extend(page.get("Items", []))
         if "LastEvaluatedKey" not in page:
@@ -361,8 +362,8 @@ def closed_outside_ledger(client, table, ledger_accounts):
     start = {}
     names = {"#p": "pk", "#k": "sk", "#s": "status"}
     while True:
-        page = client.scan(TableName=table, ConsistentRead=True, ProjectionExpression="#p, #k, #s",
-                           ExpressionAttributeNames=names, **start)
+        page = client.scan(TableName=table, ConsistentRead=True, Select="SPECIFIC_ATTRIBUTES",
+                           ProjectionExpression="#p, #k, #s", ExpressionAttributeNames=names, **start)
         for item in page.get("Items", []):
             if sv(item, "sk") == "USAGE" and sv(item, "status") == "CLOSED":
                 owner = ACCT_RE.fullmatch(sv(item, "pk") or "")
@@ -410,8 +411,8 @@ def digest(client, table, skip_accounts, skip_docs):
     hasher, count, start = hashlib.sha256(), 0, {}
     names = {"#p": "pk", "#k": "sk", "#t": "type", "#v": "version", "#c": "contentVersion"}
     while True:
-        page = client.scan(TableName=table, ConsistentRead=True, ProjectionExpression="#p, #k, #t, #v, #c",
-                           ExpressionAttributeNames=names, **start)
+        page = client.scan(TableName=table, ConsistentRead=True, Select="SPECIFIC_ATTRIBUTES",
+                           ProjectionExpression="#p, #k, #t, #v, #c", ExpressionAttributeNames=names, **start)
         for item in page.get("Items", []):
             if sv(item, "type") not in ("DOC", "BODY"):
                 continue
