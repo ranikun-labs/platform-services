@@ -9,7 +9,8 @@
 
 - 핸들러: `com.ranikunlabs.platform.executionunit.documenthub.DocumentHubLambdaHandler::handleRequest`
 - 런타임: java21, API Gateway 프록시 이벤트(웹)와 MCP 서버의 직접 호출(AI)을 함께 받는다.
-- 문서 허브만 들어 있다. Identity, Shared AI, 앱 본체는 들어 있지 않다.
+- ZIP 파일은 공용이다. Identity, Shared AI, 앱 본체의 jar가 같은 파일 안에 들어 있다(`platform-core/app:lambdaZip`).
+- 이 함수가 실행하는 구성만 문서 허브다. `lambda-document-hub` 프로필이 문서 허브 빈만 올린다. 다른 실행 단위는 이 함수에서 기동하지 않는다.
 
 ## 배포 시 전제 (배포 전에 맞출 것)
 
