@@ -1812,6 +1812,45 @@ class ErasureTest(unittest.TestCase):
         self.assertLessEqual(set(re.findall(r'_SK = "([A-Z]+)"', source)), {
             "PROFILE", "REVOKE", "LOGINFAIL", "EMAILCODE", "TOKEN", *tool.EMAIL_COUNTERS, *tool.SHORT_LIVED_ACCOUNT_ROWS})
 
+    def test_cleanup_stopped_midway_is_recorded_as_interrupted_not_finished(self):
+        """정리 중 멈추면 완료로 적지 않는다(M3). 제한 기다림 상한을 넘긴 것을 시뮬레이션한다."""
+        old = NOW - 2 * tool.CLEANUP_GRACE_SECONDS
+        for i in range(2):
+            self.put("oauth", {"pk": f"LoginInteraction#stop-{i}", "cid": "c", "expiresAt": old})
+        confirm = self.run_tool(None, "cleanup", *BASE)[1][0]["confirm"]
+        run = ["cleanup", *BASE, "--ticket", TICKET, "--ledger", str(self.ledger), "--approval", APPROVAL,
+               "--execute", "--confirm", confirm]
+        real_run = tool.ThrottleWait.run
+
+        def fail_deletes(waiter, operation, arguments, transact=False):
+            if operation.__name__ == "delete_item":
+                raise tool.Stop("THROTTLE_LIMIT_REACHED", tool.LEFTOVER)
+            return real_run(waiter, operation, arguments, transact)
+        with mock.patch.object(tool.ThrottleWait, "run", fail_deletes):
+            code, _ = self.run_tool(None, *run)
+        steps = [entry["step"] for entry in self.entries()]
+        self.assertEqual(code, tool.LEFTOVER)
+        self.assertIn("cleanup_interrupted", steps)
+        self.assertNotIn("cleanup_finished", steps)
+
+    def test_plan_expiring_during_the_check_stops_before_the_first_write(self):
+        """확인하는 사이 계획이 만료되면 첫 기록 전에 멈춘다(n1)."""
+        me = self.add(Person("me"))
+        plan = self.make_plan(me)
+        good = self.execute_args(plan)
+        before = self.dump()
+        now = [NOW]
+        real_check = tool.require_unchanged
+
+        def expire_after_check(plan_arg, hasher, found):
+            real_check(plan_arg, hasher, found)
+            now[0] = plan_arg["expiresAt"] + 1
+        with mock.patch.object(tool.time, "time", lambda: now[0]), \
+                mock.patch.object(tool, "require_unchanged", expire_after_check):
+            code, lines = self.run_tool(me, *good)
+        self.assertEqual((code, lines[-1].get("stopped")), (tool.REFUSED, "PLAN_EXPIRED"), lines)
+        self.assertEqual(self.dump(), before)
+
 
 class ThrottleBase:
     """실제 DynamoDB 없이 성공한 호출만 센다."""
@@ -1858,6 +1897,37 @@ def client_error(code, operation, reasons=None):
 
 
 THROTTLE = "ThrottlingException"
+
+
+class IdempotentTransactions:
+    """거래 번호를 받으면 같은 번호의 거래는 한 번만 반영한다. 번호 없이 보내면 매번 새로 적용을 시도한다.
+    계정 행이 없으면 조건 실패로 답한다."""
+
+    def __init__(self):
+        self.rows, self.applied, self.sends = {"row"}, set(), []
+
+    def transact_write_items(self, **arguments):
+        token = arguments.get("ClientRequestToken")
+        self.sends.append(token)
+        if token is not None and token in self.applied:
+            return {}
+        if "row" not in self.rows:
+            raise client_error("TransactionCanceledException", "TransactWriteItems", [{"Code": "ConditionalCheckFailed"}])
+        self.rows.discard("row")
+        if token is not None:
+            self.applied.add(token)
+        return {}
+
+
+class ApplyThenThrottle(IdempotentTransactions):
+    """첫 전송은 반영된 뒤 제한 오류로 답한다. 응답을 잃고 마지막 재시도도 제한에 걸린 상황이다."""
+
+    def transact_write_items(self, **arguments):
+        first = not self.sends
+        result = super().transact_write_items(**arguments)
+        if first:
+            raise client_error(THROTTLE, "TransactWriteItems")
+        return result
 
 
 class ThrottleTest(unittest.TestCase):
@@ -1909,6 +1979,50 @@ class ThrottleTest(unittest.TestCase):
                 with self.assertRaises(tool.ClientError):
                     client.delete_item(TableName="t", Key={})
                 self.assertEqual(sleeps, [])
+
+    def test_unset_reasons_are_ignored_when_deciding_to_wait(self):
+        """제한에 걸리지 않은 항목의 사유(None)는 빼고 본다(M2)."""
+        for reasons in ([{"Code": None}, {"Code": "ThrottlingError"}],
+                        [{"Code": "ProvisionedThroughputExceeded"}, {"Code": None}]):
+            with self.subTest(reasons=reasons):
+                errors = [client_error("TransactionCanceledException", "TransactWriteItems", reasons)] * 2
+                client, sleeps, _ = self.wait_client("transact_write_items", errors)
+                client.transact_write_items(TransactItems=[])
+                self.assertEqual(len(sleeps), 2)
+
+    def test_conflicts_mixed_with_throttling_are_not_waited_out(self):
+        reasons = [{"Code": None}, {"Code": "ThrottlingError"}, {"Code": "TransactionConflict"}]
+        client, sleeps, _ = self.wait_client(
+            "transact_write_items", [client_error("TransactionCanceledException", "TransactWriteItems", reasons)])
+        with self.assertRaises(tool.ClientError):
+            client.transact_write_items(TransactItems=[])
+        self.assertEqual(sleeps, [])
+
+    def test_the_first_applied_transaction_is_not_applied_again_after_a_throttled_resend(self):
+        """첫 전송이 반영된 뒤 마지막 응답이 제한 오류여도 재전송은 같은 번호를 써서 조건 실패가 되지 않는다(M1)."""
+        base = ApplyThenThrottle()
+        sleeps = []
+        client = tool.WaitingClient(base, tool.ThrottleWait(sleep=sleeps.append, random_value=lambda: 1.0))
+        client.transact_write_items(TransactItems=[])
+        self.assertEqual(len(base.sends), 2)
+        self.assertIsNotNone(base.sends[0])
+        self.assertEqual(base.sends[0], base.sends[1])
+        self.assertEqual((base.rows, len(sleeps)), (set(), 1))
+
+    def test_resends_stop_before_the_token_expires_and_say_the_result_is_unknown(self):
+        """번호는 10분만 유효하다. 첫 전송 뒤 8분을 넘기기 전에 끊고 결과를 모른다고 적는다(M1)."""
+        clock, sleeps = [0.0], []
+
+        def sleep(delay):
+            clock[0] += delay
+            sleeps.append(delay)
+        waiter = tool.ThrottleWait(sleep=sleep, random_value=lambda: 1.0, clock=lambda: clock[0])
+        client = tool.WaitingClient(FlakyClient(ThrottleBase(), "transact_write_items",
+                                                [client_error(THROTTLE, "TransactWriteItems")] * 100000), waiter)
+        with self.assertRaises(tool.Stop) as raised:
+            client.transact_write_items(TransactItems=[])
+        self.assertEqual((raised.exception.code, raised.exception.exit_code), ("WRITE_RESULT_UNKNOWN", tool.LEFTOVER))
+        self.assertLessEqual(clock[0], tool.TOKEN_SAFE_SECONDS)
 
 
 if __name__ == "__main__":

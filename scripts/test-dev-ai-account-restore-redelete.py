@@ -875,8 +875,9 @@ class RedeleteTest(unittest.TestCase):
         body = re.search(r"deletionMarker\(AccountId.*?\n    \}", items, re.S)[0]
         names = constants(items)
         expected = {"pk", "sk", "type", "schemaVersion", *(names[n] for n in re.findall(r"item\.put\((\w+),", body))}
-        row = redelete.mark_put(NEW, str(uuid.uuid4()), str(uuid.uuid4()), NOW)["Put"]["Item"]
+        row = redelete.mark_put(NEW, str(uuid.uuid4()), str(uuid.uuid4()))["Put"]["Item"]
         self.assertEqual(set(row), expected)
+        self.assertLessEqual(abs(int(row["deletedAt"]["N"]) // 1000 - int(time.time())), 5)  # 40일은 표시를 쓰는 시각부터 센다
         self.assertIn("Type.DEL)", body)
         self.assertIn(f"DELETION_MARKER_RETENTION = Duration.ofDays({redelete.MARK_DAYS});", items)
         self.assertEqual(int(row["ttl"]["N"]) - int(row["deletedAt"]["N"]) // 1000, redelete.MARK_DAYS * DAY)
