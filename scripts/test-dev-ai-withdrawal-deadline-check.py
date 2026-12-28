@@ -228,6 +228,7 @@ class DeadlineTest(unittest.TestCase):
         for arguments in status_scan:
             self.assertEqual(set(arguments["ExpressionAttributeNames"].values()), {"accountId", "accountStatus", "withdrawnAt"})
             self.assertIn("ProjectionExpression", arguments)
+            self.assertEqual(arguments.get("Select"), "SPECIFIC_ATTRIBUTES")
             self.assertTrue(arguments["ConsistentRead"])
         self.assertTrue(status_scan)
 
