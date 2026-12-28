@@ -261,7 +261,7 @@ def require_open(usage):
 def redelete_items(table, acct, doc, document, now_s):
     """허브의 deleteDocument와 같은 거래(항목, 조건, 증감). 본문이 없는 깨진 문서도 지우도록 본문에는 조건이 없다."""
     size, cat, version = nv(document, "sizeBytes"), sv(document, "categoryId"), nv(document, "version")
-    if size is None or version is None or not cat:
+    if size is None or size < 0 or version is None or not cat:  # 크기가 없거나 음수면 사용량을 망가뜨리므로 멈춘다
         raise tool.Stop("DOCUMENT_ROW_UNREADABLE", tool.REFUSED)
     return [
         {"Update": {"TableName": table, "Key": key(acct, "USAGE"),
@@ -333,7 +333,7 @@ def recount(client, table, acct):
         require_open(usage)
     elif any(sv(r, "sk").startswith(("DOC#", "BODY#", "CAT#", "CATNAME#")) for r in rows):
         raise tool.Stop("USAGE_MISSING", tool.REFUSED)
-    if any(nv(d, "sizeBytes") is None for d in docs):
+    if any(nv(d, "sizeBytes") is None or nv(d, "sizeBytes") < 0 for d in docs):
         raise tool.Stop("DOCUMENT_ROW_UNREADABLE", tool.REFUSED)
     per_cat = Counter(sv(d, "categoryId") for d in docs)
     cat_counts = {sv(c, "sk")[4:]: per_cat.get(sv(c, "sk")[4:], 0) for c in cats}
@@ -343,6 +343,24 @@ def recount(client, table, acct):
     stored = {name: nv(usage, name) if usage is not None else 0 for name in actual}
     stored_cats = {sv(c, "sk")[4:]: nv(c, "documentCount") for c in cats}
     return {"actual": actual, "cats": cat_counts, "stored": stored, "stored_cats": stored_cats}
+
+
+def closed_outside_ledger(client, table, ledger_accounts):
+    """대장에 없는 닫힌 계정이 새 표에 있으면 멈춘다. 표 전체를 강한 일관 읽기로 끝까지 읽는다(복원 전용 역할).
+    계정 번호와 행 내용은 출력하지 않는다. 닫힌 계정을 조용히 건너뛰지 않는다(§10.3 갈래 A)."""
+    start = {}
+    names = {"#p": "pk", "#k": "sk", "#s": "status"}
+    while True:
+        page = client.scan(TableName=table, ConsistentRead=True, ProjectionExpression="#p, #k, #s",
+                           ExpressionAttributeNames=names, **start)
+        for item in page.get("Items", []):
+            if sv(item, "sk") == "USAGE" and sv(item, "status") == "CLOSED":
+                owner = ACCT_RE.fullmatch(sv(item, "pk") or "")
+                if not owner or owner.group("acct") not in ledger_accounts:
+                    raise tool.Stop("CLOSED_ACCOUNT_NOT_IN_LEDGER", tool.REFUSED)
+        if "LastEvaluatedKey" not in page:
+            return
+        start = {"ExclusiveStartKey": page["LastEvaluatedKey"]}
 
 
 def clean(view):
@@ -404,8 +422,8 @@ class RunLedger:
     def __init__(self, stream, run_id):
         self.stream, self.run_id = stream, run_id
 
-    def write(self, step, counts, result="OK"):
-        line = {"run": self.run_id, "step": step, "counts": counts, "result": result, "at": int(time.time())}
+    def write(self, step, counts, result="OK", **extra):
+        line = {"run": self.run_id, "step": step, "counts": counts, "result": result, "at": int(time.time()), **extra}
         try:
             self.stream.write(json.dumps(line, sort_keys=True) + "\n")
             self.stream.flush()
@@ -469,10 +487,12 @@ def run(target, args, now=None):
 def redelete(target, args, accounts, book, now):
     client, old, status_table = target.client, target.tables["hub"], target.tables["status"]
     checks = trust(client, old, args.restored_table, args.region, now)
-    modes, kept, review = classify(target, read_ledger(accounts))
+    last = read_ledger(accounts)
+    modes, kept, review = classify(target, last)
     if review:
         say(step="review", unverified_or_other=review, human_check="UNVERIFIED_ACCOUNTS_BY_HUMAN")
         raise tool.Stop("LEDGER_ENTRY_NEEDS_REVIEW", tool.REFUSED)
+    closed_outside_ledger(client, args.restored_table, set(last))  # 드라이런에서도 쓰기 전에 멈춘다
     # 대장에 있어도 지우지 않은 계정은 살아 있을 수 있다. 일반 계정처럼 표시가 가리키는 문서만 다시 지운다.
     kept_report = {"accounts": kept, "handling": "ACCOUNT_NOT_ERASED_MARKED_DOCUMENTS_ONLY"}
     marks = read_marks(client, old)
@@ -491,7 +511,8 @@ def redelete(target, args, accounts, book, now):
         raise tool.Stop("RESTORED_PITR_OR_TTL_OFF", tool.REFUSED)
     skip_docs = set(account_marks)
     before = digest(client, args.restored_table, set(modes), skip_docs)
-    book.write("start", {"accounts": len(modes), "marks": len(account_marks)})
+    book.write("start", {"accounts": len(modes), "marks": len(account_marks)}, ticket=args.ticket,
+               restored_table=args.restored_table)
     # 1) 대장 기준 탈퇴 계정 정리 (갈래 A 2번 가·나). 기존 삭제 도구 함수를 그대로 쓴다.
     target_new = tool.Target(client, {"hub": args.restored_table, "status": status_table}, target.aws_account, target.executor)
     for account, mode in modes.items():
@@ -533,8 +554,22 @@ def redelete(target, args, accounts, book, now):
     return tool.OK
 
 
+class QuietParser(argparse.ArgumentParser):
+    """인자 오류는 고정 코드와 옵션 이름만 낸다. argparse 원문에는 입력값이 그대로 들어가므로 쓰지 않는다."""
+
+    def error(self, message):
+        option = re.match(r"argument (--[a-z-]+):", message)
+        if message.startswith("the following arguments are required:"):
+            say(stopped="ARGUMENT_ERROR", reason="REQUIRED", options=sorted(re.findall(r"--[a-z-]+", message)))
+        elif option:
+            say(stopped="ARGUMENT_ERROR", reason="VALUE", options=[option.group(1)])
+        else:
+            say(stopped="ARGUMENT_ERROR", reason="UNRECOGNIZED")
+        sys.exit(tool.USAGE)
+
+
 def parser():
-    root = argparse.ArgumentParser(description="복원 문서 허브에서 탈퇴 계정 자료와 지운 문서를 다시 지운다(RPL-633). 기본은 점검만 한다.")
+    root = QuietParser(description="복원 문서 허브에서 탈퇴 계정 자료와 지운 문서를 다시 지운다(RPL-633). 기본은 점검만 한다.")
     root.add_argument("--region", required=True)
     root.add_argument("--old-table", required=True, help="신뢰된 허브 표 이름. 기존 삭제 도구가 기준과 대조한다.")
     root.add_argument("--restored-table", required=True, help="옛 표 이름 + '-restored-' + 구분자(소문자·숫자·하이픈 1~40자)")

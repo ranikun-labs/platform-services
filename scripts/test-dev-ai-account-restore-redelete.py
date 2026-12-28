@@ -818,6 +818,102 @@ class RedeleteTest(unittest.TestCase):
         self.assertIn(f"DELETION_MARKER_RETENTION = Duration.ofDays({redelete.MARK_DAYS});", items)
         self.assertEqual(int(row["ttl"]["N"]) - int(row["deletedAt"]["N"]) // 1000, redelete.MARK_DAYS * DAY)
 
+    # ----- 230 후속: 크기, 인자 오류, 40일 경계, 대장에 없는 닫힌 계정, 실행 대장 시작 줄 -----
+
+    def test_negative_or_missing_size_stops_and_writes_nothing(self):
+        for label, size in (("negative", -5), ("missing", None)):
+            with self.subTest(size=label):
+                self.setUp()
+                acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+                rows = self.acct_rows(acct, doc)
+                doc_row = next(r for r in rows if r["sk"] == "DOC#" + doc)
+                if size is None:
+                    del doc_row["sizeBytes"]
+                else:
+                    doc_row["sizeBytes"] = size
+                self.put(NEW, *rows)
+                self.put(OLD, self.mark(acct, doc))
+                before = self.rows(NEW)
+                self.assertEqual(self.stop_code(self.wrap(), self.argv(execute=True, confirm=self.confirm(1))),
+                                 "DOCUMENT_ROW_UNREADABLE")
+                self.assertEqual(self.rows(NEW), before)
+
+    def test_argument_errors_name_the_option_only_and_echo_no_value(self):
+        secret = "SECRET-VALUE-4242"
+        cases = [["--region", tool.REGION, "--ticket", secret], ["--mystery=" + secret], ["--region"]]
+        for argv in cases:
+            with self.subTest(argv=argv[:1]):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                        self.assertRaises(SystemExit) as raised:
+                    redelete.main(argv)
+                text = out.getvalue() + err.getvalue()
+                self.assertEqual(raised.exception.code, tool.USAGE)
+                self.assertNotIn(secret, text)
+                self.assertIn("ARGUMENT_ERROR", out.getvalue())
+
+    def test_forty_day_boundary_is_exact_and_later_is_refused_without_extension(self):
+        restored = NOW - 5 * DAY
+
+        def trust_at(now, restored_at=restored):
+            summary = {"SourceTableArn": self.old_arn, "RestoreInProgress": False,
+                       "RestoreDateTime": datetime.fromtimestamp(restored_at, tz=timezone.utc)}
+            return redelete.trust(self.wrap(summary=summary), OLD, NEW, self.region, now)
+
+        self.assertIn("restored_at", trust_at(restored + 40 * DAY - 1))
+        self.assertIn("restored_at", trust_at(restored + 40 * DAY))  # 정확히 40일은 허용
+        with self.assertRaises(tool.Stop) as raised:
+            trust_at(restored + 40 * DAY + 1)
+        self.assertEqual(raised.exception.code, "RESTORE_TOO_OLD_FOR_MARKS")
+        over = {"SourceTableArn": self.old_arn, "RestoreInProgress": False,
+                "RestoreDateTime": datetime.fromtimestamp(NOW - 41 * DAY, tz=timezone.utc)}
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        self.put(NEW, *self.acct_rows(acct, doc))
+        before = self.rows(NEW)
+        self.assertEqual(self.stop_code(self.wrap(summary=over), self.argv(execute=True, confirm=self.confirm(0))),
+                         "RESTORE_TOO_OLD_FOR_MARKS")
+        self.assertEqual(self.rows(NEW), before)
+
+    def test_closed_account_missing_from_the_ledger_stops_even_without_marks(self):
+        """닫힌 계정이 대장에 없으면 표시가 없어도 멈춘다. 드라이런도 쓰기 전에 멈춘다."""
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        self.put(NEW, *self.acct_rows(acct, doc, usage={"status": "CLOSED"}))
+        before = self.rows(NEW)
+        self.assertEqual(self.stop_code(self.wrap(), self.argv()), "CLOSED_ACCOUNT_NOT_IN_LEDGER")
+        self.assertEqual(self.stop_code(self.wrap(), self.argv(execute=True, confirm=self.confirm(0))),
+                         "CLOSED_ACCOUNT_NOT_IN_LEDGER")
+        self.assertEqual(self.rows(NEW), before)
+
+    def test_document_category_missing_stops_before_any_delete(self):
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        a = "ACCT#" + acct
+        self.put(NEW, {"pk": a, "sk": "USAGE", "type": "USAGE", "schemaVersion": 1, "status": "OPEN", "usedBytes": 10,
+                       "documentCount": 1, "categoryCount": 0},
+                 {"pk": a, "sk": "DOC#" + doc, "type": "DOC", "schemaVersion": 1, "categoryId": "c9", "sizeBytes": 10,
+                  "version": 1},
+                 {"pk": a, "sk": "BODY#" + doc, "type": "BODY", "schemaVersion": 1, "content": "본문", "version": 1})
+        self.put(OLD, self.mark(acct, doc))
+        before = self.rows(NEW)
+        self.assertEqual(self.stop_code(self.wrap(), self.argv(execute=True, confirm=self.confirm(1))),
+                         "DOCUMENT_CATEGORY_MISSING")
+        self.assertEqual(self.rows(NEW), before)
+
+    def test_run_ledger_start_line_has_ticket_and_restored_table_and_old_lines_survive(self):
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        self.put(NEW, *self.acct_rows(acct, doc))
+        self.put(OLD, self.mark(acct, doc))
+        old_line = json.dumps({"run": "old", "step": "start", "counts": {"accounts": 0, "marks": 0}, "result": "OK", "at": 1})
+        self.run_ledger.write_text(old_line + "\n", encoding="utf-8")
+        os.chmod(self.run_ledger, 0o600)
+        code, lines, _ = self.run_exec(1)
+        self.assertEqual(code, tool.OK, lines)
+        entries = [json.loads(line) for line in self.run_ledger.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(entries[0], json.loads(old_line))  # 옛 형식 줄은 그대로 남는다
+        start = next(e for e in entries[1:] if e["step"] == "start")
+        self.assertEqual((start["ticket"], start["restored_table"]), (TICKET, NEW))
+        self.assertTrue(any(e["step"] == "done" for e in entries))
+        self.assertNotIn(acct, self.run_ledger.read_text(encoding="utf-8"))
+
 
 HUB_SOURCE = Path(__file__).resolve().parent.parent / "platform-core/document-hub/src/main/java/com/ranikunlabs/platform/documenthub"
 

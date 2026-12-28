@@ -243,6 +243,11 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 | `DOCUMENT_HUB_UNKNOWN_ROWS` | 문서 허브에 모르는 종류의 행이 있다. 문서 허브는 하나도 지우지 않았다. 개발 세션에 알린다 |
 | `DOCUMENT_HUB_ROWS_REMAIN` | 지우는 동안 행이 계속 생겼다. 이미 발급된 웹 access가 만료되는 30분 뒤 `plan`부터 다시 한다 |
 | `DOCUMENT_HUB_NOT_CLOSED` | 닫은 표시가 사라졌다. 복원 중인지 확인하고 `plan`부터 다시 한다 |
+| `DOCUMENT_CATEGORY_MISSING` (복원 뒤 재삭제 도구) | 복원한 표에서 문서가 가리키는 카테고리 행이 없다. 도구는 카테고리 행을 만들지 않고, 자료를 지우기 전에 멈춘다. 자료는 그대로다. 개발 세션에 문서와 카테고리의 짝을 알린다 |
+| `DOCUMENT_ROW_UNREADABLE` (복원 뒤 재삭제 도구) | 문서의 크기나 버전이 없거나 음수다. 사용량을 망가뜨리므로 쓰기 전에 멈춘다 |
+| `CLOSED_ACCOUNT_NOT_IN_LEDGER` (복원 뒤 재삭제 도구) | 닫힌 계정이 계정 대장에 없다. 지움 표시가 없어도 멈춘다. 대장을 맞춘 뒤 다시 한다 |
+| `RESTORE_TOO_OLD_FOR_MARKS` (복원 뒤 재삭제 도구) | 복원 시점이 40일을 넘었다. 지움 표시가 이미 사라졌을 수 있어 도구는 기한을 자동으로 늘리지 않는다. Owner가 확인한 뒤에만 다시 한다 |
+| `ARGUMENT_ERROR` (종료 2, 도구 공통) | 인자 오류다. 출력에는 옵션 이름만 나오고 입력한 값은 나오지 않는다. 이름을 보고 고친다 |
 | `TOO_MANY_ROWS` | 한 트랜잭션에 담을 수 없다. 나누지 않고 사람이 확인한다 |
 | `MAIL_SUPPRESSION_NOT_CLEARED` | 수신 거부 목록을 정리하지 못했다. §4-1을 다시 한다. 아무것도 지우지 않았다 |
 | `WITHDRAWN_AT_MISMATCH` | 상태 행의 탈퇴 시각이 대장의 처음 값과 다르다. 어느 쪽도 고치지 말고 Owner에게 알린다 |
@@ -293,7 +298,7 @@ dev 대상 PR에서도 실행된다(`Test Dev AI account erasure tool`). 서비�
 
 도구: `scripts/dev_ai_withdrawal_deadline_check.py`(Python 3.11 이상, `boto3==1.40.0`). 읽기만 한다. 아무것도 지우거나 쓰지 않는다.
 
-**무엇을 확인하나.** 계정 상태 표를 끝까지 읽어 `WITHDRAWN` 계정을 찾는다. 계정마다 `withdrawnAt` 뒤 7일 안에 문서 허브 자료(글, 본문, 카테고리, 이름 기록, 중복 방지 기록, 요청 횟수, 지움 표시)가 0건이고 닫힘 표시(사용량 `CLOSED`)가 있는지 본다. 기준은 계약 §10.2 단계 1·2(닫힘 표시는 기한 안에 만든다)와 §10.2 7번(기한 초과는 `DOC_DELETE_OVERDUE`로 남긴다)이다.
+**무엇을 확인하나.** 계정 상태 표를 끝까지 읽어 `WITHDRAWN` 계정을 찾는다. 계정마다 `withdrawnAt` 뒤 7일 안에 문서 허브 자료(글, 본문, 카테고리, 이름 기록, 중복 방지 기록, 요청 횟수, 지움 표시)가 0건이고 닫힘 표시(사용량 `CLOSED`)가 있는지 본다. 기준은 계약 §10.2 단계 1·2(닫힘 표시는 기한 안에 `execute`가 만든다)와 §10.2 2번(기한 초과는 `DOC_DELETE_OVERDUE`로 남긴다)이다.
 
 | 분류 | 뜻 |
 |---|---|
@@ -354,7 +359,7 @@ python3 scripts/dev_ai_withdrawal_deadline_check.py
 |---|---|---|
 | 계정 상태 표 | `Scan`(강한 일관 읽기, 끝까지 페이지) | `ProjectionExpression`으로 `accountId`, `accountStatus`, `withdrawnAt`만 |
 | 문서 허브 표 | `DescribeTable`(키 구조 `pk` HASH, `sk` RANGE 확인), `Query`(강한 일관 읽기, 계정 파티션 `ACCT#<id>` 한 번, `RL#<id>#READ`·`WEB_WRITE`·`AI_CREATE`) | `pk`, `sk`, `type`, `schemaVersion`, `status` |
-| SSM 파라미터 | `GetParameter`(복호화 없음) | `/dev/platform/devai-grant/account-status-table` 한 개 |
+| SSM 파라미터 | `GetParameter`(복호화 없음, 시간 제한과 재시도 한도는 DynamoDB 호출과 같다. 남은 시간 확인을 거친다) | `/dev/platform/devai-grant/account-status-table` 한 개 |
 
 호출하는 DynamoDB API는 `Scan`, `Query`, `DescribeTable`뿐이다. 시험이 쓰기 API 호출 0회와 표 내용 불변을 확인한다.
 
@@ -366,7 +371,7 @@ python3 scripts/dev_ai_withdrawal_deadline_check.py
 - 상태 표를 읽는 동안 계정이 바뀌면 그 판정은 다음 날 확인에 맡긴다. 한 번의 실행은 한 시점의 읽기다.
 - 계정 수가 많아지면 전체 읽기 시간과 비용이 늘어난다.
 
-**넘겼을 때 할 일.** `OVERDUE` 계정은 §1-1 문서 허브 절차를 따른다. 본인 확인과 접수 번호를 먼저 하고, `plan`과 `execute`로 남은 자료와 닫힘 표시를 지운 뒤 0건을 확인한다. 이 확인 도구는 지우지 않는다. 기한 초과는 대장에 `DOC_DELETE_OVERDUE`로 남기고 Owner에게 알린다(계약 §10.2 2번). 실패를 완료로 바꾸지 않는다.
+**넘겼을 때 할 일.** `OVERDUE` 계정은 §1-1 문서 허브 절차를 따른다. 본인 확인과 접수 번호를 먼저 하고, `plan`과 `execute`로 남은 자료를 지우고 닫힘 표시를 만든 뒤 0건을 확인한다. 닫힘 표시는 손으로 지우지 않는다(지우는 것은 91일 뒤 `finish`뿐이다). 이 확인 도구는 지우지 않는다. 기한 초과는 대장에 `DOC_DELETE_OVERDUE`로 남기고 Owner에게 알린다(계약 §10.2 2번). 실패를 완료로 바꾸지 않는다.
 
 **시험.**
 

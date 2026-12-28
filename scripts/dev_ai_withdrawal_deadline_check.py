@@ -74,6 +74,18 @@ class Budget(Exception):
     """남은 시간이 부족하다. 확인이 끝나지 않은 것이다."""
 
 
+class BudgetedSsm:
+    """SSM 읽기 한 번도 남은 시간 확인을 거친다. 설정값 확인도 함수 전체 시간 안에서 끝나야 한다."""
+
+    def __init__(self, ssm, remaining_ms):
+        self._ssm, self._remaining_ms = ssm, remaining_ms
+
+    def get_parameter(self, **arguments):
+        if self._remaining_ms is not None and self._remaining_ms() < TIME_RESERVE_MS:
+            raise Budget()
+        return self._ssm.get_parameter(**arguments)
+
+
 class BudgetedClient:
     """읽기 API 세 개만 넘긴다. 쓰기 API는 이 래퍼를 통해 호출할 수 없다. 호출 앞마다 남은 시간을 본다."""
 
@@ -260,10 +272,18 @@ def publish(summary, timestamp_ms):
     print(json.dumps(body, sort_keys=True))
 
 
+def aws_config():
+    """모든 AWS 호출의 시간 제한과 재시도 한도. 한 번의 최악 시간은 WORST_CALL_MS다."""
+    return Config(retries={"mode": "standard", "max_attempts": CALL_RETRIES}, connect_timeout=CALL_CONNECT_SECONDS,
+                  read_timeout=CALL_READ_SECONDS, ignore_configured_endpoint_urls=True)
+
+
 def dynamo_client():
-    return boto3.client("dynamodb", region_name=REGION, config=Config(
-        retries={"mode": "standard", "max_attempts": CALL_RETRIES}, connect_timeout=CALL_CONNECT_SECONDS,
-        read_timeout=CALL_READ_SECONDS, ignore_configured_endpoint_urls=True))
+    return boto3.client("dynamodb", region_name=REGION, config=aws_config())
+
+
+def ssm_client():
+    return boto3.client("ssm", region_name=REGION, config=aws_config())
 
 
 def remaining_of(context):
@@ -272,36 +292,39 @@ def remaining_of(context):
 
 def run_from_environment(client, local, ssm, remaining_ms=None):
     reject_endpoint_override(os.environ)
-    status, hub = resolve_tables(os.environ, local, ssm)
+    try:
+        status, hub = resolve_tables(os.environ, local, BudgetedSsm(ssm, remaining_ms) if ssm is not None else None)
+    except Budget:
+        return finish(empty_summary(), "TIME_BUDGET_EXCEEDED")
     return run_check(client, status, hub, remaining_ms=remaining_ms)
 
 
-def main(argv=None, client=None):
+def main(argv=None, client=None, ssm=None, local=None):
+    """client, ssm, local은 시험용이다. 운영 실행은 셋 다 주지 않는다. local은 기본으로 client를 주입했는지 본다."""
     parser = argparse.ArgumentParser(description="탈퇴 계정의 문서 삭제 기한 확인(읽기만). 표 이름은 환경 변수로 받는다.")
     parser.parse_args(argv)  # 인자는 받지 않는다. 있으면 2로 끝난다.
     try:
-        # client를 주입하면 시험 실행이다. 그때만 로컬 이름을 허용한다. 운영 실행은 주입하지 않는다.
-        local = client is not None
-        ssm = None if local else boto3.client("ssm", region_name=REGION, config=Config(
-            connect_timeout=CALL_CONNECT_SECONDS, read_timeout=CALL_READ_SECONDS, ignore_configured_endpoint_urls=True))
+        local = client is not None if local is None else local
+        if ssm is None and not local:
+            ssm = ssm_client()
         summary = run_from_environment(client or dynamo_client(), local, ssm)
     except erase.Stop as stop:
         say(result=stop.code, exit_code=stop.exit_code)
         return stop.exit_code
-    except Exception:  # 예외 종류와 원문은 남기지 않는다
+    except Exception:  # 예외 종류와 원문은 남기지 않는다. SSM 실패도 여기서 확인 불가로 끝난다.
         say(result="CHECK_FAILED", exit_code=INCOMPLETE)
         return INCOMPLETE
     publish(summary, int(time.time() * 1000))
     return summary["exit_code"]
 
 
-def handler(event, context, client=None):
+def handler(event, context, client=None, ssm=None, local=None):
     """Lambda 진입점. event 내용은 읽지도 기록하지도 않는다. 확인이 끝나지 않으면 예외로 끝나 Lambda Errors에 잡힌다."""
     del event
     try:
-        local = client is not None
-        ssm = None if local else boto3.client("ssm", region_name=REGION, config=Config(
-            connect_timeout=CALL_CONNECT_SECONDS, read_timeout=CALL_READ_SECONDS, ignore_configured_endpoint_urls=True))
+        local = client is not None if local is None else local
+        if ssm is None and not local:
+            ssm = ssm_client()
         summary = run_from_environment(client or dynamo_client(), local, ssm, remaining_ms=remaining_of(context))
     except erase.Stop as stop:
         raise RuntimeError(stop.code) from None
