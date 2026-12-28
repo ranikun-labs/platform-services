@@ -326,9 +326,12 @@ class DeadlineTest(unittest.TestCase):
                 self.assertEqual(code, check.USAGE)
                 self.assertNotIn("bad name", text)
                 self.assertNotIn("x.example.test", text)
-        with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(io.StringIO()):
-            check.main(["--table", "x"], client=self.db)
-        self.assertEqual(raised.exception.code, 2)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = check.main(["--table", "x"], client=self.db)
+        self.assertEqual(code, check.USAGE)
+        self.assertIn("ARGUMENT_ERROR", out.getvalue())
+        self.assertNotIn("--table", out.getvalue() + err.getvalue())
 
     def test_time_budget_stops_and_never_reports_unchecked_as_done(self):
         for _ in range(3):
@@ -605,6 +608,15 @@ class DeadlineTest(unittest.TestCase):
             config = client.meta.config
             self.assertEqual((config.connect_timeout, config.read_timeout), (check.CALL_CONNECT_SECONDS, check.CALL_READ_SECONDS))
             self.assertEqual(config.retries.get("total_max_attempts"), check.CALL_RETRIES + 1)
+    def test_argument_error_names_the_option_only_and_echoes_no_value(self):
+        secret = "SECRET-VALUE-5151"
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = check.main([f"--mystery={secret}"], client=self.db)
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, check.USAGE)
+        self.assertIn("ARGUMENT_ERROR", out.getvalue())
+        self.assertNotIn(secret, text)
 
 if __name__ == "__main__":
     if not ENDPOINT:
