@@ -1815,4 +1815,12 @@ class ErasureTest(unittest.TestCase):
 if __name__ == "__main__":
     if not ENDPOINT:
         sys.exit("DYNAMODB_LOCAL_ENDPOINT가 필요하다. 시험은 DynamoDB Local에만 연결한다.")
-    unittest.main()
+    # CI는 이 파일만 실행한다. 복원 뒤 재삭제 도구의 시험도 같은 실행에 넣어, 그 시험이 실패하면 전체가 실패하게 한다.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "test_dev_ai_account_restore_redelete", ROOT / "scripts/test-dev-ai-account-restore-redelete.py")
+    restore_tests = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(restore_tests)
+    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ErasureTest),
+                                unittest.defaultTestLoader.loadTestsFromTestCase(restore_tests.RedeleteTest)])
+    sys.exit(0 if unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful() else 1)
