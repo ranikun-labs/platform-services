@@ -12,6 +12,7 @@ import com.ranikunlabs.platform.documenthub.application.SearchService;
 import com.ranikunlabs.platform.documenthub.application.UsageService;
 import com.ranikunlabs.platform.documenthub.application.port.DocumentHubStore;
 import com.ranikunlabs.platform.documenthub.application.port.IdGenerator;
+import com.ranikunlabs.platform.documenthub.application.port.PausedWritesStore;
 import com.ranikunlabs.platform.documenthub.application.port.RequestLimiter;
 import java.time.Clock;
 import java.time.Duration;
@@ -88,9 +89,11 @@ public class DocumentHubExecutionUnitConfiguration {
         return UUID::randomUUID;
     }
 
+    /** 쓰기가 중단되면 DynamoDB에 닿기 전에 거부하는 감싸개를 씌운다. 웹과 AI 진입이 같은 저장소를 쓰므로 둘 다 막힌다. */
     @Bean
     DocumentHubStore documentHubStore(DynamoDbClient dynamo, DocumentHubUnitSettings settings) {
-        return new DynamoDocumentHubStore(dynamo, settings.table());
+        DocumentHubStore store = new DynamoDocumentHubStore(dynamo, settings.table());
+        return settings.writesPaused() ? new PausedWritesStore(store) : store;
     }
 
     @Bean

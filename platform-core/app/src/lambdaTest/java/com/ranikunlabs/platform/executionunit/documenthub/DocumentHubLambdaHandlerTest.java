@@ -43,6 +43,7 @@ class DocumentHubLambdaHandlerTest {
         System.setProperty("PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_DAY", "500");
         System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE", "10");
         System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY", "100");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_WRITES", "enabled");
     }
 
     @Test

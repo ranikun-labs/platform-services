@@ -18,5 +18,7 @@ public enum DocumentHubErrorCode {
     CATEGORY_LIMIT_REACHED,
     DOCUMENT_LIMIT_REACHED,
     STORAGE_QUOTA_EXCEEDED,
-    TEMPORARILY_UNAVAILABLE
+    TEMPORARILY_UNAVAILABLE,
+    /** 운영 설정으로 쓰기가 일시 중단됐다. 읽기는 정상이다. 재시도 시각은 알리지 않는다. */
+    WRITES_PAUSED
 }

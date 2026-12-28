@@ -20,9 +20,10 @@ import org.springframework.core.env.Environment;
  * @param allowedOrigins 웹 CORS 허용 출처. 정확히 일치하는 주소만 허용하고 비어 있으면 어떤 출처도 허용하지 않는다.
  * @param limits 저장 한도. 문서당 크기는 계정 용량을 넘을 수 없다.
  * @param requestLimits 요청 횟수 한도. 하루 한도는 분당 한도보다 작을 수 없다.
+ * @param writesPaused 쓰기 일시 중단 여부. {@code enabled}면 false, {@code paused}면 true다.
  */
 record DocumentHubUnitSettings(String table, String identityFunctionName, List<String> allowedOrigins,
-                               DocumentHubLimits limits, RequestLimits requestLimits) {
+                               DocumentHubLimits limits, RequestLimits requestLimits, boolean writesPaused) {
 
     static final String TABLE_ENV = "PLATFORM_DOCUMENT_HUB_TABLE";
     static final String IDENTITY_ALIAS_ARN_ENV = "PLATFORM_DOCUMENT_HUB_IDENTITY_ALIAS_ARN";
@@ -41,6 +42,10 @@ record DocumentHubUnitSettings(String table, String identityFunctionName, List<S
     static final String WEB_WRITES_PER_DAY_ENV = "PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_DAY";
     static final String AI_CREATES_PER_MINUTE_ENV = "PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE";
     static final String AI_CREATES_PER_DAY_ENV = "PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY";
+    static final String WRITES_ENV = "PLATFORM_DOCUMENT_HUB_WRITES";
+    static final String WRITES_PROPERTY = "platform.document-hub.writes";
+    static final String WRITES_ENABLED = "enabled";
+    static final String WRITES_PAUSED = "paused";
 
     static final String MAX_STORAGE_BYTES_PROPERTY = "platform.document-hub.limits.max-storage-bytes";
     static final String MAX_CATEGORIES_PROPERTY = "platform.document-hub.limits.max-categories";
@@ -77,7 +82,20 @@ record DocumentHubUnitSettings(String table, String identityFunctionName, List<S
             throw invalid(IDENTITY_ALIAS_ARN_ENV);
         }
         return new DocumentHubUnitSettings(table, aliasMatch.group(1), origins(environment),
-                limits(environment), requestLimits(environment));
+                limits(environment), requestLimits(environment), writesPaused(environment));
+    }
+
+    /** 정확히 enabled 또는 paused만 받는다. 대소문자가 다르거나 다른 값이면 기동을 멈춘다. */
+    private static boolean writesPaused(Environment environment) {
+        String raw = environment.getProperty(WRITES_PROPERTY, "");
+        if (raw.isEmpty()) {
+            throw missing(WRITES_ENV);
+        }
+        return switch (raw) {
+            case WRITES_ENABLED -> false;
+            case WRITES_PAUSED -> true;
+            default -> throw invalid(WRITES_ENV);
+        };
     }
 
     /** 허용 출처 하나가 정확한 주소인지 본다. 와일드카드와 경로는 형식에서 거부된다. */

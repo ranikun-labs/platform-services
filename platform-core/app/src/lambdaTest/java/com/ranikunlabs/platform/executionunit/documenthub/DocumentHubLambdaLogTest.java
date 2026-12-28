@@ -51,6 +51,7 @@ class DocumentHubLambdaLogTest {
         System.setProperty("PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_DAY", "500");
         System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE", "10");
         System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY", "100");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_WRITES", "enabled");
         // 핸들러 첫 초기화(Spring 문맥 시작) 때 Boot가 로그 설정을 다시 잡아, 시험 중에 붙인 수집기가 떨어진다.
         // 수집기를 붙이기 전에 미리 초기화해 두어야 로그 시험이 실제로 로그를 본다.
         Class.forName("com.ranikunlabs.platform.executionunit.documenthub.DocumentHubLambdaHandler");

@@ -28,7 +28,31 @@ class DocumentHubUnitSettingsTest {
             Map.entry(DocumentHubUnitSettings.WEB_WRITES_PER_MINUTE_PROPERTY, "20"),
             Map.entry(DocumentHubUnitSettings.WEB_WRITES_PER_DAY_PROPERTY, "500"),
             Map.entry(DocumentHubUnitSettings.AI_CREATES_PER_MINUTE_PROPERTY, "10"),
-            Map.entry(DocumentHubUnitSettings.AI_CREATES_PER_DAY_PROPERTY, "100"));
+            Map.entry(DocumentHubUnitSettings.AI_CREATES_PER_DAY_PROPERTY, "100"),
+            Map.entry(DocumentHubUnitSettings.WRITES_PROPERTY, "enabled"));
+
+    /** 쓰기 중단 설정. 값이 없거나 정해진 두 값이 아니면 이름만 알리며 멈춘다. */
+    @Test
+    void writesAcceptsOnlyEnabledOrPausedExactly() {
+        var paused = new java.util.HashMap<>(LIMIT_PROPERTIES);
+        paused.put(DocumentHubUnitSettings.WRITES_PROPERTY, "paused");
+        assertThat(DocumentHubUnitSettings.from(env(paused)).writesPaused()).isTrue();
+
+        var enabled = new java.util.HashMap<>(LIMIT_PROPERTIES);
+        enabled.put(DocumentHubUnitSettings.WRITES_PROPERTY, "enabled");
+        assertThat(DocumentHubUnitSettings.from(env(enabled)).writesPaused()).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "Paused", "PAUSED", "Enabled", " paused", "paused ", "on", "true", "off"})
+    void aMissingOrOtherWritesValueFailsStartupAndNamesOnlyTheVariable(String raw) {
+        var properties = new java.util.HashMap<>(LIMIT_PROPERTIES);
+        properties.put(DocumentHubUnitSettings.WRITES_PROPERTY, raw);
+        assertThatThrownBy(() -> DocumentHubUnitSettings.from(env(properties)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("PLATFORM_DOCUMENT_HUB_WRITES")
+                .hasMessageNotContaining("PAUSED");
+    }
 
     private static final Map<String, String> ENV_OF_PROPERTY = Map.ofEntries(
             Map.entry(DocumentHubUnitSettings.MAX_STORAGE_BYTES_PROPERTY,
