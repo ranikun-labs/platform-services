@@ -196,7 +196,7 @@ class DynamoRequestLimiterIntegrationTest {
 
     @Test
     void defaultsMatchTheContract() {
-        assertThat(RequestLimits.DEFAULT).isEqualTo(new RequestLimits(60, 20, 500, 10, 100));
+        assertThat(RequestLimits.APPROVED_CEILING).isEqualTo(new RequestLimits(60, 20, 500, 10, 100));
         assertThatThrownBy(() -> new RequestLimits(60, 20, 0, 10, 100)).isInstanceOf(IllegalArgumentException.class);
     }
 

@@ -30,6 +30,15 @@
 |---|---|---|
 | `PLATFORM_DOCUMENT_HUB_TABLE` | 필수 | 문서 허브 DynamoDB 표 이름. 횟수 제한 항목도 같은 표에 있다 |
 | `PLATFORM_DOCUMENT_HUB_IDENTITY_ALIAS_ARN` | 필수 | Identity 함수의 `document-hub` 별칭 ARN. 별칭이 다르면 기동이 멈춘다 |
+| `PLATFORM_DOCUMENT_HUB_MAX_STORAGE_BYTES` | 필수 | 계정 전체 용량(바이트). 1~10485760 |
+| `PLATFORM_DOCUMENT_HUB_MAX_CATEGORIES` | 필수 | 계정 카테고리 최대 개수. 1~30 |
+| `PLATFORM_DOCUMENT_HUB_MAX_DOCUMENTS` | 필수 | 계정 문서 최대 개수. 1~200 |
+| `PLATFORM_DOCUMENT_HUB_MAX_CONTENT_BYTES` | 필수 | 문서당 본문 바이트. 1~102400, 계정 용량 이하 |
+| `PLATFORM_DOCUMENT_HUB_READS_PER_MINUTE` | 필수 | 계정별 읽기 분당 횟수. 1~60 |
+| `PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_MINUTE` | 필수 | 웹 쓰기 분당 횟수. 1~20 |
+| `PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_DAY` | 필수 | 웹 쓰기 하루 횟수. 1~500, 분당 값 이상 |
+| `PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE` | 필수 | MCP 생성 분당 횟수. 1~10 |
+| `PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY` | 필수 | MCP 생성 하루 횟수. 1~100, 분당 값 이상 |
 | `PLATFORM_DOCUMENT_HUB_CORS_ALLOWED_ORIGINS` | 선택 | 웹 허용 출처를 쉼표로 나눈 목록. 정확한 주소만 받는다. 비우면 어떤 출처도 허용하지 않는다 |
 
 - 비밀값은 환경 변수에 넣지 않는다. 이 실행 단위는 비밀값을 읽지 않는다.

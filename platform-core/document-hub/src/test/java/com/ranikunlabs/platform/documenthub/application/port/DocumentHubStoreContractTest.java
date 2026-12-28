@@ -51,7 +51,7 @@ import static org.assertj.core.api.Assertions.catchThrowableOfType;
 public abstract class DocumentHubStoreContractTest {
 
     private static final Instant NOW = Instant.parse("2026-01-02T03:04:05.678Z");
-    private static final DocumentHubLimits LIMITS = DocumentHubLimits.DEFAULT;
+    private static final DocumentHubLimits LIMITS = DocumentHubLimits.APPROVED_CEILING;
 
     private final AccountId account = new AccountId(UUID.randomUUID());
 

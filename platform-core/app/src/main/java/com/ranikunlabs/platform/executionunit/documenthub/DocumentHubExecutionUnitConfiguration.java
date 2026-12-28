@@ -13,8 +13,6 @@ import com.ranikunlabs.platform.documenthub.application.UsageService;
 import com.ranikunlabs.platform.documenthub.application.port.DocumentHubStore;
 import com.ranikunlabs.platform.documenthub.application.port.IdGenerator;
 import com.ranikunlabs.platform.documenthub.application.port.RequestLimiter;
-import com.ranikunlabs.platform.documenthub.domain.DocumentHubLimits;
-import com.ranikunlabs.platform.documenthub.domain.RequestLimits;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.UUID;
@@ -97,7 +95,7 @@ public class DocumentHubExecutionUnitConfiguration {
 
     @Bean
     RequestLimiter documentHubRequestLimiter(DynamoDbClient dynamo, DocumentHubUnitSettings settings, Clock clock) {
-        return new DynamoRequestLimiter(dynamo, settings.table(), RequestLimits.DEFAULT, clock);
+        return new DynamoRequestLimiter(dynamo, settings.table(), settings.requestLimits(), clock);
     }
 
     /** 생성 시점에는 연결하지 않는다. 첫 확인 때 클라이언트를 쓴다(SnapStart). */
@@ -107,13 +105,15 @@ public class DocumentHubExecutionUnitConfiguration {
     }
 
     @Bean
-    CategoryService documentHubCategoryService(DocumentHubStore store, IdGenerator ids, Clock clock) {
-        return new CategoryService(store, ids, clock, DocumentHubLimits.DEFAULT);
+    CategoryService documentHubCategoryService(DocumentHubStore store, IdGenerator ids, Clock clock,
+                                               DocumentHubUnitSettings settings) {
+        return new CategoryService(store, ids, clock, settings.limits());
     }
 
     @Bean
-    DocumentService documentHubDocumentService(DocumentHubStore store, IdGenerator ids, Clock clock) {
-        return new DocumentService(store, ids, clock, DocumentHubLimits.DEFAULT);
+    DocumentService documentHubDocumentService(DocumentHubStore store, IdGenerator ids, Clock clock,
+                                               DocumentHubUnitSettings settings) {
+        return new DocumentService(store, ids, clock, settings.limits());
     }
 
     @Bean
@@ -122,8 +122,8 @@ public class DocumentHubExecutionUnitConfiguration {
     }
 
     @Bean
-    UsageService documentHubUsageService(DocumentHubStore store) {
-        return new UsageService(store, DocumentHubLimits.DEFAULT);
+    UsageService documentHubUsageService(DocumentHubStore store, DocumentHubUnitSettings settings) {
+        return new UsageService(store, settings.limits());
     }
 
     @Bean

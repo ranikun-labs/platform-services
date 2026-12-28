@@ -6,7 +6,7 @@ import java.util.List;
 public record RequestLimits(int readsPerMinute, int webWritesPerMinute, int webWritesPerDay, int aiCreatesPerMinute,
                             int aiCreatesPerDay) {
 
-    public static final RequestLimits DEFAULT = new RequestLimits(60, 20, 500, 10, 100);
+    public static final RequestLimits APPROVED_CEILING = new RequestLimits(60, 20, 500, 10, 100);
 
     public RequestLimits {
         if (readsPerMinute < 1 || webWritesPerMinute < 1 || webWritesPerDay < 1 || aiCreatesPerMinute < 1

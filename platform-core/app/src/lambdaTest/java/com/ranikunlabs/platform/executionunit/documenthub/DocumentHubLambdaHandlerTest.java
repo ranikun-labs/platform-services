@@ -34,6 +34,15 @@ class DocumentHubLambdaHandlerTest {
         System.setProperty("PLATFORM_DOCUMENT_HUB_TABLE", "test-document-hub");
         System.setProperty("PLATFORM_DOCUMENT_HUB_IDENTITY_ALIAS_ARN",
                 "arn:aws:lambda:ap-northeast-2:123456789012:function:test-identity:document-hub");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_MAX_STORAGE_BYTES", "10485760");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_MAX_CATEGORIES", "30");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_MAX_DOCUMENTS", "200");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_MAX_CONTENT_BYTES", "102400");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_READS_PER_MINUTE", "60");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_MINUTE", "20");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_DAY", "500");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE", "10");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY", "100");
     }
 
     @Test
