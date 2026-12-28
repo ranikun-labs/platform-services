@@ -145,7 +145,7 @@ The account status settings from `identity-lambda-runner.md` (`PLATFORM_IDENTITY
 | `secretsmanager:GetSecretValue` | the two secret ARNs only | Lazy fetch of the signing and email keys (the fetcher is still a skeleton) |
 | `ses:SendEmail` | the verified sender identity ARN only | Only when sender is `ses` (platform-infra #103) |
 
-No `dynamodb:DeleteItem` is needed: consent tokens, refresh tokens and Google signup pendings are consumed with a conditional `UpdateItem`.
+No `dynamodb:DeleteItem` is needed: consent tokens, refresh tokens, Google signup pendings and email signup markers are consumed with a conditional `UpdateItem`.
 
 ## CORS decision
 

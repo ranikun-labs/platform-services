@@ -118,6 +118,13 @@ class Person:
         ] + [{"pk": f"AccessToken#{sha(name + str(i))}", "model": "AccessToken", **me, "grantId": self.grant,
               "payload": {**me, "pad": "x" * 2000}} for i in range(tokens)]
 
+    def signed_up_with_email(self):
+        """서버가 아이디를 만든 가입(RPL-673)의 행으로 바꾼다. 인증 전에는 해시와 만료 시각이 있고, 인증 뒤에는 ttl만 남는다."""
+        next(row for row in self.identity if row["pk"].startswith("LOGIN#"))["serverIssued"] = True
+        values = {"ttl": NOW} if self.verified else {"markerHash": sha("marker" + self.login), "expiresAt": OLD + DAY}
+        self.identity.append({"pk": "ACCT#" + self.id, "sk": "SIGNUPMARKER", **values})
+        return self
+
     def erasable(self):
         """부록 N.2에서 W4와 W5-1에 지우는 행. 도구의 분류표를 쓰지 않고 시험이 따로 정한 기대값이다."""
         return [row for row in self.identity if row["sk"] in ("OWNER", "REVOKE", "GRANT") or row["pk"].startswith("ACCT#")]
@@ -326,6 +333,33 @@ class ErasureTest(unittest.TestCase):
         self.assertEqual((code, lines[0]["account_status_row"], lines[1]["account_status"]), (tool.OK, 1, None), lines)
         self.assert_erased(me, before)
         self.assert_no_personal_data(me)
+
+    def test_erases_the_signup_marker_with_the_signup_rows(self):
+        """아이디 없는 가입의 표식과 서버 생성 표시가 있는 아이디 잠금도 가입 정보와 같은 거래로 지운다(RPL-673)."""
+        for verified in (True, False):
+            with self.subTest(verified=verified):
+                self.setUp()
+                me = self.add(Person("me", verified=verified).signed_up_with_email())
+                before = self.dump()
+                code, lines = self.run_tool(me, *self.execute_args(self.make_plan(me)))
+                self.assertEqual((code, lines[0]["erased"]["signup_marker"], self.left(lines[1])), (tool.OK, 1, 0), lines)
+                self.assert_erased(me, before)
+                self.assertNotIn(sha("marker" + me.login), self.output)
+
+    def test_cleanup_erases_an_old_email_signup_and_keeps_a_verified_one(self):
+        old = self.add(Person("old", verified=False).signed_up_with_email())
+        self.add(Person("active", state="ACTIVE", access="GRANTED").signed_up_with_email())
+        before = self.dump()
+        confirm = self.run_tool(None, *self.cleanup_args())[1][0]["confirm"]
+        code, lines = self.run_tool(None, *self.cleanup_args(confirm))
+        self.assertEqual(code, tool.OK, lines)
+        self.assert_erased(old, before)
+
+    def test_signup_marker_changed_after_plan_stops(self):
+        me = self.add(Person("me", verified=False).signed_up_with_email())
+        plan = self.make_plan(me)
+        self.put("identity", {**me.identity[-1], "markerHash": sha("changed")})
+        self.refuses(me, tool.CHANGED, "ROWS_CHANGED_SINCE_PLAN", self.execute_args(plan))
 
     def test_connection_records_and_later_stage_rows_are_kept_and_counted(self):
         me = self.add(Person("me", tokens=2))
@@ -1810,7 +1844,7 @@ class ErasureTest(unittest.TestCase):
             # 계정 번호가 없고 ttl로 만료되는 행. 이 도구는 지우지 않는다.
             "RL#", "CONSENT#", "OAUTHSTATE#", "LOGINFAIL-ANON#", "MAILLIMIT#", "DAY#"})
         self.assertLessEqual(set(re.findall(r'_SK = "([A-Z]+)"', source)), {
-            "PROFILE", "REVOKE", "LOGINFAIL", "EMAILCODE", "TOKEN", *tool.EMAIL_COUNTERS, *tool.SHORT_LIVED_ACCOUNT_ROWS})
+            "PROFILE", "REVOKE", "LOGINFAIL", "EMAILCODE", "SIGNUPMARKER", "TOKEN", *tool.EMAIL_COUNTERS, *tool.SHORT_LIVED_ACCOUNT_ROWS})
 
     def test_cleanup_stopped_midway_is_recorded_as_interrupted_not_finished(self):
         """정리 중 멈추면 완료로 적지 않는다(M3). 제한 기다림 상한을 넘긴 것을 시뮬레이션한다."""
