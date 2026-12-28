@@ -119,7 +119,7 @@ class DynamoCredentialEmailLoginTest {
         assertRefusedOnceByBcrypt("pending@example.com", PASSWORD);
     }
 
-    /** 4. 이메일 입력이 없는 경우도 같은 3회 읽기와 1회 비교를 한다(예외 종류는 같다). */
+    /** 4. 찾지 못한 이메일도 찾은 이메일과 같은 횟수의 저장소 읽기를 한다(예외 종류는 같다). */
     @Test
     void unknownEmailReadsTheSameNumberOfRowsAsAKnownOne() {
         int[] reads = {0};

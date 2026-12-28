@@ -96,6 +96,15 @@ class DevAiLoginFailureUniformityTest {
     }
 
     private void with(Body body) {
+        run(body, false);
+    }
+
+    /** 이메일 로그인 스위치를 켠 상태(RPL-673). 응답·시간·로그 비교는 아이디 로그인과 같은 기준이다. */
+    private void withEmailLogin(Body body) {
+        run(body, true);
+    }
+
+    private void run(Body body, boolean emailLogin) {
         DynamoDbClient client = client();
         LazySecretKeyProvider.SecretFetcher fetcher = id -> {
             if (signingKeyFails && DevAiAuthFlowTest.SIGNING_SECRET.equals(id)) {
@@ -112,6 +121,7 @@ class DevAiLoginFailureUniformityTest {
                 .withBean(LazySecretKeyProvider.SecretFetcher.class, () -> fetcher)
                 .withPropertyValues(DevAiAuthFlowTest.BASE)
                 .withPropertyValues("platform.identity.dev-ai-auth.ip-rate-limit.enabled=false")
+                .withPropertyValues("PLATFORM_IDENTITY_DEVAIAUTH_EMAILLOGIN_ENABLED=" + emailLogin)
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     MockMvc mvc = MockMvcBuilders.webAppContextSetup((WebApplicationContext) context.getSourceApplicationContext())
@@ -345,6 +355,81 @@ class DevAiLoginFailureUniformityTest {
                     expected = expected == null ? lines : expected;
                     assertThat(lines).as(group.getKey()).hasSize(1).isEqualTo(expected);
                     assertThat(lines.get(0)).endsWith("Identity login failed");
+                }
+            } finally {
+                root.detachAppender(logs);
+            }
+        });
+    }
+
+    /** 이메일 로그인 군(RPL-673). failureGroups로 만든 계정을 이메일로 다시 쓰고, 찾지 못한 이메일과 Google 전용을 더한다. */
+    private Map<String, String[]> emailGroups(DevAiAuthServices services) {
+        failureGroups(services);
+        env.signupAndVerify(services, "good.dev", "good@example.com");
+        env.signupAndVerify(services, "google.dev", "google@example.com");
+        env.db.remove(IDENTITY, Map.of("pk", s("ACCT#" + env.accountOf("google.dev")), "sk", s("CRED#PASSWORD")));
+        Map<String, String[]> groups = new LinkedHashMap<>();
+        groups.put("unknown", new String[] {"nobody@example.com", PASSWORD});
+        groups.put("wrong", new String[] {"wrong@example.com", "wrong-password"});
+        groups.put("unverified", new String[] {"pending@example.com", PASSWORD});
+        groups.put("google-only", new String[] {"google@example.com", PASSWORD});
+        groups.put("revoked", new String[] {"revoked@example.com", PASSWORD});
+        groups.put("suspended", new String[] {"suspended@example.com", PASSWORD});
+        groups.put("closing", new String[] {"closing@example.com", PASSWORD});
+        return groups;
+    }
+
+    @Test
+    void emailFailuresHaveTheSameResponseTimeAndBodyAsIdFailures() {
+        withEmailLogin((services, mvc) -> {
+            Map<String, String[]> groups = emailGroups(services);
+            Seen expected = login(mvc, "wrong.dev", "wrong-password");
+            assertCommonFailure(expected);
+            for (var group : groups.entrySet()) {
+                long start = env.timing.now;
+                assertThat(login(mvc, group.getValue()[0], group.getValue()[1])).as(group.getKey()).isEqualTo(expected);
+                assertThat(env.timing.now - start).as(group.getKey()).isEqualTo(FLOOR_NANOS);
+            }
+            Seen ok = login(mvc, "good@example.com", PASSWORD);
+            assertThat(ok.status()).isEqualTo(200);
+            assertThat(ok.body()).contains("accessToken");
+        });
+    }
+
+    @Test
+    void emailLoginOutagesGiveTheSame503AsIdLogin() {
+        withEmailLogin((services, mvc) -> {
+            Map<String, String[]> groups = emailGroups(services);
+            statusReadsFail = true;
+            assertSame503(mvc, groups);
+        });
+    }
+
+    @Test
+    void emailLoginWithoutSigningKeyGivesTheSame503() {
+        Map<String, String[]> groups = new LinkedHashMap<>();
+        withEmailLogin((services, mvc) -> groups.putAll(emailGroups(services)));
+        signingKeyFails = true;
+        withEmailLogin((services, mvc) -> assertSame503(mvc, groups));
+    }
+
+    @Test
+    void emailFailuresLeaveOnlyTheSameLogLineWithoutEmailOrPassword() {
+        withEmailLogin((services, mvc) -> {
+            Map<String, String[]> groups = emailGroups(services);
+            Logger root = (Logger) LoggerFactory.getLogger("com.ranikunlabs");
+            ListAppender<ILoggingEvent> logs = new ListAppender<>();
+            logs.start();
+            root.addAppender(logs);
+            try {
+                for (var group : groups.entrySet()) {
+                    logs.list.clear();
+                    login(mvc, group.getValue()[0], group.getValue()[1]);
+                    List<String> lines = logs.list.stream()
+                            .map(e -> e.getLevel() + " " + e.getLoggerName() + " " + e.getFormattedMessage()).toList();
+                    assertThat(lines).as(group.getKey()).hasSize(1);
+                    assertThat(lines.get(0)).as(group.getKey()).endsWith("Identity login failed")
+                            .doesNotContain("@", "example.com", PASSWORD, "wrong-password");
                 }
             } finally {
                 root.detachAppender(logs);
