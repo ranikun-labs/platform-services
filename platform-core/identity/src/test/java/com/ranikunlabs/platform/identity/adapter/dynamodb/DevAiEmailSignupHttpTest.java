@@ -15,6 +15,8 @@ import com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor;
 import com.ranikunlabs.platform.identity.core.DevAiSignupMarker;
 import jakarta.servlet.Filter;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
@@ -124,6 +126,15 @@ class DevAiEmailSignupHttpTest {
             Seen seen = signup(email, password);
             assertThat(seen.status()).isEqualTo(201);
             return JsonPath.read(seen.body(), "$.signupMarker");
+        }
+
+        void signupWithLoginId(String loginId, String email, String password) throws Exception {
+            assertThat(send(DevAiAuthController.SIGNUP, "{\"loginId\":\"" + loginId + "\",\"email\":\"" + email + "\",\"password\":\""
+                    + password + "\"" + CONSENT).status()).isEqualTo(201);
+        }
+
+        Seen login(String id, String password) throws Exception {
+            return send(DevAiAuthController.LOGIN, "{\"loginId\":\"" + id + "\",\"password\":\"" + password + "\"}");
         }
 
         Seen request(String email, String marker) throws Exception {
@@ -439,6 +450,82 @@ class DevAiEmailSignupHttpTest {
             unreadable = null;
             assertThat(http.confirm(EMAIL, marker, code).status()).isEqualTo(200);
         });
+    }
+
+    // ---- 이메일 로그인 ----------------------------------------------------------------
+
+    @Test
+    void emailLoginAcceptsOnlyThePasswordOfTheVerifiedSignup() {
+        withOn(http -> {
+            String first = http.marker(EMAIL, "first-password");
+            String second = http.marker(EMAIL, "second-password");
+            http.request(EMAIL, first);
+            String code = http.code(EMAIL);
+            assertThat(http.confirm(EMAIL, second, code).status()).isEqualTo(400);
+            assertLogin(http, EMAIL, null, "first-password", "second-password");
+
+            assertThat(http.confirm(EMAIL, first, code).status()).isEqualTo(200);
+            assertLogin(http, EMAIL, "first-password", "second-password");
+        });
+    }
+
+    @Test
+    void emailLoginAcceptsOnlyTheVerifiedSignupWhenTheFirstOneChoseALoginId() {
+        withOn(http -> {
+            http.signupWithLoginId("mina.dev", EMAIL, "first-password");
+            String second = http.marker(EMAIL, "second-password");
+            http.request(EMAIL, second);
+            assertThat(http.mail.sentCount(EMAIL)).isZero();
+            http.send(DevAiAuthController.VERIFY_REQUEST, "{\"loginId\":\"mina.dev\"}");
+            String code = http.code(EMAIL);
+            assertThat(http.confirm(EMAIL, second, code).status()).isEqualTo(400);
+            assertLogin(http, EMAIL, null, "first-password", "second-password");
+
+            assertThat(http.send(DevAiAuthController.VERIFY_CONFIRM, "{\"loginId\":\"mina.dev\",\"code\":\"" + code + "\"}").status())
+                    .isEqualTo(200);
+            assertLogin(http, EMAIL, "first-password", "second-password");
+            assertLogin(http, "mina.dev", "first-password", "second-password");
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void emailLoginAcceptsOnlyTheVerifiedSignupAfterThePendingWindow(boolean firstChoseALoginId) {
+        withOn(http -> {
+            String first = DevAiSignupMarker.issue();
+            if (firstChoseALoginId) {
+                http.signupWithLoginId("mina.dev", EMAIL, "first-password");
+            } else {
+                first = http.marker(EMAIL, "first-password");
+            }
+            env.clock.now = env.clock.now.plusSeconds(86_401);
+            String second = http.marker(EMAIL, "second-password");
+            http.request(EMAIL, first);
+            http.send(DevAiAuthController.VERIFY_REQUEST, "{\"loginId\":\"mina.dev\"}");
+            assertThat(http.mail.sentCount(EMAIL)).as("앞선 가입에는 코드가 나가지 않는다").isZero();
+            http.request(EMAIL, second);
+            String code = http.code(EMAIL);
+            assertThat(http.confirm(EMAIL, first, code).status()).isEqualTo(400);
+            assertThat(http.send(DevAiAuthController.VERIFY_CONFIRM, "{\"loginId\":\"mina.dev\",\"code\":\"" + code + "\"}").status())
+                    .isEqualTo(400);
+            assertLogin(http, EMAIL, null, "first-password", "second-password");
+
+            assertThat(http.confirm(EMAIL, second, code).status()).isEqualTo(200);
+            assertLogin(http, EMAIL, "second-password", "first-password");
+            assertLogin(http, "mina.dev", null, "first-password", "second-password");
+        });
+    }
+
+    /** @param accepted 로그인되는 비밀번호. 없으면 null. 나머지는 모두 없는 이메일과 같은 응답이다 */
+    private void assertLogin(Http http, String id, String accepted, String... refused) throws Exception {
+        Seen unknown = http.login("nobody@example.com", PASSWORD);
+        assertThat(unknown.status()).isEqualTo(401);
+        for (String password : refused) {
+            assertThat(http.login(id, password)).as(password).isEqualTo(unknown);
+        }
+        if (accepted != null) {
+            assertThat(http.login(id, accepted).status()).isEqualTo(200);
+        }
     }
 
     private String status() {

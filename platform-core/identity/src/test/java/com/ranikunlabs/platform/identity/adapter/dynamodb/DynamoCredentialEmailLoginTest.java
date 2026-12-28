@@ -3,6 +3,7 @@ package com.ranikunlabs.platform.identity.adapter.dynamodb;
 import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
 import com.ranikunlabs.platform.identity.application.port.AuthenticatedIdentity;
 import com.ranikunlabs.platform.identity.application.port.InvalidCredentialsException;
+import com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStoreException;
 import com.ranikunlabs.platform.identity.core.DevAiEmail;
 import org.junit.jupiter.api.Test;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
@@ -11,9 +12,15 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -159,6 +166,54 @@ class DynamoCredentialEmailLoginTest {
         assertThat(failureCount()).as("이메일과 아이디 실패가 합쳐져 10회").isEqualTo("10");
         assertRefused(EMAIL, PASSWORD);
         assertThatThrownBy(() -> idAdapter.verify("alice", PASSWORD)).isExactlyInstanceOf(InvalidCredentialsException.class);
+    }
+
+    /** 5. 아이디와 이메일 실패가 동시에 섞여 들어와도 한 계정의 횟수로 세고, 비교까지 간 시도는 상한을 넘지 않는다. */
+    @Test
+    void simultaneousIdAndEmailFailuresAreCountedOnOneAccount() throws Exception {
+        int threads = 40;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<String>> outcomes = new ArrayList<>();
+        int before = encoder.realMatchCalls.get();
+        for (int i = 0; i < threads; i++) {
+            boolean byEmail = i % 2 == 0;
+            outcomes.add(pool.submit(() -> {
+                start.await();
+                try {
+                    if (byEmail) {
+                        adapter.verifyEmail(EMAIL, "wrong-password-1");
+                    } else {
+                        adapter.verify("alice", "wrong-password-1");
+                    }
+                    return "ok";
+                } catch (InvalidCredentialsException refused) {
+                    return "401";
+                } catch (AccountStatusStoreException conflicted) {
+                    return "503";
+                }
+            }));
+        }
+        start.countDown();
+        for (Future<String> outcome : outcomes) {
+            assertThat(outcome.get(60, TimeUnit.SECONDS)).isIn("401", "503");
+        }
+        pool.shutdown();
+        int compared = encoder.realMatchCalls.get() - before;
+        assertThat(compared).isBetween(1, 10);
+        assertThat(failureCount()).isEqualTo(Integer.toString(compared));
+
+        // 남은 횟수를 두 방식으로 번갈아 채우면 두 방식이 함께 잠긴다.
+        for (int i = compared; i < 10; i++) {
+            if (i % 2 == 0) {
+                assertRefused(EMAIL, "wrong-password-1");
+            } else {
+                assertThatThrownBy(() -> adapter.verify("alice", "wrong-password-1")).isExactlyInstanceOf(InvalidCredentialsException.class);
+            }
+        }
+        assertThat(failureCount()).isEqualTo("10");
+        assertRefused(EMAIL, PASSWORD);
+        assertThatThrownBy(() -> adapter.verify("alice", PASSWORD)).isExactlyInstanceOf(InvalidCredentialsException.class);
     }
 
     /** 5. 잠금 중에도 이메일 시도는 bcrypt를 정확히 1회 돌린다(아이디 잠금과 같은 비용). */
