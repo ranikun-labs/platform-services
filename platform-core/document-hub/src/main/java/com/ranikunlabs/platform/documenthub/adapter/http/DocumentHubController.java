@@ -129,7 +129,8 @@ public class DocumentHubController {
     @PostMapping(BASE + "/documents")
     ResponseEntity<Object> createDocument(HttpServletRequest request) {
         AccountId account = admit(request, RequestKind.WEB_WRITE);
-        var body = RequestInput.body(request, Set.of("title", "categoryId", "content"), Set.of(), tooLarge());
+        // categoryId는 생략할 수 있다. 생략하면 기본 문서함에 저장한다(계약 §3.1). null이나 빈 문자열은 여전히 거부한다.
+        var body = RequestInput.body(request, Set.of("title", "content"), Set.of("categoryId"), tooLarge());
         var created = documents.create(account, new DocumentService.NewDocument(body.text("title"),
                         body.categoryId("categoryId"), body.text("content"), DocumentSource.WEB),
                 RequestInput.singleHeader(request, IDEMPOTENCY_KEY));
