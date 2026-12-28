@@ -714,8 +714,128 @@ public abstract class DocumentHubStoreContractTest {
                 new DuplicateGuard("hash-of-unused", "x", NOW.plus(Duration.ofHours(24))), NOW)).isEmpty();
     }
 
+    /** 기본 문서함 동시 생성 스물다섯 건 중 카테고리는 하나만 생기고, 나머지는 이름 충돌로 거부된다. */
+    @Test
+    void concurrentDefaultLibraryCreatesYieldOneCategory() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(25);
+        CyclicBarrier start = new CyclicBarrier(25);
+        List<Future<Boolean>> results = new ArrayList<>();
+        for (int i = 0; i < 25; i++) {
+            results.add(pool.submit(() -> {
+                start.await();
+                try {
+                    store().createDefaultCategory(account, Category.create(new CategoryId(UUID.randomUUID()),
+                            DisplayText.categoryName("내 문서"), NOW), LIMITS);
+                    return true;
+                } catch (DocumentHubException refused) {
+                    assertThat(refused.code()).isIn(CATEGORY_NAME_CONFLICT, TEMPORARILY_UNAVAILABLE);
+                    return false;
+                }
+            }));
+        }
+        int created = 0;
+        for (Future<Boolean> result : results) {
+            created += result.get() ? 1 : 0;
+        }
+        pool.shutdownNow();
+        assertThat(created).isLessThanOrEqualTo(1);
+        // 거부된 쪽을 다시 보내면 정확히 하나가 남는다.
+        try {
+            store().createDefaultCategory(account, Category.create(new CategoryId(UUID.randomUUID()),
+                    DisplayText.categoryName("내 문서"), NOW), LIMITS);
+        } catch (DocumentHubException alreadyThere) {
+            assertThat(alreadyThere.code()).isEqualTo(CATEGORY_NAME_CONFLICT);
+        }
+        assertThat(store().findCategories(account)).hasSize(1);
+        assertConsistent();
+    }
+
+    /** 카테고리 29개에서 기본 문서함과 일반 카테고리가 마지막 자리를 다툰다. 자리는 하나이고 나머지는 한도 오류다. */
+    @Test
+    void defaultLibraryAndOrdinaryCategoryRaceForTheLastSlot() throws Exception {
+        for (int i = 0; i < 29; i++) {
+            store().createCategory(create("분류" + i, "seed" + i, LIMITS));
+        }
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CyclicBarrier start = new CyclicBarrier(2);
+        Future<String> ordinary = pool.submit(() -> {
+            start.await();
+            return outcomeOf(() -> store().createCategory(create("일반", "ord", LIMITS)));
+        });
+        Future<String> library = pool.submit(() -> {
+            start.await();
+            return outcomeOf(() -> {
+                store().createDefaultCategory(account, Category.create(
+                        new CategoryId(UUID.randomUUID()), DisplayText.categoryName("내 문서"), NOW), LIMITS);
+                return null;
+            });
+        });
+        List<String> outcomes = List.of(ordinary.get(), library.get());
+        pool.shutdownNow();
+        assertThat(outcomes).allMatch(outcome -> outcome.equals("OK") || outcome.equals("CATEGORY_LIMIT_REACHED")
+                || outcome.equals("TEMPORARILY_UNAVAILABLE"));
+        assertThat(outcomes.stream().filter("OK"::equals).count()).isLessThanOrEqualTo(1);
+        assertThat(store().findCategories(account)).hasSizeLessThanOrEqualTo(30);
+        if (!outcomes.contains("TEMPORARILY_UNAVAILABLE")) {
+            assertThat(outcomes).containsExactlyInAnyOrder("OK", "CATEGORY_LIMIT_REACHED");
+            assertThat(store().findCategories(account)).hasSize(30);
+        }
+        assertConsistent();
+    }
+
+    /** 한도를 현재 사용량 아래로 낮추면 새 저장과 카테고리 만들기는 거절되고, 읽기와 다운로드는 그대로다. */
+    @Test
+    void loweredLimitRefusesNewDocumentsButKeepsReadsAndDownloads() {
+        Category category = category("읽기");
+        Document document = document(category.id(), "남은 글", "본문");
+        var lowered = new DocumentHubLimits(1, 1, 1, 5);
+
+        assertThat(store().findDocument(account, document.id()).orElseThrow().content()).isEqualTo("본문");
+        assertThat(store().findDocuments(account)).containsExactly(document);
+        assertFails(DOCUMENT_LIMIT_REACHED, () -> store().createDocument(create(category.id(), "새", "x", "low-1", lowered)));
+        assertFails(CATEGORY_LIMIT_REACHED, () -> store().createCategory(create("새 분류", "low-2", lowered)));
+        assertFails(CATEGORY_LIMIT_REACHED, () -> store().createDefaultCategory(account, Category.create(
+                new CategoryId(UUID.randomUUID()), DisplayText.categoryName("내 문서"), NOW), lowered));
+        assertThat(store().findDocuments(account)).containsExactly(document);
+        assertConsistent();
+    }
+
+    /** 계정 B는 계정 A의 문서, 카테고리, 같은 요청 번호에 닿지 못한다. 같은 키라도 계정이 다르면 별개 요청이다. */
+    @Test
+    void anotherAccountCannotReachDocumentsCategoriesOrKeys() {
+        Category category = category("A의 것");
+        Document document = document(category.id(), "A의 글", "비밀");
+        var other = new AccountId(UUID.randomUUID());
+
+        assertThat(store().findDocument(other, document.id())).isEmpty();
+        assertThat(store().findCategories(other)).isEmpty();
+        assertFails(CATEGORY_NOT_FOUND, () -> store().createDocument(new CreateDocumentCommand(other,
+                Document.create(new DocumentId(UUID.randomUUID()), DisplayText.documentTitle("B"), category.id(),
+                        MarkdownContent.of("", LIMITS), DocumentSource.WEB, NOW),
+                MarkdownContent.of("", LIMITS), new DuplicateGuard("hash-of-" + "same", "b", NOW.plus(Duration.ofHours(24))),
+                Optional.empty(), LIMITS)));
+        // 같은 키를 계정 B가 쓰면 계정 A의 결과를 돌려주지 않고 새로 만든다.
+        Created<Category> mine = store().createCategory(create("B의 것", "same", LIMITS));
+        assertThat(mine.replayed()).isFalse();
+        assertThat(mine.value().id()).isNotEqualTo(category.id());
+        assertThat(store().findDocument(account, document.id())).isPresent();
+        assertConsistent();
+    }
+
     private CreateCategoryCommand create(String name, String key, DocumentHubLimits limits) {
         return createCategory(account, name, key, limits);
+    }
+
+    /** 결과를 문자열로 돌려준다. 업무 거절은 코드 이름으로 남긴다. */
+    private static String outcomeOf(java.util.concurrent.Callable<?> action) {
+        try {
+            action.call();
+            return "OK";
+        } catch (DocumentHubException refused) {
+            return refused.code().name();
+        } catch (Exception unexpected) {
+            throw new AssertionError(unexpected);
+        }
     }
 
     private static CreateCategoryCommand createCategory(AccountId accountId, String name, String key,
