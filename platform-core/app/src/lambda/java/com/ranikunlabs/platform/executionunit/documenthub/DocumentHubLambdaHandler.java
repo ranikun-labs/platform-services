@@ -102,23 +102,13 @@ public class DocumentHubLambdaHandler implements RequestStreamHandler {
         }
     }
 
-    /** 경로와 질의 값에 깨진 퍼센트 부호({@code %}와 뒤의 16진수 두 글자)가 있는지 본다. */
+    /**
+     * 경로에 깨진 퍼센트 부호({@code %}와 뒤의 16진수 두 글자)가 있는지 본다. 질의 값은 컨테이너가 깨진 값을 그대로 받아
+     * 요청을 만들므로 여기서 막지 않는다. 검색어 {@code 100%}는 정상 요청이다.
+     */
     static boolean escapesAreValid(JsonNode root) {
-        return valuesAreValid(root.path("path"))
-                && valuesAreValid(root.path("queryStringParameters"))
-                && valuesAreValid(root.path("multiValueQueryStringParameters"));
-    }
-
-    private static boolean valuesAreValid(JsonNode node) {
-        if (node.isString()) {
-            return percentEscapesAreWhole(node.asString());
-        }
-        for (JsonNode child : node) {
-            if (!valuesAreValid(child)) {
-                return false;
-            }
-        }
-        return true;
+        JsonNode path = root.path("path");
+        return !path.isString() || percentEscapesAreWhole(path.asString());
     }
 
     static boolean percentEscapesAreWhole(String text) {
@@ -140,15 +130,17 @@ public class DocumentHubLambdaHandler implements RequestStreamHandler {
 
     /** API Gateway 형식의 400 응답. 본문은 계약의 INVALID_REQUEST 그대로다. CORS 머리말과 접근 로그 한 줄을 남긴다. */
     private static void refuseBrokenEscape(JsonNode root, OutputStream output) throws IOException {
-        long started = System.nanoTime();
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("Content-Type", "application/json");
+        headers.put("Cache-Control", "no-store");
+        headers.put("X-Content-Type-Options", "nosniff");
         headers.putAll(corsHeaders(originOf(root)));
         output.write(JSON.writeValueAsBytes(Map.of(
                 "statusCode", 400,
                 "headers", headers,
                 "body", INVALID_REQUEST_BODY,
                 "isBase64Encoded", false)));
+        long started = STARTED_AT_NANOS.get();
         LOG.info("access method={} path=UNMATCHED status=400 elapsedMs={}",
                 methodOf(root), (System.nanoTime() - started) / 1_000_000);
     }
