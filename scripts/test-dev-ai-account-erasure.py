@@ -2,6 +2,7 @@
 """dev_ai_account_erasure.py 시험. DynamoDB Local에만 연결한다. AWS는 호출하지 않는다.
 
 실행: DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:8000 python3 scripts/test-dev-ai-account-erasure.py
+(탈퇴 문서 삭제 기한 확인 도구 시험 test-dev-ai-withdrawal-deadline-check.py도 같은 실행에서 돈다, RPL-633)
 """
 import argparse
 import contextlib
@@ -1815,4 +1816,11 @@ class ErasureTest(unittest.TestCase):
 if __name__ == "__main__":
     if not ENDPOINT:
         sys.exit("DYNAMODB_LOCAL_ENDPOINT가 필요하다. 시험은 DynamoDB Local에만 연결한다.")
-    unittest.main()
+    # RPL-633: 탈퇴 문서 삭제 기한 확인 도구의 시험도 같은 실행에서 돈다. CI 작업 하나로 함께 확인된다.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("deadline_check_tests", ROOT / "scripts/test-dev-ai-withdrawal-deadline-check.py")
+    deadline_tests = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(deadline_tests)
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(deadline_tests))
+    sys.exit(0 if unittest.TextTestRunner().run(suite).wasSuccessful() else 1)
