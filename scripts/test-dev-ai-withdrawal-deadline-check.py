@@ -553,6 +553,58 @@ class DeadlineTest(unittest.TestCase):
         self.add(rows_for=None, state="ACTIVE", withdrawn_at=None)  # 같은 표에 활성 계정이 남아 있다(빈 표는 완료가 아니다)
         self.assertEqual(self.run_main()[0], check.OK)  # 91일 뒤 정리로 닫힘 표시와 상태 행이 함께 지워진 계정은 세지 않는다
 
+    # ----- 설정값 읽기(SSM): 실패·시간 초과는 확인 불가이고, 완료 지표는 남지 않는다 -----
+
+    class FailingSsm:
+        def get_parameter(self, **arguments):
+            raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "SSM 원문 " + arguments["Name"]}},
+                              "GetParameter")
+
+    class FixedSsm:
+        def __init__(self, value):
+            self.value = value
+
+        def get_parameter(self, **arguments):
+            return {"Parameter": {"Value": self.value}}
+
+    def prod_env(self):
+        return {check.STATUS_ENV: "dev-platform-account-status", check.HUB_ENV: check.PROD_HUB_TABLE}
+
+    def test_ssm_failure_is_incomplete_and_writes_no_completed_metric(self):
+        self.add(rows_for=closed)
+        with mock.patch.dict(os.environ, self.prod_env(), clear=True), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = check.main([], client=self.db, ssm=self.FailingSsm(), local=False)
+        text = out.getvalue()
+        self.assertEqual((code, self.summary_lines(text)[0]["result"]), (check.INCOMPLETE, "CHECK_FAILED"), text)
+        self.assertEqual(self.emf_lines(text), [])
+        self.assertNotIn("SSM 원문", text)
+        with mock.patch.dict(os.environ, self.prod_env(), clear=True), self.assertRaises(RuntimeError) as raised, \
+                contextlib.redirect_stdout(io.StringIO()):
+            check.handler({}, None, client=self.db, ssm=self.FailingSsm(), local=False)
+        self.assertEqual(str(raised.exception), "CHECK_FAILED")
+
+    def test_ssm_read_is_stopped_by_the_time_budget(self):
+        self.add(rows_for=closed)
+        with mock.patch.dict(os.environ, self.prod_env(), clear=True):
+            summary = check.run_from_environment(self.db, False, self.FixedSsm("dev-platform-account-status"),
+                                                 remaining_ms=lambda: 0)
+        self.assertEqual((summary["result"], summary["exit_code"], summary["scanned"]),
+                         ("TIME_BUDGET_EXCEEDED", check.INCOMPLETE, False))
+
+    def test_production_names_reach_the_hub_check_after_ssm_agrees(self):
+        """운영 이름은 SSM 값과 상수가 맞을 때만 허브 확인까지 간다. 로컬에는 운영 허브 표가 없으므로 표 없음으로 멈춘다."""
+        with mock.patch.dict(os.environ, self.prod_env(), clear=True), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = check.main([], client=self.db, ssm=self.FixedSsm("dev-platform-account-status"), local=False)
+        self.assertEqual((code, self.summary_lines(out.getvalue())[0]["result"]), (check.INCOMPLETE, "HUB_TABLE_MISSING"))
+        with mock.patch.dict(os.environ, self.prod_env(), clear=True), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = check.main([], client=self.db, ssm=self.FixedSsm("other-status"), local=False)
+        self.assertEqual(code, check.USAGE)
+
+    def test_ssm_and_dynamodb_calls_share_the_timeouts_and_retry_limit(self):
+        for client in (check.ssm_client(), check.dynamo_client()):
+            config = client.meta.config
+            self.assertEqual((config.connect_timeout, config.read_timeout), (check.CALL_CONNECT_SECONDS, check.CALL_READ_SECONDS))
+            self.assertEqual(config.retries.get("total_max_attempts"), check.CALL_RETRIES + 1)
 
 if __name__ == "__main__":
     if not ENDPOINT:
