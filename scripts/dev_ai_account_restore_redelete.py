@@ -228,10 +228,12 @@ def get(client, table, acct, sk):
                                                      "#v": "version"}).get("Item")
 
 
-def mark_put(table, acct, doc, now_s):
+def mark_put(table, acct, doc):
+    """지움 표시. 40일은 표시를 쓰는 시각부터 센다. 실행을 시작한 시각부터 세면 오래 걸린 실행의 표시가 짧아진다."""
+    written = int(time.time())
     return {"Put": {"TableName": table, "Item": {
         "pk": S("ACCT#" + acct), "sk": S("DEL#" + doc), "type": S("DEL"), "schemaVersion": N(tool.HUB_SCHEMA_VERSION),
-        "deletedAt": N(now_s * 1000), "ttl": N(now_s + MARK_DAYS * DAY)}}}
+        "deletedAt": N(written * 1000), "ttl": N(written + MARK_DAYS * DAY)}}}
 
 
 def key(acct, sk):
@@ -279,7 +281,7 @@ def redelete_items(table, acct, doc, document, now_s):
                     "UpdateExpression": "SET documentCount = documentCount + :one", "ConditionExpression": "documentCount > :zero",
                     "ExpressionAttributeValues": {":one": N(-1), ":zero": N(0)}}},
         {"Delete": {"TableName": table, "Key": key(acct, "BODY#" + doc)}},
-        mark_put(table, acct, doc, now_s)]
+        mark_put(table, acct, doc)]
 
 
 def mark_only_items(table, acct, doc, usage, now_s):
@@ -292,7 +294,7 @@ def mark_only_items(table, acct, doc, usage, now_s):
             {"ConditionCheck": {"TableName": table, "Key": key(acct, "DOC#" + doc),
                                 "ConditionExpression": "attribute_not_exists(pk)"}},
             {"Delete": {"TableName": table, "Key": key(acct, "BODY#" + doc)}},
-            mark_put(table, acct, doc, now_s)]
+            mark_put(table, acct, doc)]
 
 
 def redelete_one(client, table, acct, doc, now_s):

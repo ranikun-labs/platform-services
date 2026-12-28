@@ -112,7 +112,9 @@ class Stop(Exception):
 
 THROTTLE_CODES = ("ThrottlingException", "ProvisionedThroughputExceededException", "RequestLimitExceeded")
 THROTTLE_DEFAULT_MINUTES = 15  # 한 번 실행에서 기다리는 전체 상한. 넘으면 멈추고, 다시 실행하면 이어진다.
+THROTTLE_REASON_CODES = ("ThrottlingError", "ProvisionedThroughputExceeded")  # 거래 취소 사유 중 제한에 해당하는 것
 THROTTLE_BASE_SECONDS, THROTTLE_CAP_SECONDS = 0.1, 5.0
+TOKEN_SAFE_SECONDS = 8 * 60  # 거래 번호는 10분 동안만 같은 요청으로 본다. 여유를 두고 8분을 넘기지 않는다.
 WAITING_OPERATIONS = ("transact_write_items", "delete_item", "put_item", "update_item", "get_item", "query", "scan")
 
 
@@ -129,21 +131,27 @@ def throttled_only(error):
     if code in THROTTLE_CODES:
         return True
     if code == "TransactionCanceledException":
-        reasons = response.get("CancellationReasons") or []
-        return bool(reasons) and all(reason.get("Code") == "ThrottlingError" for reason in reasons)
+        # 제한에 걸리지 않은 항목의 사유는 None이다. None을 뺀 사유가 하나 이상이고 모두 제한이어야 기다린다.
+        reasons = [reason.get("Code") for reason in response.get("CancellationReasons") or []
+                   if reason.get("Code") not in (None, "None")]
+        return bool(reasons) and all(reason in THROTTLE_REASON_CODES for reason in reasons)
     return False
 
 
 class ThrottleWait:
     """제한 오류만 기다렸다가 다시 한다. 기다림은 점점 늘고 무작위가 섞인다. 전체 기다림이 상한을 넘으면 멈춘다.
-    sleep과 random_value는 시험에서 바꿔 실제로 기다리지 않게 한다."""
+    거래는 처음 보낼 때 번호를 한 번 정하고 재전송마다 같은 번호를 쓴다. 번호는 10분만 유효하므로 첫 전송 뒤 8분을 넘기지 않는다.
+    sleep·random_value·clock은 시험에서 바꿔 실제로 기다리지 않게 한다."""
 
-    def __init__(self, max_seconds=THROTTLE_DEFAULT_MINUTES * 60, sleep=time.sleep, random_value=random.random):
-        self.max_seconds, self.sleep, self.random_value = max_seconds, sleep, random_value
+    def __init__(self, max_seconds=THROTTLE_DEFAULT_MINUTES * 60, sleep=time.sleep, random_value=random.random,
+                 clock=time.monotonic):
+        self.max_seconds, self.sleep, self.random_value, self.clock = max_seconds, sleep, random_value, clock
         self.waited = 0.0
 
-    def run(self, operation, arguments):
-        attempt = 0
+    def run(self, operation, arguments, transact=False):
+        if transact and "ClientRequestToken" not in arguments:
+            arguments = {**arguments, "ClientRequestToken": secrets.token_hex(16)}  # 재전송에도 이 값을 그대로 쓴다
+        started, attempt = self.clock(), 0
         while True:
             try:
                 return operation(**arguments)
@@ -153,6 +161,8 @@ class ThrottleWait:
                 delay = min(THROTTLE_CAP_SECONDS, THROTTLE_BASE_SECONDS * 2 ** attempt) * (0.5 + 0.5 * self.random_value())
                 if self.waited + delay > self.max_seconds:
                     raise Stop("THROTTLE_LIMIT_REACHED", LEFTOVER) from None
+                if transact and self.clock() - started + delay > TOKEN_SAFE_SECONDS:
+                    raise Stop("WRITE_RESULT_UNKNOWN", LEFTOVER) from None  # 번호가 만료되기 전에 끊는다. 결과를 모른다고 적는다.
                 self.waited += delay
                 self.sleep(delay)
                 attempt += 1
@@ -171,7 +181,7 @@ class WaitingClient:
             return attribute
 
         def call(**arguments):
-            return self._waiter.run(attribute, arguments)
+            return self._waiter.run(attribute, arguments, transact=name == "transact_write_items")
         return call
 
 
@@ -986,6 +996,8 @@ def run_execute(args, target, account):
         if not found.unverified and not step:
             raise Stop("REQUEST_NOT_STARTED", REFUSED)
         require_unchanged(plan, hasher, found)
+        if plan["expiresAt"] <= time.time():  # 확인하는 사이 계획이 만료됐을 수 있다. 첫 기록 전에 한 번 더 본다
+            raise Stop("PLAN_EXPIRED", REFUSED)
         ledger.write("mail_suppression", {}, MAIL_SUPPRESSION[args.mail_suppression])
         if args.mail_suppression == "failed":
             raise Stop("MAIL_SUPPRESSION_NOT_CLEARED", REFUSED)
@@ -1220,9 +1232,12 @@ def run_cleanup(args, target, _account):
                     result["skipped"] += 1
                 except (ClientError, BotoCoreError):
                     result["failed"] += 1
-        finally:
-            ledger.write("cleanup_finished", dict(result), "ROWS_FAILED" if result["failed"] else "OK")
+        except BaseException as error:  # 멈춘 이유를 남기고 그대로 다시 던진다. 중간에 멈췄으면 완료로 적지 않는다.
+            ledger.write("cleanup_interrupted", dict(result), error.code if isinstance(error, Stop) else "RESULT_UNKNOWN")
             say(step="cleanup", **result)
+            raise
+        ledger.write("cleanup_finished", dict(result), "ROWS_FAILED" if result["failed"] else "OK")
+        say(step="cleanup", **result)
     return FAILED if result["failed"] else OK
 
 

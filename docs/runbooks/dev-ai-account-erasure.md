@@ -250,6 +250,8 @@ python3 $T cleanup-unverified <공통 인자> <기록> --confirm "CLEANUP-UNVERI
 | `ARGUMENT_ERROR` (종료 2, 기한 확인 도구·복원 뒤 재삭제 도구) | 인자 오류다. 출력에는 옵션 이름만 나오고 입력한 값은 나오지 않는다. 이름을 보고 고친다 |
 | `INVALID_ARGUMENTS` (종료 2, 계정 삭제 도구) | 인자 오류다. 값은 출력하지 않는다. 이름을 보고 고친다. 기한 확인 도구와 복원 뒤 재삭제 도구는 이 코드를 내지 않고 `ARGUMENT_ERROR`를 낸다 |
 | `TOO_MANY_ROWS` | 한 트랜잭션에 담을 수 없다. 나누지 않고 사람이 확인한다 |
+| `THROTTLE_LIMIT_REACHED` (종료 8, 탈퇴 삭제·복원 뒤 재삭제 도구) | 제한 오류를 기다린 시간이 한 번 실행의 상한을 넘었다. 상한은 `--throttle-max-minutes`(기본 15, 1~60분)로 바꾼다. 아무것도 틀리게 적지 않았다. 다시 실행하면 이어진다. 계획이 만료됐으면 `plan`부터 다시 한다 |
+| `WRITE_RESULT_UNKNOWN` (종료 8, 탈퇴 삭제·복원 뒤 재삭제 도구) | 거래를 다시 보내는 기간을 넘기기 전에 멈췄다. 반영됐는지 확인하지 못했다. 다시 실행하면 이어진다. 계획이 만료됐으면 `plan`부터 다시 한다 |
 | `MAIL_SUPPRESSION_NOT_CLEARED` | 수신 거부 목록을 정리하지 못했다. §4-1을 다시 한다. 아무것도 지우지 않았다 |
 | `WITHDRAWN_AT_MISMATCH` | 상태 행의 탈퇴 시각이 대장의 처음 값과 다르다. 어느 쪽도 고치지 말고 Owner에게 알린다 |
 | `FINISH_BLOCKED` | §4의 표를 본다 |
