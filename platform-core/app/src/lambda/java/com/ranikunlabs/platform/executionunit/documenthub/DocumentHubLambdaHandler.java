@@ -6,11 +6,16 @@ import com.amazonaws.serverless.proxy.model.AwsProxyResponse;
 import com.amazonaws.serverless.proxy.spring.SpringBootLambdaContainerHandler;
 import com.amazonaws.services.lambda.runtime.Context;
 import com.amazonaws.services.lambda.runtime.RequestStreamHandler;
+import com.amazonaws.serverless.proxy.LogFormatter;
 import com.ranikunlabs.platform.documenthub.adapter.ai.DocumentHubAiEntry;
+import com.amazonaws.serverless.proxy.internal.servlet.AwsHttpServletResponse;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.ws.rs.core.SecurityContext;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import org.springframework.web.context.support.WebApplicationContextUtils;
+import org.springframework.web.servlet.HandlerMapping;
 
 /**
  * 문서 허브 Lambda 진입점. 핸들러 이름은 {@code com.ranikunlabs.platform.executionunit.documenthub.DocumentHubLambdaHandler::handleRequest}.
@@ -32,6 +37,8 @@ public class DocumentHubLambdaHandler implements RequestStreamHandler {
     static final String WEB_ALIAS = "web";
     static final String MCP_ALIAS = "mcp";
 
+    private static final ThreadLocal<Long> STARTED_AT_NANOS = new ThreadLocal<>();
+
     private static final SpringBootLambdaContainerHandler<AwsProxyRequest, AwsProxyResponse> HANDLER;
 
     static {
@@ -41,13 +48,20 @@ public class DocumentHubLambdaHandler implements RequestStreamHandler {
         } catch (ContainerInitializationException e) {
             throw new IllegalStateException("Could not initialize the document hub context for Lambda", e);
         }
+        // 기본 접근 로그(Apache combined)는 클라이언트 IP, 브라우저 정보, 문서 ID가 든 실제 경로를 남긴다. 끄고 최소 항목만 남긴다.
+        HANDLER.setLogFormatter(new OperationalAccessLine());
     }
 
     @Override
     public void handleRequest(InputStream input, OutputStream output, Context context) throws IOException {
         String alias = aliasOf(context);
         if (WEB_ALIAS.equals(alias)) {
-            HANDLER.proxyStream(input, output, context);
+            STARTED_AT_NANOS.set(System.nanoTime());
+            try {
+                HANDLER.proxyStream(input, output, context);
+            } finally {
+                STARTED_AT_NANOS.remove();
+            }
             return;
         }
         if (MCP_ALIAS.equals(alias)) {
@@ -60,6 +74,25 @@ public class DocumentHubLambdaHandler implements RequestStreamHandler {
     private static DocumentHubAiEntry aiEntry() {
         return WebApplicationContextUtils.getRequiredWebApplicationContext(HANDLER.getServletContext())
                 .getBean(DocumentHubAiEntry.class);
+    }
+
+    /**
+     * 웹 요청 한 줄: 메서드, 경로 틀(문서 ID 자리는 {@code {documentId}}), 응답 코드, 걸린 밀리초.
+     * 클라이언트 IP, 브라우저 정보, 본문, 검색어, 토큰, 계정·문서 ID는 넣지 않는다.
+     * 경로 틀을 정하지 못한 요청(예: 경로 일치 전 거절)은 원래 경로 대신 {@code UNMATCHED}로 남긴다.
+     */
+    static final class OperationalAccessLine implements LogFormatter<HttpServletRequest, AwsHttpServletResponse> {
+
+        @Override
+        public String format(HttpServletRequest request, AwsHttpServletResponse response, SecurityContext securityContext) {
+            Object pattern = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
+            Long started = STARTED_AT_NANOS.get();
+            long elapsedMs = started == null ? -1 : (System.nanoTime() - started) / 1_000_000;
+            return "access method=" + request.getMethod()
+                    + " path=" + (pattern == null ? "UNMATCHED" : pattern)
+                    + " status=" + response.getStatus()
+                    + " elapsedMs=" + elapsedMs;
+        }
     }
 
     /**
