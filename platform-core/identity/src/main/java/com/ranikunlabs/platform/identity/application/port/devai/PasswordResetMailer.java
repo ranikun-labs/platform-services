@@ -12,6 +12,9 @@ public interface PasswordResetMailer {
 
     void sendCode(String email, String loginId, String code, long ttlSeconds) throws SendFailedException;
 
+    /** 서버가 아이디를 만든 계정(RPL-673)의 재설정 코드. 아이디를 적지 않고 가입한 이메일로 로그인하라고 안내한다. */
+    void sendCodeForEmailLogin(String email, String code, long ttlSeconds) throws SendFailedException;
+
     /** 비밀번호가 없는 Google 가입자에게 로그인 방법을 알린다. */
     void sendGoogleNotice(String email) throws SendFailedException;
 

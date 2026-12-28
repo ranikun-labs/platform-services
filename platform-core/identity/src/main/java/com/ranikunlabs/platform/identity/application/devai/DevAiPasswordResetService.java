@@ -128,8 +128,16 @@ public class DevAiPasswordResetService {
                 now.getEpochSecond() + CODE_TTL_SECONDS, live ? previous.attempts() : 0, false);
         if (store.replaceCode(account.accountId(), previous, next, now)
                 && send("PASSWORD_RESET_CODE_MAIL_FAILED",
-                        () -> mailer.sendCode(account.email(), account.loginId(), code, CODE_TTL_SECONDS))) {
+                        () -> sendCode(account, code))) {
             audit(account.accountId(), AuditEvent.DEV_AI_PASSWORD_RESET_REQUESTED);
+        }
+    }
+
+    private void sendCode(Account account, String code) throws SendFailedException {
+        if (account.loginId() == null) {
+            mailer.sendCodeForEmailLogin(account.email(), code, CODE_TTL_SECONDS);
+        } else {
+            mailer.sendCode(account.email(), account.loginId(), code, CODE_TTL_SECONDS);
         }
     }
 

@@ -86,8 +86,17 @@ class SesDevAiMailFormatTest {
                         + "직접 바꾸지 않았다면 바로 비밀번호를 다시 재설정하고 고객 지원에 알려 주세요.");
     }
 
+    /** 서버가 아이디를 만든 계정의 재설정 메일(RPL-673). */
+    private static Mail resetForEmailLogin(String code, long ttlSeconds) {
+        return new Mail("resetForEmailLogin", (client, format) -> new SesPasswordResetMailer(() -> client, FROM, TIMEOUT, format)
+                .sendCodeForEmailLogin(TO, code, ttlSeconds), "[Dev AI] 비밀번호 재설정 코드",
+                "로그인 방법: 가입한 이메일로 로그인하세요\n비밀번호 재설정 코드: " + code + "\n\n" + ttlSeconds / 60
+                        + "분 동안 쓸 수 있어요. 새 코드를 받으면 이전 코드는 쓸 수 없어요.\n\n"
+                        + "직접 요청하지 않았다면 이 메일을 무시하세요. 비밀번호는 바뀌지 않아요. Dev AI는 코드를 물어보지 않아요.");
+    }
+
     static List<Mail> mails() {
-        return List.of(reset("alice", CODE, 600), changed(), google(), connect("Test App", CODE, 300));
+        return List.of(reset("alice", CODE, 600), resetForEmailLogin(CODE, 600), changed(), google(), connect("Test App", CODE, 300));
     }
 
     private static SendEmailRequest textRequest(Mail mail) {
@@ -142,6 +151,17 @@ class SesDevAiMailFormatTest {
         assertThat(request.toBuilder().content(textRequest(mail).content()).build()).isEqualTo(textRequest(mail));
     }
 
+    /** 아이디 줄만 로그인 방법 안내로 바뀌고 나머지는 기존 재설정 메일과 같다. */
+    @Test
+    void theEmailLoginResetMailDiffersOnlyInTheLoginLine() throws Exception {
+        var body = sent(resetForEmailLogin(CODE, 600), VerificationMailFormat.HTML).content().simple().body();
+        var existing = sent(reset("alice", CODE, 600), VerificationMailFormat.HTML).content().simple().body();
+        assertThat(body.text().data()).contains("로그인 방법: 가입한 이메일로 로그인하세요\n").doesNotContain("아이디")
+                .isEqualTo(existing.text().data().replace("로그인 아이디: alice", "로그인 방법: 가입한 이메일로 로그인하세요"));
+        assertThat(body.html().data()).doesNotContain("아이디")
+                .isEqualTo(existing.html().data().replace("로그인 아이디", "로그인 방법").replace(">alice<", ">가입한 이메일로 로그인하세요<"));
+    }
+
     @Test
     void theResetMailHasItsValuesAndTheWarningInBothBodies() throws Exception {
         Message mail = sent(reset("alice", CODE, 600), VerificationMailFormat.HTML).content().simple();
@@ -186,7 +206,8 @@ class SesDevAiMailFormatTest {
                 connect("Test" + (char) 0x2028 + "App", CODE, 300), connect(" ", CODE, 300), connect(null, CODE, 300),
                 connect("{{CODE}}", CODE, 300), connect("Test App", "12345", 300), connect("Test App", CODE, 59),
                 reset("a".repeat(256), CODE, 600), reset("al\rice", CODE, 600), reset(null, CODE, 600),
-                reset("alice", "12a456", 600), reset("alice", CODE, 0));
+                reset("alice", "12a456", 600), reset("alice", CODE, 0),
+                resetForEmailLogin("12a456", 600), resetForEmailLogin(CODE, 0));
     }
 
     @ParameterizedTest

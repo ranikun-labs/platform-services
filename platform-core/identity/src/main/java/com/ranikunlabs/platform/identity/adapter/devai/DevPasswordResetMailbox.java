@@ -30,6 +30,11 @@ public final class DevPasswordResetMailbox implements PasswordResetMailer {
     }
 
     @Override
+    public void sendCodeForEmailLogin(String email, String code, long ttlSeconds) {
+        mails.add(new Mail(Kind.CODE, email, null, code));
+    }
+
+    @Override
     public void sendGoogleNotice(String email) {
         mails.add(new Mail(Kind.GOOGLE_NOTICE, email, null, null));
     }

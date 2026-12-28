@@ -101,7 +101,14 @@ public class DynamoPasswordResetStore implements PasswordResetStore {
             return Optional.empty();
         }
         Map<String, AttributeValue> credential = credential(accountId);
-        return Optional.of(new Account(accountId, normalizedEmail, credential.isEmpty() ? null : text(credential, "loginId")));
+        return Optional.of(credential.isEmpty() ? new Account(accountId, normalizedEmail, null, false)
+                : new Account(accountId, normalizedEmail, chosenLoginId(text(credential, "loginId")), true));
+    }
+
+    /** 이용자가 정한 아이디. 서버가 만든 아이디이거나, 아이디 행이 없어 확인할 수 없으면 null이다(RPL-673). */
+    private String chosenLoginId(String loginId) {
+        Map<String, AttributeValue> login = identity("LOGIN#" + loginId, "OWNER");
+        return login.isEmpty() || login.containsKey(DynamoAccountRegistrationAdapter.SERVER_ISSUED) ? null : loginId;
     }
 
     @Override
