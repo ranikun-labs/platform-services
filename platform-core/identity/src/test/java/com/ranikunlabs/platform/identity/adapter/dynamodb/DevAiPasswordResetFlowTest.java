@@ -252,6 +252,48 @@ class DevAiPasswordResetFlowTest {
         return response.getStatus() + " " + response.getContentAsString();
     }
 
+    /** 서버가 아이디를 만든 계정(RPL-673): 메일에 아이디가 없고, 응답과 발송은 아이디를 정한 계정과 같다. 스위치를 꺼도 같다. */
+    @Test
+    void theResetMailNeverCarriesAServerIssuedLoginId(CapturedOutput output) {
+        String email = "issued" + UUID.randomUUID().toString().substring(0, 8) + "@example.com";
+        runner("platform.identity.dev-ai-auth.terms=1.0|2020-01-01|reagree", "platform.identity.dev-ai-auth.privacy-notice-version=1.0",
+                "PLATFORM_IDENTITY_DEVAIAUTH_EMAILSIGNUP_ENABLED=true", "PLATFORM_IDENTITY_DEVAIAUTH_EMAILLOGIN_ENABLED=true").run(context -> {
+                    assertThat(context).hasNotFailed();
+                    var services = DevMailboxes.services(context.getSourceApplicationContext());
+                    String marker = ((com.ranikunlabs.platform.identity.application.devai.DevAiSignupService.EmailSignupAccepted) services.signup()
+                            .signupWithEmail(email, OLD, DevMailboxes.AGREED)).signupMarker();
+                    services.verification().requestForSignup(email, marker);
+                    services.verification().confirmForSignup(email, marker, DevMailboxes.of(services).peek(email).orElseThrow());
+                });
+        runner().run(context -> {
+            App app = new App((WebApplicationContext) context.getSourceApplicationContext());
+            String loginId = engine.scanPaginator(scan -> scan.tableName(IDENTITY)).items().stream()
+                    .filter(row -> row.containsKey("serverIssued")).findFirst().orElseThrow().get("pk").s().substring("LOGIN#".length());
+            User chosen = user();
+
+            var issuedResponse = app.request(email);
+            var chosenResponse = app.request(chosen.email);
+            assertThat(issuedResponse.getStatus()).isEqualTo(202).isEqualTo(chosenResponse.getStatus());
+            assertThat(issuedResponse.getContentAsString()).isEqualTo(chosenResponse.getContentAsString()).doesNotContain(loginId);
+            assertThat(issuedResponse.getHeaderNames()).isEqualTo(chosenResponse.getHeaderNames());
+            assertThat(app.mailbox.sentTo(email)).singleElement().satisfies(mail -> assertThat(mail.loginId()).isNull());
+            assertThat(app.mailbox.sentTo(chosen.email)).singleElement()
+                    .satisfies(mail -> assertThat(mail.loginId()).isEqualTo(chosen.loginId));
+
+            var issuedChange = app.confirm(email, app.mailbox.sentTo(email).getLast().code(), NEW);
+            var chosenChange = app.confirm(chosen.email, app.mailbox.sentTo(chosen.email).getLast().code(), NEW);
+            assertThat(issuedChange.getStatus()).isEqualTo(200).isEqualTo(chosenChange.getStatus());
+            assertThat(issuedChange.getContentAsString()).isEqualTo(chosenChange.getContentAsString());
+            assertThat(app.mailbox.sentTo(email)).hasSameSizeAs(app.mailbox.sentTo(chosen.email))
+                    .allSatisfy(mail -> assertThat(mail.loginId()).isNull());
+
+            // 감사 기록과 로그에도 없다.
+            assertThat(engine.scanPaginator(scan -> scan.tableName(IDENTITY)).items().stream()
+                    .filter(row -> row.get("sk").s().startsWith("AUDIT#")).map(Object::toString)).noneMatch(row -> row.contains(loginId));
+            assertThat(output.getAll()).doesNotContain(loginId);
+        });
+    }
+
     private WebApplicationContextRunner runner(String... extra) {
         LazySecretKeyProvider.SecretFetcher secrets =
                 id -> new InMemorySecretFetcher().put("signing", SIGNING_KEY).put("email", EMAIL_KEY).fetch(id);

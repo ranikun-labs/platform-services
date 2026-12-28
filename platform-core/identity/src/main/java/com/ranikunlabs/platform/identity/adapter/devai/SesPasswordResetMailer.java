@@ -21,6 +21,7 @@ import java.util.function.Supplier;
  */
 public final class SesPasswordResetMailer implements PasswordResetMailer {
 
+    private static final String CODE_SUBJECT = "[Dev AI] 비밀번호 재설정 코드";
     private static final DateTimeFormatter CHANGED_AT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.of("Asia/Seoul"));
 
@@ -29,6 +30,7 @@ public final class SesPasswordResetMailer implements PasswordResetMailer {
     private final Duration timeout;
     /** null이면 그 메일은 글자로만 보낸다. */
     private final DevAiMailTemplate codeTemplate;
+    private final DevAiMailTemplate emailLoginCodeTemplate;
     private final DevAiMailTemplate googleTemplate;
     private final DevAiMailTemplate changedTemplate;
     private volatile SesV2Client client;
@@ -47,6 +49,7 @@ public final class SesPasswordResetMailer implements PasswordResetMailer {
         }
         this.fromAddress = fromAddress;
         this.codeTemplate = DevAiMailTemplate.loadOrNull(format, "password-reset-ko");
+        this.emailLoginCodeTemplate = DevAiMailTemplate.loadOrNull(format, "password-reset-email-ko");
         this.googleTemplate = DevAiMailTemplate.loadOrNull(format, "google-notice-ko");
         this.changedTemplate = DevAiMailTemplate.loadOrNull(format, "password-changed-ko");
     }
@@ -61,12 +64,21 @@ public final class SesPasswordResetMailer implements PasswordResetMailer {
 
     @Override
     public void sendCode(String email, String loginId, String code, long ttlSeconds) throws SendFailedException {
-        send(email, "[Dev AI] 비밀번호 재설정 코드",
-                "로그인 아이디: " + loginId + "\n비밀번호 재설정 코드: " + code + "\n\n"
-                        + ttlSeconds / 60 + "분 동안 쓸 수 있어요. 새 코드를 받으면 이전 코드는 쓸 수 없어요.\n\n"
-                        + "직접 요청하지 않았다면 이 메일을 무시하세요. 비밀번호는 바뀌지 않아요. Dev AI는 코드를 물어보지 않아요.",
-                codeTemplate, () -> Map.of("LOGIN_ID", DevAiMailTemplate.name(loginId, 255), "CODE", DevAiMailTemplate.code(code),
+        send(email, CODE_SUBJECT, "로그인 아이디: " + loginId + codeText(code, ttlSeconds), codeTemplate,
+                () -> Map.of("LOGIN_ID", DevAiMailTemplate.name(loginId, 255), "CODE", DevAiMailTemplate.code(code),
                         "MINUTES", DevAiMailTemplate.minutes(ttlSeconds / 60)));
+    }
+
+    @Override
+    public void sendCodeForEmailLogin(String email, String code, long ttlSeconds) throws SendFailedException {
+        send(email, CODE_SUBJECT, "로그인 방법: 가입한 이메일로 로그인하세요" + codeText(code, ttlSeconds), emailLoginCodeTemplate,
+                () -> Map.of("CODE", DevAiMailTemplate.code(code), "MINUTES", DevAiMailTemplate.minutes(ttlSeconds / 60)));
+    }
+
+    private static String codeText(String code, long ttlSeconds) {
+        return "\n비밀번호 재설정 코드: " + code + "\n\n"
+                + ttlSeconds / 60 + "분 동안 쓸 수 있어요. 새 코드를 받으면 이전 코드는 쓸 수 없어요.\n\n"
+                + "직접 요청하지 않았다면 이 메일을 무시하세요. 비밀번호는 바뀌지 않아요. Dev AI는 코드를 물어보지 않아요.";
     }
 
     @Override

@@ -16,11 +16,15 @@ public interface PasswordResetStore {
     /** 이메일 잠금의 현재 주인. 인증을 마쳤고 ACTIVE인 계정만 돌려준다. */
     Optional<Account> activeOwner(String normalizedEmail);
 
-    /** @param loginId 비밀번호 로그인 아이디. 비밀번호가 없는 계정(Google 가입)은 null */
-    record Account(UUID accountId, String email, String loginId) {
+    /**
+     * @param loginId 이용자가 정한 로그인 아이디. 비밀번호가 없는 계정(Google 가입)과 서버가 아이디를 만든 계정(RPL-673)은 null이다.
+     *                서버가 만든 아이디는 저장소 밖으로 내보내지 않는다
+     */
+    record Account(UUID accountId, String email, String loginId, boolean hasPassword) {
 
-        public boolean hasPassword() {
-            return loginId != null;
+        /** 이용자가 아이디를 정한 계정이거나, 아이디와 비밀번호가 모두 없는 계정. */
+        public Account(UUID accountId, String email, String loginId) {
+            this(accountId, email, loginId, loginId != null);
         }
 
         @Override
