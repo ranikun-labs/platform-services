@@ -209,7 +209,13 @@ jobs:
       - name: Record the deployed mode
         env:
           DEPLOY_MODE: ${{ needs.release-gateway.outputs.deploy_mode }}
-        run: echo "Gateway deployed to DEV (deploy_mode=$DEPLOY_MODE). 'woken' is not verified by the shared workflow."
+        # Wording only (RPL-249): dormant and woken are not verified as running, so they are not reported as deployed.
+        run: |
+          case "$DEPLOY_MODE" in
+            live) echo "Gateway 배포 확인됨 (deploy_mode=live)." ;;
+            dormant) echo "Gateway 새 리비전만 등록됨 (deploy_mode=dormant): 실행 확인 안 됨, 다음 기동 때 반영." ;;
+            woken) echo "Gateway 깨움 후 미검증 (deploy_mode=woken): 공유 워크플로가 실행 여부를 확인하지 않음." ;;
+          esac
 
   release-core:
     name: Release Core to DEV
