@@ -28,7 +28,7 @@ import dev_ai_account_erasure as tool  # noqa: E402
 import dev_ai_account_restore_redelete as redelete  # noqa: E402
 
 ENDPOINT = os.environ.get("DYNAMODB_LOCAL_ENDPOINT", "")
-OLD, NEW = tool.LOCAL_DOCUMENT_HUB, "restore-test-new-hub"
+OLD, NEW = tool.LOCAL_DOCUMENT_HUB, tool.LOCAL_DOCUMENT_HUB + "-restored-20261228"
 STATUS = tool.LOCAL_TABLES["status"]
 TICKET = "DSR-20261228-0001"
 DAY = 86400
@@ -233,7 +233,7 @@ class RedeleteTest(unittest.TestCase):
         self.assertEqual(self.stop_code(self.wrap(summary=old), self.argv()), "RESTORE_TOO_OLD_FOR_MARKS")
 
     def test_refuses_an_unknown_table_name(self):
-        self.assertEqual(self.stop_code(self.wrap(), self.argv(new="restore-test-missing")), "TABLE_MISSING")
+        self.assertEqual(self.stop_code(self.wrap(), self.argv(new=OLD + "-restored-missing")), "TABLE_MISSING")
 
     def test_bad_ticket_format_is_usage_error(self):
         with self.assertRaises(SystemExit):
@@ -697,9 +697,44 @@ class RedeleteTest(unittest.TestCase):
             self.assertEqual(self.run_exec(0)[0], tool.OK)
         self.assertEqual(set(held), {"LEDGER_IN_USE"}, "이 도구가 도는 동안 삭제 도구도 시작하지 못한다")
 
-    def test_restored_table_accepts_a_name_only_and_must_differ_by_arn(self):
-        code, lines, _ = self.run_tool(self.wrap(), self.argv(new=self.old_arn))
-        self.assertEqual((code, lines[-1].get("stopped")), (tool.USAGE, "TABLE_NAME_INVALID"), lines)
+    def test_other_table_names_stop_before_anything_is_read_or_written(self):
+        """복원 표 이름은 옛 표 이름에서 만든 모양만 받는다. 다른 업무 표를 적으면 저장소를 한 번도 부르지 않고 멈춘다."""
+        for name in (*tool.LOCAL_TABLES.values(), tool.OAUTH_TABLE, OLD, self.old_arn, OLD + "-restored-", OLD + "-restored-A",
+                     OLD + "-restored-" + "a" * 41, OLD + "-restored-a\n", "x" + NEW, STATUS + "-restored-20261228"):
+            with self.subTest(name=name):
+                client = mock.Mock(wraps=self.real)
+                argv = self.argv(execute=True, confirm=self.confirm(0), new=name)
+                self.assertEqual(self.stop_code(client, argv), "TABLE_NOT_ALLOWED")
+                self.assertEqual(client.mock_calls, [])
+                self.assertFalse(self.run_ledger.exists())
+
+    def test_longest_allowed_restored_table_name_reaches_the_table_check(self):
+        self.assertEqual(self.stop_code(self.wrap(), self.argv(new=OLD + "-restored-" + "a" * 40)), "TABLE_MISSING")
+
+    def test_reads_never_ask_for_titles_names_or_bodies(self):
+        acct, doc, gone = (str(uuid.uuid4()) for _ in range(3))
+        self.add_ledger(gone)
+        self.put(NEW, *self.acct_rows(acct, doc), *self.acct_rows(gone, doc))
+        self.put(OLD, self.mark(acct, doc))
+        asked = []
+
+        def spy(name):
+            real = getattr(self.real, name)
+
+            def call(**kwargs):
+                if kwargs["TableName"] in (OLD, NEW):
+                    names = kwargs.get("ExpressionAttributeNames", {})
+                    asked.append((name, {names.get(p, p) for p in kwargs.get("ProjectionExpression", "ALL").split(", ")}))
+                return real(**kwargs)
+            return mock.patch.object(self.real, name, call)
+        with spy("get_item"), spy("query"), spy("scan"):
+            code, lines, _ = self.run_exec(1)
+        self.assertEqual(code, tool.OK, lines)
+        self.assertEqual({name for name, _ in asked}, {"get_item", "query", "scan"})
+        for name, attributes in asked:
+            self.assertFalse(attributes & {"ALL", "title", "titleNorm", "content", "name", "nameHash"}, name)
+
+    def test_restored_table_must_differ_from_the_old_table_by_arn(self):
         client = self.wrap()
         real = client.describe_table
 

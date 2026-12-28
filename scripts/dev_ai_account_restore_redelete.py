@@ -38,7 +38,7 @@ UUID_TEXT = r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 DEL_RE = re.compile(r"DEL#(?P<doc>" + UUID_TEXT + ")")
 ACCT_RE = re.compile(r"ACCT#(?P<acct>" + UUID_TEXT + ")")
 ARN_RE = re.compile(r"arn:aws:dynamodb:(?P<region>[a-z0-9-]+):(?P<acct>[0-9]{12}):table/(?P<name>[A-Za-z0-9_.-]{3,255})")
-TABLE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{3,255}")  # ARN은 받지 않는다. 옛 표를 ARN으로 적으면 이름 비교를 지나친다.
+RESTORED_SUFFIX = r"-restored-[a-z0-9-]{1,40}"  # 복원 표 이름 = 신뢰 대조를 거친 옛 표 이름 + 이 모양
 LEDGER_TARGET, UNVERIFIED_TARGET = "withdrawn_account", "unverified_account"
 # 기존 삭제 도구가 "여기서 멈춰 있어도 정상"으로 두는 (대상, 마지막 단계). 그 밖의 단계는 진행 중이다.
 SETTLED = {(LEDGER_TARGET, "completed"), (LEDGER_TARGET, "signup_and_history_zero"),
@@ -220,12 +220,10 @@ def read_marks(client, old):
 
 
 def get(client, table, acct, sk):
-    return client.get_item(TableName=table, Key=key(acct, sk), ConsistentRead=True).get("Item")
-
-
-def exists(client, table, acct, sk):
-    """강한 일관 읽기로 있는지만 본다. 제목과 본문은 읽지 않는다."""
-    return "Item" in client.get_item(TableName=table, Key=key(acct, sk), ConsistentRead=True, ProjectionExpression="pk")
+    """행 하나를 강한 일관 읽기로 읽는다. 없으면 None. 판단에 쓰는 속성만 요청하고 제목과 본문은 요청하지 않는다."""
+    return client.get_item(TableName=table, Key=key(acct, sk), ConsistentRead=True, ProjectionExpression="#p, #s, #z, #c, #v",
+                           ExpressionAttributeNames={"#p": "pk", "#s": "status", "#z": "sizeBytes", "#c": "categoryId",
+                                                     "#v": "version"}).get("Item")
 
 
 def mark_put(table, acct, doc, now_s):
@@ -456,9 +454,8 @@ def run_ledger(args, accounts):
 
 
 def run(target, args, now=None):
-    if not TABLE_NAME_RE.fullmatch(args.restored_table):
-        raise tool.Stop("TABLE_NAME_INVALID", tool.USAGE)
-    if args.restored_table == target.tables["hub"]:
+    # 다른 업무 표, 옛 표, ARN은 여기서 멈춘다. 이 뒤에야 대장과 표를 읽는다.
+    if not re.fullmatch(re.escape(target.tables["hub"]) + RESTORED_SUFFIX, args.restored_table):
         raise tool.Stop("TABLE_NOT_ALLOWED", tool.REFUSED)
     with account_ledger(args, target) as accounts, run_ledger(args, accounts) as book:
         try:
@@ -511,9 +508,9 @@ def redelete(target, args, accounts, book, now):
     fixed += sum(settle(client, args.restored_table, account) for account in touched)
     # 3) 실행 뒤 확인: 표시 대상 0건(문서와 본문), 대장 계정 0건, 사용량 일치, 대상이 아닌 행 불변
     for account, doc in account_marks:
-        if exists(client, args.restored_table, account, "DOC#" + doc) or exists(client, args.restored_table, account, "BODY#" + doc):
+        if any(get(client, args.restored_table, account, kind + doc) is not None for kind in ("DOC#", "BODY#")):
             raise tool.Stop("MARKED_DOCUMENT_LEFTOVER", tool.LEFTOVER)
-        if not exists(client, args.restored_table, account, "DEL#" + doc):
+        if get(client, args.restored_table, account, "DEL#" + doc) is None:
             raise tool.Stop("MARK_MISSING_AFTER_RUN", tool.LEFTOVER)
     for account, mode in modes.items():
         found = tool.read_document_hub(target_new, account)
@@ -540,7 +537,7 @@ def parser():
     root = argparse.ArgumentParser(description="복원 문서 허브에서 탈퇴 계정 자료와 지운 문서를 다시 지운다(RPL-633). 기본은 점검만 한다.")
     root.add_argument("--region", required=True)
     root.add_argument("--old-table", required=True, help="신뢰된 허브 표 이름. 기존 삭제 도구가 기준과 대조한다.")
-    root.add_argument("--restored-table", required=True)
+    root.add_argument("--restored-table", required=True, help="옛 표 이름 + '-restored-' + 구분자(소문자·숫자·하이픈 1~40자)")
     root.add_argument("--ticket", required=True, type=lambda v: v if tool.TICKET_RE.fullmatch(v) else _bad())
     root.add_argument("--identity-table", required=True)
     root.add_argument("--account-status-table", required=True)
