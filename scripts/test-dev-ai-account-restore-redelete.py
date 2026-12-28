@@ -5,7 +5,9 @@
 기존 erasure 시험 파일의 실행(CI)에서도 함께 돈다.
 실행: DYNAMODB_LOCAL_ENDPOINT=http://127.0.0.1:8000 python3 scripts/test-dev-ai-account-restore-redelete.py
 """
+import argparse
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -21,6 +23,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boto3  # noqa: E402
+from botocore.exceptions import ClientError  # noqa: E402
 import dev_ai_account_erasure as tool  # noqa: E402
 import dev_ai_account_restore_redelete as redelete  # noqa: E402
 
@@ -74,9 +77,7 @@ class RedeleteTest(unittest.TestCase):
             if name in (OLD, NEW, STATUS):
                 self.real.delete_table(TableName=name)
         for name in (OLD, NEW):
-            self.real.create_table(TableName=name, BillingMode="PAY_PER_REQUEST",
-                                   AttributeDefinitions=[{"AttributeName": n, "AttributeType": "S"} for n in ("pk", "sk")],
-                                   KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}])
+            self.create_hub_table(name)
         self.real.create_table(TableName=STATUS, BillingMode="PAY_PER_REQUEST",
                                AttributeDefinitions=[{"AttributeName": "accountId", "AttributeType": "S"}],
                                KeySchema=[{"AttributeName": "accountId", "KeyType": "HASH"}])
@@ -95,6 +96,11 @@ class RedeleteTest(unittest.TestCase):
         self.entries = []
         self.add_ledger(self.anchor)
 
+    def create_hub_table(self, name):
+        self.real.create_table(TableName=name, BillingMode="PAY_PER_REQUEST",
+                               AttributeDefinitions=[{"AttributeName": n, "AttributeType": "S"} for n in ("pk", "sk")],
+                               KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}])
+
     def drop_table(self, name):
         if name in self.real.list_tables()["TableNames"]:
             self.real.delete_table(TableName=name)
@@ -102,8 +108,14 @@ class RedeleteTest(unittest.TestCase):
     # ----- 도움 함수 -----
 
     def add_ledger(self, account, step="completed", target=redelete.LEDGER_TARGET, mode=0o600):
-        self.entries.append({"accountId": account, "step": step, "target": target, "ticket": TICKET})
-        self.write_ledger(mode)
+        """기존 삭제 도구의 대장 쓰기를 그대로 써서 실제와 같은 줄을 만든다."""
+        self.ledger.touch(0o600)
+        os.chmod(self.ledger, 0o600)
+        asked = argparse.Namespace(ledger=str(self.ledger), approval="RPL-633", ticket=TICKET)
+        with tool.open_ledger(asked, self.target) as book:
+            book.about(account, target).write(step, {})
+        self.entries = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+        os.chmod(self.ledger, mode)
 
     def write_ledger(self, mode=0o600):
         self.ledger.write_text("".join(json.dumps(e) + "\n" for e in self.entries), encoding="utf-8")
@@ -141,8 +153,8 @@ class RedeleteTest(unittest.TestCase):
             argv += ["--confirm", confirm]
         return argv
 
-    def confirm(self, marks):
-        return f"REDELETE {TICKET} {len(self.entries)} {marks}"
+    def confirm(self, marks, accounts=None):
+        return f"REDELETE {TICKET} {len(self.entries) if accounts is None else accounts} {marks}"
 
     def run_tool(self, client, argv):
         out = io.StringIO()
@@ -177,7 +189,7 @@ class RedeleteTest(unittest.TestCase):
 
     def withdrawn_status(self, acct, state="WITHDRAWN", devAccess="REVOKED"):
         self.put(STATUS, {"accountId": acct, "accountStatus": state, "version": 1, "devAiAccess": devAccess,
-                          "withdrawnAt": NOW - 100 * DAY})
+                          "withdrawnAt": NOW - 100 * DAY, "revokedAfter": NOW - 100 * DAY, "mcpRevokedAfter": NOW - 100 * DAY})
 
     # ----- 옛 표 TTL: DISABLED일 때만 진행 -----
 
@@ -268,8 +280,18 @@ class RedeleteTest(unittest.TestCase):
         self.add_ledger(str(uuid.uuid4()), step="document_hub")
         self.assertEqual(self.stop_code(self.wrap(), self.argv()), "LEDGER_IN_PROGRESS")
 
-    def test_unverified_or_other_entry_needs_a_human(self):
-        self.add_ledger(str(uuid.uuid4()), target="unverified_account")
+    def test_unverified_account_left_inactive_needs_a_human(self):
+        """상태 행이 INACTIVE로 남은 미인증 계정은 어느 단계로 끝났든 지우지 않고 사람이 확인한다."""
+        for step in ("completed", "closed_unchanged"):
+            with self.subTest(step=step):
+                self.ledger.unlink(missing_ok=True)
+                acct = str(uuid.uuid4())
+                self.add_ledger(acct, step=step, target="unverified_account")
+                self.put(STATUS, {"accountId": acct, "accountStatus": "INACTIVE", "version": 1})
+                self.assertEqual(self.stop_code(self.wrap(), self.argv()), "LEDGER_ENTRY_NEEDS_REVIEW")
+
+    def test_other_ledger_target_needs_a_human(self):
+        self.add_ledger(str(uuid.uuid4()), target="something_else")
         self.assertEqual(self.stop_code(self.wrap(), self.argv()), "LEDGER_ENTRY_NEEDS_REVIEW")
 
     def test_ledger_account_still_active_contradicts_and_stops(self):
@@ -450,20 +472,370 @@ class RedeleteTest(unittest.TestCase):
         self.assertIn("IDENTITY_RECONCILED", redelete.HUMAN_CHECKS)
         self.assertNotIn("열어도 됨", text)
 
-    # ----- 허브 삭제 거래와 항목 집합 대조 -----
+    # ----- 기존 삭제 도구의 명령이 실제로 남긴 대장 -----
 
-    def test_redelete_item_set_matches_the_hub_delete_transaction(self):
-        """허브 삭제 거래와 이 도구의 항목 집합이 어긋나면 실패한다."""
-        base = Path(__file__).resolve().parent.parent / "platform-core/document-hub/src/main/java/com/ranikunlabs/platform/documenthub"
-        writes = (base / "adapter/dynamodb/DocumentHubWrites.java").read_text(encoding="utf-8")
-        for method in ("usageRemovesDocument", "categoryLosesDocument", "documentIsDeleted", "bodyIsDeleted", "deletionMarkerIsWritten"):
-            self.assertIn(method, writes)
-        self.assertIn("DOCUMENT_COUNT", writes)
-        items = (base / "adapter/dynamodb/DocumentHubItems.java").read_text(encoding="utf-8")
-        self.assertIn('DELETED_PREFIX = "DEL#"', items)
-        source = Path(redelete.__file__).read_text(encoding="utf-8")
-        for name in ('"DOC#"', '"BODY#"', '"USAGE"', '"CAT#"', '"DEL#"'):
-            self.assertIn(name, source)
+    def erasure_desk(self):
+        """기존 삭제 도구 시험의 계정과 명령을 빌린다. 그 도구가 쓴 대장을 이 도구가 그대로 읽는지 보기 위해서다."""
+        path = Path(__file__).resolve().parent / "test-dev-ai-account-erasure.py"
+        spec = importlib.util.spec_from_file_location("erasure_tests_for_ledger", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.drop_table(OLD)  # 허브 표가 없는 환경의 명령을 쓴다. 표는 시험이 다시 만든다.
+        desk = module.ErasureTest("run_tool")
+        desk.setUpClass()
+        desk.setUp()
+        self.addCleanup(desk.doCleanups)
+        for name in ("identity", "handoff", "oauth"):
+            self.addCleanup(self.drop_table, tool.LOCAL_TABLES[name])
+        self.ledger.unlink(missing_ok=True)
+        self.ledger = desk.ledger
+        return module, desk
+
+    def last_line(self, desk, account):
+        last = [e for e in desk.entries() if e["accountId"] == account][-1]
+        return last["target"], last["step"]
+
+    def test_real_ledger_of_a_withdrawn_account_waiting_91_days(self):
+        """execute까지 끝낸 탈퇴 계정(finish 전)과 계정 번호가 없는 정리 기록이 있는 대장."""
+        module, desk = self.erasure_desk()
+        me = desk.add(module.Person("me"))
+        self.assertEqual(desk.run_tool(me, *desk.execute_args(desk.make_plan(me)))[0], tool.OK)
+        cleanup = ["cleanup", *module.BASE, "--ticket", module.TICKET, "--ledger", str(desk.ledger), "--approval", module.APPROVAL,
+                   "--confirm", "CLEANUP 0", "--execute"]
+        self.assertEqual(desk.run_tool(None, *cleanup)[0], tool.OK)
+        self.assertEqual(self.last_line(desk, me.id), ("withdrawn_account", "signup_and_history_zero"))
+        self.assertIsNone(desk.entries()[-1]["accountId"])
+        self.create_hub_table(OLD)
+        doc, other = str(uuid.uuid4()), desk.other.id
+        self.put(NEW, *self.acct_rows(me.id, doc), *self.acct_rows(other, doc))
+        self.put(OLD, self.mark(me.id, doc))
+        kept = {k: v for k, v in self.rows(NEW).items() if k[0] == "ACCT#" + other}
+        code, lines, text = self.run_tool(self.wrap(), self.argv(execute=True, confirm=self.confirm(0, accounts=1)))
+        self.assertEqual((code, lines[-1].get("tool_checks")), (tool.OK, "PASSED"), lines)
+        rows = self.rows(NEW)
+        self.assertEqual({k: v["status"]["S"] for k, v in rows.items() if k[0] == "ACCT#" + me.id},
+                         {("ACCT#" + me.id, "USAGE"): "CLOSED"})
+        self.assertEqual({k: v for k, v in rows.items() if k[0] == "ACCT#" + other}, kept, "남의 자료는 그대로")
+        self.assertNotIn(me.id, text + self.run_ledger.read_text())
+
+    def test_real_ledger_of_a_finished_withdrawal(self):
+        _, desk = self.erasure_desk()
+        me = desk.finishable()
+        self.assertEqual(desk.run_tool(me, *desk.finish_args(me))[0], tool.OK)
+        self.assertEqual(self.last_line(desk, me.id), ("withdrawn_account", "completed"))
+        self.create_hub_table(OLD)
+        self.put(NEW, *self.acct_rows(me.id, str(uuid.uuid4())))
+        code, lines, _ = self.run_tool(self.wrap(), self.argv(execute=True, confirm=self.confirm(0, accounts=1)))
+        self.assertEqual(code, tool.OK, lines)
+        self.assertEqual(self.rows(NEW), {}, "상태 행이 없는 계정은 사용량까지 지운다")
+
+    def test_real_ledger_of_unverified_accounts_erased_and_verified_meanwhile(self):
+        """지운 미인증 계정은 0건으로 만들고, 정리하는 사이 인증한 계정(closed_unchanged)은 지우지 않고 표시만 따른다."""
+        _, desk = self.erasure_desk()
+        gone, alive = desk.signup("gone"), desk.signup("alive")
+        confirm = desk.run_tool(None, *desk.cleanup_args())[1][0]["confirm"]
+        real = tool.erase_signup
+
+        def raced(target, account, *rest):
+            if account == alive.id:
+                desk.put("status", {**alive.status, "accountStatus": "ACTIVE", "version": 4, "devAiAccess": "GRANTED"})
+            return real(target, account, *rest)
+        with mock.patch.object(tool, "erase_signup", raced):
+            self.assertEqual(desk.run_tool(None, *desk.cleanup_args(confirm))[0], tool.OK)
+        self.assertEqual([self.last_line(desk, p.id) for p in (gone, alive)],
+                         [("unverified_account", "completed"), ("unverified_account", "closed_unchanged")])
+        self.create_hub_table(OLD)
+        doc = str(uuid.uuid4())
+        self.put(NEW, *self.acct_rows(alive.id, doc), *self.acct_rows(gone.id, doc))
+        self.put(OLD, self.mark(alive.id, doc))
+        code, lines, _ = self.run_tool(self.wrap(), self.argv())
+        self.assertEqual((code, lines[-1].get("accounts"), lines[-1].get("marks"), lines[-1].get("closed_unchanged")),
+                         (tool.OK, 1, 1, {"accounts": 1, "handling": "ACCOUNT_NOT_ERASED_MARKED_DOCUMENTS_ONLY"}), lines)
+        code, lines, _ = self.run_tool(self.wrap(), self.argv(execute=True, confirm=self.confirm(1, accounts=1)))
+        self.assertEqual((code, lines[-1].get("results")), (tool.OK, {"DELETED": 1}), lines)
+        self.assertEqual({sk for _, sk in self.rows(NEW)}, {"USAGE", "CAT#c1", "DOC#d2", "BODY#d2", "DEL#" + doc})
+        self.assertEqual({pk for pk, _ in self.rows(NEW)}, {"ACCT#" + alive.id})
+
+    def test_ledger_and_status_that_contradict_stop(self):
+        for kind, step, state in (("withdrawn_account", "signup_and_history_zero", None),
+                                  ("withdrawn_account", "signup_and_history_zero", "ACTIVE"),
+                                  ("unverified_account", "completed", "ACTIVE"),
+                                  ("unverified_account", "closed_unchanged", None),
+                                  ("unverified_account", "closed_unchanged", "WITHDRAWN")):
+            with self.subTest(kind=kind, step=step, state=state):
+                self.ledger.unlink(missing_ok=True)
+                acct = str(uuid.uuid4())
+                self.add_ledger(acct, step=step, target=kind)
+                if state:
+                    self.withdrawn_status(acct, state=state)
+                self.assertEqual(self.stop_code(self.wrap(), self.argv()), "LEDGER_STATUS_MISMATCH")
+
+    def test_restore_marker_line_written_by_the_runbook_is_skipped(self):
+        line = {"accountId": None, "step": "restore_markers_raised", "ticket": "RPL-1", "at": "x", "revokedAfter": 1, "mcpRevokedAfter": 1}
+        with self.ledger.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(line) + "\n")
+        code, lines, _ = self.run_tool(self.wrap(), self.argv())
+        self.assertEqual((code, lines[-1].get("accounts")), (tool.OK, 1), lines)
+
+    # ----- 표시 대상의 여러 상태 -----
+
+    def test_mark_of_an_account_first_used_after_the_restore_point(self):
+        """새 표에 이 계정 행이 없으면 표시만 남긴다. 사용량은 만들지 않아 허브의 첫 쓰기가 그대로 된다."""
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        self.put(OLD, self.mark(acct, doc))
+        for _ in range(2):  # 다시 실행해도 같다.
+            code, lines, _ = self.run_exec(1)
+            self.assertEqual((code, lines[-1].get("results")), (tool.OK, {"MARK_ONLY": 1}), lines)
+            self.assertEqual(set(self.rows(NEW)), {("ACCT#" + acct, "DEL#" + doc)})
+        # DynamoDocumentHubStore.usageForCreate와 같은 조건의 첫 쓰기. 그 코드가 바뀌면 아래 단언이 알린다.
+        store = (HUB_SOURCE / "adapter/dynamodb/DynamoDocumentHubStore.java").read_text(encoding="utf-8")
+        reader = "\n".join(p.read_text(encoding="utf-8") for p in (HUB_SOURCE / "adapter/dynamodb").glob("*Reader.java"))
+        self.assertIn('.conditionExpression("attribute_not_exists(" + DocumentHubItems.PK + ")")', store)
+        self.assertIn("return findStoredUsage(accountId).orElse(StorageUsage.EMPTY);", reader)
+        self.real.put_item(TableName=NEW, ConditionExpression="attribute_not_exists(pk)", Item={k: typed(v) for k, v in {
+            "pk": "ACCT#" + acct, "sk": "USAGE", "type": "USAGE", "schemaVersion": 1, "usedBytes": 0, "documentCount": 0,
+            "categoryCount": 0, "status": "OPEN"}.items()})
+        self.assertEqual(self.run_exec(1)[0], tool.OK, "첫 쓰기 뒤에도 다시 실행할 수 있다")
+
+    def test_usage_missing_with_rows_left_stops_and_writes_nothing(self):
+        for left in ("DOC#", "BODY#", "CAT#"):
+            with self.subTest(left=left):
+                acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+                self.put(NEW, *[r for r in self.acct_rows(acct, doc) if r["sk"].startswith(left)])
+                self.put(OLD, self.mark(acct, doc))
+                before = self.rows(NEW)
+                self.assertEqual(self.stop_code(self.wrap(), self.argv(execute=True, confirm=self.confirm(1))), "USAGE_MISSING")
+                self.assertEqual(self.rows(NEW), before)
+                self.real.delete_item(TableName=OLD, Key={"pk": typed("ACCT#" + acct), "sk": typed("DEL#" + doc)})
+
+    def test_body_without_document_is_deleted_with_the_mark(self):
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        rows = self.acct_rows(acct, doc, usage={"usedBytes": 20, "documentCount": 1})
+        self.put(NEW, *[r for r in rows if r["sk"] != "DOC#" + doc])
+        self.put(OLD, self.mark(acct, doc))
+        code, lines, _ = self.run_exec(1)
+        self.assertEqual((code, lines[-1].get("results")), (tool.OK, {"MARK_ONLY": 1}), lines)
+        rows = self.rows(NEW)
+        self.assertNotIn(("ACCT#" + acct, "BODY#" + doc), rows)
+        self.assertIn(("ACCT#" + acct, "DEL#" + doc), rows)
+        self.assertIn(("ACCT#" + acct, "BODY#d2"), rows)
+
+    def test_document_or_body_present_at_the_final_check_is_not_passed(self):
+        """마지막 확인은 문서와 본문을 강한 일관 읽기로 다시 본다."""
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        for kind in ("DOC#", "BODY#"):
+            with self.subTest(kind=kind):
+                rows = self.acct_rows(acct, doc)
+                self.put(NEW, *rows)
+                self.put(OLD, self.mark(acct, doc))
+                real, late = redelete.redelete_one, next(r for r in rows if r["sk"] == kind + doc)
+
+                def one(*args):
+                    result = real(*args)
+                    self.put(NEW, late)
+                    return result
+                with mock.patch.object(redelete, "redelete_one", one):
+                    code, lines, _ = self.run_exec(1)
+                self.assertEqual((code, lines[-1].get("stopped")), (tool.LEFTOVER, "MARKED_DOCUMENT_LEFTOVER"), lines)
+
+    def test_document_without_body_is_deleted(self):
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        self.put(NEW, *[r for r in self.acct_rows(acct, doc) if r["sk"] != "BODY#" + doc])
+        self.put(OLD, self.mark(acct, doc))
+        code, lines, _ = self.run_exec(1)
+        self.assertEqual((code, lines[-1].get("results")), (tool.OK, {"DELETED": 1}), lines)
+        self.assertNotIn(("ACCT#" + acct, "DOC#" + doc), self.rows(NEW))
+
+    def test_counts_lower_than_the_rows_are_fixed_before_deleting(self):
+        for usage, category in (({"usedBytes": 5}, 2), ({"documentCount": 0}, 2), ({}, 0)):
+            with self.subTest(usage=usage, category=category):
+                acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+                rows = self.acct_rows(acct, doc, usage=usage)
+                rows[1]["documentCount"] = category
+                self.put(NEW, *rows)
+                self.put(OLD, self.mark(acct, doc))
+                code, lines, _ = self.run_exec(1)
+                a, after = "ACCT#" + acct, self.rows(NEW)
+                self.real.delete_item(TableName=OLD, Key={"pk": typed(a), "sk": typed("DEL#" + doc)})
+                self.assertEqual((code, lines[-1].get("results")), (tool.OK, {"DELETED": 1}), lines)
+                self.assertEqual([after[a, "USAGE"][n]["N"] for n in ("usedBytes", "documentCount")], ["20", "1"])
+                self.assertEqual(after[a, "CAT#c1"]["documentCount"]["N"], "1")
+
+    # ----- 실행 대장, 잠금, 오류 분류 -----
+
+    def test_run_ledger_must_not_be_the_account_ledger(self):
+        before = self.ledger.read_bytes()
+        link = self.ledger.with_suffix(".link")
+        os.link(self.ledger, link)
+        self.addCleanup(link.unlink)
+        for path in (self.ledger, link):
+            self.run_ledger = path
+            code, lines, _ = self.run_exec(0)
+            self.assertEqual((code, lines[-1].get("stopped")), (tool.REFUSED, "RUN_LEDGER_IS_ACCOUNT_LEDGER"), lines)
+        self.assertEqual(self.ledger.read_bytes(), before)
+
+    def test_run_ledger_must_be_private(self):
+        self.run_ledger.touch()
+        os.chmod(self.run_ledger, 0o644)
+        self.assertEqual(self.stop_code(self.wrap(), self.argv(execute=True, confirm=self.confirm(0))), "RUN_LEDGER_NOT_PRIVATE")
+        self.run_ledger.unlink()
+        self.assertEqual(self.run_exec(0)[0], tool.OK)
+        self.assertEqual(self.run_ledger.stat().st_mode & 0o777, 0o600, "새로 만들 때도 소유자만 읽는다")
+
+    def test_does_not_run_while_the_erasure_tool_holds_the_ledger(self):
+        asked = argparse.Namespace(ledger=str(self.ledger), approval="RPL-633", ticket=TICKET)
+        with tool.open_ledger(asked, self.target):
+            self.assertEqual(self.stop_code(self.wrap(), self.argv()), "LEDGER_IN_USE")
+        held, real = [], redelete.digest
+
+        def during(*args):
+            with self.assertRaises(tool.Stop) as stop, tool.open_ledger(asked, self.target):
+                pass
+            held.append(stop.exception.code)
+            return real(*args)
+        with mock.patch.object(redelete, "digest", during):
+            self.assertEqual(self.run_exec(0)[0], tool.OK)
+        self.assertEqual(set(held), {"LEDGER_IN_USE"}, "이 도구가 도는 동안 삭제 도구도 시작하지 못한다")
+
+    def test_restored_table_accepts_a_name_only_and_must_differ_by_arn(self):
+        code, lines, _ = self.run_tool(self.wrap(), self.argv(new=self.old_arn))
+        self.assertEqual((code, lines[-1].get("stopped")), (tool.USAGE, "TABLE_NAME_INVALID"), lines)
+        client = self.wrap()
+        real = client.describe_table
+
+        def same_arn(TableName):
+            answer = real(TableName=TableName)
+            answer["Table"]["TableArn"] = self.old_arn
+            return answer
+        client.describe_table = same_arn
+        self.assertEqual(self.stop_code(client, self.argv()), "TABLE_NOT_ALLOWED")
+
+    def test_errors_that_are_not_conflicts_are_not_retried_and_the_reason_is_recorded(self):
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        self.put(NEW, *self.acct_rows(acct, doc))
+        self.put(OLD, self.mark(acct, doc))
+        denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": acct}}, "TransactWriteItems")
+        cancelled = self.real.exceptions.TransactionCanceledException(
+            {"Error": {"Code": "TransactionCanceledException", "Message": acct},
+             "CancellationReasons": [{"Code": "None"}, {"Code": "ValidationError"}]}, "TransactWriteItems")
+        for error, stopped, recorded in ((denied, "AWS_ERROR", "AWS_ERROR:AccessDeniedException"),
+                                         (cancelled, "WRITE_REFUSED_BY_STORE", "WRITE_REFUSED_BY_STORE")):
+            with self.subTest(stopped=stopped), mock.patch.object(self.real, "transact_write_items", side_effect=error) as call:
+                code, lines, text = self.run_exec(1)
+                self.assertEqual((code, lines[-1].get("stopped"), call.call_count), (tool.FAILED, stopped, 1), lines)
+                last = json.loads(self.run_ledger.read_text().splitlines()[-1])
+                self.assertEqual((last["step"], last["result"]), ("stopped", recorded))
+                self.assertNotIn(acct, text + self.run_ledger.read_text())
+
+    def test_conflict_is_retried(self):
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        self.put(NEW, *self.acct_rows(acct, doc))
+        self.put(OLD, self.mark(acct, doc))
+        conflict = self.real.exceptions.TransactionCanceledException(
+            {"Error": {"Code": "TransactionCanceledException"}, "CancellationReasons": [{"Code": "TransactionConflict"}]}, "x")
+        real, calls = self.real.transact_write_items, []
+
+        def once(**kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise conflict
+            return real(**kwargs)
+        with mock.patch.object(self.real, "transact_write_items", side_effect=once):
+            code, lines, _ = self.run_exec(1)
+        self.assertEqual((code, lines[-1].get("results"), len(calls)), (tool.OK, {"DELETED": 1}, 2), lines)
+
+    def test_output_says_what_passed_means(self):
+        dry, done = self.run_tool(self.wrap(), self.argv())[1][-1], self.run_exec(0)[1][-1]
+        self.assertNotIn("MARKED_DOCUMENTS_AND_BODIES_ABSENT", dry["checked"], "점검만으로는 지운 결과를 확인하지 못한다")
+        self.assertIn("MARKED_DOCUMENTS_AND_BODIES_ABSENT", done["checked"])
+        for report in (dry, done):
+            self.assertIn("USAGE_OF_ACCOUNTS_WITHOUT_MARKS", report["not_checked"])
+
+    # ----- 허브 삭제 거래와 대조 -----
+
+    def test_redelete_transaction_matches_the_hub_delete_transaction(self):
+        """허브의 deleteDocument 코드에서 읽은 항목·키·조건·증감이 이 도구가 보내는 거래와 정확히 같아야 한다."""
+        acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+        rows = self.acct_rows(acct, doc)
+        rows[2]["version"] = 7
+        self.put(NEW, *rows)
+        with mock.patch.object(self.real, "transact_write_items", wraps=self.real.transact_write_items) as call:
+            self.assertEqual(redelete.redelete_one(self.real, NEW, acct, doc, NOW), "DELETED")
+        sent = sent_transaction(call.call_args.kwargs["TransactItems"], acct, doc)
+        writes, store, items = ((HUB_SOURCE / "adapter/dynamodb" / name).read_text(encoding="utf-8") for name in (
+            "DocumentHubWrites.java", "DynamoDocumentHubStore.java", "DocumentHubItems.java"))
+        values = {"sizeBytes": "10", "-sizeBytes": "-10", "expectedVersion": "7", "0": "0", "1": "1", "-1": "-1"}
+        self.assertEqual(sent, hub_transaction(writes, store, items, values))
+        # 대조가 조건까지 보는지 확인한다. 허브의 조건이나 증감이 하나라도 바뀌면 어긋나야 한다.
+        for before, after in (('e.compare(USED_BYTES, ">=", sizeBytes)', 'e.compare(USED_BYTES, ">", sizeBytes)'),
+                              ('"SET " + e.add(DOCUMENT_COUNT, -1), e.compare', '"SET " + e.add(DOCUMENT_COUNT, 1), e.compare')):
+            self.assertIn(before, writes)
+            self.assertNotEqual(sent, hub_transaction(writes.replace(before, after), store, items, values))
+
+    def test_mark_matches_the_hub_mark(self):
+        items = (HUB_SOURCE / "adapter/dynamodb/DocumentHubItems.java").read_text(encoding="utf-8")
+        body = re.search(r"deletionMarker\(AccountId.*?\n    \}", items, re.S)[0]
+        names = constants(items)
+        expected = {"pk", "sk", "type", "schemaVersion", *(names[n] for n in re.findall(r"item\.put\((\w+),", body))}
+        row = redelete.mark_put(NEW, str(uuid.uuid4()), str(uuid.uuid4()), NOW)["Put"]["Item"]
+        self.assertEqual(set(row), expected)
+        self.assertIn("Type.DEL)", body)
+        self.assertIn(f"DELETION_MARKER_RETENTION = Duration.ofDays({redelete.MARK_DAYS});", items)
+        self.assertEqual(int(row["ttl"]["N"]) - int(row["deletedAt"]["N"]) // 1000, redelete.MARK_DAYS * DAY)
+
+
+HUB_SOURCE = Path(__file__).resolve().parent.parent / "platform-core/document-hub/src/main/java/com/ranikunlabs/platform/documenthub"
+
+
+def constants(items_source):
+    return dict(re.findall(r'static final String (\w+) = "([^"]*)";', items_source))
+
+
+def hub_transaction(writes, store, items, values):
+    """허브 자바 코드의 deleteDocument 거래를 {(동작, 정렬 키): (조건 집합, 증감 집합)}으로 읽는다. 모르는 모양이면 실패한다."""
+    names = constants(items)
+    keys = {"usageKey": "USAGE", "documentKey": names["DOCUMENT_PREFIX"], "categoryKey": names["CATEGORY_PREFIX"],
+            "bodyKey": names["BODY_PREFIX"], "deletionMarker": names["DELETED_PREFIX"]}
+    if 'return compare(STATUS, "=", s(STATUS_OPEN));' not in writes:
+        raise AssertionError("isOpen의 뜻이 바뀌었다")
+    sent = re.search(r"void deleteDocument\(.*?commit\(List\.of\((.*?)\)\)\) \{", store, re.S)[1]
+    found = {}
+    for method in re.findall(r"writes\.(\w+)\(", sent):
+        body = re.search(r"TransactWriteItem " + method + r"\([^)]*\) \{(.*?)\n    \}", writes, re.S)[1]
+        action = re.search(r"return (update|delete)\(|\.(delete|put)\((?:delete|put) ->", body)
+        used = re.findall(r"\be\.(\w+)\(", body)
+        compared = re.findall(r'e\.compare\((\w+), "([^"]+)", ([^)]+)\)', body)
+        added = re.findall(r"e\.add\((\w+), ([^)]+)\)", body)
+        if set(used) - {"isOpen", "compare", "add"} or " OR " in body or len(compared) + len(added) + used.count("isOpen") != len(used):
+            raise AssertionError("대조가 모르는 조건이 있다: " + method)
+        conditions = {(names[a], op, values[v]) for a, op, v in compared}
+        if "isOpen" in used:
+            conditions.add((names["STATUS"], "=", names["STATUS_OPEN"]))
+        key = keys[re.search(r"DocumentHubItems\.(\w+)\(", body)[1]]
+        found[(action[1] or action[2]).capitalize(), key] = (conditions, {(names[a], values[v]) for a, v in added})
+    return found
+
+
+def sent_transaction(items, acct, doc):
+    """이 도구가 보내는 거래를 같은 모양으로 바꾼다."""
+    found = {}
+    for item in items:
+        (action, body), = item.items()
+        key = body.get("Key") or body["Item"]
+        if key["pk"]["S"] != "ACCT#" + acct:
+            raise AssertionError("다른 계정의 행")
+        names = body.get("ExpressionAttributeNames", {})
+        values = {k: next(iter(v.values())) for k, v in body.get("ExpressionAttributeValues", {}).items()}
+        conditions = set()
+        for part in filter(None, body.get("ConditionExpression", "").split(" AND ")):
+            attribute, operator, value = part.split(" ")
+            conditions.add((names.get(attribute, attribute), operator, values[value]))
+        added = set()
+        for part in filter(None, body.get("UpdateExpression", "").removeprefix("SET ").split(", ")):
+            attribute, value = re.fullmatch(r"(\S+) = \1 \+ (\S+)", part).groups()
+            added.add((names.get(attribute, attribute), values[value]))
+        found[action, key["sk"]["S"].replace(doc, "").replace("c1", "")] = (conditions, added)
+    return found
 
 
 if __name__ == "__main__":
