@@ -6,6 +6,7 @@ import com.ranikunlabs.platform.documenthub.domain.CategoryId;
 import com.ranikunlabs.platform.documenthub.domain.Document;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubException;
+import com.ranikunlabs.platform.documenthub.domain.DocumentHubLimits;
 import com.ranikunlabs.platform.documenthub.domain.DocumentId;
 import com.ranikunlabs.platform.documenthub.domain.DocumentWithContent;
 import com.ranikunlabs.platform.documenthub.domain.StorageUsage;
@@ -76,6 +77,17 @@ public final class PausedWritesStore implements DocumentHubStore {
 
     @Override
     public void deleteDocument(AccountId accountId, DocumentId documentId, int expectedVersion, Instant deletedAt) {
+        throw paused();
+    }
+
+    /** 재전송 확인도 쓰기 경로로 본다. 번호를 적은 요청과 똑같이 중단 중에는 거부한다. */
+    @Override
+    public Optional<Created<Document>> replayDocument(AccountId accountId, DuplicateGuard guard, Instant now) {
+        throw paused();
+    }
+
+    @Override
+    public void createDefaultCategory(AccountId accountId, Category category, DocumentHubLimits limits) {
         throw paused();
     }
 

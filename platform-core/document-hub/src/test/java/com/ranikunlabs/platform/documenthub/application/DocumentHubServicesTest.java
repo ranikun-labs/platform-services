@@ -305,7 +305,8 @@ class DocumentHubServicesTest {
         CategoryId category = category("메모");
         Document document = document(category, "a");
         assertInvalid("title", () -> create(new NewDocument(null, category, "", DocumentSource.WEB), "k"));
-        assertInvalid("categoryId", () -> create(new NewDocument("a", null, "", DocumentSource.WEB), "k"));
+        // 웹은 카테고리를 생략하면 기본 문서함에 저장한다(계약 §3.1). MCP는 생략을 여전히 거부한다.
+        assertInvalid("categoryId", () -> create(new NewDocument("a", null, "", DocumentSource.MCP), "k"));
         assertInvalid("content", () -> create(new NewDocument("a", category, null, DocumentSource.WEB), "k"));
         assertInvalid("change", () -> documents.update(account, document.id(), new DocumentEdit(null, null, null), 1));
         assertInvalid("expectedVersion", () -> documents.delete(account, document.id(), 0));

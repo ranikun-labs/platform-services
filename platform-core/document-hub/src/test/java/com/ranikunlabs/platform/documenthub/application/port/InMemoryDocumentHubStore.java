@@ -5,6 +5,7 @@ import com.ranikunlabs.platform.documenthub.domain.Category;
 import com.ranikunlabs.platform.documenthub.domain.CategoryId;
 import com.ranikunlabs.platform.documenthub.domain.Document;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode;
+import com.ranikunlabs.platform.documenthub.domain.DocumentHubLimits;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubException;
 import com.ranikunlabs.platform.documenthub.domain.DocumentId;
 import com.ranikunlabs.platform.documenthub.domain.DocumentWithContent;
@@ -82,6 +83,31 @@ public final class InMemoryDocumentHubStore implements DocumentHubStore {
             account.categoryKeys.put(guard.keyHash(),
                     new Guarded<>(guard.fingerprint(), category.id(), guard.expiresAt()));
             return new Created<>(category, false);
+        }
+    }
+
+    @Override
+    public void createDefaultCategory(AccountId accountId, Category category, DocumentHubLimits limits) {
+        Account account = account(accountId);
+        synchronized (account) {
+            account.usage.requireOpen();
+            StorageUsage usage = account.usage.addCategory(limits);
+            account.requireNameAvailable(category);
+            account.usage = usage;
+            account.categories.put(category.id(), category);
+        }
+    }
+
+    @Override
+    public Optional<Created<Document>> replayDocument(AccountId accountId, DuplicateGuard guard, Instant now) {
+        Account account = account(accountId);
+        synchronized (account) {
+            var previous = account.documentKeys.get(guard.keyHash());
+            if (!isLive(previous, now)) {
+                return Optional.empty();
+            }
+            requireSameRequest(previous, guard);
+            return Optional.of(new Created<>(account.document(previous.resultId()), true));
         }
     }
 
