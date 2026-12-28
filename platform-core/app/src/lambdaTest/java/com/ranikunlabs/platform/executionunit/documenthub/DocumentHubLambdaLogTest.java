@@ -30,6 +30,8 @@ class DocumentHubLambdaLogTest {
 
     /** 표식은 실제 값이 아니다. 로그에 나오면 이 문자열이 그대로 보인다. */
     private static final String QUERY = "SENTINEL-QUERY-91c2";
+    /** 따옴표 없는 표식. 파서 오류 메시지에 그대로 되살아나는지 본다. */
+    private static final String UNQUOTED_BODY = "SENTINELBODY20AA";
     private static final String TOKEN = "SENTINEL-TOKEN-5e07";
     private static final String BODY = "SENTINEL-BODY-20aa";
     private static final String CLIENT_IP = "203.0.113.9";
@@ -131,6 +133,21 @@ class DocumentHubLambdaLogTest {
         assertThat(lines).as("operational access line")
                 .anyMatch(line -> line.matches(
                         "access method=GET path=/api/v1/document-hub/documents/\\{documentId} status=401 elapsedMs=\\d+"));
+    }
+
+    @Test
+    void aMalformedWebEventLogsNoBodyOrQueryMarker() throws Exception {
+        // 잘못된 이벤트 JSON의 토큰이 파서 오류 메시지에 되살아나는지 본다.
+        String event = "{\"resource\":\"/{proxy+}\",\"path\":\"/api/v1/document-hub/documents\",\"httpMethod\":\"POST\","
+                + "\"headers\":{\"Accept\":\"application/json\"},\"body\":" + UNQUOTED_BODY + ",\"isBase64Encoded\":false,\"q\":\"" + QUERY + "\"}";
+
+        try {
+            invoke(FUNCTION + ":web", event);
+        } catch (RuntimeException expected) {
+            // 응답 방식은 상관없다. 로그만 본다.
+        }
+
+        assertNoMarkers(UNQUOTED_BODY, QUERY);
     }
 
     private List<String> formattedLogLines() {

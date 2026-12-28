@@ -8,9 +8,13 @@ import com.amazonaws.services.lambda.runtime.Context;
 import com.amazonaws.services.lambda.runtime.RequestStreamHandler;
 import com.amazonaws.serverless.proxy.LogFormatter;
 import com.ranikunlabs.platform.documenthub.adapter.ai.DocumentHubAiEntry;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.json.JsonFactory;
 import com.amazonaws.serverless.proxy.internal.servlet.AwsHttpServletResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.core.SecurityContext;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -58,7 +62,7 @@ public class DocumentHubLambdaHandler implements RequestStreamHandler {
         if (WEB_ALIAS.equals(alias)) {
             STARTED_AT_NANOS.set(System.nanoTime());
             try {
-                HANDLER.proxyStream(input, output, context);
+                HANDLER.proxyStream(new ByteArrayInputStream(wellFormedEvent(input)), output, context);
             } finally {
                 STARTED_AT_NANOS.remove();
             }
@@ -69,6 +73,22 @@ public class DocumentHubLambdaHandler implements RequestStreamHandler {
             return;
         }
         throw new IllegalStateException("Document hub invocation through an unknown or missing alias is refused");
+    }
+
+    /**
+     * 컨테이너는 이벤트 JSON 파싱 실패 때 파서 메시지를 그대로 로그에 남긴다. 그 메시지에는 잘못된 토큰 원문이 들어간다.
+     * 그래서 파싱을 컨테이너 앞에서 끝내고, 실패하면 원문 없이 거절한다.
+     */
+    static byte[] wellFormedEvent(InputStream input) throws IOException {
+        byte[] bytes = input.readAllBytes();
+        try (JsonParser parser = JsonFactory.builder().build().createParser(bytes)) {
+            while (parser.nextToken() != null) {
+                // 끝까지 읽기만 한다. 값은 쓰지 않는다.
+            }
+        } catch (JacksonException e) {
+            throw new IllegalArgumentException("Document hub event is not well-formed JSON");
+        }
+        return bytes;
     }
 
     private static DocumentHubAiEntry aiEntry() {
