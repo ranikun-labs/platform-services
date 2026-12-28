@@ -44,8 +44,13 @@ class SesVerificationCodeSenderTest {
     }
 
     private static String noticeBody(String webOrigin) {
+        return noticeBody(webOrigin, false);
+    }
+
+    private static String noticeBody(String webOrigin, boolean emailSignup) {
         SesV2Client client = mock(SesV2Client.class);
-        new SesVerificationCodeSender(() -> client, "noreply@dev.example.test", VerificationMailFormat.TEXT, webOrigin).notifyRegistrationNotCreated("user@example.com");
+        new SesVerificationCodeSender(() -> client, "noreply@dev.example.test", VerificationMailFormat.TEXT, webOrigin, emailSignup)
+                .notifyRegistrationNotCreated("user@example.com");
         ArgumentCaptor<SendEmailRequest> captor = ArgumentCaptor.forClass(SendEmailRequest.class);
         verify(client).sendEmail(captor.capture());
         SendEmailRequest request = captor.getValue();
@@ -70,6 +75,20 @@ class SesVerificationCodeSenderTest {
         assertThat(noticeBody(null)).isEqualTo(plain);
         assertThat(noticeBody("http://web.example.test")).isEqualTo(plain);
         assertThat(noticeBody("https://*.example.test")).isEqualTo(plain);
+    }
+
+    /** 아이디 없는 가입이 켜져 있을 때의 안내(RPL-673). */
+    @Test
+    void theSignupNoticeForEmailSignupPointsToTheSignupScreen() {
+        assertThat(noticeBody("https://web.example.test", true)).isEqualTo("""
+                이 이메일 주소로 Dev AI 가입 요청이 있었지만, 새 계정은 만들어지지 않았습니다.
+
+                이미 가입하셨다면 로그인해 주세요.
+                인증은 가입하던 화면에서 마쳐 주세요. 그 화면이 없으면 잠시 뒤 다시 가입해 주세요.
+                https://web.example.test
+
+                본인이 요청하지 않았다면 이 메일을 무시하셔도 됩니다.
+                """).doesNotContain("아이디", "인증번호", "user@example.com");
     }
 
     @Test

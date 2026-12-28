@@ -31,6 +31,11 @@ public final class SesVerificationCodeSender implements VerificationCodeSender {
     private static final String SUBJECT = "Dev AI verification code";
     private static final String TEMPLATE_SUBJECT = "Dev AI 이메일 인증번호 안내";
     static final String NOTICE_SUBJECT = "[Dev AI] 새 계정이 만들어지지 않았습니다";
+    private static final String LOGIN_ID_SIGNUP_NEXT = "이미 가입하셨다면 로그인해 주세요. 처음이시라면 다른 아이디로 다시 가입해 주세요.\n"
+            + "가입 후 이메일 인증을 마치지 않았다면, 로그인을 시도하면 나오는 '이메일 인증을 아직 마치지 않았나요?'에서 "
+            + "인증번호를 다시 받거나 잠시 뒤 다시 시도해 주세요.\n";
+    private static final String EMAIL_SIGNUP_NEXT = "이미 가입하셨다면 로그인해 주세요.\n"
+            + "인증은 가입하던 화면에서 마쳐 주세요. 그 화면이 없으면 잠시 뒤 다시 가입해 주세요.\n";
     private static final Pattern CODE = Pattern.compile("[0-9]{6}");
 
     /**
@@ -51,6 +56,8 @@ public final class SesVerificationCodeSender implements VerificationCodeSender {
     private final DevAiMailTemplate template;
     /** 가입 안내에 넣을 웹 주소. 비어 있으면 링크 없이 보낸다. */
     private final String webOrigin;
+    /** 아이디 없는 가입(RPL-673)이 켜져 있는지. 가입 안내의 다음 행동만 달라진다. */
+    private final boolean emailSignup;
 
     /** 글자 메일만 보낸다. */
     public SesVerificationCodeSender(Supplier<SesV2Client> clientFactory, String fromAddress) {
@@ -68,15 +75,22 @@ public final class SesVerificationCodeSender implements VerificationCodeSender {
     /** @param webOrigin 가입 안내에 넣을 웹 주소. 비어 있거나 https 주소가 아니면 링크 없이 보낸다. */
     public SesVerificationCodeSender(Supplier<SesV2Client> clientFactory, String fromAddress, VerificationMailFormat format,
                                      String webOrigin) {
-        this(clientFactory, fromAddress, format::load, webOrigin);
+        this(clientFactory, fromAddress, format, webOrigin, false);
+    }
+
+    /** @param emailSignup 아이디 없는 가입이 켜져 있으면 true. 가입 안내가 그 가입에 맞는 다음 행동을 적는다. */
+    public SesVerificationCodeSender(Supplier<SesV2Client> clientFactory, String fromAddress, VerificationMailFormat format,
+                                     String webOrigin, boolean emailSignup) {
+        this(clientFactory, fromAddress, format::load, webOrigin, emailSignup);
     }
 
     SesVerificationCodeSender(Supplier<SesV2Client> clientFactory, String fromAddress, Supplier<DevAiMailTemplate> templateSource) {
-        this(clientFactory, fromAddress, templateSource, "");
+        this(clientFactory, fromAddress, templateSource, "", false);
     }
 
     private SesVerificationCodeSender(Supplier<SesV2Client> clientFactory, String fromAddress,
-                                      Supplier<DevAiMailTemplate> templateSource, String webOrigin) {
+                                      Supplier<DevAiMailTemplate> templateSource, String webOrigin, boolean emailSignup) {
+        this.emailSignup = emailSignup;
         this.clientFactory = Objects.requireNonNull(clientFactory);
         if (fromAddress == null || fromAddress.isBlank()) {
             throw new IllegalArgumentException("from address is required");
@@ -120,9 +134,7 @@ public final class SesVerificationCodeSender implements VerificationCodeSender {
     @Override
     public void notifyRegistrationNotCreated(String normalizedEmail) {
         String text = "이 이메일 주소로 Dev AI 가입 요청이 있었지만, 새 계정은 만들어지지 않았습니다.\n\n"
-                + "이미 가입하셨다면 로그인해 주세요. 처음이시라면 다른 아이디로 다시 가입해 주세요.\n"
-                + "가입 후 이메일 인증을 마치지 않았다면, 로그인을 시도하면 나오는 '이메일 인증을 아직 마치지 않았나요?'에서 "
-                + "인증번호를 다시 받거나 잠시 뒤 다시 시도해 주세요.\n"
+                + (emailSignup ? EMAIL_SIGNUP_NEXT : LOGIN_ID_SIGNUP_NEXT)
                 + (webOrigin.isEmpty() ? "" : webOrigin + "\n")
                 + "\n본인이 요청하지 않았다면 이 메일을 무시하셔도 됩니다.\n";
         try {
