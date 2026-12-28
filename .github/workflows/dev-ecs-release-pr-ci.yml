@@ -18,6 +18,9 @@ on:
       # RPL-633: the re-delete tool after restore (PR 230). Its test runs inside test-dev-ai-account-erasure.py.
       - scripts/dev_ai_account_restore_redelete.py
       - scripts/test-dev-ai-account-restore-redelete.py
+      # RPL-633: the withdrawal deadline check tool and its test (run inside the account-erasure-tool job).
+      - scripts/dev_ai_withdrawal_deadline_check.py
+      - scripts/test-dev-ai-withdrawal-deadline-check.py
       - gateway-app/**
       - platform-core/**
       - gradle/**
