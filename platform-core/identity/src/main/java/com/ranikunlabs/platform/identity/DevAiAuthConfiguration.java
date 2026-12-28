@@ -120,7 +120,8 @@ public class DevAiAuthConfiguration {
             ObjectProvider<SesV2Client> sesProvider,
             ObjectProvider<com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing> timingProvider,
             @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin,
-            @Value("${PLATFORM_IDENTITY_DEVAIAUTH_EMAILLOGIN_ENABLED:false}") boolean emailLoginEnabled
+            @Value("${PLATFORM_IDENTITY_DEVAIAUTH_EMAILLOGIN_ENABLED:false}") boolean emailLoginEnabled,
+            DevAiEmailSignupSwitch emailSignup
     ) {
         properties.requireCompleteWhenEnabled();
         accountStatus.requireCompleteWhenEnabled();
@@ -161,7 +162,7 @@ public class DevAiAuthConfiguration {
             var mailFormat = VerificationMailFormat.of(properties.verificationMail());
             LOG.info("dev-ai verification mail format applied: {}", mailFormat);
             sender = new SesVerificationCodeSender(() -> sesProvider.getIfAvailable(SesVerificationCodeSender::createClient),
-                    properties.sesFromAddress(), mailFormat, feOrigin);
+                    properties.sesFromAddress(), mailFormat, feOrigin, emailSignup.enabled());
         }
 
         var registration = new DynamoAccountRegistrationAdapter(dynamo, identity, statusTable, clock,
