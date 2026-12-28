@@ -27,7 +27,7 @@ import dev_ai_withdrawal_deadline_check as check  # noqa: E402
 
 ENDPOINT = os.environ.get("DYNAMODB_LOCAL_ENDPOINT", "")
 ROOT = Path(__file__).resolve().parent.parent
-STATUS, HUB = "local-deadline-status", "local-deadline-hub"
+STATUS, HUB = erase.LOCAL_TABLES["status"], erase.LOCAL_DOCUMENT_HUB  # 로컬 이름은 클라이언트를 주입한 실행에서만 허용된다
 NOW = int(time.time())  # CLI와 handler는 실제 시각을 쓰므로 시험 기준도 실제 시각이다
 DAY = 86400
 DEADLINE = 7 * DAY
@@ -71,8 +71,9 @@ def leftover(account):
 class Probe:
     """실제 DynamoDB Local 클라이언트를 감싼다. 호출한 API 이름과 인자를 기록하고, 페이지를 작게 나누고, 지정한 조회를 실패시킨다."""
 
-    def __init__(self, real, page=None, fail_pk=()):
+    def __init__(self, real, page=None, fail_pk=(), extra_status_items=()):
         self.real, self.page, self.fail_pk, self.calls, self.scan_arguments = real, page, set(fail_pk), [], []
+        self.extra_status_items = list(extra_status_items)  # 첫 페이지에 끼워 넣는 행(키가 없는 행 재현용)
 
     def __getattr__(self, name):
         attr = getattr(self.real, name)
@@ -87,7 +88,11 @@ class Probe:
                 # 실패 원문에 계정 번호를 넣어, 출력에 새지 않는지 본다.
                 raise ClientError({"Error": {"Code": "InternalServerError", "Message": "boom " + ":".join(self.fail_pk)}},
                                   "Query")
-            return attr(**arguments)
+            response = attr(**arguments)
+            if name == "scan" and self.extra_status_items:
+                response = {**response, "Items": response.get("Items", []) + self.extra_status_items}
+                self.extra_status_items = []
+            return response
         return call
 
 
@@ -109,6 +114,13 @@ class DeadlineTest(unittest.TestCase):
             raise RuntimeError("DYNAMODB_LOCAL_ENDPOINT(127.0.0.1 또는 localhost)가 필요하다")
         cls.db = boto3.client("dynamodb", endpoint_url=ENDPOINT, region_name=erase.REGION, aws_access_key_id="local",
                               aws_secret_access_key="local", config=Config(retries={"max_attempts": 1}))
+
+    @classmethod
+    def tearDownClass(cls):
+        # 같은 DynamoDB Local을 쓰는 다른 시험(erasure)이 표 상태에 기대므로, 이 시험이 만든 표를 남기지 않는다.
+        for name in cls.db.list_tables()["TableNames"]:
+            if name in (STATUS, HUB):
+                cls.db.delete_table(TableName=name)
 
     def fresh(self, status=True, hub=True):
         for name in self.db.list_tables()["TableNames"]:
@@ -134,6 +146,8 @@ class DeadlineTest(unittest.TestCase):
     def add(self, rows_for=leftover, withdrawn_at=NOW - DAY, state=WITHDRAWN, raw_withdrawn=None):
         account = str(uuid.uuid4())
         row = status_row(account, state, withdrawn_at)
+        if state is None:
+            del row["accountStatus"]  # 상태 속성이 없는 행
         if raw_withdrawn is not None:
             row["withdrawnAt"] = raw_withdrawn
         self.put(STATUS, row)
@@ -437,6 +451,107 @@ class DeadlineTest(unittest.TestCase):
             with self.assertRaises(RuntimeError) as raised:
                 check.handler({}, None, client=self.db)
         self.assertEqual(str(raised.exception), "TABLE_NAME_INVALID")
+
+    # ----- 리뷰 지적 보완: 상태 값, 빈 표, 키 구조, 이름 규칙, 지표 형식, 시간, 닫힘 표시 -----
+
+    def test_status_table_with_zero_rows_is_not_complete(self):
+        """재현 1: 상태 표를 0행 읽으면 완료가 아니다."""
+        summary = self.check()
+        self.assertEqual((summary["result"], summary["status_rows"], summary["exit_code"]),
+                         ("STATUS_TABLE_EMPTY", 0, check.INCOMPLETE), summary)
+
+    def test_row_without_account_id_is_unreadable(self):
+        """재현 2: accountId가 없는 행은 어느 계정인지 알 수 없어 확인 불가다. 전체 행 수에는 든다."""
+        self.add(rows_for=closed)
+        probe = Probe(self.db, extra_status_items=[{"accountStatus": {"S": WITHDRAWN}, "withdrawnAt": {"N": str(NOW - DAY)}}])
+        summary = self.check(probe)
+        self.assertEqual((summary["status_rows"], summary["unreadable"], summary["done"], summary["result"]),
+                         (2, 1, 1, "UNREADABLE_ACCOUNTS"), summary)
+        self.assertEqual(summary["exit_code"], check.INCOMPLETE)
+
+    def test_hub_table_with_other_key_shape_fails(self):
+        """재현 3: 허브 표의 키 구조(pk HASH, sk RANGE)가 다르면 실패한다."""
+        self.fresh(hub=False)
+        self.db.create_table(TableName=HUB, BillingMode="PAY_PER_REQUEST",
+                             AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+                             KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}])
+        self.add(rows_for=closed)
+        summary = self.check()
+        self.assertEqual((summary["result"], summary["exit_code"], summary["status_rows"]),
+                         ("HUB_TABLE_SHAPE_MISMATCH", check.INCOMPLETE, 0), summary)
+
+    def test_status_values_outside_the_four_are_unreadable(self):
+        """M1: Java AccountStatus의 네 값이 아니거나 없는 상태는 읽을 수 없는 행이다. ACTIVE인데 탈퇴 시각이 있어도 그렇다."""
+        self.add(rows_for=closed, state="withdrawn")  # 대소문자가 다르다
+        self.add(rows_for=closed, state=None)          # 상태 속성 없음
+        self.add(rows_for=closed, state="ACTIVE", withdrawn_at=NOW - DAY)
+        self.add(rows_for=closed, state="ACTIVE", withdrawn_at=None)  # 정상 계정: 세지 않는다
+        summary = self.check()
+        self.assertEqual((summary["status_rows"], summary["unreadable"], summary["withdrawn"], summary["done"]),
+                         (4, 3, 0, 0), summary)
+
+    def test_table_name_rules(self):
+        """표 이름: 운영은 기존 상수와 SSM 값이 같아야 하고, 로컬 이름은 주입 실행에서만 허용된다."""
+        class FakeSsm:
+            def __init__(self, value):
+                self.value = value
+
+            def get_parameter(self, **arguments):
+                self.arguments = arguments
+                return {"Parameter": {"Value": self.value}}
+
+        prod = {check.STATUS_ENV: "dev-platform-account-status", check.HUB_ENV: check.PROD_HUB_TABLE}
+        ssm = FakeSsm("dev-platform-account-status")
+        self.assertEqual(check.resolve_tables(prod, False, ssm), ("dev-platform-account-status", check.PROD_HUB_TABLE))
+        self.assertEqual(ssm.arguments["Name"], erase.SSM_PREFIX + "account-status-table")
+        self.assertFalse(ssm.arguments["WithDecryption"])
+        with self.assertRaises(erase.Stop) as raised:
+            check.resolve_tables(prod, False, FakeSsm("other-status"))
+        self.assertEqual(raised.exception.code, "TABLE_NOT_ALLOWED")
+        with self.assertRaises(erase.Stop) as raised:
+            check.resolve_tables({check.STATUS_ENV: "dev-platform-account-status", check.HUB_ENV: "dev-other-hub"}, False, ssm)
+        self.assertEqual(raised.exception.code, "TABLE_NOT_ALLOWED")
+        with self.assertRaises(erase.Stop) as raised:
+            check.resolve_tables(prod, False, FakeSsm("  "))
+        self.assertEqual((raised.exception.code, raised.exception.exit_code), ("TRUSTED_TARGET_BLANK", check.USAGE))
+        local = {check.STATUS_ENV: STATUS, check.HUB_ENV: HUB}
+        self.assertEqual(check.resolve_tables(local, True), (STATUS, HUB))
+        with self.assertRaises(erase.Stop) as raised:
+            check.resolve_tables(prod, True)  # 운영 이름은 주입 실행에서 쓰지 않는다
+        self.assertEqual(raised.exception.code, "TABLE_NOT_ALLOWED")
+
+    def test_emf_timestamp_is_milliseconds_and_units_are_count(self):
+        self.add(rows_for=closed)
+        before = int(time.time() * 1000)
+        code, text = self.run_main()
+        after = int(time.time() * 1000)
+        body = self.emf_lines(text)[0]
+        self.assertTrue(before <= body["_aws"]["Timestamp"] <= after)
+        self.assertEqual(len(str(body["_aws"]["Timestamp"])), 13)
+        for metric in body["_aws"]["CloudWatchMetrics"][0]["Metrics"]:
+            self.assertEqual(metric["Unit"], "Count")
+
+    def test_call_timeouts_fit_inside_the_time_reserve(self):
+        """M3: 호출 한 번의 최악 시간보다 남은 시간 여유가 길다. 연결과 읽기 제한 시간도 확인한다."""
+        self.assertGreater(check.TIME_RESERVE_MS, check.WORST_CALL_MS)
+        config = check.dynamo_client().meta.config
+        self.assertEqual((config.connect_timeout, config.read_timeout), (check.CALL_CONNECT_SECONDS, check.CALL_READ_SECONDS))
+        self.assertEqual(config.retries.get("total_max_attempts"), check.CALL_RETRIES + 1)
+
+    def test_closed_marker_rules(self):
+        """M5: 닫힘 표시가 없는 탈퇴 계정은 따로 센다. 7일이 지나면 초과다. 정리가 끝난 계정은 상태 표에 없다."""
+        self.add(rows_for=lambda a: docs(a), withdrawn_at=NOW - 3 * DAY)
+        self.add(rows_for=lambda a: docs(a), withdrawn_at=NOW - DEADLINE - DAY)
+        summary = self.check()
+        self.assertEqual((summary["pending"], summary["overdue"], summary["not_closed"], summary["done"]),
+                         (1, 1, 2, 0), summary)
+        self.fresh()
+        self.add(rows_for=lambda a: [], withdrawn_at=NOW - DAY)
+        summary = self.check()
+        self.assertEqual((summary["pending"], summary["not_closed"]), (1, 1), summary)  # 닫힘 표시를 만들기 전 기한 안
+        self.fresh()
+        self.add(rows_for=None, state="ACTIVE", withdrawn_at=None)  # 같은 표에 활성 계정이 남아 있다(빈 표는 완료가 아니다)
+        self.assertEqual(self.run_main()[0], check.OK)  # 91일 뒤 정리로 닫힘 표시와 상태 행이 함께 지워진 계정은 세지 않는다
 
 
 if __name__ == "__main__":

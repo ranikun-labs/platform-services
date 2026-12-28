@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """탈퇴 계정의 문서 삭제 기한(7일) 매일 확인 도구 (RPL-633). 읽기만 한다. 사용법: docs/runbooks/dev-ai-account-erasure.md §9
 
-탈퇴한 계정(상태 WITHDRAWN)마다 문서 허브의 남은 자료를 강한 일관 읽기로 확인하고 분류한다.
-- DONE: 남은 자료 0건(사용량이 없거나 CLOSED)
-- PENDING: 자료가 남았고 기한 전. 기한까지 하루 이하면 DUE_SOON 건수에도 든다.
-- OVERDUE: 자료가 남았고 기한이 지났다. now >= withdrawnAt + 7일이면 넘긴 것이다.
-- UNREADABLE: 확인하지 못했다. 시각이 없거나 읽을 수 없거나, 모르는 행이 있거나, 조회가 실패하거나, 시간이 부족한 경우다.
-  0건으로 세지 않는다. 사용량이 OPEN이면 자료가 남은 것으로 본다.
+계정 상태 표를 끝까지 읽어 WITHDRAWN 계정을 찾고, 각 계정의 문서 허브 자료를 강한 일관 읽기로 확인해 분류한다.
+- DONE: 닫힘 표시(사용량 CLOSED)가 있고 남은 자료 0건
+- PENDING: 닫힘 표시가 없거나 자료가 남았고 기한 전. 기한까지 하루 이하면 due_soon에도 든다
+- OVERDUE: 닫힘 표시가 없거나 자료가 남았고 기한이 지났다. now >= withdrawnAt + 7일이면 넘긴 것이다
+- UNREADABLE: 확인하지 못했다(시각 없음·읽을 수 없음·미래로 크게 찍힘, 모르는 행, 상태 값이 이상함, 조회 실패, 시간 부족).
+  0건으로 세지 않는다.
+닫힘 표시가 없는 계정은 not_closed로 따로 센다. 닫힘 표시와 상태 행은 91일 뒤 정리(W6)에서 한 거래로 함께 지워지므로,
+정리가 끝난 정상 계정은 상태 표에 남지 않아 이 도구가 세지 않는다.
 
-지우거나 쓰지 않는다. 호출하는 DynamoDB API는 Scan, Query, DescribeTable뿐이다.
+지우거나 쓰지 않는다. 호출하는 DynamoDB API는 Scan, Query, DescribeTable뿐이다(상태 표 이름 확인을 위해 SSM GetParameter를 한 번 쓴다).
 출력에는 건수와 상태만 남긴다. 계정 번호·문서 번호·이메일·예외 원문은 남기지 않는다.
 지표는 CloudWatch EMF 형식의 로그 한 줄로 남긴다(PutMetricData 권한 불필요).
 
@@ -16,6 +18,7 @@
 둘 다 해당하면 11을 내고 출력에 overdue 건수를 함께 남긴다.
 
 환경 변수: DEV_AI_ACCOUNT_STATUS_TABLE(계정 상태 표), DEV_AI_DOCUMENT_HUB_TABLE(문서 허브 표).
+표 이름은 기존 삭제 도구의 상수와 맞아야 한다. 계정 상태 표 이름은 SSM에서 읽은 값과 맞아야 한다.
 Lambda 진입점은 handler(event, context)다. event는 읽지도 기록하지도 않는다.
 """
 import argparse
@@ -34,13 +37,21 @@ import dev_ai_account_erasure as erase
 REGION = erase.REGION
 STATUS_ENV, HUB_ENV = "DEV_AI_ACCOUNT_STATUS_TABLE", "DEV_AI_DOCUMENT_HUB_TABLE"
 TABLE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{3,255}")
+# 운영 이름: 허브는 기존 삭제 도구의 상수, 상태 표는 SSM의 신뢰된 값(erasure 도구와 같은 경로)이다.
+PROD_HUB_TABLE = erase.DOCUMENT_HUB_TABLE
+TRUSTED_STATUS_PARAMETER = erase.SSM_PREFIX + "account-status-table"
+# 시험용 로컬 이름(erasure 도구의 LOCAL_* 상수). 클라이언트를 주입한 실행에서만 허용한다.
+LOCAL_STATUS_TABLE, LOCAL_HUB_TABLE = erase.LOCAL_TABLES["status"], erase.LOCAL_DOCUMENT_HUB
 # 문서 삭제 기한. 문서 허브 계약 §10.0·§10.2의 7일이며 법률 확인 전 잠정값이다.
 DEADLINE_SECONDS = 7 * erase.DAY
 SOON_SECONDS = erase.DAY
 # withdrawnAt은 epoch 초다(erase.parse_status와 같다). 이보다 미래로 크게 찍힌 값은 읽을 수 없는 값으로 본다.
 CLOCK_SKEW_SECONDS = 3600
-# 남은 시간이 이보다 적으면 확인을 멈춘다. 결과와 지표를 내보낼 여유다.
-TIME_RESERVE_MS = 20000
+# 호출 한 번의 최악 시간: (연결 2초 + 읽기 5초) × 전체 시도 2회(재시도 1회) + 재시도 대기 1초 = 15초.
+# botocore의 max_attempts는 재시도 횟수다(전체 시도는 그보다 하나 많다). 남은 시간이 여유보다 적으면 새 호출을 하지 않는다.
+CALL_CONNECT_SECONDS, CALL_READ_SECONDS, CALL_RETRIES = 2, 5, 1
+WORST_CALL_MS = ((CALL_CONNECT_SECONDS + CALL_READ_SECONDS) * (CALL_RETRIES + 1) + 1) * 1000
+TIME_RESERVE_MS = 30000
 METRIC_NAMESPACE = "DevAI/DocumentHub"
 METRIC_COMPLETED = "WithdrawalCheckCompleted"
 METRIC_OVERDUE = "WithdrawalOverdueAccounts"
@@ -48,12 +59,15 @@ METRIC_DUE_SOON = "WithdrawalDueSoonAccounts"
 METRIC_UNREADABLE = "WithdrawalUnreadableAccounts"
 OK, OVERDUE_FOUND, INCOMPLETE, USAGE = 0, 10, 11, 2
 WITHDRAWN = erase.WITHDRAWN
+# Java AccountStatus 열거형(identity/core/AccountStatus.java)의 네 값. 이 밖의 값은 읽을 수 없는 행이다.
+ACCOUNT_STATUSES = frozenset({"ACTIVE", "INACTIVE", "SUSPENDED", "WITHDRAWN"})
+HUB_KEY_SHAPE = {"pk": "HASH", "sk": "RANGE"}
 STATUS_PROJECTION = "#id, #st, #w"
 STATUS_NAMES = {"#id": "accountId", "#st": "accountStatus", "#w": "withdrawnAt"}
 DONE, PENDING, OVERDUE, UNREADABLE = "DONE", "PENDING", "OVERDUE", "UNREADABLE"
-COUNT_KEY = {DONE: "done", PENDING: "pending", OVERDUE: "overdue", UNREADABLE: "unreadable"}
-SUMMARY_KEYS = ("result", "exit_code", "withdrawn", "done", "pending", "due_soon", "overdue", "unreadable")
-DEADLINE_EXECUTOR = "deadline-check"  # erase.Target의 실행 주체 이름. 이 도구에서는 쓰지 않는 값이다.
+SUMMARY_KEYS = ("result", "exit_code", "status_rows", "withdrawn", "done", "pending", "due_soon", "overdue",
+                "not_closed", "unreadable")
+EMF_UNIT = "Count"
 
 
 class Budget(Exception):
@@ -83,39 +97,87 @@ class BudgetedClient:
         return self._client.query(**arguments)
 
 
-def withdrawn_accounts(client, table):
-    """상태 표를 끝까지 읽어 WITHDRAWN 계정과 탈퇴 시각(epoch 초)을 모은다. 한 페이지라도 빠지면 예외로 끝난다."""
+def trusted_status_name(ssm):
+    value = ssm.get_parameter(Name=TRUSTED_STATUS_PARAMETER, WithDecryption=False)["Parameter"]["Value"]
+    if not value.strip():
+        raise erase.Stop("TRUSTED_TARGET_BLANK", USAGE)
+    return value
+
+
+def resolve_tables(environ, local, ssm=None):
+    """표 이름을 받는다. 형식이 틀리거나 비었거나 기존 도구의 이름과 다르면 멈춘다. 값은 출력하지 않는다."""
+    status_name, hub_name = environ.get(STATUS_ENV, ""), environ.get(HUB_ENV, "")
+    if not (TABLE_NAME_RE.fullmatch(status_name) and TABLE_NAME_RE.fullmatch(hub_name)):
+        raise erase.Stop("TABLE_NAME_INVALID", USAGE)
+    if local:
+        expected = (LOCAL_STATUS_TABLE, LOCAL_HUB_TABLE)
+    else:
+        expected = (trusted_status_name(ssm), PROD_HUB_TABLE)
+    if (status_name, hub_name) != expected:
+        raise erase.Stop("TABLE_NOT_ALLOWED", USAGE)
+    return status_name, hub_name
+
+
+def reject_endpoint_override(environ):
+    """실제 AWS 주소를 다른 곳으로 돌리는 환경 변수가 있으면 시작하지 않는다(erasure 도구와 같다)."""
+    if any(name.startswith("AWS_ENDPOINT_URL") for name in environ):
+        raise erase.Stop("ENDPOINT_OVERRIDE_NOT_ALLOWED", USAGE)
+
+
+def hub_shape_matches(table):
+    """허브 표의 키 구조가 pk HASH, sk RANGE이고 둘 다 문자열인지 확인한다."""
+    keys = {key["AttributeName"]: key["KeyType"] for key in table.get("KeySchema", [])}
+    types = {attr["AttributeName"]: attr["AttributeType"] for attr in table.get("AttributeDefinitions", [])}
+    return keys == HUB_KEY_SHAPE and types.get("pk") == "S" and types.get("sk") == "S"
+
+
+def scan_status(client, table):
+    """상태 표를 끝까지 읽는다. 반환: (읽은 전체 행 수, WITHDRAWN 계정 목록, 읽을 수 없는 행 수).
+    목록의 항목은 (계정 번호, 탈퇴 시각 epoch 초 또는 None). 계정 번호는 메모리에만 둔다."""
     arguments = {"TableName": table, "ConsistentRead": True, "ProjectionExpression": STATUS_PROJECTION,
                  "ExpressionAttributeNames": dict(STATUS_NAMES)}
-    found = []
+    rows, accounts, unreadable = 0, [], 0
     while True:
         page = client.scan(**arguments)
         for item in page.get("Items", []):
-            if erase.text(item, "accountStatus") == WITHDRAWN:
-                found.append((erase.text(item, "accountId") or "", erase.epoch(item, "withdrawnAt")))
+            rows += 1
+            account = erase.text(item, "accountId")
+            if not isinstance(account, str) or not erase.UUID_RE.fullmatch(account):
+                unreadable += 1  # 키가 없거나 형식이 다른 행은 어느 계정인지 알 수 없다
+                continue
+            state = erase.text(item, "accountStatus")
+            if state not in ACCOUNT_STATUSES:
+                unreadable += 1
+                continue
+            if state != WITHDRAWN:
+                if "withdrawnAt" in item:  # 탈퇴가 아닌데 탈퇴 시각이 있으면 이상한 행이다
+                    unreadable += 1
+                continue
+            accounts.append((account, erase.epoch(item, "withdrawnAt")))
         if not page.get("LastEvaluatedKey"):
-            return found
+            return rows, accounts, unreadable
         arguments["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
 def check_account(client, hub, account, withdrawn_at, now):
-    """계정 하나를 분류한다. 반환: (상태, 기한까지 하루 이하 남았는지). 계정 번호와 행 내용은 돌려주지 않는다."""
-    if withdrawn_at is None or withdrawn_at > now + CLOCK_SKEW_SECONDS or not erase.UUID_RE.fullmatch(account):
-        return UNREADABLE, False
+    """계정 하나를 분류한다. 반환: (상태, 하루 안 기한인지, 닫힘 표시가 없는지). 계정 번호와 행 내용은 돌려주지 않는다."""
+    if withdrawn_at is None or withdrawn_at > now + CLOCK_SKEW_SECONDS:
+        return UNREADABLE, False, False
     try:
-        found = erase.read_document_hub(erase.Target(client, {"hub": hub}, "", DEADLINE_EXECUTOR), account)
+        found = erase.read_document_hub(erase.Target(client, {"hub": hub}, "", "deadline-check"), account)
     except Budget:
         raise
     except Exception:  # 조회 실패의 원문은 남기지 않는다. 실패는 0건이 아니다.
-        return UNREADABLE, False
+        return UNREADABLE, False, False
     if found.unknown:
-        return UNREADABLE, False
-    if len(found.rows) + (found.usage_status == "OPEN") == 0:
-        return DONE, False
+        return UNREADABLE, False, False
+    closed = found.usage_status == "CLOSED"
+    if closed and not found.rows:
+        return DONE, False, False
     deadline = withdrawn_at + DEADLINE_SECONDS
     if now >= deadline:
-        return OVERDUE, False
-    return PENDING, deadline - now <= SOON_SECONDS
+        return OVERDUE, False, not closed
+    return PENDING, deadline - now <= SOON_SECONDS, not closed
 
 
 def finish(summary, result):
@@ -127,14 +189,19 @@ def finish(summary, result):
     return summary
 
 
+def empty_summary():
+    summary = {key: 0 for key in SUMMARY_KEYS}
+    summary["scanned"] = False
+    return summary
+
+
 def run_check(client, status_table, hub_table, now=None, remaining_ms=None):
     """판정 한 번. 건수와 상태만 담은 요약을 돌려준다. remaining_ms는 남은 밀리초를 돌려주는 함수다(없으면 시간 제한 없음)."""
     now = time.time() if now is None else now
     budget = BudgetedClient(client, remaining_ms)
-    summary = {key: 0 for key in SUMMARY_KEYS}
-    summary["scanned"] = False
+    summary = empty_summary()
     try:
-        budget.describe_table(TableName=hub_table)
+        table = budget.describe_table(TableName=hub_table)["Table"]
     except Budget:
         return finish(summary, "TIME_BUDGET_EXCEEDED")
     except ClientError as error:
@@ -142,24 +209,33 @@ def run_check(client, status_table, hub_table, now=None, remaining_ms=None):
         return finish(summary, "HUB_TABLE_MISSING" if missing else "HUB_TABLE_UNREADABLE")
     except Exception:
         return finish(summary, "HUB_TABLE_UNREADABLE")
+    if not hub_shape_matches(table):
+        return finish(summary, "HUB_TABLE_SHAPE_MISMATCH")
     try:
-        accounts = withdrawn_accounts(budget, status_table)
+        rows, accounts, broken = scan_status(budget, status_table)
     except Budget:
         return finish(summary, "TIME_BUDGET_EXCEEDED")
     except Exception:
         return finish(summary, "STATUS_TABLE_UNREADABLE")
-    summary["scanned"], summary["withdrawn"] = True, len(accounts)
+    summary["scanned"] = True
+    summary["status_rows"], summary["withdrawn"], summary["unreadable"] = rows, len(accounts), broken
+    if rows == 0:
+        return finish(summary, "STATUS_TABLE_EMPTY")  # 0행은 확인한 것이 아니다
     result = "COMPLETE"
     for index, (account, withdrawn_at) in enumerate(accounts):
         try:
-            state, soon = check_account(budget, hub_table, account, withdrawn_at, now)
+            state, soon, not_closed = check_account(budget, hub_table, account, withdrawn_at, now)
         except Budget:
             # 확인하지 못한 계정은 모두 확인 불가로 센다. 일부만 보고 성공으로 끝내지 않는다.
             summary["unreadable"] += len(accounts) - index
             result = "TIME_BUDGET_EXCEEDED"
             break
-        summary[COUNT_KEY[state]] += 1
+        if state == UNREADABLE:
+            summary["unreadable"] += 1
+            continue
+        summary[{DONE: "done", PENDING: "pending", OVERDUE: "overdue"}[state]] += 1
         summary["due_soon"] += soon
+        summary["not_closed"] += not_closed
     if result == "COMPLETE" and summary["unreadable"]:
         result = "UNREADABLE_ACCOUNTS"
     return finish(summary, result)
@@ -170,7 +246,7 @@ def say(**fields):
 
 
 def publish(summary, timestamp_ms):
-    """요약 한 줄과 EMF 지표 한 줄을 남긴다. 판정이 끝나지 않았으면 Completed를 내지 않는다."""
+    """요약 한 줄과 EMF 지표 한 줄을 남긴다. 모든 확인이 끝난 뒤 맨 마지막에만 Completed를 낸다."""
     say(**{key: summary[key] for key in SUMMARY_KEYS})
     if not summary["scanned"]:
         return  # 상태 표를 끝까지 읽지 못했다. 건수가 없으므로 지표도 내지 않는다.
@@ -178,44 +254,37 @@ def publish(summary, timestamp_ms):
               METRIC_UNREADABLE: summary["unreadable"]}
     if summary["result"] == "COMPLETE":
         values[METRIC_COMPLETED] = 1
-    names = [{"Name": name, "Unit": "Count"} for name in values]  # Completed를 넣은 뒤에 만든다
+    names = [{"Name": name, "Unit": EMF_UNIT} for name in values]  # Completed를 넣은 뒤에 만든다
     body = {"_aws": {"Timestamp": timestamp_ms, "CloudWatchMetrics": [
         {"Namespace": METRIC_NAMESPACE, "Dimensions": [[]], "Metrics": names}]}, **values}
     print(json.dumps(body, sort_keys=True))
 
 
-def table_names(environ):
-    status, hub = environ.get(STATUS_ENV, ""), environ.get(HUB_ENV, "")
-    if not (TABLE_NAME_RE.fullmatch(status) and TABLE_NAME_RE.fullmatch(hub)):
-        raise erase.Stop("TABLE_NAME_INVALID", USAGE)  # 값은 출력하지 않는다
-    if status == hub:
-        raise erase.Stop("TABLE_NAMES_SAME", USAGE)
-    return status, hub
-
-
-def reject_endpoint_override(environ):
-    """실제 AWS 주소를 다른 곳으로 돌리는 환경 변수가 있으면 시작하지 않는다(erasure 도구와 같다)."""
-    if any(name.startswith("AWS_ENDPOINT_URL") for name in environ):
-        raise erase.Stop("ENDPOINT_OVERRIDE_NOT_ALLOWED", USAGE)
-
-
 def dynamo_client():
     return boto3.client("dynamodb", region_name=REGION, config=Config(
-        retries={"mode": "standard", "max_attempts": 3}, connect_timeout=5, read_timeout=10,
-        ignore_configured_endpoint_urls=True))
+        retries={"mode": "standard", "max_attempts": CALL_RETRIES}, connect_timeout=CALL_CONNECT_SECONDS,
+        read_timeout=CALL_READ_SECONDS, ignore_configured_endpoint_urls=True))
 
 
 def remaining_of(context):
     return None if context is None else context.get_remaining_time_in_millis
 
 
+def run_from_environment(client, local, ssm, remaining_ms=None):
+    reject_endpoint_override(os.environ)
+    status, hub = resolve_tables(os.environ, local, ssm)
+    return run_check(client, status, hub, remaining_ms=remaining_ms)
+
+
 def main(argv=None, client=None):
     parser = argparse.ArgumentParser(description="탈퇴 계정의 문서 삭제 기한 확인(읽기만). 표 이름은 환경 변수로 받는다.")
     parser.parse_args(argv)  # 인자는 받지 않는다. 있으면 2로 끝난다.
     try:
-        status, hub = table_names(os.environ)
-        reject_endpoint_override(os.environ)
-        summary = run_check(client or dynamo_client(), status, hub)
+        # client를 주입하면 시험 실행이다. 그때만 로컬 이름을 허용한다. 운영 실행은 주입하지 않는다.
+        local = client is not None
+        ssm = None if local else boto3.client("ssm", region_name=REGION, config=Config(
+            connect_timeout=CALL_CONNECT_SECONDS, read_timeout=CALL_READ_SECONDS, ignore_configured_endpoint_urls=True))
+        summary = run_from_environment(client or dynamo_client(), local, ssm)
     except erase.Stop as stop:
         say(result=stop.code, exit_code=stop.exit_code)
         return stop.exit_code
@@ -230,9 +299,10 @@ def handler(event, context, client=None):
     """Lambda 진입점. event 내용은 읽지도 기록하지도 않는다. 확인이 끝나지 않으면 예외로 끝나 Lambda Errors에 잡힌다."""
     del event
     try:
-        status, hub = table_names(os.environ)
-        reject_endpoint_override(os.environ)
-        summary = run_check(client or dynamo_client(), status, hub, remaining_ms=remaining_of(context))
+        local = client is not None
+        ssm = None if local else boto3.client("ssm", region_name=REGION, config=Config(
+            connect_timeout=CALL_CONNECT_SECONDS, read_timeout=CALL_READ_SECONDS, ignore_configured_endpoint_urls=True))
+        summary = run_from_environment(client or dynamo_client(), local, ssm, remaining_ms=remaining_of(context))
     except erase.Stop as stop:
         raise RuntimeError(stop.code) from None
     except Exception:
