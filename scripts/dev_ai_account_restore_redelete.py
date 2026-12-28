@@ -262,7 +262,7 @@ def require_open(usage):
         raise tool.Stop("USAGE_ROW_UNREADABLE", tool.REFUSED)
 
 
-def redelete_items(table, acct, doc, document, now_s):
+def redelete_items(table, acct, doc, document):
     """허브의 deleteDocument와 같은 거래(항목, 조건, 증감). 본문이 없는 깨진 문서도 지우도록 본문에는 조건이 없다."""
     cat = sv(document, "categoryId")
     size, version = nv(document, "sizeBytes"), nv(document, "version")
@@ -284,7 +284,7 @@ def redelete_items(table, acct, doc, document, now_s):
         mark_put(table, acct, doc)]
 
 
-def mark_only_items(table, acct, doc, usage, now_s):
+def mark_only_items(table, acct, doc, usage):
     """문서 정보가 없을 때. 본문만 남았을 수 있어 표시와 한 거래로 지운다. 읽은 뒤 상황이 바뀌었으면 아무것도 쓰지 않는다."""
     same_usage = {"TableName": table, "Key": key(acct, "USAGE"), "ConditionExpression": "attribute_not_exists(pk)"}
     if usage is not None:
@@ -297,7 +297,7 @@ def mark_only_items(table, acct, doc, usage, now_s):
             mark_put(table, acct, doc)]
 
 
-def redelete_one(client, table, acct, doc, now_s):
+def redelete_one(client, table, acct, doc):
     """표시 하나를 다시 지운다. 문서가 있으면 허브 삭제와 같은 거래, 없으면 본문 지우기와 표시만 한 거래로 쓴다."""
     for attempt in range(ATTEMPTS):
         usage = get(client, table, acct, "USAGE")
@@ -306,8 +306,8 @@ def redelete_one(client, table, acct, doc, now_s):
         else:
             require_open(usage)
         document = get(client, table, acct, "DOC#" + doc)
-        items = mark_only_items(table, acct, doc, usage, now_s) if document is None \
-            else redelete_items(table, acct, doc, document, now_s)
+        items = mark_only_items(table, acct, doc, usage) if document is None \
+            else redelete_items(table, acct, doc, document)
         if commit(client, items):
             return "MARK_ONLY" if document is None else "DELETED"
         time.sleep(0.1 * 2 ** attempt)  # 그 사이 바뀌었을 수 있다. 다시 읽고 다시 판단한다.
@@ -542,7 +542,7 @@ def redelete(target, args, accounts, book, now):
     # 2) 옛 표의 지움 표시가 가리키는 문서 (대장 계정의 표시는 1)에서 이미 정리했으므로 제외)
     # 저장된 사용량이 실제보다 작으면 삭제 거래의 조건이 계속 실패한다. 지우기 전에도 맞춘다.
     fixed = sum(settle(client, args.restored_table, account) for account in touched)
-    results = Counter(redelete_one(client, args.restored_table, account, doc, now) for account, doc in account_marks)
+    results = Counter(redelete_one(client, args.restored_table, account, doc) for account, doc in account_marks)
     fixed += sum(settle(client, args.restored_table, account) for account in touched)
     # 3) 실행 뒤 확인: 표시 대상 0건(문서와 본문), 대장 계정 0건, 사용량 일치, 대상이 아닌 행 불변
     for account, doc in account_marks:

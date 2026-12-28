@@ -858,7 +858,7 @@ class RedeleteTest(unittest.TestCase):
         rows[2]["version"] = 7
         self.put(NEW, *rows)
         with mock.patch.object(self.real, "transact_write_items", wraps=self.real.transact_write_items) as call:
-            self.assertEqual(redelete.redelete_one(self.real, NEW, acct, doc, NOW), "DELETED")
+            self.assertEqual(redelete.redelete_one(self.real, NEW, acct, doc), "DELETED")
         sent = sent_transaction(call.call_args.kwargs["TransactItems"], acct, doc)
         writes, store, items = ((HUB_SOURCE / "adapter/dynamodb" / name).read_text(encoding="utf-8") for name in (
             "DocumentHubWrites.java", "DynamoDocumentHubStore.java", "DocumentHubItems.java"))

@@ -2024,6 +2024,30 @@ class ThrottleTest(unittest.TestCase):
         self.assertEqual((raised.exception.code, raised.exception.exit_code), ("WRITE_RESULT_UNKNOWN", tool.LEFTOVER))
         self.assertLessEqual(clock[0], tool.TOKEN_SAFE_SECONDS)
 
+    def test_a_send_started_at_the_limit_ends_inside_the_token_lifetime(self):
+        """마지막 전송을 8분에 시작해도 botocore 내부 재시도까지 10분 안에 끝나야 한다(n4).
+        실제 연결 도구가 만드는 설정값으로 계산한다. 시도 횟수나 제한 시간을 늘리면 이 시험이 실패한다."""
+        captured, real_config = {}, tool.Config
+
+        def capture(**kwargs):
+            captured["config"] = real_config(**kwargs)
+            return captured["config"]
+
+        class NoHub:
+            def describe_table(self, **_arguments):
+                raise tool.ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "시험"}}, "DescribeTable")
+        with mock.patch.object(tool, "Config", capture), mock.patch.object(tool.boto3, "client", lambda *_a, **_k: NoHub()):
+            tool.connect(argparse.Namespace(
+                region=tool.REGION, identity_table=tool.LOCAL_TABLES["identity"],
+                account_status_table=tool.LOCAL_TABLES["status"], handoff_table=tool.LOCAL_TABLES["handoff"],
+                oauth_table=tool.LOCAL_TABLES["oauth"], document_hub_table=None,
+                local_endpoint="http://127.0.0.1:8000", aws_account_id=None))
+        config = captured["config"]
+        self.assertEqual((config.connect_timeout, config.read_timeout), (5, 10))
+        worst = tool.worst_send_seconds(config.retries["max_attempts"], config.connect_timeout, config.read_timeout)
+        self.assertEqual(worst, 90)  # 5회 × (연결 5 + 읽기 10) + 재시도 대기 최대 15
+        self.assertLessEqual(tool.TOKEN_SAFE_SECONDS + worst, tool.TRANSACTION_TOKEN_SECONDS, worst)
+
 
 if __name__ == "__main__":
     if not ENDPOINT:
