@@ -34,7 +34,7 @@ class DocumentHubLambdaLogTest {
     private static final String UNQUOTED_BODY = "SENTINELBODY20AA";
     private static final String TOKEN = "SENTINEL-TOKEN-5e07";
     private static final String BODY = "SENTINEL-BODY-20aa";
-    private static final String ORIGIN = "https://hub.example.test";
+    private static final String ORIGIN = DocumentHubLambdaTestEnvironment.ALLOWED_ORIGIN;
     private static final String CLIENT_IP = "203.0.113.9";
     private static final String AGENT = "SENTINEL-AGENT-7d31 Mozilla/5.0";
     private static final String FUNCTION = "arn:aws:lambda:ap-northeast-2:123456789012:function:dev-platform-document-hub";
@@ -47,24 +47,7 @@ class DocumentHubLambdaLogTest {
 
     @BeforeAll
     static void environment() throws ClassNotFoundException {
-        System.setProperty("aws.region", "ap-northeast-2");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_TABLE", "test-document-hub");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_IDENTITY_ALIAS_ARN",
-                "arn:aws:lambda:ap-northeast-2:123456789012:function:test-identity:document-hub");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_MAX_STORAGE_BYTES", "10485760");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_MAX_CATEGORIES", "30");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_MAX_DOCUMENTS", "200");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_MAX_CONTENT_BYTES", "102400");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_READS_PER_MINUTE", "60");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_MINUTE", "20");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_DAY", "500");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE", "10");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY", "100");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_WRITES", "enabled");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_CORS_ALLOWED_ORIGINS", ORIGIN);
-        // 핸들러 첫 초기화(Spring 문맥 시작) 때 Boot가 로그 설정을 다시 잡아, 시험 중에 붙인 수집기가 떨어진다.
-        // 수집기를 붙이기 전에 미리 초기화해 두어야 로그 시험이 실제로 로그를 본다.
-        Class.forName("com.ranikunlabs.platform.executionunit.documenthub.DocumentHubLambdaHandler");
+        DocumentHubLambdaTestEnvironment.prepare();
     }
 
     @BeforeEach
@@ -195,6 +178,16 @@ class DocumentHubLambdaLogTest {
 
         assertNoMarkers("ORIGINMARK");
         assertThat(reply).contains("\"statusCode\":400").contains("INVALID_REQUEST").contains("Access-Control-Allow-Origin");
+    }
+
+    @Test
+    void aBrokenEscapeRefusalCarriesTheSecurityHeadersAndOneOperationalLine() throws Exception {
+        String reply = invoke(FUNCTION + ":web", webGet("/api/v1/document-hub/documents/%zzHEADMARK"));
+
+        assertThat(reply).contains("\"Cache-Control\":\"no-store\"").contains("\"X-Content-Type-Options\":\"nosniff\"");
+        assertThat(formattedLogLines()).anyMatch(line -> line.matches(
+                "access method=GET path=UNMATCHED status=400 elapsedMs=\\d+"));
+        assertNoMarkers("HEADMARK");
     }
 
     private static String webGet(String path) {

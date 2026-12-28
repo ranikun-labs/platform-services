@@ -13,6 +13,8 @@ final class DocumentHubCorsConfigurer implements WebMvcConfigurer {
 
     static final List<String> METHODS = List.of("GET", "POST", "PATCH", "DELETE");
     static final List<String> HEADERS = List.of("Authorization", "Content-Type", "Idempotency-Key");
+    /** 계약 §7에 적힌 응답 머리말. 브라우저 스크립트가 읽을 수 있어야 한다. */
+    static final List<String> EXPOSED_HEADERS = List.of("Retry-After", "Content-Disposition");
 
     private final List<String> allowedOrigins;
 
@@ -34,6 +36,7 @@ final class DocumentHubCorsConfigurer implements WebMvcConfigurer {
                 .allowedOrigins(allowedOrigins.toArray(String[]::new))
                 .allowedMethods(METHODS.toArray(String[]::new))
                 .allowedHeaders(HEADERS.toArray(String[]::new))
+                .exposedHeaders(EXPOSED_HEADERS.toArray(String[]::new))
                 .allowCredentials(false);
     }
 }

@@ -28,22 +28,8 @@ class DocumentHubLambdaHandlerTest {
     private static final String MCP = FUNCTION + ":mcp";
 
     @BeforeAll
-    static void environment() {
-        // 리전은 SDK 클라이언트를 만들 때 필요하다. 값은 테스트 자리값이다. 자격증명은 호출 때만 찾는다.
-        System.setProperty("aws.region", "ap-northeast-2");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_TABLE", "test-document-hub");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_IDENTITY_ALIAS_ARN",
-                "arn:aws:lambda:ap-northeast-2:123456789012:function:test-identity:document-hub");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_MAX_STORAGE_BYTES", "10485760");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_MAX_CATEGORIES", "30");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_MAX_DOCUMENTS", "200");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_MAX_CONTENT_BYTES", "102400");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_READS_PER_MINUTE", "60");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_MINUTE", "20");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_DAY", "500");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE", "10");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY", "100");
-        System.setProperty("PLATFORM_DOCUMENT_HUB_WRITES", "enabled");
+    static void environment() throws ClassNotFoundException {
+        DocumentHubLambdaTestEnvironment.prepare();
     }
 
     @Test
