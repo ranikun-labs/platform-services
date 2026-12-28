@@ -146,8 +146,8 @@ def hub_shape_matches(table):
 def scan_status(client, table):
     """상태 표를 끝까지 읽는다. 반환: (읽은 전체 행 수, WITHDRAWN 계정 목록, 읽을 수 없는 행 수).
     목록의 항목은 (계정 번호, 탈퇴 시각 epoch 초 또는 None). 계정 번호는 메모리에만 둔다."""
-    arguments = {"TableName": table, "ConsistentRead": True, "ProjectionExpression": STATUS_PROJECTION,
-                 "ExpressionAttributeNames": dict(STATUS_NAMES)}
+    arguments = {"TableName": table, "ConsistentRead": True, "Select": "SPECIFIC_ATTRIBUTES",
+                 "ProjectionExpression": STATUS_PROJECTION, "ExpressionAttributeNames": dict(STATUS_NAMES)}
     rows, accounts, unreadable = 0, [], 0
     while True:
         page = client.scan(**arguments)
