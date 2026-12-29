@@ -27,6 +27,9 @@ for `docs/`, `gateway-app/` and markdown outside `platform-core/`. Shared build
 files, `.github/`, `scripts/` and any unknown path always deploy. A manual
 rollback outside this workflow leaves no record, so the baseline can stop
 matching the running revision; Gateway has the same limit.
+The skip rule sees only this repository. After Terraform changes a service's baseline task definition (environment,
+secret references, CPU, memory), run this workflow manually for that service with `deploy: true`; a docs-only push does
+not roll it out.
 
 Core carries a database migration gate (`migration_path_regex` covers
 `platform-core/identity/src/main/resources/db/migration/`). It is fed by the

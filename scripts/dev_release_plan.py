@@ -113,22 +113,31 @@ def is_ancestor(base, head, cwd=None):
 
 
 def changed_files(base, head, cwd=None):
-    """Paths changed from base to head (base..head), or None when base is not an ancestor or git fails.
+    """Paths touched by any commit in base..head, or None when base is not an ancestor or git fails.
 
+    Every commit in the range counts, not only the start-to-end diff. A start-to-end diff hides a change that was
+    reverted inside the range (baseline A, Core changed, Core restored, docs commit): the two Core states match, so the
+    diff would show only the docs file and skip a deploy that must happen (RPL-249 review M1).
     The two-dot range is required. A three-dot range (base...head) hides changes that exist only on base,
     for example a Gateway change that was force-pushed off dev.
+    `-m` also lists the paths of merge commits against each parent. Paths are de-duplicated in order.
     """
     if not base or not head:
         return None
     if not is_ancestor(base, head, cwd=cwd):
         return None
     result = subprocess.run(
-        ["git", "diff", "--name-only", "--no-renames", f"{base}..{head}"],
+        ["git", "log", "--format=", "--name-only", "--no-renames", "-m", f"{base}..{head}"],
         capture_output=True, text=True, check=False, cwd=cwd,
     )
     if result.returncode != 0:
         return None
-    return [line for line in result.stdout.splitlines() if line.strip()]
+    seen = {}
+    for line in result.stdout.splitlines():
+        path = line.strip()
+        if path:
+            seen.setdefault(path, None)
+    return list(seen)
 
 
 def pick_baseline(runs, jobs_for, record_name=RECORD_GATEWAY_JOB_NAME):
