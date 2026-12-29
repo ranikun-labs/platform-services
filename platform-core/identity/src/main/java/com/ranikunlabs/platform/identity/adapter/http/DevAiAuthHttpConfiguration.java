@@ -59,7 +59,7 @@ public class DevAiAuthHttpConfiguration {
                 properties.signupEnabled());
     }
 
-    /** Google 로그인 경로(RPL-557). 플래그가 꺼져 있으면 Bean이 없어 두 경로는 404다. */
+    /** Google 로그인 경로(RPL-557). 플래그가 꺼져 있으면 Bean이 없고 {@link DevAiGoogleClosedController}가 시작 경로만 맡는다. */
     @Bean
     @ConditionalOnExpression("${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED:false}")
     DevAiGoogleController devAiGoogleController(GoogleOidcLoginService service, DevAiAuthProperties properties,
@@ -67,6 +67,13 @@ public class DevAiAuthHttpConfiguration {
                                                 @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin) {
         return new DevAiGoogleController(service, new DevAiConsentClients(environment),
                 new DevAiRefreshCookie(properties.sameSite()), feOrigin);
+    }
+
+    /** Google이 꺼져 있을 때의 시작 경로. Google 설정이나 서비스는 쓰지 않는다. */
+    @Bean
+    @ConditionalOnExpression("!${PLATFORM_IDENTITY_DEVAIAUTH_GOOGLE_ENABLED:false}")
+    DevAiGoogleClosedController devAiGoogleClosedController(@Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin) {
+        return new DevAiGoogleClosedController(feOrigin);
     }
 
     /** Google 가입 확인(부록 O). Google 기능 플래그가 꺼지면 이 Bean도 없어 세 경로가 404다. */

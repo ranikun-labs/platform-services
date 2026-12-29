@@ -172,7 +172,7 @@ public class DevAiGoogleController {
                 .maxAge(Duration.ofSeconds(maxAgeSeconds)).build().toString();
     }
 
-    private static ResponseEntity<Object> redirect(String location, HttpHeaders extra) {
+    static ResponseEntity<Object> redirect(String location, HttpHeaders extra) {
         extra.set(HttpHeaders.LOCATION, location);
         extra.setCacheControl(CacheControl.noStore());
         extra.set(HttpHeaders.PRAGMA, "no-cache");
