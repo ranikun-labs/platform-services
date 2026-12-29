@@ -4,7 +4,7 @@ name: DEV document hub rollback (manual)
 # - 실행: Actions에서 이 workflow를 dev 브랜치로 Run workflow. 되돌릴 게시 버전 번호와 사유를 적는다.
 # - 두 별칭 web과 mcp를 같은 게시 버전으로 옮긴다. 코드는 바꾸지 않는다. 시작 버전이 다르면 공용 도구가 멈춘다.
 # - 되돌리는 것이 DB가 없는 문서 허브의 저장 형식과 맞는지는 실행하는 사람이 먼저 확인한다(12.10절, docs/dev-lambda-release.md 4절).
-# - 공용 워크플로 고정 커밋: f3c043a3f8197b699bd0b89b198c5e2096ffd171 (배포 호출자와 같은 값).
+# - 공용 워크플로 고정 커밋: d1f7deaba2417686d6562c5b3f979a6a4f0af19e (배포 호출자와 같은 값).
 # - 스위치는 DEV_LAMBDA_RELEASE_ENABLED 하나만 본다(문서 허브 전용 스위치는 배포만 막는다). 꺼져 있으면 되돌리지 않고 실패(exit 1)로 끝난다.
 # - 환경 dev-lambda-document-hub의 필수 검토자 승인을 거친다(공용 워크플로가 environment를 건다).
 # - secrets 전달 없음. id-token: write는 되돌리기 호출 작업에만 준다.
@@ -99,7 +99,7 @@ jobs:
       contents: read
       actions: read
       id-token: write
-    uses: ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@f3c043a3f8197b699bd0b89b198c5e2096ffd171
+    uses: ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@d1f7deaba2417686d6562c5b3f979a6a4f0af19e
     with:
       product: document-hub
       mode: rollback
