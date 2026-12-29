@@ -6,7 +6,7 @@ name: DEV document hub release (caller)
 #   그래서 켜면 dev push마다 시험·빌드·환경 승인 요청이 생긴다(런북에 명시).
 # - 기본 꺼짐: 저장소 변수 DEV_LAMBDA_RELEASE_ENABLED와 DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED가 둘 다 정확히 'true'일 때만
 #   시험·빌드·배포 작업이 돈다. 꺼져 있으면 AWS·OIDC·승인 요청 없이 요약에 "배포 안 함(스위치 꺼짐, 배포 성공 아님)"만 남긴다.
-# - 공용 배포 본체: ranikun-labs/platform-infra 고정 커밋 d1f7deaba2417686d6562c5b3f979a6a4f0af19e (docs/dev-lambda-release.md 12절).
+# - 공용 배포 본체: ranikun-labs/platform-infra 고정 커밋 ffa9bed34fe34138038c3175a44ca75629a4c92f (docs/dev-lambda-release.md 12절).
 #   이 커밋은 document-hub를 지원한다(scripts/dev-lambda-release/lib.sh). 다른 커밋으로 바꾸려면 그 커밋의 문서를 다시 읽는다.
 # - 릴리스 역할 ARN은 환경 dev-lambda-document-hub의 환경 변수다(저장소 변수 아님, identity와 분리). 호출자는 그 값을 읽지 않는다.
 # - secrets 전달 없음(secrets: inherit 없음). id-token: write는 배포 호출 작업에만 준다.
@@ -149,7 +149,7 @@ jobs:
       contents: read
       actions: read
       id-token: write
-    uses: ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@d1f7deaba2417686d6562c5b3f979a6a4f0af19e
+    uses: ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@ffa9bed34fe34138038c3175a44ca75629a4c92f
     with:
       product: document-hub
       mode: release
