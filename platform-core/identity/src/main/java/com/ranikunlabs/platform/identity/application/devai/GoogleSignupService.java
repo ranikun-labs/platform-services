@@ -156,14 +156,26 @@ public class GoogleSignupService {
                 pending.expiresAt() - now.getEpochSecond()));
     }
 
+    /** 고지 버전을 받지 않던 이전 호출 형태. 1.0을 본 것으로 본다. */
     public Result confirm(String cookie, boolean ageConfirmed, boolean termsAgreed, String termsVersion) {
+        return confirm(cookie, ageConfirmed, termsAgreed, termsVersion, TermsCatalog.LEGACY_SHOWN_NOTICE_VERSION);
+    }
+
+    /**
+     * 신규 가입은 화면이 보여 준 고지 버전이 서버 설정과 같아야 한다(RPL-673). 재동의는 고지 버전을 보지 않고 기록도 바꾸지 않는다.
+     */
+    public Result confirm(String cookie, boolean ageConfirmed, boolean termsAgreed, String termsVersion, String shownNoticeVersion) {
         Instant now = clock.instant();
         Pending pending = find(cookie, now).orElse(null);
         if (pending == null) {
             return refused("signup_expired", new Expired());
         }
         boolean ageRequired = ageRequired(pending, now);
-        switch (terms.check(ageConfirmed || !ageRequired, termsAgreed, termsVersion, now)) {
+        boolean signup = pending.kind() == Kind.SIGNUP;
+        var judged = signup
+                ? terms.checkSignup(ageConfirmed || !ageRequired, termsAgreed, termsVersion, shownNoticeVersion, now)
+                : terms.check(ageConfirmed || !ageRequired, termsAgreed, termsVersion, now);
+        switch (judged) {
             case ACCEPTED -> { }
             case CONSENT_REQUIRED -> {
                 return refused("signup_consent_required", new ConsentRequired());
@@ -175,7 +187,8 @@ public class GoogleSignupService {
                 return refused("terms_unavailable", new Unavailable());
             }
         }
-        TermsConsent consent = new TermsConsent(termsVersion, terms.privacyNoticeVersion(), TermsConsent.GOOGLE, ageRequired,
+        String recordedNotice = signup ? shownNoticeVersion : terms.privacyNoticeVersion();
+        TermsConsent consent = new TermsConsent(termsVersion, recordedNotice, TermsConsent.GOOGLE, ageRequired,
                 now.getEpochSecond());
         return pending.kind() == Kind.SIGNUP ? signUp(cookie, pending, consent) : reagree(cookie, pending, consent);
     }
