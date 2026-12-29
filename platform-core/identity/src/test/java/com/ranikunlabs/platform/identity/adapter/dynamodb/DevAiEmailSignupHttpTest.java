@@ -6,6 +6,7 @@ import ch.qos.logback.core.read.ListAppender;
 import com.jayway.jsonpath.JsonPath;
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration.DevAiAuthServices;
 import com.ranikunlabs.platform.identity.adapter.devai.DevVerificationMailbox;
+import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
 import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.Env;
 import com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiLoginFailureUniformityTest.Seen;
@@ -33,6 +34,7 @@ import java.lang.reflect.Proxy;
 import java.time.Clock;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.FLOOR_NANOS;
 import static com.ranikunlabs.platform.identity.adapter.dynamodb.DevAiAuthFlowTest.IDENTITY;
@@ -210,6 +212,65 @@ class DevAiEmailSignupHttpTest {
             assertThat(env.db.items(IDENTITY).stream().filter(i -> !i.get("sk").s().endsWith("SENDS")).toList())
                     .containsExactlyInAnyOrderElementsOf(before);
             assertThat(http.mail.noticeCount(EMAIL)).isEqualTo(1);
+        });
+    }
+
+    /** 구글로만 가입한 계정의 이메일로 가입해도 새 가입과 같은 응답이고, 계정·비밀번호·연결이 생기지 않는다. */
+    @Test
+    void anEmailSignupOnAGoogleOnlyAccountLooksNewAndLinksNothing() {
+        withOn(http -> {
+            UUID google = UUID.randomUUID();
+            var keyer = new HmacEmailIndexKeyer(LazySecretKeyProvider.forEmailIndex(DevAiAuthFlowTest.EMAIL_SECRET, "k1", id -> env.emailKey));
+            GoogleSignups.confirm(env.db, IDENTITY, STATUS, new DynamoGoogleAccountAdapter(env.db, IDENTITY, STATUS, env.clock, keyer, 0, true),
+                    "google-sub-mina", EMAIL, google, env.clock.instant().getEpochSecond());
+            assertThat(env.db.items(IDENTITY)).anySatisfy(i -> {
+                assertThat(i.get("pk").s()).isEqualTo("EMAIL#" + keyer.indexKey(EMAIL));
+                assertThat(i.get("accountId").s()).isEqualTo(google.toString());
+            });
+
+            Seen fresh = http.signup("fresh@example.com", PASSWORD);
+            var before = env.db.items(IDENTITY).stream().filter(i -> !i.get("sk").s().endsWith("SENDS")).toList();
+            var statusBefore = env.db.items(STATUS);
+
+            Seen seen = http.signup(EMAIL, "another-horse");
+            String marker = JsonPath.read(seen.body(), "$.signupMarker");
+            String freshMarker = JsonPath.read(fresh.body(), "$.signupMarker");
+            assertThat(new Seen(seen.status(), seen.body().replace(marker, "M"), seen.headers()))
+                    .isEqualTo(new Seen(fresh.status(), fresh.body().replace(freshMarker, "M"), fresh.headers()));
+
+            assertThat(env.db.items(IDENTITY).stream().filter(i -> !i.get("sk").s().endsWith("SENDS")).toList())
+                    .as("표식도 새 계정도 저장되지 않는다").containsExactlyInAnyOrderElementsOf(before);
+            assertThat(env.db.items(STATUS)).containsExactlyInAnyOrderElementsOf(statusBefore);
+            assertThat(env.db.items(IDENTITY)).noneMatch(i -> i.get("sk").s().equals("CRED#PASSWORD")
+                    && i.get("pk").s().equals("ACCT#" + google));
+            assertThat(http.mail.noticeCount(EMAIL)).isEqualTo(1);
+            assertLogin(http, EMAIL, null, PASSWORD, "another-horse");
+        });
+    }
+
+    /** 탈퇴한 계정의 이메일로 가입해도 새 계정 기록이 생기지 않고, 응답은 새 가입과 같다. */
+    @Test
+    void anEmailSignupOnAWithdrawnAccountCreatesNothingAndLooksNew() {
+        withOn(http -> {
+            String marker = http.marker(EMAIL, PASSWORD);
+            http.request(EMAIL, marker);
+            assertThat(http.confirm(EMAIL, marker, http.code(EMAIL)).status()).isEqualTo(200);
+            AttributeValue withdrawn = loginRow().get("accountId");
+            env.db.setAttribute(STATUS, Map.of("accountId", withdrawn), "accountStatus", DevAiAuthFlowTest.s("WITHDRAWN"));
+            Seen fresh = http.signup("fresh@example.com", PASSWORD);
+            var before = env.db.items(IDENTITY).stream().filter(i -> !i.get("sk").s().endsWith("SENDS")).toList();
+            var statusBefore = env.db.items(STATUS);
+
+            Seen seen = http.signup(EMAIL, "another-horse");
+            String withdrawnMarker = JsonPath.read(seen.body(), "$.signupMarker");
+            String freshMarker = JsonPath.read(fresh.body(), "$.signupMarker");
+            assertThat(new Seen(seen.status(), seen.body().replace(withdrawnMarker, "M"), seen.headers()))
+                    .isEqualTo(new Seen(fresh.status(), fresh.body().replace(freshMarker, "M"), fresh.headers()));
+
+            assertThat(env.db.items(IDENTITY).stream().filter(i -> !i.get("sk").s().endsWith("SENDS")).toList())
+                    .as("새 계정과 표식이 생기지 않는다").containsExactlyInAnyOrderElementsOf(before);
+            assertThat(env.db.items(STATUS)).containsExactlyInAnyOrderElementsOf(statusBefore);
+            assertThat(env.db.item(STATUS, Map.of("accountId", withdrawn)).get("accountStatus").s()).isEqualTo("WITHDRAWN");
         });
     }
 
