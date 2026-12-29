@@ -13,7 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from dev_release_plan import RECORD_GATEWAY_JOB_NAME  # noqa: E402
+from dev_release_plan import RECORD_CORE_JOB_NAME, RECORD_GATEWAY_JOB_NAME  # noqa: E402
 
 WORKFLOW = ROOT / ".github/workflows/dev-ecs-release.yml"
 SHARED = "ranikun-labs/platform-infra/.github/workflows/dev-ecs-release.yml@"
@@ -26,6 +26,10 @@ CORE_IF = "${{ always() && needs.test-core.result == 'success' && needs.plan.out
 RECORD_IF = ("${{ needs.release-gateway.result == 'success' && (needs.release-gateway.outputs.deploy_mode == 'live'"
              " || needs.release-gateway.outputs.deploy_mode == 'dormant'"
              " || needs.release-gateway.outputs.deploy_mode == 'woken') }}")
+
+RECORD_CORE_IF = ("${{ needs.release-core.result == 'success' && (needs.release-core.outputs.deploy_mode == 'live'"
+                  " || needs.release-core.outputs.deploy_mode == 'dormant'"
+                  " || needs.release-core.outputs.deploy_mode == 'woken') }}")
 
 failures = []
 
@@ -71,6 +75,16 @@ def main():
               "record job must need only release-gateway")
         check(record.get("if") == RECORD_IF, "record job if must be exactly the real-deploy gate")
         check(record.get("permissions") in (None, {"contents": "read"}), "record job must be read-only")
+
+    # RPL-249: the Core baseline record. Same real-deploy gate as Gateway, for release-core.
+    record_core = next((job for job in jobs.values() if job.get("name") == RECORD_CORE_JOB_NAME), None)
+    check(record_core is not None, f"a job named '{RECORD_CORE_JOB_NAME}' must exist (plan Core baseline record)")
+    if record_core is not None:
+        needs = record_core.get("needs")
+        check((needs if isinstance(needs, list) else [needs]) == ["release-core"],
+              "Core record job must need only release-core")
+        check(record_core.get("if") == RECORD_CORE_IF, "Core record job if must be exactly the real-deploy gate")
+        check(record_core.get("permissions") in (None, {"contents": "read"}), "Core record job must be read-only")
 
     # RPL-651: the status job only summarizes. It must run always, never deploy, and never add permissions.
     status = jobs.get("status", {})

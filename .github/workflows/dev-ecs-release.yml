@@ -25,7 +25,7 @@ jobs:
     name: Plan DEV release
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Read-only: lists earlier release runs to find the last successful Gateway release on dev.
+    # Read-only: lists earlier release runs to find the last recorded Gateway and Core deploy on dev.
     permissions:
       contents: read
       actions: read
@@ -240,6 +240,28 @@ jobs:
       db_applied_sha: ${{ vars.DB_APPLIED_SHA_CORE }}
       # Flyway migrations of the only Flyway-enabled module (identity).
       migration_path_regex: '^platform-core/identity/src/main/resources/db/migration/'
+
+  # Baseline for the Core skip rule (RPL-249). Same pattern as record-gateway: runs only when the shared release job
+  # reported a real deploy. A blocked (blocked_migration) or skipped Core never runs this job, so it is not a baseline.
+  # Keep the name in sync with RECORD_CORE_JOB_NAME in scripts/dev_release_plan.py (contract test checks it).
+  record-core:
+    name: Record Core DEV deploy
+    needs: [release-core]
+    if: ${{ needs.release-core.result == 'success' && (needs.release-core.outputs.deploy_mode == 'live' || needs.release-core.outputs.deploy_mode == 'dormant' || needs.release-core.outputs.deploy_mode == 'woken') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Record the deployed mode
+        env:
+          DEPLOY_MODE: ${{ needs.release-core.outputs.deploy_mode }}
+        run: |
+          case "$DEPLOY_MODE" in
+            live) echo "Core 배포 확인됨 (deploy_mode=live)." ;;
+            dormant) echo "Core 새 리비전만 등록됨 (deploy_mode=dormant): 실행 확인 안 됨, 다음 기동 때 반영." ;;
+            woken) echo "Core 깨움 후 미검증 (deploy_mode=woken): 공유 워크플로가 실행 여부를 확인하지 않음." ;;
+          esac
 
   # Summary (RPL-651, RPL-249): shows Core and Gateway as deployed, failed, blocked, skipped or unknown. It does not
   # change any deploy condition. Core blocked by the DB migration gate is shown here and fails the run in the

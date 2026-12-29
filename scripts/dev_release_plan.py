@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
-"""Decide whether the DEV release caller should deploy the Gateway (fail-safe).
+"""Decide whether the DEV release caller should deploy Gateway or Core (fail-safe).
 
-Used by the `plan` job of .github/workflows/dev-ecs-release.yml (RPL-651). Output is `gateway=true|false` and
+Used by the `plan` job of .github/workflows/dev-ecs-release.yml (RPL-651, RPL-249). Output is `gateway=true|false` and
 `core=true|false` lines appended to $GITHUB_OUTPUT when set, and printed to stdout.
 
 Rules (any doubt means deploy):
 - Not a push, first push, no baseline, baseline not an ancestor of head, diff failure, or baseline == head: deploy.
-- Gateway is skipped only when every changed file is under a known-unrelated prefix (platform-core/, docs/, or *.md).
-  Gateway-app, shared build config, and the release workflow always deploy. Unknown paths deploy.
-- Core always deploys. The shared release workflow reports a successful run even when it skipped the deploy
-  (empty DB_APPLIED_SHA_CORE or pending migrations), so a successful Core run is not proof that the code is deployed.
-  Core skipping is therefore not implemented (recorded as a limitation in the PR body).
+- A service is skipped only when every changed file is under a known-unrelated path for that service.
+  Shared build config, the release workflow and scripts/ always deploy. Unknown paths deploy.
+  - Gateway: unrelated = platform-core/, docs/, any *.md.
+  - Core: unrelated = docs/, gateway-app/, any *.md outside platform-core/. Core's own module and markdown
+    inside platform-core/ deploy.
 
-The Gateway baseline is the head SHA of the last completed push run of this workflow on dev whose
-"Record Gateway DEV deploy" job concluded success. That record job runs only when the shared release job reported
-a real deploy (deploy_mode live, dormant or woken). The shared workflow also reports success when it skipped the
-deploy (deploy_mode skipped), so the release job's own conclusion is not used as proof.
-The run's own conclusion is not used either: a run fails when Core is blocked (RPL-249), and the Gateway deploy in
-that run may still have succeeded. Only the record job is checked.
+Baseline per service: the head SHA of the last completed push run of this workflow on dev whose record job
+concluded success ("Record Gateway DEV deploy" or "Record Core DEV deploy"). A record job runs only when the shared
+release job reported a real deploy (deploy_mode live, dormant or woken). Dormant means the new revision was registered
+on an idle service and starts on the next wake; woken means the service was started on that revision during the
+release, unverified. Both leave the service on the recorded revision, as with Gateway. The shared workflow also
+reports success when it skipped the deploy (deploy_mode skipped, migration gate, superseded), so the release job's own
+conclusion is not used as proof. The run's own conclusion is not used either: a run fails when Core is blocked
+(RPL-249), and the other service's deploy in that run may still have succeeded. Only the record job is checked.
+
+Known limit: a manual rollback outside this workflow changes the live revision without a record, so the baseline can
+stop matching the running revision. Gateway has the same limit; the runbook says to roll back through dev.
 
 Run the self-test with: python3 scripts/test-dev-release-plan.py
 """
@@ -28,6 +33,7 @@ import sys
 
 GATEWAY_UNRELATED_PREFIXES = ("platform-core/", "docs/")
 GATEWAY_UNRELATED_SUFFIXES = (".md",)
+CORE_UNRELATED_PREFIXES = ("docs/", "gateway-app/")
 
 # Changes here force a Gateway deploy even inside platform-core/ or docs/.
 SHARED_FORCE_DEPLOY = (
@@ -43,9 +49,17 @@ SHARED_FORCE_DEPLOY = (
     "platform-core/settings.gradle.kts",
     "scripts/",
 )
+# Core never skips for shared inputs. gateway-app/ is a separate module, so it is not forced for Core.
+CORE_FORCE_DEPLOY = tuple(prefix for prefix in SHARED_FORCE_DEPLOY if prefix != "gateway-app/")
 
-# Must match the `name:` of the record job in .github/workflows/dev-ecs-release.yml (checked by the contract test).
+# Must match the `name:` of the record jobs in .github/workflows/dev-ecs-release.yml (checked by the contract test).
 RECORD_GATEWAY_JOB_NAME = "Record Gateway DEV deploy"
+RECORD_CORE_JOB_NAME = "Record Core DEV deploy"
+RECORD_JOB_NAMES = {"gateway": RECORD_GATEWAY_JOB_NAME, "core": RECORD_CORE_JOB_NAME}
+
+
+def is_markdown_outside_core(path):
+    return path.endswith(".md") and not path.startswith("platform-core/")
 
 
 def gateway_decision(changed):
@@ -56,6 +70,16 @@ def gateway_decision(changed):
             continue
         return True, f"unknown or unrelated-to-skip path {path}"
     return False, "only platform-core/ and docs/ changed since the last recorded Gateway deploy"
+
+
+def core_decision(changed):
+    for path in changed:
+        if path.startswith(CORE_FORCE_DEPLOY):
+            return True, f"core affected by {path}"
+        if path.startswith(CORE_UNRELATED_PREFIXES) or is_markdown_outside_core(path):
+            continue
+        return True, f"unknown or core-related path {path}"
+    return False, "only docs/, gateway-app/ and markdown outside platform-core/ changed since the last recorded Core deploy"
 
 
 def decide(service, event, baseline, head, changed):
@@ -75,7 +99,7 @@ def decide(service, event, baseline, head, changed):
     if not changed:
         return True, "empty diff reported; deploy to be safe"
     if service == "core":
-        return True, "core always deploys (skip not implemented; a success run may not mean deployed)"
+        return core_decision(changed)
     return gateway_decision(changed)
 
 
@@ -107,29 +131,30 @@ def changed_files(base, head, cwd=None):
     return [line for line in result.stdout.splitlines() if line.strip()]
 
 
-def pick_baseline(runs, jobs_for):
-    """Head SHA of the first run (newest first) whose record job concluded success, or None.
+def pick_baseline(runs, jobs_for, record_name=RECORD_GATEWAY_JOB_NAME):
+    """Head SHA of the first run (newest first) whose record job named `record_name` concluded success, or None.
 
     `runs` is the `workflow_runs` list from the GitHub API. `jobs_for(run_id)` returns the `jobs` list for that run.
-    Only the exact record job name counts. Release job names such as "Release Gateway to DEV / deploy" do not.
+    Only the exact record job name counts. Release job names such as "Release Core to DEV / deploy" do not.
     """
     for run in runs:
         for job in jobs_for(run["id"]):
-            if job.get("name") == RECORD_GATEWAY_JOB_NAME and job.get("conclusion") == "success":
+            if job.get("name") == record_name and job.get("conclusion") == "success":
                 return run.get("head_sha")
     return None
 
 
-def last_success_sha(repo):
-    """Baseline for the Gateway (see pick_baseline). Raises on an API error; the caller treats that as deploy.
+def last_success_sha(repo, record_name=RECORD_GATEWAY_JOB_NAME):
+    """Baseline for one service (see pick_baseline). Raises on an API error; the caller treats that as deploy.
 
-    Reads every completed push run (not only successful ones), so a run that failed on Core still counts.
-    If no record is found in the newest 30 runs, the result is None and the caller deploys the Gateway.
+    Reads every completed push run (not only successful ones), so a run that failed on the other service still counts.
+    If no record is found in the newest 30 runs, the result is None and the caller deploys the service.
     """
     runs = gh_json(f"repos/{repo}/actions/workflows/dev-ecs-release.yml/runs?branch=dev&event=push&status=completed&per_page=30")
     return pick_baseline(
         runs.get("workflow_runs", []),
         lambda run_id: gh_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100").get("jobs", []),
+        record_name,
     )
 
 
@@ -147,8 +172,8 @@ def main():
     lines = []
     for service in ("gateway", "core"):
         try:
-            # Core always deploys, so only the Gateway needs a baseline lookup.
-            baseline = last_success_sha(repo) if (event == "push" and service == "gateway") else None
+            # Baseline lookup only for push runs; anything else deploys.
+            baseline = last_success_sha(repo, RECORD_JOB_NAMES[service]) if event == "push" else None
             changed = changed_files(baseline, head) if baseline else None
             deploy, reason = decide(service, event, baseline, head, changed)
         except Exception as failure:  # fail-safe: any lookup error means deploy
