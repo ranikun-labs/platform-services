@@ -119,14 +119,10 @@ public class DevAiAuthConfiguration {
             ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
             ObjectProvider<SesV2Client> sesProvider,
             ObjectProvider<com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing> timingProvider,
-            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin,
-            @Value("${PLATFORM_IDENTITY_DEVAIAUTH_EMAILLOGIN_ENABLED:false}") boolean emailLoginEnabled,
-            DevAiEmailSignupSwitch emailSignup
+            @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin
     ) {
         properties.requireCompleteWhenEnabled();
         accountStatus.requireCompleteWhenEnabled();
-        // 이메일 로그인 스위치가 적용된 값을 기동 로그 한 줄로 남긴다(켜짐·꺼짐만, 이메일이나 설정 비밀은 쓰지 않는다).
-        LOG.info("dev-ai email login applied: {}", emailLoginEnabled ? "on" : "off");
         if (properties.signupEnabled()) {
             requireSignupNoticeUsable(properties.verificationMinResponseMillis());
         }
@@ -162,7 +158,7 @@ public class DevAiAuthConfiguration {
             var mailFormat = VerificationMailFormat.of(properties.verificationMail());
             LOG.info("dev-ai verification mail format applied: {}", mailFormat);
             sender = new SesVerificationCodeSender(() -> sesProvider.getIfAvailable(SesVerificationCodeSender::createClient),
-                    properties.sesFromAddress(), mailFormat, feOrigin, emailSignup.enabled());
+                    properties.sesFromAddress(), mailFormat, feOrigin);
         }
 
         var registration = new DynamoAccountRegistrationAdapter(dynamo, identity, statusTable, clock,
@@ -188,18 +184,8 @@ public class DevAiAuthConfiguration {
                         properties.loginFailureLimit(), properties.loginLockoutSeconds(), emailKeys, hmac), entitlement,
                 new DynamoRefreshTokenAdapter(dynamo, identity, statusTable, clock, CONFLICT_RETRY_DELAY_MILLIS),
                 new DevAiJwtAccessTokenIssuer(signingKeys, properties.issuer(), properties.audience(), clock),
-                new DynamoDevAiAccountDirectory(dynamo, identity, hmac), clock, floor, emailLoginEnabled);
+                new DynamoDevAiAccountDirectory(dynamo, identity, hmac), clock, floor);
         return new DevAiAuthServices(signup, verification, session, signingKeys);
-    }
-
-    /** 이메일 가입 스위치(RPL-673). 이메일 로그인 설정은 읽기만 한다. 적용된 값을 기동 로그 한 줄로 남긴다. */
-    @Bean
-    DevAiEmailSignupSwitch devAiEmailSignupSwitch(
-            @Value("${" + DevAiEmailSignupSwitch.SIGNUP + ":false}") boolean emailSignup,
-            @Value("${" + DevAiEmailSignupSwitch.LOGIN + ":false}") boolean emailLogin) {
-        var applied = DevAiEmailSignupSwitch.of(emailSignup, emailLogin);
-        LOG.info("dev-ai email signup applied: {}", applied.enabled() ? "on" : "off");
-        return applied;
     }
 
     /**
@@ -219,7 +205,7 @@ public class DevAiAuthConfiguration {
     }
 
     /**
-     * Google 로그인 조립(RPL-557). 기능 플래그가 꺼져 있으면 Bean이 없고, 그러면 Google 경로도 없다(404).
+     * Google 로그인 조립(RPL-557). 기능 플래그가 꺼져 있으면 Bean이 없다. 그때 시작 경로는 웹으로 돌려보내고 나머지는 404다.
      * 값은 환경 변수 이름 그대로 읽는다. client secret은 Secret ID로만 받고 값은 처음 사용할 때 가져온다.
      */
     @Bean

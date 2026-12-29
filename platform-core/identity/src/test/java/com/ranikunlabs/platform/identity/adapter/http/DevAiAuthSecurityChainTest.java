@@ -2,7 +2,6 @@ package com.ranikunlabs.platform.identity.adapter.http;
 
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration.DevAiAuthServices;
 import com.ranikunlabs.platform.identity.DevAiAuthProperties;
-import com.ranikunlabs.platform.identity.DevAiEmailSignupSwitch;
 import com.ranikunlabs.platform.identity.DevAiIpRateLimitProperties;
 import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.application.devai.DevAiEmailVerificationService;
@@ -48,12 +47,6 @@ class DevAiAuthSecurityChainTest {
         DevAiAuthServices services() {
             return new DevAiAuthServices(mock(DevAiSignupService.class), mock(DevAiEmailVerificationService.class),
                     mock(DevAiSessionService.class), null);
-        }
-
-        /** 서비스 묶음과 같은 설정 클래스가 만드는 Bean이다. 기본값(꺼짐)으로 둔다. */
-        @Bean
-        DevAiEmailSignupSwitch emailSignup() {
-            return new DevAiEmailSignupSwitch(false);
         }
     }
 

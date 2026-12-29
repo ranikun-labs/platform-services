@@ -68,7 +68,7 @@ class DevAiSignupNoticeHttpTest {
         var signup = new DevAiSignupService(registration, password -> "hashed", mail, terms, Clock.fixed(NOW, ZoneOffset.UTC),
                 email -> true, new ResponseTimeFloor(1, ResponseTimeFloor.Timing.system()));
         signupMvc = MockMvcBuilders.standaloneSetup(new DevAiAuthController(signup, mock(DevAiEmailVerificationService.class),
-                mock(DevAiSessionService.class), new DevAiOriginPolicy(List.of(ORIGIN)), new DevAiRefreshCookie("Lax"), true, true))
+                mock(DevAiSessionService.class), new DevAiOriginPolicy(List.of(ORIGIN)), new DevAiRefreshCookie("Lax"), true))
                 .build();
 
         pendings = mock(GoogleSignupPendingPort.class);

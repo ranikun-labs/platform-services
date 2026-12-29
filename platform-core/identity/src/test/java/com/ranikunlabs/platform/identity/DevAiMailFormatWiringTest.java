@@ -40,7 +40,7 @@ class DevAiMailFormatWiringTest {
         @SuppressWarnings("unchecked")
         ObjectProvider<SesV2Client> ses = mock(ObjectProvider.class);
         Object reset = new DevAiPasswordResetConfiguration().passwordResetMailer(
-                properties, new DevAiPasswordResetProperties(true, 1, null), new MockEnvironment(), ses);
+                properties, new DevAiPasswordResetProperties(1, null), new MockEnvironment(), ses);
         for (String template : List.of("codeTemplate", "googleTemplate", "changedTemplate")) {
             assertThat(ReflectionTestUtils.getField(reset, template) != null).isEqualTo(html);
         }

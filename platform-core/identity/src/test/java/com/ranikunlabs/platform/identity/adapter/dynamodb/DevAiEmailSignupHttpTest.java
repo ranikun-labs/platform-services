@@ -71,11 +71,6 @@ class DevAiEmailSignupHttpTest {
                 });
     }
 
-    /** 스위치가 켜진 서버. */
-    private void withOn(Body body) {
-        with(body, DevAiEmailSignupSwitchTest.SIGNUP_ON, DevAiEmailSignupSwitchTest.LOGIN_ON);
-    }
-
     private void with(Body body, String... properties) {
         DynamoDbClient client = client();
         new WebApplicationContextRunner()
@@ -171,7 +166,7 @@ class DevAiEmailSignupHttpTest {
         logs.start();
         root.addAppender(logs);
         try {
-            withOn(http -> {
+            with(http -> {
                 Seen seen = http.signup(EMAIL, PASSWORD);
                 String marker = JsonPath.read(seen.body(), "$.signupMarker");
                 assertThat(DevAiSignupMarker.wellFormed(marker)).isTrue();
@@ -198,7 +193,7 @@ class DevAiEmailSignupHttpTest {
 
     @Test
     void aRepeatedSignupLooksTheSameAndStoresNothing() {
-        withOn(http -> {
+        with(http -> {
             Seen first = http.signup(EMAIL, PASSWORD);
             var before = env.db.items(IDENTITY).stream().filter(i -> !i.get("sk").s().endsWith("SENDS")).toList();
             Seen second = http.signup(EMAIL, "another-horse");
@@ -218,7 +213,7 @@ class DevAiEmailSignupHttpTest {
     /** 구글로만 가입한 계정의 이메일로 가입해도 새 가입과 같은 응답이고, 계정·비밀번호·연결이 생기지 않는다. */
     @Test
     void anEmailSignupOnAGoogleOnlyAccountLooksNewAndLinksNothing() {
-        withOn(http -> {
+        with(http -> {
             UUID google = UUID.randomUUID();
             var keyer = new HmacEmailIndexKeyer(LazySecretKeyProvider.forEmailIndex(DevAiAuthFlowTest.EMAIL_SECRET, "k1", id -> env.emailKey));
             GoogleSignups.confirm(env.db, IDENTITY, STATUS, new DynamoGoogleAccountAdapter(env.db, IDENTITY, STATUS, env.clock, keyer, 0, true),
@@ -251,7 +246,7 @@ class DevAiEmailSignupHttpTest {
     /** 탈퇴한 계정의 이메일로 가입해도 새 계정 기록이 생기지 않고, 응답은 새 가입과 같다. */
     @Test
     void anEmailSignupOnAWithdrawnAccountCreatesNothingAndLooksNew() {
-        withOn(http -> {
+        with(http -> {
             String marker = http.marker(EMAIL, PASSWORD);
             http.request(EMAIL, marker);
             assertThat(http.confirm(EMAIL, marker, http.code(EMAIL)).status()).isEqualTo(200);
@@ -275,8 +270,8 @@ class DevAiEmailSignupHttpTest {
     }
 
     @Test
-    void aSignupWithALoginIdIsUnchangedWhileTheSwitchIsOn() {
-        withOn(http -> {
+    void aSignupWithALoginIdIsUnchanged() {
+        with(http -> {
             Seen seen = http.timed(DevAiAuthController.SIGNUP,
                     "{\"loginId\":\"mina.dev\",\"email\":\"" + EMAIL + "\",\"password\":\"" + PASSWORD + "\"" + CONSENT);
             assertThat(seen.status()).isEqualTo(201);
@@ -288,7 +283,7 @@ class DevAiEmailSignupHttpTest {
 
     @Test
     void malformedSignupsAreRefusedAsBefore() {
-        withOn(http -> {
+        with(http -> {
             for (String json : List.of(
                     "{\"loginId\":null,\"email\":\"" + EMAIL + "\",\"password\":\"" + PASSWORD + "\"" + CONSENT,
                     "{\"email\":\"" + EMAIL + "\"" + CONSENT,
@@ -306,21 +301,11 @@ class DevAiEmailSignupHttpTest {
         });
     }
 
-    @Test
-    void aSignupWithoutALoginIdIsStillRefusedWhileTheSwitchIsOff() {
-        with(http -> {
-            Seen seen = http.send(DevAiAuthController.SIGNUP, "{\"email\":\"" + EMAIL + "\",\"password\":\"" + PASSWORD + "\"" + CONSENT);
-            assertThat(seen.status()).isEqualTo(400);
-            assertThat(seen.body()).isEqualTo("{\"error\":\"INVALID_REQUEST\"}");
-            assertThat(env.db.itemCount(IDENTITY)).isZero();
-        }, DevAiEmailSignupSwitchTest.LOGIN_ON);
-    }
-
     // ---- 인증 ----------------------------------------------------------------------
 
     @Test
     void theSignupMarkerAndTheMailedCodeTogetherActivateTheAccount() {
-        withOn(http -> {
+        with(http -> {
             String marker = http.marker(EMAIL, PASSWORD);
             Seen requested = http.request(" Mina@Example.com ", marker);
             assertThat(requested.status()).isEqualTo(202);
@@ -344,7 +329,7 @@ class DevAiEmailSignupHttpTest {
     /** 자격을 이미 가진 계정처럼 거래의 항목 수가 다른 경우에도 표식을 비운다. */
     @Test
     void theMarkerIsClearedAlsoWhenAccessIsNotGranted() {
-        withOn(http -> {
+        with(http -> {
             String marker = http.marker(EMAIL, PASSWORD);
             http.request(EMAIL, marker);
             env.db.setAttribute(STATUS, Map.of("accountId", loginRow().get("accountId")), "devAiAccess", DevAiAuthFlowTest.s("REVOKED"));
@@ -355,7 +340,7 @@ class DevAiEmailSignupHttpTest {
 
     @Test
     void verificationFinishesOnlyFromTheRequestThatStartedTheSignup() {
-        withOn(http -> {
+        with(http -> {
             String first = http.marker(EMAIL, "first-password");
             String second = http.marker(EMAIL, "second-password");
             assertThat(http.request(EMAIL, second).status()).isEqualTo(202);
@@ -375,7 +360,7 @@ class DevAiEmailSignupHttpTest {
 
     @Test
     void aMarkerThatDoesNotMatchLooksTheSameAsAnyOtherAndChangesNothing() {
-        withOn(http -> {
+        with(http -> {
             String expired = http.marker("late@example.com", PASSWORD);
             env.clock.now = env.clock.now.plusSeconds(86_400);
             String verified = http.marker("done@example.com", PASSWORD);
@@ -411,7 +396,7 @@ class DevAiEmailSignupHttpTest {
 
     @Test
     void theMarkerExpiresWithThePendingWindow() {
-        withOn(http -> {
+        with(http -> {
             String marker = http.marker(EMAIL, PASSWORD);
             env.clock.now = env.clock.now.plusSeconds(86_399);
             http.request(EMAIL, marker);
@@ -424,7 +409,7 @@ class DevAiEmailSignupHttpTest {
 
     @Test
     void missingOrMalformedMarkersAreRefusedForEveryEmail() {
-        withOn(http -> {
+        with(http -> {
             String marker = http.marker(EMAIL, PASSWORD);
             for (String email : List.of(EMAIL, "nobody@example.com")) {
                 for (String fields : List.of(
@@ -447,7 +432,7 @@ class DevAiEmailSignupHttpTest {
     /** 서버가 만든 아이디는 표식이 지워지거나 만료된 뒤에도, 스위치를 꺼도 아이디 방식으로 인증되지 않는다. */
     @Test
     void aServerIssuedLoginIdIsNeverAcceptedByTheLoginIdWay() {
-        withOn(http -> {
+        with(http -> {
             http.request(EMAIL, http.marker(EMAIL, PASSWORD));
             assertLoginIdWayRefused(http, http.code(EMAIL));
             env.db.remove(IDENTITY, Map.of("pk", rows("SIGNUPMARKER").get(0).get("pk"), "sk", DevAiAuthFlowTest.s("SIGNUPMARKER")));
@@ -469,7 +454,7 @@ class DevAiEmailSignupHttpTest {
 
     @Test
     void anAccountWithAChosenLoginIdKeepsTheLoginIdWayOnly() {
-        withOn(http -> {
+        with(http -> {
             http.send(DevAiAuthController.SIGNUP,
                     "{\"loginId\":\"mina.dev\",\"email\":\"" + EMAIL + "\",\"password\":\"" + PASSWORD + "\"" + CONSENT);
             assertThat(http.request(EMAIL, DevAiSignupMarker.issue()).status()).isEqualTo(202);
@@ -483,19 +468,10 @@ class DevAiEmailSignupHttpTest {
         });
     }
 
-    @Test
-    void theEmailWayIsRefusedAsBeforeWhileTheSwitchIsOff() {
-        with(http -> {
-            assertThat(http.send(DevAiAuthController.VERIFY_REQUEST, marked(EMAIL, DevAiSignupMarker.issue()) + "}").status()).isEqualTo(400);
-            assertThat(http.send(DevAiAuthController.VERIFY_CONFIRM,
-                    marked(EMAIL, DevAiSignupMarker.issue()) + ",\"code\":\"123456\"}").status()).isEqualTo(400);
-        }, DevAiEmailSignupSwitchTest.LOGIN_ON);
-    }
-
     /** 새로 읽는 두 행 중 하나라도 읽지 못하면 이메일이나 표식과 무관하게 같은 503이다. */
     @Test
     void aStoreFailureAnswersTheSameForEveryRequest() {
-        withOn(http -> {
+        with(http -> {
             String marker = http.marker(EMAIL, PASSWORD);
             http.request(EMAIL, marker);
             String code = http.code(EMAIL);
@@ -517,7 +493,7 @@ class DevAiEmailSignupHttpTest {
 
     @Test
     void emailLoginAcceptsOnlyThePasswordOfTheVerifiedSignup() {
-        withOn(http -> {
+        with(http -> {
             String first = http.marker(EMAIL, "first-password");
             String second = http.marker(EMAIL, "second-password");
             http.request(EMAIL, first);
@@ -532,7 +508,7 @@ class DevAiEmailSignupHttpTest {
 
     @Test
     void emailLoginAcceptsOnlyTheVerifiedSignupWhenTheFirstOneChoseALoginId() {
-        withOn(http -> {
+        with(http -> {
             http.signupWithLoginId("mina.dev", EMAIL, "first-password");
             String second = http.marker(EMAIL, "second-password");
             http.request(EMAIL, second);
@@ -552,7 +528,7 @@ class DevAiEmailSignupHttpTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void emailLoginAcceptsOnlyTheVerifiedSignupAfterThePendingWindow(boolean firstChoseALoginId) {
-        withOn(http -> {
+        with(http -> {
             String first = DevAiSignupMarker.issue();
             if (firstChoseALoginId) {
                 http.signupWithLoginId("mina.dev", EMAIL, "first-password");

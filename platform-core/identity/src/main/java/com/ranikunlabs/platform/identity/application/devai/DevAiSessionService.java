@@ -95,22 +95,11 @@ public class DevAiSessionService {
     private final DevAiAccountDirectory directory;
     private final Clock clock;
     private final ResponseTimeFloor loginFailureFloor;
-    /** 이메일 로그인(RPL-673) 기능 스위치. 꺼져 있으면 '@'가 든 입력은 지금과 같이 400이다. */
-    private final boolean emailLoginEnabled;
 
     /** @param loginFailureFloor 비밀번호 로그인 실패(LoginUnauthenticated)에만 쓰는 최소 응답 시간. 성공은 늦추지 않는다. */
     public DevAiSessionService(
             CredentialPort credentials, DevAiEntitlementService entitlement, RefreshFamilyPort families,
             DevAiAccessTokenPort accessTokens, DevAiAccountDirectory directory, Clock clock, ResponseTimeFloor loginFailureFloor) {
-        this(credentials, entitlement, families, accessTokens, directory, clock, loginFailureFloor, false);
-    }
-
-    /** @param emailLoginEnabled 이메일 로그인 기능 스위치(RPL-673). false면 이메일 입력을 400으로 거부한다. */
-    public DevAiSessionService(
-            CredentialPort credentials, DevAiEntitlementService entitlement, RefreshFamilyPort families,
-            DevAiAccessTokenPort accessTokens, DevAiAccountDirectory directory, Clock clock, ResponseTimeFloor loginFailureFloor,
-            boolean emailLoginEnabled) {
-        this.emailLoginEnabled = emailLoginEnabled;
         this.directory = Objects.requireNonNull(directory);
         this.credentials = Objects.requireNonNull(credentials);
         this.entitlement = Objects.requireNonNull(entitlement);
@@ -132,9 +121,7 @@ public class DevAiSessionService {
     public LoginResult login(String loginId, String password, String interactionUid) {
         // '@'가 있으면 이메일 로그인이다. 아이디 규칙에는 '@'가 없어 두 입력은 겹치지 않는다.
         boolean byEmail = loginId != null && loginId.indexOf('@') >= 0;
-        Optional<String> normalized = byEmail
-                ? (emailLoginEnabled ? DevAiEmail.normalize(loginId) : Optional.empty())
-                : DevAiLoginId.normalize(loginId);
+        Optional<String> normalized = byEmail ? DevAiEmail.normalize(loginId) : DevAiLoginId.normalize(loginId);
         if (normalized.isEmpty() || password == null) {
             return new LoginInvalidInput();
         }

@@ -124,10 +124,6 @@ class DevAiDynamoLocalIntegrationTest {
 
     /** 시험마다 새 컨텍스트와 시계를 쓴다. 사용자 이름은 시험이 고유하게 정한다(테이블은 공유). */
     private static void withServices(Body body) {
-        withServices(body, false);
-    }
-
-    private static void withServices(Body body, boolean emailLogin) {
         MutableClock clock = new MutableClock(Instant.now());
         byte[] signing = SecureTokenGenerator.bytes(48);
         byte[] email = SecureTokenGenerator.bytes(48);
@@ -163,8 +159,7 @@ class DevAiDynamoLocalIntegrationTest {
                         "platform.identity.dev-ai-auth.pending-window-seconds=86400",
                         "platform.identity.dev-ai-auth.code-ttl-seconds=600",
                         "platform.identity.dev-ai-auth.max-attempts=3",
-                        "platform.identity.dev-ai-auth.resend-cooldown-seconds=1",
-                        "PLATFORM_IDENTITY_DEVAIAUTH_EMAILLOGIN_ENABLED=" + emailLogin)
+                        "platform.identity.dev-ai-auth.resend-cooldown-seconds=1")
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     try {
@@ -199,7 +194,7 @@ class DevAiDynamoLocalIntegrationTest {
             String email = loginId + "@example.com";
             verifiedAccount(services, loginId, email);
             assertThat(services.session().login(email, "correct-horse")).isInstanceOf(LoginSuccess.class);
-        }, true);
+        });
     }
 
     @Test
@@ -210,7 +205,7 @@ class DevAiDynamoLocalIntegrationTest {
             verifiedAccount(services, loginId, email);
             assertThat(services.session().login(email, "wrong-password"))
                     .isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
-        }, true);
+        });
     }
 
     @Test
@@ -227,7 +222,7 @@ class DevAiDynamoLocalIntegrationTest {
             assertThat(item(IDENTITY, Map.of("pk", s("ACCT#" + account), "sk", s("LOGINFAIL"))).get("failCount").n()).isEqualTo("10");
             assertThat(services.session().login(email, "correct-horse")).isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
             assertThat(services.session().login(loginId, "correct-horse")).isInstanceOf(DevAiSessionService.LoginUnauthenticated.class);
-        }, true);
+        });
     }
 
     @Test

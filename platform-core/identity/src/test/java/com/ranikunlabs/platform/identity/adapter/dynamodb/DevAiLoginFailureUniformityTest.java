@@ -96,15 +96,6 @@ class DevAiLoginFailureUniformityTest {
     }
 
     private void with(Body body) {
-        run(body, false);
-    }
-
-    /** 이메일 로그인 스위치를 켠 상태(RPL-673). 응답·시간·로그 비교는 아이디 로그인과 같은 기준이다. */
-    private void withEmailLogin(Body body) {
-        run(body, true);
-    }
-
-    private void run(Body body, boolean emailLogin) {
         DynamoDbClient client = client();
         LazySecretKeyProvider.SecretFetcher fetcher = id -> {
             if (signingKeyFails && DevAiAuthFlowTest.SIGNING_SECRET.equals(id)) {
@@ -121,7 +112,6 @@ class DevAiLoginFailureUniformityTest {
                 .withBean(LazySecretKeyProvider.SecretFetcher.class, () -> fetcher)
                 .withPropertyValues(DevAiAuthFlowTest.BASE)
                 .withPropertyValues("platform.identity.dev-ai-auth.ip-rate-limit.enabled=false")
-                .withPropertyValues("PLATFORM_IDENTITY_DEVAIAUTH_EMAILLOGIN_ENABLED=" + emailLogin)
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     MockMvc mvc = MockMvcBuilders.webAppContextSetup((WebApplicationContext) context.getSourceApplicationContext())
@@ -404,7 +394,7 @@ class DevAiLoginFailureUniformityTest {
 
     @Test
     void emailFailuresHaveTheSameResponseTimeAndBodyAsIdFailures() {
-        withEmailLogin((services, mvc) -> {
+        with((services, mvc) -> {
             Map<String, String[]> groups = emailGroups(services);
             Seen expected = login(mvc, "wrong.dev", "wrong-password");
             assertCommonFailure(expected);
@@ -421,7 +411,7 @@ class DevAiLoginFailureUniformityTest {
 
     @Test
     void emailLoginOutagesGiveTheSame503AsIdLogin() {
-        withEmailLogin((services, mvc) -> {
+        with((services, mvc) -> {
             Map<String, String[]> groups = emailGroups(services);
             statusReadsFail = true;
             assertSame503(mvc, groups);
@@ -431,14 +421,14 @@ class DevAiLoginFailureUniformityTest {
     @Test
     void emailLoginWithoutSigningKeyGivesTheSame503() {
         Map<String, String[]> groups = new LinkedHashMap<>();
-        withEmailLogin((services, mvc) -> groups.putAll(emailGroups(services)));
+        with((services, mvc) -> groups.putAll(emailGroups(services)));
         signingKeyFails = true;
-        withEmailLogin((services, mvc) -> assertSame503(mvc, groups));
+        with((services, mvc) -> assertSame503(mvc, groups));
     }
 
     @Test
     void emailFailuresLeaveOnlyTheSameLogLineWithoutEmailOrPassword() {
-        withEmailLogin((services, mvc) -> {
+        with((services, mvc) -> {
             Map<String, String[]> groups = emailGroups(services);
             Logger root = (Logger) LoggerFactory.getLogger("com.ranikunlabs");
             ListAppender<ILoggingEvent> logs = new ListAppender<>();
