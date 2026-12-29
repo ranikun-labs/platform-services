@@ -252,12 +252,11 @@ class DevAiPasswordResetFlowTest {
         return response.getStatus() + " " + response.getContentAsString();
     }
 
-    /** 서버가 아이디를 만든 계정(RPL-673): 메일에 아이디가 없고, 응답과 발송은 아이디를 정한 계정과 같다. 스위치를 꺼도 같다. */
+    /** 서버가 아이디를 만든 계정(RPL-673): 메일에 아이디가 없고, 응답과 발송은 아이디를 정한 계정과 같다. */
     @Test
     void theResetMailNeverCarriesAServerIssuedLoginId(CapturedOutput output) {
         String email = "issued" + UUID.randomUUID().toString().substring(0, 8) + "@example.com";
-        runner("platform.identity.dev-ai-auth.terms=1.0|2020-01-01|reagree", "platform.identity.dev-ai-auth.privacy-notice-version=1.0",
-                "PLATFORM_IDENTITY_DEVAIAUTH_EMAILSIGNUP_ENABLED=true", "PLATFORM_IDENTITY_DEVAIAUTH_EMAILLOGIN_ENABLED=true").run(context -> {
+        runner("platform.identity.dev-ai-auth.terms=1.0|2020-01-01|reagree", "platform.identity.dev-ai-auth.privacy-notice-version=1.0").run(context -> {
                     assertThat(context).hasNotFailed();
                     var services = DevMailboxes.services(context.getSourceApplicationContext());
                     String marker = ((com.ranikunlabs.platform.identity.application.devai.DevAiSignupService.EmailSignupAccepted) services.signup()
@@ -325,7 +324,6 @@ class DevAiPasswordResetFlowTest {
                         "platform.identity.dev-ai-auth.verification-min-response-millis=" + FLOOR_MILLIS,
                         // 주소별 제한은 따로 시험한다. 여기서는 이메일별 한도를 본다.
                         "platform.identity.dev-ai-auth.ip-rate-limit.enabled=false",
-                        "platform.identity.dev-ai-auth.password-reset.enabled=true",
                         "platform.identity.dev-ai-auth.password-reset.daily-mail-limit=" + DAILY_LIMIT)
                 .withPropertyValues(extra);
     }
@@ -1071,21 +1069,21 @@ class DevAiPasswordResetFlowTest {
     }
 
     @Test
-    void bothPathsAreNotFoundWhileTheSwitchIsOff() {
-        runner("platform.identity.dev-ai-auth.password-reset.enabled=false").run(context -> {
+    void bothPathsAreNotFoundWithoutADailyMailLimit() {
+        runner("platform.identity.dev-ai-auth.password-reset.daily-mail-limit=").run(context -> {
             App app = new App(context);
             assertThat(app.request("someone@example.com").getStatus()).isEqualTo(404);
             assertThat(app.confirm("someone@example.com", "123456", NEW).getStatus()).isEqualTo(404);
         });
     }
 
-    /** 배포에서 쓰는 환경변수 이름으로도 켜진다. */
+    /** 배포에서 쓰는 환경변수 이름으로 값을 읽는다. 예전 스위치가 false로 남아 있어도 제공한다. */
     @Test
-    void theDocumentedEnvironmentVariablesTurnItOn() {
+    void theDocumentedEnvironmentVariablesAreRead() {
         runner().withInitializer(context -> {
             var sources = context.getEnvironment().getPropertySources();
             sources.addFirst(new org.springframework.core.env.SystemEnvironmentPropertySource("lambda-systemEnvironment", Map.of(
-                    "PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_ENABLED", "true",
+                    "PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_ENABLED", "false",
                     "PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_DAILYMAILLIMIT", "7",
                     "PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_MAILTIMEOUTMILLIS", "900")));
             org.springframework.boot.context.properties.source.ConfigurationPropertySources.attach(context.getEnvironment());
@@ -1160,14 +1158,17 @@ class DevAiPasswordResetFlowTest {
         });
     }
 
-    /** 값이 빠졌거나 메일 대기 시간이 최소 응답 시간보다 짧지 않으면 기동하지 않는다. */
+    /** 값이 빠졌거나 메일 대기 시간이 최소 응답 시간보다 짧지 않으면 재설정 서비스가 없고, 로그인 서비스는 뜬다. */
     @Test
-    void unsafeSettingsRefuseToStart() {
+    void unsafeSettingsKeepTheResetClosed() {
         String reset = "platform.identity.dev-ai-auth.password-reset.";
         for (String setting : List.of("daily-mail-limit=", "daily-mail-limit=0", "mail-timeout-millis=0", "mail-timeout-millis=" + FLOOR_MILLIS,
                 "mail-timeout-millis=" + (FLOOR_MILLIS - 500))) {
-            runner(reset + setting).run(context -> assertThat(context).as(setting).hasFailed());
+            runner(reset + setting).run(context -> assertThat(context).as(setting).hasNotFailed()
+                    .doesNotHaveBean(com.ranikunlabs.platform.identity.application.devai.DevAiPasswordResetService.class)
+                    .hasSingleBean(DevAiAuthServices.class));
         }
-        runner(reset + "mail-timeout-millis=" + (FLOOR_MILLIS - 501)).run(context -> assertThat(context).hasNotFailed());
+        runner(reset + "mail-timeout-millis=" + (FLOOR_MILLIS - 501)).run(context -> assertThat(context).hasNotFailed()
+                .hasSingleBean(com.ranikunlabs.platform.identity.application.devai.DevAiPasswordResetService.class));
     }
 }

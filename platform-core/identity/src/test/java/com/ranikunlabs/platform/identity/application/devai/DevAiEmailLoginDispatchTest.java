@@ -46,7 +46,7 @@ class DevAiEmailLoginDispatchTest {
         }
     }
 
-    private static DevAiSessionService session(RecordingCredentials credentials, boolean emailLogin) {
+    private static DevAiSessionService session(RecordingCredentials credentials) {
         // 이 시험의 경로(입력 분기, 저장소 장애)는 아래 의존성을 쓰지 않는다. 실제로 쓰이면 시험이 깨지도록 빈 대역을 둔다.
         return new DevAiSessionService(credentials,
                 new DevAiEntitlementService(unusedStore()),
@@ -57,8 +57,7 @@ class DevAiEmailLoginDispatchTest {
                 (com.ranikunlabs.platform.identity.application.port.devai.DevAiAccountDirectory) unusedProxy(
                         com.ranikunlabs.platform.identity.application.port.devai.DevAiAccountDirectory.class),
                 Clock.fixed(Instant.parse("2026-12-28T00:00:00Z"), java.time.ZoneOffset.UTC),
-                new ResponseTimeFloor(1, ResponseTimeFloor.Timing.system()),
-                emailLogin);
+                new ResponseTimeFloor(1, ResponseTimeFloor.Timing.system()));
     }
 
     private static Object unusedProxy(Class<?> type) {
@@ -73,42 +72,31 @@ class DevAiEmailLoginDispatchTest {
                 com.ranikunlabs.platform.identity.application.port.accountstatus.AccountStatusStorePort.class);
     }
 
-    /** 기능이 꺼져 있으면 '@' 입력은 자격 확인 전에 400으로 끝난다(지금과 같다). */
-    @Test
-    void emailInputIsInvalidInputWhileTheFeatureIsOff() {
-        RecordingCredentials credentials = new RecordingCredentials();
-        LoginResult result = session(credentials, false).login("Alice@Example.com", "correct-horse-1");
-        assertThat(result).isInstanceOf(LoginInvalidInput.class);
-        assertThat(credentials.calls).isEmpty();
-    }
-
-    /** 형식이 틀린 이메일은 기능이 켜져 있어도 400이다(계정 여부를 드러내지 않는다). */
+    /** 형식이 틀린 이메일은 400이다(계정 여부를 드러내지 않는다). */
     @Test
     void malformedEmailIsInvalidInputEvenWhenTheFeatureIsOn() {
         RecordingCredentials credentials = new RecordingCredentials();
-        assertThat(session(credentials, true).login("not@", "correct-horse-1")).isInstanceOf(LoginInvalidInput.class);
-        assertThat(session(credentials, true).login("@example.com", "correct-horse-1")).isInstanceOf(LoginInvalidInput.class);
+        assertThat(session(credentials).login("not@", "correct-horse-1")).isInstanceOf(LoginInvalidInput.class);
+        assertThat(session(credentials).login("@example.com", "correct-horse-1")).isInstanceOf(LoginInvalidInput.class);
         assertThat(credentials.calls).isEmpty();
     }
 
-    /** 켜져 있으면 이메일은 정규화(DevAiEmail)한 값으로 이메일 경로에만 간다. 아이디 경로는 호출되지 않는다. */
+    /** 이메일은 정규화(DevAiEmail)한 값으로 이메일 경로에만 간다. 아이디 경로는 호출되지 않는다. */
     @Test
     void emailGoesOnlyToTheEmailPathWithTheSharedNormalization() {
         RecordingCredentials credentials = new RecordingCredentials();
         credentials.storeDown = true;
-        LoginResult result = session(credentials, true).login("  Alice@Example.COM ", "correct-horse-1");
+        LoginResult result = session(credentials).login("  Alice@Example.COM ", "correct-horse-1");
         assertThat(result).isInstanceOf(LoginUnavailable.class);
         assertThat(credentials.calls).containsExactly("email:alice@example.com");
     }
 
-    /** 아이디 입력은 '@'가 없으므로 기능 스위치와 상관없이 지금과 같은 아이디 경로다. */
+    /** 아이디 입력은 '@'가 없으므로 지금과 같은 아이디 경로다. */
     @Test
-    void loginIdStillGoesToTheIdPathWhateverTheFeatureSwitch() {
-        for (boolean on : new boolean[] {false, true}) {
-            RecordingCredentials credentials = new RecordingCredentials();
-            credentials.storeDown = true;
-            session(credentials, on).login("alice", "correct-horse-1");
-            assertThat(credentials.calls).containsExactly("id:alice");
-        }
+    void loginIdStillGoesToTheIdPath() {
+        RecordingCredentials credentials = new RecordingCredentials();
+        credentials.storeDown = true;
+        session(credentials).login("alice", "correct-horse-1");
+        assertThat(credentials.calls).containsExactly("id:alice");
     }
 }

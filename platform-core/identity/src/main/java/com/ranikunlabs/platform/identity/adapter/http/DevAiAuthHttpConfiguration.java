@@ -2,7 +2,6 @@ package com.ranikunlabs.platform.identity.adapter.http;
 
 import com.ranikunlabs.platform.identity.DevAiAuthConfiguration;
 import com.ranikunlabs.platform.identity.DevAiAuthProperties;
-import com.ranikunlabs.platform.identity.DevAiEmailSignupSwitch;
 import com.ranikunlabs.platform.identity.DevAiIpRateLimitProperties;
 import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
@@ -54,11 +53,10 @@ public class DevAiAuthHttpConfiguration {
             DevAiGoogleController.START, DevAiGoogleController.CALLBACK);
 
     @Bean
-    DevAiAuthController devAiAuthController(DevAiAuthConfiguration.DevAiAuthServices services, DevAiAuthProperties properties,
-                                            DevAiEmailSignupSwitch emailSignup) {
+    DevAiAuthController devAiAuthController(DevAiAuthConfiguration.DevAiAuthServices services, DevAiAuthProperties properties) {
         return new DevAiAuthController(services.signup(), services.verification(), services.session(),
                 new DevAiOriginPolicy(properties.allowedOrigins()), new DevAiRefreshCookie(properties.sameSite()),
-                properties.signupEnabled(), emailSignup.enabled());
+                properties.signupEnabled());
     }
 
     /** Google 로그인 경로(RPL-557). 플래그가 꺼져 있으면 Bean이 없어 두 경로는 404다. */

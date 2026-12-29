@@ -826,8 +826,7 @@ class DevAiConnectCodeFlowTest {
     /** 비밀번호 재설정 코드와 연결 확인 코드는 저장된 해시를 서로 바꿔 넣어도 통하지 않는다(부록 M.7.3·P.4). */
     @Test
     void aPasswordResetCodeAndAConnectCodeNeverServeEachOther() {
-        env.runner(ON).withPropertyValues("platform.identity.dev-ai-auth.password-reset.enabled=true",
-                "platform.identity.dev-ai-auth.password-reset.daily-mail-limit=100")
+        env.runner(ON).withPropertyValues("platform.identity.dev-ai-auth.password-reset.daily-mail-limit=100")
                 .withUserConfiguration(DevAiConsentHttpConfiguration.class, DevAiPasswordResetConfiguration.class,
                         DevAiPasswordResetHttpConfiguration.class).run(context -> {
                     assertThat(context).hasNotFailed();

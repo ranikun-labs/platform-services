@@ -51,7 +51,6 @@ public class DevAiAuthController {
     private final DevAiOriginPolicy origins;
     private final DevAiRefreshCookie cookie;
     private final boolean signupEnabled;
-    private final boolean emailSignupEnabled;
 
     public DevAiAuthController(
             DevAiSignupService signup, DevAiEmailVerificationService verification, DevAiSessionService session,
@@ -66,17 +65,6 @@ public class DevAiAuthController {
     public DevAiAuthController(
             DevAiSignupService signup, DevAiEmailVerificationService verification, DevAiSessionService session,
             DevAiOriginPolicy origins, DevAiRefreshCookie cookie, boolean signupEnabled) {
-        this(signup, verification, session, origins, cookie, signupEnabled, false);
-    }
-
-    /**
-     * @param emailSignupEnabled true면 {@code loginId}가 없는 가입과, 이메일과 가입 표식을 함께 내는 인증 요청·확인도 받는다(RPL-673).
-     *                           false면 두 모양 모두 기존처럼 400이다.
-     */
-    public DevAiAuthController(
-            DevAiSignupService signup, DevAiEmailVerificationService verification, DevAiSessionService session,
-            DevAiOriginPolicy origins, DevAiRefreshCookie cookie, boolean signupEnabled, boolean emailSignupEnabled) {
-        this.emailSignupEnabled = emailSignupEnabled;
         this.signup = Objects.requireNonNull(signup);
         this.verification = Objects.requireNonNull(verification);
         this.session = Objects.requireNonNull(session);
@@ -100,7 +88,8 @@ public class DevAiAuthController {
         var agreed = new DevAiSignupService.Agreement(agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion(),
                 agreement.privacyNoticeVersion());
         DevAiSignupService.Result result;
-        if (emailSignupEnabled && !rest.containsKey("loginId")) {
+        // loginId가 없으면 이메일만으로 하는 가입이다(RPL-673). 아이디를 정하는 기존 가입도 그대로 받는다.
+        if (!rest.containsKey("loginId")) {
             Map<String, String> in = strict(rest, Set.of("email", "password"));
             result = signup.signupWithEmail(in.get("email"), in.get("password"), agreed);
         } else {
@@ -168,9 +157,9 @@ public class DevAiAuthController {
         };
     }
 
-    /** 아이디 없는 가입의 인증 요청인지. 스위치가 꺼져 있으면 항상 기존 모양만 받는다. */
-    private boolean usesSignupMarker(Map<String, Object> body) {
-        return emailSignupEnabled && body != null && !body.containsKey("loginId");
+    /** 아이디 없는 가입의 인증 요청인지. 이메일과 가입 표식을 함께 낸다. */
+    private static boolean usesSignupMarker(Map<String, Object> body) {
+        return body != null && !body.containsKey("loginId");
     }
 
     @PostMapping(value = LOGIN, consumes = MediaType.APPLICATION_JSON_VALUE)
