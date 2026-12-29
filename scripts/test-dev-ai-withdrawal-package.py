@@ -9,6 +9,7 @@ Run from the repository root: python3 -I scripts/test-dev-ai-withdrawal-package.
 """
 import base64
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -89,6 +90,9 @@ sys.path.insert(0, archive)
 module = importlib.import_module(handler)
 if not callable(module.handler) or not module.__file__.startswith(archive + "/"):
     sys.exit("handler was not loaded from the package")
+if hasattr(module, "code_sha256"):
+    import json
+    print(json.dumps(module.code_sha256()))
 """
 
 
@@ -171,6 +175,9 @@ def main():
         for name in HANDLERS:
             loaded = import_handler(out_a, name)
             check(loaded.returncode == 0, f"{name}.handler must import from the ZIP, stderr={loaded.stderr.strip()}")
+        # The erase handler reports the hashes of the files it runs from. They must be the ones in the package.
+        check(json.loads(loaded.stdout or "{}") == {name: hashlib.sha256(git_blob(repo, name)).hexdigest() for name in FILES},
+              "code_sha256 of the erase handler must equal the packaged files")
 
         # Manifest: each key once, values match the ZIP and the commit.
         entries, counts = parse_manifest(man_a)

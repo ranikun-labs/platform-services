@@ -305,8 +305,21 @@ dev 대상 PR에서도 실행된다(`Test Dev AI account erasure tool`). 서비�
 자동 삭제 처리기의 기한 지표:
 
 - `WithdrawalHubEraseDeadlineNear`: 기한까지 48시간 이하로 남았는데 끝나지 않은 계정 수. 기한 전에 남은 실행이 한 번뿐일 때 미리 알린다. 아래 확인 도구의 `due_soon`(하루 이하)과 기준이 다르다.
-- `WithdrawalHubEraseDeadlineExceeded`: 기한을 넘긴 계정 수. 이번 실행에서 지웠어도 기한을 넘겼으면 그날 한 번 세고, 그 실행은 실패로 끝난다. 이전 실행에서 이미 끝난 계정은 세지 않는다.
+- `WithdrawalHubEraseDeadlineExceeded`: 기한을 넘긴 계정 수. 이번 실행에서 지웠어도 기한을 넘겼으면 그날 한 번 세고, 그 실행은 실패로 끝난다. 이전 실행에서 이미 끝난 계정은 세지 않는다. 끝낸 계정은 0건을 확인한 시각, 끝내지 못한 계정은 실행이 끝난 시각으로 판정한다.
 - `WithdrawalHubEraseBacklog`: 아직 끝나지 않은 계정 수. 이번 실행에서 끝낸 계정은 넣지 않는다.
+
+자동 삭제 처리기의 실행 기록은 실행마다 남는 요약 로그 한 줄이다. 계정 번호, 그 해시, 계정별 시각은 없다.
+
+| 항목 | 뜻 |
+|---|---|
+| `result`, `mode` | 실행 결과와 점검(`PREVIEW`)·삭제(`EXECUTE`) 구분 |
+| `started_at`, `deadline_hours` | 실행 시작 시각(epoch 초)과 적용한 기한(시간) |
+| `attempts`, `completed`, `erased` | 처리한 계정 수, 0건을 확인한 계정 수(이전에 끝난 계정 포함), 그중 이번에 지운 계정 수 |
+| `max_elapsed_hours` | 이번에 지운 계정 가운데 가장 오래 걸린 시간. 탈퇴부터 0건 확인까지이며 시간 단위로 내린다. `deadline_hours`보다 작으면 이번에 지운 계정은 모두 기한 안이다. 지운 계정이 없으면 `null` |
+| `deadline_exceeded`, `deadline_near`, `backlog`, `failed`, `unreadable`, `not_due` | 기한 초과, 임박, 남은 계정, 실패, 확인 불가, 아직 때가 되지 않은 계정 수 |
+| `code_sha256` | 실행한 세 파일의 SHA-256. 묶음 manifest의 `source_sha256_<파일 이름>`과 같아야 한다 |
+
+기한을 지켰는지는 한 줄만으로 정하지 않는다. 기간 안의 매일 실행이 모두 있고, 각 줄의 `deadline_exceeded`·`failed`·`unreadable`이 0인지 함께 본다. 실행이 없거나 끝나지 않은 날은 지킨 것으로 세지 않는다.
 
 도구: `scripts/dev_ai_withdrawal_deadline_check.py`(Python 3.11 이상, `boto3==1.40.0`). 읽기만 한다. 아무것도 지우거나 쓰지 않는다.
 

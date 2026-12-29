@@ -7,6 +7,7 @@
   첫 실행은 탈퇴 뒤 24~48시간 사이다. 하루 한 번 실행으로 기한 안에 세 번이 들어가려면 96시간이 필요하다.
 - 기한까지 48시간 이하로 남았는데 끝나지 않은 계정은 DEADLINE_NEAR로 센다. 기한 전에 남은 실행이 한 번뿐일 때 미리 알린다.
 - 기한이 지난 계정도 건너뛰지 않고 계속 지우되, DEADLINE_EXCEEDED로 따로 센다. 이번 실행에서 끝냈어도 기한을 넘겼으면 센다.
+  끝낸 계정은 0건을 확인한 시각, 끝내지 못한 계정은 실행이 끝난 시각으로 판정한다.
   이전 실행에서 이미 끝난 계정은 세지 않는다.
 - 한 번 실행에서 지우기를 끝내는 계정 수는 DEV_AI_HUB_ERASE_BATCH_SIZE(기본 10, 1~10)로 제한하고, 남은 계정은 BACKLOG로 센다.
   이미 끝난 계정과 실패한 계정은 이 수에 넣지 않는다. 그런 계정이 많아도 다른 계정은 계속 지운다.
@@ -21,10 +22,13 @@
 실패가 이어져도 스스로 멈추지 않고 0건이 될 때까지 매일 계속한다.
 상태가 맞지 않거나 모르는 종류의 행이 있는 계정은 지우지 않는다. 매일 다시 확인하고 실패로 센다. 기한이 지났으면 기한 초과로도 센다.
 
-로그와 지표에는 계정 번호, 문서 제목, 본문을 쓰지 않는다. 개수만 남긴다.
+로그와 지표에는 계정 번호와 그 해시, 계정별 시각, 문서 제목, 본문을 쓰지 않는다.
+요약 한 줄이 실행 기록이다. 개수와 함께 시작 시각, 적용한 기한, 이번에 지운 계정 수(erased)와 그중 가장 오래 걸린 시간
+(max_elapsed_hours, 탈퇴부터 0건 확인까지, 시간 단위 내림), 코드 파일의 SHA-256을 남긴다.
 Lambda 진입점은 handler(event, context)다. event는 읽지도 기록하지도 않는다.
 종료: 실패·기한 초과·확인 불가가 있으면 예외로 끝나 Lambda Errors에 잡힌다. 지표는 항상 먼저 남긴다.
 """
+import hashlib
 import json
 import os
 import re
@@ -51,7 +55,8 @@ METRICS = ("WithdrawalHubEraseAttempts", "WithdrawalHubEraseCompleted", "Withdra
            "WithdrawalHubEraseDeadlineNear", "WithdrawalHubEraseDeadlineExceeded", "WithdrawalHubEraseBacklog",
            "WithdrawalHubEraseUnreadable", "WithdrawalHubEraseConfigRejected", "WithdrawalHubEraseHeartbeat")
 WITHDRAWN = "WITHDRAWN"
-COUNT_KEYS = ("attempts", "completed", "failed", "deadline_near", "deadline_exceeded", "backlog", "unreadable", "not_due")
+# completed는 이번 실행에서 0건을 확인한 계정 수(이전에 끝난 계정 포함), erased는 그중 이번에 지운 계정 수다.
+COUNT_KEYS = ("attempts", "completed", "erased", "failed", "deadline_near", "deadline_exceeded", "backlog", "unreadable", "not_due")
 SUCCESS_RESULTS = ("COMPLETE", "CAP_REACHED", "TIME_SHORT")
 
 
@@ -101,7 +106,21 @@ def empty_counts():
     counts = {key: 0 for key in COUNT_KEYS}
     counts["result"] = "NOT_STARTED"
     counts["mode"] = "PREVIEW"
+    counts["max_elapsed_hours"] = None  # 이번에 지운 계정이 없으면 비워 둔다
     return counts
+
+
+def code_sha256():
+    """실행 중인 세 파일의 SHA-256. 묶음 manifest의 source_sha256_<파일 이름>과 대조한다. 읽지 못하면 UNKNOWN이다."""
+    found = {}
+    for name, loader, path in (("dev_ai_account_erasure.py", erase.__loader__, erase.__file__),
+                               ("dev_ai_withdrawal_deadline_check.py", check.__loader__, check.__file__),
+                               ("dev_ai_withdrawal_hub_erase.py", __loader__, __file__)):
+        try:
+            found[name] = hashlib.sha256(loader.get_data(path)).hexdigest()
+        except Exception:  # 기록을 만들지 못해도 삭제 결과와 지표는 남긴다
+            found[name] = "UNKNOWN"
+    return found
 
 
 def erase_target(client, status_table, hub_table):
@@ -161,9 +180,11 @@ def due_accounts(accounts, now):
 
 
 def run(client, status_table, hub_table, config, execute, now=None, remaining_ms=None):
-    now = time.time() if now is None else now
+    clock = time.time if now is None else (lambda: now)  # now를 주면 시각이 멈춘 것으로 본다(시험용)
+    now = clock()
     counts = empty_counts()
     counts["mode"] = "EXECUTE" if execute else "PREVIEW"
+    counts["started_at"], counts["deadline_hours"] = int(now), config["deadline"] // HOUR
     try:
         table = client.describe_table(TableName=hub_table)["Table"]
     except Exception:
@@ -188,7 +209,7 @@ def run(client, status_table, hub_table, config, execute, now=None, remaining_ms
     start, deadline = config["start"], config["deadline"]
     pending = [(w, a) for w, a in order if now - w >= start]
     counts["not_due"] = len(order) - len(pending)
-    done, done_before, used, index = set(), set(), 0, 0  # done_before: 이전 실행에서 이미 끝난 계정
+    done, done_before, finished_at, used, index = set(), set(), {}, 0, 0  # done_before: 이전 실행에서 이미 끝난 계정
     counts["result"] = "COMPLETE"
     for index, (withdrawn_at, account) in enumerate(pending):
         if used >= config["cap"]:
@@ -202,6 +223,8 @@ def run(client, status_table, hub_table, config, execute, now=None, remaining_ms
             outcome = erase_one(target, account, withdrawn_at, execute)
         except Exception:  # 예외 원문은 남기지 않는다. 이 계정만 실패로 세고 다음 계정으로 간다.
             outcome = "FAILED"
+        if outcome == "DONE":
+            finished_at[account] = clock()  # 0건 확인이 끝난 시각
         used += outcome in ("DONE", "WOULD_ERASE")
         if outcome in ("DONE", "ALREADY_DONE"):
             done.add(account)
@@ -218,10 +241,13 @@ def run(client, status_table, hub_table, config, execute, now=None, remaining_ms
     if counts["result"] == "COMPLETE" and left:
         counts["result"] = "CAP_REACHED"
     counts["backlog"] = len(left) + sum(1 for w, a in pending[:index] if a not in done)
+    counts["erased"] = len(finished_at)
+    counts["max_elapsed_hours"] = max((int((finished_at[a] - w) // HOUR) for w, a in pending if a in finished_at), default=None)
+    ended = clock()
     for withdrawn_at, account in pending:
         if account in done_before:
             continue
-        remain = withdrawn_at + deadline - now
+        remain = withdrawn_at + deadline - finished_at.get(account, ended)
         if remain <= 0:
             counts["deadline_exceeded"] += 1  # 이번 실행에서 끝냈어도 기한은 넘겼다
         elif remain <= NEAR_SECONDS and account not in done:
@@ -231,7 +257,7 @@ def run(client, status_table, hub_table, config, execute, now=None, remaining_ms
 
 def publish(counts, timestamp_ms, heartbeat):
     """요약 한 줄과 지표 한 줄. 계정 번호·제목·본문은 없다."""
-    say(**counts)
+    say(**counts, code_sha256=code_sha256())
     values = {"WithdrawalHubEraseAttempts": counts["attempts"], "WithdrawalHubEraseCompleted": counts["completed"],
               "WithdrawalHubEraseFailed": counts["failed"], "WithdrawalHubEraseDeadlineNear": counts["deadline_near"],
               "WithdrawalHubEraseDeadlineExceeded": counts["deadline_exceeded"],

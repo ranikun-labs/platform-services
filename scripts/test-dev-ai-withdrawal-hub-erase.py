@@ -8,6 +8,7 @@ CI에서는 DynamoDB Local이 있는 test-dev-ai-account-erasure.py 실행이 Lo
 다른 계정을 막지 않음, 기한 순서, 시간 부족 중단, 120시간 초과 계정, 설정 거부, 다른 표 쓰기 없음, 로그에 계정 번호·제목·본문 없음.
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -115,6 +116,31 @@ class Base(unittest.TestCase):
             result = hub_erase.run(client, "status-t", "hub-t", cfg or config(), execute, now=NOW,
                                    remaining_ms=remaining_ms)
         return result, out.getvalue()
+
+    def run_with_clock(self, left, takes, fails=()):
+        """기한까지 left초 남은 계정 하나를 takes초 걸려 처리한다. 실제 진입점을 부르고 (실패 여부, 요약, 지표)를 돌려준다."""
+        clock, withdrawn_at = [NOW], int(NOW) - 120 * HOUR + left
+        self.states({A: status(A, withdrawn_at)})
+        self.accounts([(A, withdrawn_at)])
+        self.flow(fails=fails)
+        erase_rows = self.m["erase"].side_effect
+
+        def slow(*args, **kwargs):
+            clock[0] += takes
+            return erase_rows(*args, **kwargs)
+        self.m["erase"].side_effect = slow
+        env = {hub_erase.ENABLE_ENV: "EXECUTE_V1", "DEV_AI_ACCOUNT_STATUS_TABLE": STATUS_TABLE,
+               "DEV_AI_DOCUMENT_HUB_TABLE": HUB_TABLE}
+        out, failed = io.StringIO(), False
+        with mock.patch.dict("os.environ", env, clear=True), contextlib.redirect_stdout(out), \
+                mock.patch.object(hub_erase.time, "time", side_effect=lambda: clock[0]):
+            try:
+                hub_erase.handler({}, None, client=fake_client(), local=True)
+            except RuntimeError:
+                failed = True
+        self.assertNotIn(A, out.getvalue())
+        summary, metrics = (json.loads(line) for line in out.getvalue().splitlines())
+        return failed, summary, metrics
 
 
 class SwitchTests(Base):
@@ -398,6 +424,17 @@ class OrderingAndLimitTests(Base):
         result, _ = self.run_once(rows, remaining_ms=lambda: 1000)
         self.assertEqual(result["deadline_near"], 1)
 
+    def test_deadline_crossed_during_the_run_is_exceeded(self):
+        """시작할 때 1초 남았어도 0건을 확인한 때(끝내지 못했으면 실행이 끝난 때) 기한을 넘겼으면 기한 초과다."""
+        for name, takes, fails, expected in (("finished_late", 2, (), (True, 1, 1, 0)),
+                                             ("finished_at_the_deadline", 1, (), (True, 1, 1, 0)),
+                                             ("finished_in_time", 0, (), (False, 1, 0, 0)),
+                                             ("not_finished", 2, {A}, (True, 0, 1, 0))):
+            with self.subTest(name):
+                failed, _, metrics = self.run_with_clock(1, takes, fails)
+                self.assertEqual((failed, *(metrics["WithdrawalHubErase" + key] for key in
+                                            ("Completed", "DeadlineExceeded", "DeadlineNear"))), expected)
+
     def test_deadline_near_starts_48_hours_before_the_deadline(self):
         for left, near in ((48 * HOUR + 1, 0), (48 * HOUR, 1), (1, 1), (0, 0)):
             with self.subTest(left=left):
@@ -477,6 +514,45 @@ class WriteScopeTests(Base):
         self.run_once([(A, NOW - 30 * HOUR)])
         self.m["transact"].assert_called_once()
         self.m["close"].assert_not_called()
+
+
+class EvidenceTests(Base):
+    """실행 결과 한 줄로 기한을 지켰는지 보일 수 있어야 한다. 계정을 가리키는 값은 없다."""
+
+    def test_summary_shows_how_long_the_slowest_account_took(self):
+        rows = [(A, NOW - 70 * HOUR - 1800), (B, NOW - 30 * HOUR), (C, NOW - 200 * HOUR)]
+        self.states({x: status(x, w) for x, w in rows})
+        self.flow()
+        normal = self.m["read_hub"].side_effect
+        self.m["read_hub"].side_effect = lambda target, account: \
+            hub(usage="CLOSED", rows=0) if account == C else normal(target, account)  # C는 이전 실행에서 끝났다
+        result, _ = self.run_once(rows)
+        self.assertEqual((result["erased"], result["completed"], result["max_elapsed_hours"]), (2, 3, 70))
+        self.assertEqual((result["deadline_hours"], result["started_at"]), (120, int(NOW)))
+
+    def test_elapsed_hours_reach_the_deadline_exactly_when_it_is_exceeded(self):
+        """시간 단위로 내린 값이라, 기한 값보다 작으면 기한 안이고 같거나 크면 기한 초과다."""
+        for takes, hours, exceeded in ((0, 119, 0), (1, 120, 1), (HOUR + 1, 121, 1)):
+            with self.subTest(takes=takes):
+                _, summary, _ = self.run_with_clock(1, takes)
+                self.assertEqual((summary["max_elapsed_hours"], summary["deadline_exceeded"]), (hours, exceeded))
+
+    def test_nothing_erased_claims_no_elapsed_time(self):
+        for execute, fails in ((False, ()), (True, {A})):
+            with self.subTest(execute=execute):
+                self.states({A: status(A, NOW - 30 * HOUR)})
+                self.flow(fails=fails)
+                result, _ = self.run_once([(A, NOW - 30 * HOUR)], execute=execute)
+                self.assertEqual((result["erased"], result["max_elapsed_hours"]), (0, None))
+
+    def test_summary_holds_only_the_listed_fields_and_the_source_hashes(self):
+        _, summary, _ = self.run_with_clock(HOUR, 0)
+        self.assertEqual(set(summary), {*hub_erase.COUNT_KEYS, "result", "mode", "started_at", "deadline_hours",
+                                        "max_elapsed_hours", "code_sha256"})
+        folder = Path(__file__).resolve().parent
+        self.assertEqual(summary["code_sha256"], {
+            name: hashlib.sha256((folder / name).read_bytes()).hexdigest() for name in
+            ("dev_ai_account_erasure.py", "dev_ai_withdrawal_deadline_check.py", "dev_ai_withdrawal_hub_erase.py")})
 
 
 class LogTests(Base):
