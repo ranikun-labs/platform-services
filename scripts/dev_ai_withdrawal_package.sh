@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# 탈퇴 문서 삭제 기한 확인 Lambda 패키지(ZIP)를 결정적으로 만들고 해시·manifest를 쓴다 (RPL-633, build 단계 전용).
+# 배포하지 않는다. 업로드·Lambda 갱신·일정 켜기는 이 스크립트 밖의 승인된 단계가 맡는다.
+#
+# 사용법: scripts/dev_ai_withdrawal_package.sh --out <zip 경로> --manifest <txt 경로>
+#   --out       zip을 쓸 경로. 이미 있으면 덮어쓰지 않고 중단한다.
+#   --manifest  manifest를 쓸 경로. 이미 있으면 중단한다.
+# 출력(stdout): manifest 줄. 모든 검사가 끝난 뒤 마지막에만 출력한다(이 줄이 나왔다는 것이 성공의 근거).
+#
+# 계약
+# - AWS 호출·토큰·비밀값을 쓰지 않는다. 계정 번호·버킷 이름·ARN도 manifest에 넣지 않는다.
+# - 입력은 git HEAD에 추적되는 두 파일뿐이다(git show HEAD:<path>). 입력에 커밋되지 않은 변경이나
+#   추적되지 않은 파일이 있으면 중단한다. ZIP은 커밋된 HEAD에만 묶는다.
+# - ZIP 루트에 두 파일을 평면으로 둔다. 검사 도구가 dev_ai_account_erasure를 같은 디렉터리에서 import한다.
+# - 같은 HEAD면 같은 ZIP(같은 SHA-256)이 나온다. 고정 값: TZ=UTC, LC_ALL=C, mtime epoch 0,
+#   파일 644, 항목 이름 C locale 정렬, 디렉터리 항목 없음(-D), 추가 속성 없음(-X).
+# - manifest 키(각각 한 번씩):
+#     head_sha                      원본 커밋 전체 SHA
+#     package_zip                   ZIP 파일 이름
+#     package_sha256                ZIP의 SHA-256 16진수
+#     package_source_code_hash      같은 해시를 base64로 적은 값 (Terraform source_code_hash 형식)
+#     package_bytes                 ZIP 크기
+#     source_sha256_<파일 이름>      ZIP에 든 각 파일의 SHA-256
+set -euo pipefail
+export TZ=UTC LC_ALL=C
+umask 022
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# 패키지에 들어가는 파일(저장소 경로). 바꾸면 Terraform 모듈의 zip 구성 설명도 함께 고친다.
+PACKAGE_FILES=(dev_ai_account_erasure.py dev_ai_withdrawal_deadline_check.py)
+
+OUT=""
+MANIFEST=""
+
+log() { printf '%s\n' "$*" >&2; }
+die() { printf '중단: %s\n' "$*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) [ $# -ge 2 ] || die "--out 값이 없습니다."; OUT="$2"; shift 2 ;;
+    --manifest) [ $# -ge 2 ] || die "--manifest 값이 없습니다."; MANIFEST="$2"; shift 2 ;;
+    -h|--help) sed -n '2,6p' "$0" >&2; exit 0 ;;
+    *) die "알 수 없는 옵션: $1" ;;
+  esac
+done
+
+[ -n "$OUT" ] || die "--out이 없습니다."
+[ -n "$MANIFEST" ] || die "--manifest가 없습니다."
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
+case "$MANIFEST" in /*) ;; *) MANIFEST="$PWD/$MANIFEST" ;; esac
+for target in "$OUT" "$MANIFEST"; do
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    die "$target 파일이 이미 있어 중단합니다. 기존 파일은 덮어쓰지 않습니다."
+  fi
+done
+
+command -v git >/dev/null 2>&1 || die "git이 필요합니다."
+command -v zip >/dev/null 2>&1 || die "zip이 필요합니다."
+command -v unzip >/dev/null 2>&1 || die "unzip이 필요합니다(zip 검사용)."
+command -v sha256sum >/dev/null 2>&1 || die "sha256sum이 필요합니다."
+command -v python3 >/dev/null 2>&1 || die "python3이 필요합니다(base64 변환용)."
+
+PATHS=()
+for name in "${PACKAGE_FILES[@]}"; do PATHS+=("scripts/$name"); done
+
+HEAD_SHA="$(git -C "$REPO_DIR" rev-parse --verify HEAD)" || die "HEAD를 읽지 못했습니다."
+dirty="$(git -C "$REPO_DIR" status --porcelain --untracked-files=all -- "${PATHS[@]}")" \
+  || die "git 상태를 확인하지 못했습니다."
+if [ -n "$dirty" ]; then
+  printf '%s\n' "$dirty" >&2
+  die "패키지 입력에 커밋되지 않은 변경이나 추적되지 않은 파일이 있어 중단합니다. ZIP은 커밋된 HEAD에만 묶습니다."
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/rh-withdrawal-zip.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+STAGE="$WORK/stage"
+mkdir -p "$STAGE" "$(dirname "$OUT")" "$(dirname "$MANIFEST")"
+
+# 추적 중인 blob을 HEAD에서 그대로 꺼낸다(작업 트리 파일의 시각·권한과 무관).
+for name in "${PACKAGE_FILES[@]}"; do
+  git -C "$REPO_DIR" show "HEAD:scripts/$name" > "$STAGE/$name" || die "HEAD에서 $name을 읽지 못했습니다."
+done
+find "$STAGE" -exec touch -h -d @0 {} +
+find "$STAGE" -type f -exec chmod 644 {} +
+
+# 결정적 ZIP: 항목 이름을 C locale로 정렬하고, 디렉터리 항목(-D)과 추가 속성(-X)을 뺀다.
+SORTED_NAMES="$(printf '%s\n' "${PACKAGE_FILES[@]}" | LC_ALL=C sort)"
+( cd "$STAGE" && printf '%s\n' "$SORTED_NAMES" | zip -X -D -q -@ "$OUT" ) || die "zip 생성에 실패했습니다."
+
+# 만든 ZIP 검사: 무결성, 항목이 정확히 두 파일인지, 시험·비밀 파일이 없는지.
+unzip -tqq "$OUT" >/dev/null 2>&1 || die "ZIP 무결성 검사에 실패했습니다(zip은 삭제했습니다)."
+LIST="$(unzip -Z1 "$OUT")" || die "ZIP 목록을 읽지 못했습니다."
+if [ "$LIST" != "$SORTED_NAMES" ]; then
+  rm -f "$OUT"
+  die "ZIP 항목이 기대한 두 파일과 다릅니다(zip은 삭제했습니다): $LIST"
+fi
+
+PACKAGE_SHA256="$(sha256sum "$OUT" | awk '{print $1}')"
+[[ "$PACKAGE_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "SHA-256을 계산하지 못했습니다."
+SOURCE_CODE_HASH="$(python3 -I -c 'import base64, sys; print(base64.b64encode(bytes.fromhex(sys.argv[1])).decode())' "$PACKAGE_SHA256")"
+PACKAGE_BYTES="$(stat -c %s "$OUT")"
+
+{
+  printf 'head_sha=%s\n' "$HEAD_SHA"
+  printf 'package_zip=%s\n' "$(basename "$OUT")"
+  printf 'package_sha256=%s\n' "$PACKAGE_SHA256"
+  printf 'package_source_code_hash=%s\n' "$SOURCE_CODE_HASH"
+  printf 'package_bytes=%s\n' "$PACKAGE_BYTES"
+  for name in "${PACKAGE_FILES[@]}"; do
+    printf 'source_sha256_%s=%s\n' "$name" "$(sha256sum "$STAGE/$name" | awk '{print $1}')"
+  done
+} > "$MANIFEST"
+
+log "ZIP 생성 완료: 항목 ${PACKAGE_FILES[*]}, 크기 $PACKAGE_BYTES 바이트"
+cat "$MANIFEST"
