@@ -5,7 +5,7 @@ name: DEV document hub rollback (manual)
 # - 두 별칭 web과 mcp를 같은 게시 버전으로 옮긴다. 코드는 바꾸지 않는다. 시작 버전이 다르면 공용 도구가 멈춘다.
 # - 되돌리는 것이 DB가 없는 문서 허브의 저장 형식과 맞는지는 실행하는 사람이 먼저 확인한다(12.10절, docs/dev-lambda-release.md 4절).
 # - 공용 워크플로 고정 커밋: 412c089e18b2f91de3cac9dcca904140fddd0448 (배포 호출자와 같은 값).
-# - 스위치는 DEV_LAMBDA_RELEASE_ENABLED 하나만 본다(문서 허브 전용 스위치는 배포만 막는다). 꺼져 있으면 되돌리지 않고 실패(exit 1)로 끝난다.
+# - 스위치는 배포와 같은 DEV_LAMBDA_RELEASE_ENABLED 하나만 본다. 끄면 배포와 되돌리기가 모두 멈춘다. 꺼져 있으면 되돌리지 않고 실패(exit 1)로 끝난다.
 # - 환경은 공용 dev-lambda다(공용 워크플로가 건다). 이 환경은 dev 브랜치만 허용하고, 배포·되돌리기마다 검토자 승인을 받지 않는다.
 #   경계는 dev 병합, 스위치 DEV_LAMBDA_RELEASE_ENABLED, 제품별 역할 dev-lambda-release-document-hub다.
 #   새 AWS 역할과 공용 환경을 적용하기 전에는 이 변경을 병합하지 않는다.
