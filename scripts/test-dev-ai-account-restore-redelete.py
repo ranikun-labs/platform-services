@@ -98,6 +98,9 @@ class RedeleteTest(unittest.TestCase):
     def setUpClass(cls):
         cls.real = boto3.client("dynamodb", region_name="ap-northeast-2", endpoint_url=ENDPOINT,
                                 aws_access_key_id="local", aws_secret_access_key="local")
+        # 시험 준비만 하는 연결. 도구가 보낸 요청의 기록에 섞이지 않게 따로 둔다.
+        cls.seed = boto3.client("dynamodb", region_name="ap-northeast-2", endpoint_url=ENDPOINT,
+                                aws_access_key_id="local", aws_secret_access_key="local")
         for operation in ("Scan", "Query"):
             cls.real.meta.events.register(f"before-parameter-build.dynamodb.{operation}", record_hub_read)
 
@@ -124,6 +127,7 @@ class RedeleteTest(unittest.TestCase):
         self.addCleanup(self.run_ledger.unlink, missing_ok=True)
         self.anchor = str(uuid.uuid4())  # 대장에 있는 탈퇴 계정. 상태 행이 없어 사용량까지 정리한다(행이 없으므로 지울 것도 없다).
         self.entries = []
+        self.no_status = set()  # 상태 행이 없는 채로 둘 계정
         self.add_ledger(self.anchor)
 
     def create_hub_table(self, name):
@@ -186,7 +190,21 @@ class RedeleteTest(unittest.TestCase):
     def confirm(self, marks, accounts=None):
         return f"REDELETE {TICKET} {len(self.entries) if accounts is None else accounts} {marks}"
 
+    def give_ordinary_accounts_a_status(self):
+        """실제 계정에는 상태 행이 있다. 대장에 없는 허브 소유자에 상태 행이 없으면 ACTIVE를 넣는다."""
+        recorded = self.ledger.read_text(encoding="utf-8") if self.ledger.exists() else ""
+        for name in set(self.seed.list_tables()["TableNames"]) & {OLD, NEW}:
+            for page in self.seed.get_paginator("scan").paginate(TableName=name, ConsistentRead=True):
+                for account in {item["pk"]["S"].split("#")[1] for item in page["Items"]} - self.no_status:
+                    if account in recorded:
+                        continue
+                    with contextlib.suppress(self.seed.exceptions.ConditionalCheckFailedException):
+                        self.seed.put_item(TableName=STATUS, ConditionExpression="attribute_not_exists(accountId)",
+                                           Item={"accountId": typed(account), "accountStatus": typed("ACTIVE"),
+                                                 "version": typed(1)})
+
     def run_tool(self, client, argv):
+        self.give_ordinary_accounts_a_status()
         out = io.StringIO()
         target = tool.Target(client, self.target.tables, "local", "local") if client is not None else None
         with contextlib.redirect_stdout(out):
@@ -570,6 +588,8 @@ class RedeleteTest(unittest.TestCase):
         self.assertIsNone(desk.entries()[-1]["accountId"])
         self.create_hub_table(OLD)
         doc, other = str(uuid.uuid4()), desk.other.id
+        # 서비스는 탈퇴할 때만 withdrawnAt을 쓴다. 이웃 ACTIVE 계정의 상태 행을 실제 모양으로 맞춘다.
+        desk.put("status", {k: v for k, v in desk.other.status.items() if k != "withdrawnAt"})
         self.put(NEW, *self.acct_rows(me.id, doc), *self.acct_rows(other, doc))
         self.put(OLD, self.mark(me.id, doc))
         kept = {k: v for k, v in self.rows(NEW).items() if k[0] == "ACCT#" + other}
@@ -1016,13 +1036,141 @@ class RedeleteTest(unittest.TestCase):
                                  "DOCUMENT_ROW_UNREADABLE")
                 self.assertEqual(self.rows(NEW), before)
 
-    def test_output_says_which_withdrawn_accounts_outside_the_ledger_are_not_checked(self):
+    def test_output_says_what_is_checked_for_accounts_outside_the_ledger(self):
         acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
         self.put(NEW, *self.acct_rows(acct, doc))
         self.put(OLD, self.mark(acct, doc))
         code, lines, _ = self.run_tool(self.wrap(), self.argv())
         self.assertEqual(code, tool.OK, lines)
-        self.assertIn("WITHDRAWN_ACCOUNTS_NOT_IN_LEDGER", lines[-1]["not_checked"])
+        self.assertIn("ACCOUNT_STATUS_OF_HUB_OWNERS_OUTSIDE_LEDGER", lines[-1]["checked"])
+        self.assertIn("OTHER_RECORDS_OF_ACCOUNTS_OUTSIDE_LEDGER", lines[-1]["not_checked"])
+
+    # ----- 상태 표 기준 재삭제: 대장에 없거나 진행 중인 탈퇴 계정 -----
+
+    def start_over(self):
+        """하위 시험마다 표와 대장을 처음 상태로 만든다."""
+        self.ledger.unlink(missing_ok=True)
+        self.run_ledger.unlink(missing_ok=True)
+        self.setUp()
+
+    def owned(self, account, table=NEW):
+        return {k: v for k, v in self.rows(table).items() if account in k[0]}
+
+    def assert_only_closed_usage(self, account):
+        rows = self.owned(account)
+        self.assertEqual(set(rows), {("ACCT#" + account, "USAGE")})
+        self.assertEqual(rows["ACCT#" + account, "USAGE"]["status"], {"S": "CLOSED"})
+
+    def test_withdrawn_accounts_outside_the_ledger_or_in_progress_are_erased_again(self):
+        """상태가 WITHDRAWN이면 대장에 없거나 진행 중이어도 지운다. ACTIVE 계정과 상태 표는 그대로다. 다시 실행해도 같다."""
+        outside, working, active, doc = (str(uuid.uuid4()) for _ in range(4))
+        self.add_ledger(working, step="document_hub")
+        for account in (outside, working):
+            self.withdrawn_status(account)
+            self.put(NEW, *self.acct_rows(account, doc))
+        self.put(NEW, {"pk": f"RL#{outside}#READ", "sk": "DAY#1", "type": "RL", "schemaVersion": 1})
+        self.put(NEW, *self.acct_rows(active, doc))
+        self.put(OLD, self.mark(outside, doc))
+        self.give_ordinary_accounts_a_status()
+        before, statuses, kept = self.rows(NEW), self.rows(STATUS), self.owned(active)
+        code, lines, text = self.run_tool(self.wrap(), self.argv())
+        self.assertEqual((code, lines[-1].get("accounts"), lines[-1].get("withdrawn_by_status"), lines[-1].get("marks")),
+                         (tool.OK, 3, {"in_progress": 1, "outside_ledger": 1}, 0), lines)
+        self.assertEqual(self.rows(NEW), before, "점검은 쓰지 않는다")
+        for _ in range(2):
+            code, lines, done = self.run_tool(self.wrap(), self.argv(execute=True, confirm=self.confirm(0, accounts=3)))
+            self.assertEqual((code, lines[-1].get("accounts")), (tool.OK, 3), lines)
+            self.assert_only_closed_usage(outside)
+            self.assert_only_closed_usage(working)
+            self.assertEqual(self.owned(active), kept)
+            text += done
+        self.assertEqual(self.rows(STATUS), statuses)
+        for account in (outside, working, active):
+            self.assertNotIn(account, text + self.run_ledger.read_text(encoding="utf-8"))
+
+    def test_withdrawn_account_closed_in_either_table_is_erased_again_without_a_ledger_line(self):
+        for closed_in in (OLD, NEW):
+            with self.subTest(table=closed_in):
+                self.start_over()
+                acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+                self.withdrawn_status(acct)
+                self.put(NEW, *self.acct_rows(acct, doc))
+                self.put(closed_in, self.acct_rows(acct, doc, usage={"status": "CLOSED"})[0])
+                code, lines, _ = self.run_tool(self.wrap(), self.argv(execute=True, confirm=self.confirm(0, accounts=2)))
+                self.assertEqual(code, tool.OK, lines)
+                self.assert_only_closed_usage(acct)
+
+    def test_active_account_in_progress_is_never_erased(self):
+        acct = str(uuid.uuid4())
+        self.add_ledger(acct, step="document_hub")
+        self.put(STATUS, {"accountId": acct, "accountStatus": "ACTIVE", "version": 1})
+        self.put(NEW, *self.acct_rows(acct, str(uuid.uuid4())))
+        before = self.rows(NEW)
+        self.assertEqual(self.stop_code(self.wrap(), self.argv()), "LEDGER_IN_PROGRESS")
+        self.assertEqual(self.stop_code(self.wrap(), self.argv(execute=True, confirm=self.confirm(0))), "LEDGER_IN_PROGRESS")
+        self.assertEqual(self.rows(NEW), before)
+
+    def test_unknown_account_status_fails_the_whole_run_and_writes_nothing(self):
+        """상태 행이 없거나 값이 이상하거나 조회가 실패하면, 함께 있는 탈퇴 계정도 지우지 않고 실패한다. 개수만 알린다."""
+        real = tool.read_status
+        for case in ("missing", "odd_value", "incomplete", "active_with_withdrawal_time", "read_error"):
+            for step in (None, "document_hub"):
+                if (case, step) == ("missing", "document_hub"):
+                    continue  # 진행 중인데 상태 행이 없는 경우는 LEDGER_IN_PROGRESS로 멈춘다(기존 시험).
+                with self.subTest(case=case, ledger=step):
+                    self.start_over()
+                    gone, acct, doc = (str(uuid.uuid4()) for _ in range(3))
+                    self.withdrawn_status(gone)
+                    if step:
+                        self.add_ledger(acct, step=step)
+                    if case == "missing":
+                        self.no_status.add(acct)
+                    elif case == "odd_value":
+                        self.put(STATUS, {"accountId": acct, "accountStatus": "?", "version": 1})
+                    elif case == "active_with_withdrawal_time":
+                        self.withdrawn_status(acct, state="ACTIVE")
+                    else:
+                        self.withdrawn_status(acct, devAccess="GRANTED" if case == "incomplete" else "REVOKED")
+                    self.put(NEW, *self.acct_rows(gone, doc), *self.acct_rows(acct, doc))
+                    before = self.rows(NEW)
+
+                    def read(target, account, case=case, acct=acct):
+                        if case == "read_error" and account == acct:
+                            raise ClientError({"Error": {"Code": "InternalServerError", "Message": acct}}, "GetItem")
+                        return real(target, account)
+                    for argv in (self.argv(), self.argv(execute=True, confirm=self.confirm(0, accounts=3))):
+                        with mock.patch.object(tool, "read_status", read):
+                            code, lines, text = self.run_tool(self.wrap(), argv)
+                        self.assertEqual((code, lines[-1].get("stopped")), (tool.REFUSED, "ACCOUNT_STATUS_UNREADABLE"), lines)
+                        self.assertEqual((lines[-2]["unreadable"], lines[-2]["document_hub"]), (1, "KEEP_CLOSED"))
+                        self.assertNotIn(acct, text)
+                    self.assertEqual(self.rows(NEW), before)
+
+    def test_status_that_changes_before_the_write_is_not_erased(self):
+        """확인한 뒤 상태가 ACTIVE로 바뀌면 닫힘 표시를 쓰기 전이든 뒤든 문서를 지우지 않는다."""
+        real = tool.read_status
+        for change_at in (2, 3):  # 1 분류, 2 닫기 직전, 3 지우기 직전
+            with self.subTest(read=change_at):
+                self.start_over()
+                acct, doc = str(uuid.uuid4()), str(uuid.uuid4())
+                self.withdrawn_status(acct)
+                self.put(NEW, *self.acct_rows(acct, doc))
+                before, reads = self.owned(acct), []
+
+                def read(target, account, acct=acct, reads=reads, change_at=change_at):
+                    if account == acct:
+                        reads.append(1)
+                        if len(reads) == change_at:
+                            self.withdrawn_status(acct, state="ACTIVE")
+                    return real(target, account)
+                with mock.patch.object(tool, "read_status", read):
+                    code, lines, _ = self.run_tool(self.wrap(), self.argv(execute=True, confirm=self.confirm(0, accounts=2)))
+                self.assertEqual((code, lines[-1].get("stopped")), (tool.REFUSED, "ACCOUNT_NOT_WITHDRAWN"), lines)
+                usage = ("ACCT#" + acct, "USAGE")
+                after = self.owned(acct)
+                self.assertEqual({k: v for k, v in after.items() if k != usage}, {k: v for k, v in before.items() if k != usage})
+                if change_at == 2:
+                    self.assertEqual(after, before)
 
 
 HUB_SOURCE = Path(__file__).resolve().parent.parent / "platform-core/document-hub/src/main/java/com/ranikunlabs/platform/documenthub"
