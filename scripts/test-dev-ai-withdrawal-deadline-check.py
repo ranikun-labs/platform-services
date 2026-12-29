@@ -189,7 +189,7 @@ class DeadlineTest(unittest.TestCase):
     # ----- 분류 규칙 -----
 
     def test_deadline_boundary_is_exact(self):
-        """now >= withdrawnAt + 7일이면 넘긴 것이다. 기한까지 하루 이하면 DUE_SOON이다."""
+        """now >= withdrawnAt + 120시간이면 넘긴 것이다. 기한까지 하루 이하면 DUE_SOON이다."""
         cases = {
             "exactly_at_deadline": (NOW - DEADLINE, 1, 0, 0),           # 넘김
             "one_second_before": (NOW - DEADLINE + 1, 0, 1, 1),         # 남은 시간 1초: 남음, 하루 안
@@ -543,7 +543,7 @@ class DeadlineTest(unittest.TestCase):
         self.assertEqual(config.retries.get("total_max_attempts"), check.CALL_RETRIES + 1)
 
     def test_closed_marker_rules(self):
-        """M5: 닫힘 표시가 없는 탈퇴 계정은 따로 센다. 7일이 지나면 초과다. 정리가 끝난 계정은 상태 표에 없다."""
+        """M5: 닫힘 표시가 없는 탈퇴 계정은 따로 센다. 120시간이 지나면 초과다. 정리가 끝난 계정은 상태 표에 없다."""
         self.add(rows_for=lambda a: docs(a), withdrawn_at=NOW - 3 * DAY)
         self.add(rows_for=lambda a: docs(a), withdrawn_at=NOW - DEADLINE - DAY)
         summary = self.check()
