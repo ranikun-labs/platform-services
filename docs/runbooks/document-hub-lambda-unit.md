@@ -77,3 +77,14 @@
 - `already_at_target`(되돌리기 대상이 이미 현재 버전)과 `superseded`(dev에 더 새 커밋이 있어 이 실행은 별칭을 옮기지 않음)는 건너뜀이다. 성공으로 적지 않는다.
 - 되돌리기: 되돌릴 게시 버전 번호와 사유를 적고 dev 브랜치에서 `dev-document-hub-rollback.yml`을 수동 실행한다. 스위치는 `DEV_LAMBDA_RELEASE_ENABLED`만 보며, 꺼져 있으면 되돌리지 않고 실패(exit 1)로 끝난다. 저장 형식이 바뀐 배포는 되돌리기 전에 옛 코드가 새 데이터를 읽어도 되는지 먼저 확인한다.
 - 아직 켜지 않았다. 켜는 결정은 Owner가 한다.
+
+### 공용 도구로 배포·되돌리기 (RPL-647, PR 254 병합 뒤 유효)
+
+위 "켜기 전에 필요한 것"의 environment 이름(`dev-lambda-document-hub`)과 고정 커밋(`ffa9bed…`)은 PR 254 병합 뒤 각각 `dev-lambda`와 `412c089e18b2f91de3cac9dcca904140fddd0448`로 바뀐다. 아래가 기준이다.
+
+- 배포 시작 조건: dev push. 저장소 변수 두 개가 모두 정확히 `true`일 때만 돈다: `DEV_LAMBDA_RELEASE_ENABLED`, `DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED`. 하나라도 다르면 배포하지 않는다. 경로 필터는 없다.
+- 호출 워크플로: `.github/workflows/dev-document-hub-release.yml`. 공용 배포 환경: `dev-lambda`. 릴리스 역할 이름은 공용 워크플로가 제품 이름으로 계산한다.
+- 성공 판정: `web` 별칭의 401 확인(12.3.1절). 확인하려면 `release-iam`과 `release-boundaries`의 `document_hub_invoke_web_alias`를 둘 다 `true`로 맞춘다(Owner 승인 뒤). 확인을 못 하면 `deployed_unverified`로 실패한다.
+- `mcp` 별칭도 같은 버전으로 옮겨진다. 다만 위 확인은 `mcp`를 보증하지 않는다. `mcp` 경로는 따로 확인한다.
+- 되돌리기: `.github/workflows/dev-document-hub-rollback.yml`을 dev 브랜치에서 수동 실행한다. 입력은 `rollback_version`(1 이상의 숫자, `$LATEST` 불가), `reason`(한 줄, 1~200바이트), `confirm_config_diff`(`true`/`false`)다. 스위치는 `DEV_LAMBDA_RELEASE_ENABLED` 하나만 본다. 꺼져 있으면 되돌리지 않고 실패한다.
+- 되돌린 뒤 dev에 새 병합이 들어오면 다음 push 배포가 새 버전을 게시하고 별칭을 옮긴다. 되돌리기 버전을 그대로 다시 쓰지 않는다.
