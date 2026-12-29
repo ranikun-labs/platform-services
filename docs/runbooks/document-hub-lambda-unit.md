@@ -65,7 +65,7 @@
 
 - 호출 워크플로: `.github/workflows/dev-document-hub-release.yml`. 되돌리기: `.github/workflows/dev-document-hub-rollback.yml`(사람이 수동 실행).
 - **켜면 dev push마다 시험·빌드·환경 승인 요청이 생긴다.** 경로 필터를 두지 않는다. 공용 ZIP에는 identity·shared-ai 등 다른 모듈도 들어가므로, 문서 경로만 보면 실제 배포 입력이 바뀐 커밋이 빠진다. 승인 대기 중 문서만 병합되면 `superseded`로 끝난다.
-- 공용 배포 본체는 `ranikun-labs/platform-infra`의 `dev-lambda-release.yml`을 커밋 `ffa9bed34fe34138038c3175a44ca75629a4c92f`에 고정해 부른다. 이 커밋이 `document-hub`를 지원한다(`scripts/dev-lambda-release/lib.sh`). 고정 커밋을 바꾸면 그 커밋의 `docs/dev-lambda-release.md` 12절을 다시 읽는다.
+- 공용 배포 본체는 `ranikun-labs/platform-infra`의 `dev-lambda-release.yml`을 커밋 `412c089e18b2f91de3cac9dcca904140fddd0448`에 고정해 부른다. 이 커밋이 `document-hub`를 지원한다(`scripts/dev-lambda-release/lib.sh`). 고정 커밋을 바꾸면 그 커밋의 `docs/dev-lambda-release.md` 12절을 다시 읽는다.
 - 켜기 전에 필요한 것(사람이 만든다. 이 변경은 아무것도 만들지 않았다):
   1. AWS(DEV 계정): 릴리스 역할, 아티팩트 버킷(버저닝 켜짐, 접두사 `dev-lambda/document-hub/`). 신뢰 정책의 `sub`는 `repo:ranikun-labs/platform-services:environment:dev-lambda-document-hub`, `job_workflow_ref`는 위 고정 커밋으로 맞춘다. 권한과 조건은 platform-infra `docs/dev-lambda-release.md` 8.2절.
   2. GitHub environment `dev-lambda-document-hub`: 필수 검토자 지정, 배포 브랜치 `dev`만 허용. 호출 전에 먼저 만든다(없으면 보호 규칙 없이 생길 수 있다).

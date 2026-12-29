@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # DEV 문서 허브 Lambda 배포·되돌리기 결과 분류 (RPL-633). 사용법: dev-document-hub-classify.sh <작업 result> <deploy_state>
 # 출력: SUCCESS | SKIPPED | BLOCKED | FAILED 중 하나.
-# 규칙은 ranikun-labs/platform-infra 고정 커밋 ffa9bed의 docs/dev-lambda-release.md 12.2절(deploy_state)과 같다.
+# 규칙은 ranikun-labs/platform-infra 고정 커밋 412c089e의 docs/dev-lambda-release.md 12.2절(deploy_state)과 같다.
 #   SUCCESS: deployed(새 버전 배포 + 공개 확인 통과), already_deployed(같은 파일이 이미 배포돼 있고 별칭을 옮기지 않았다.
 #            공개 확인 통과), rolled_back(되돌리기 완료). 문서 허브는 web 별칭 401 확인(12.3.1절)을 통과해야 deployed가 된다.
 #            확인 권한이나 동시 실행 상한이 없으면 deployed_unverified(실패)다. 401 통과는 저장·조회와 mcp를 증명하지 않는다.
