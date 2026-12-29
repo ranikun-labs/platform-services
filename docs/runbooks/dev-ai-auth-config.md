@@ -146,9 +146,10 @@ Order, in this sequence only:
 
 Effects to expect:
 
-- From 0:00 on the effective date until the setting is changed, signups from screens that send `1.0` get 409 `TERMS_CHANGED`.
-- After the setting is `1.1`, a signup request without the field (an old screen) also gets 409 `TERMS_CHANGED`.
+- While the setting is `1.0`, screens that send `1.0` (or send nothing) pass, and screens that send `1.1` get 409 `TERMS_CHANGED`. Screens that send `1.0` keep passing until the setting changes, so change the setting at the effective time rather than earlier.
+- After the setting is `1.1`, a signup request without the field (an old screen) gets 409 `TERMS_CHANGED`, and so does a request that sends `1.0`.
 - Nothing is created on these refusals: no account, pending signup, mail, or consent record.
+- Rollback: a server build without this code rejects the unknown field `privacyNoticeVersion` with 400. After the new screens are published, roll back the screens first, or roll back only to a server build that includes this code. Login is not affected by either step.
 
 ## IAM (what the Dev AI code calls)
 
