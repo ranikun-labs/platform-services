@@ -7,6 +7,9 @@
 
 - 옛 표는 기존 삭제 도구(connect)가 신뢰 기준(SSM 또는 로컬 상수)과 대조한 표만 쓴다. CLI 이름은 믿지 않는다.
 - 계정 단위 정리와 허브 읽기·지우기는 기존 삭제 도구 함수를 그대로 쓴다.
+- 복원 표에 자료가 있는 계정은 대장에 없거나 진행 중이어도 상태 표를 본다. WITHDRAWN이면 허브 자료를 다시 지운다.
+  상태를 확인하지 못한 계정이 하나라도 있으면 아무것도 쓰지 않고 실패로 끝낸다. 그때는 허브를 열지 않는다.
+- 쓰는 표는 복원한 문서 허브 표뿐이다. 상태 표는 읽기와 거래의 조건 확인에만 쓴다.
 - 계정 대장은 기존 삭제 도구와 같은 잠금으로 연다. 두 도구가 동시에 돌지 않는다. 대장 줄별 처리는 classify에 있다.
 - 지원하지 않음(열지 않음): 보관본(옮겨 둔 표시) 복원, 옛 표를 읽을 수 없을 때, 상태 행이 INACTIVE로 남은 미인증 계정(사람 확인).
 - 도구가 증명할 수 없는 것(트래픽 닫힘, 백업 보존 35일, 옛 표 온전성, Identity 재조정)은 사람 확인 코드로만 낸다.
@@ -37,6 +40,8 @@ ATTEMPTS = 3
 UUID_TEXT = r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 DEL_RE = re.compile(r"DEL#(?P<doc>" + UUID_TEXT + ")")
 ACCT_RE = re.compile(r"ACCT#(?P<acct>" + UUID_TEXT + ")")
+RL_RE = re.compile(r"RL#(?P<acct>" + UUID_TEXT + ")#(" + "|".join(tool.HUB_REQUEST_KINDS) + ")")
+KNOWN_STATES = frozenset({"ACTIVE", "INACTIVE", "SUSPENDED", "WITHDRAWN"})
 ARN_RE = re.compile(r"arn:aws:dynamodb:(?P<region>[a-z0-9-]+):(?P<acct>[0-9]{12}):table/(?P<name>[A-Za-z0-9_.-]{3,255})")
 RESTORED_SUFFIX = r"-restored-[a-z0-9-]{1,40}"  # 복원 표 이름 = 신뢰 대조를 거친 옛 표 이름 + 이 모양
 LEDGER_TARGET, UNVERIFIED_TARGET = "withdrawn_account", "unverified_account"
@@ -48,12 +53,12 @@ MAX_ITEMS = 100  # DynamoDB 거래 한도
 HUMAN_CHECKS = ["TRAFFIC_CLOSED", "IDENTITY_RECONCILED", "BACKUP_RETENTION_35_DAYS", "OLD_TABLE_INTACT", "DH13_CONDITIONS"]
 # tool_checks가 PASSED일 때 도구가 실제로 확인한 것과 확인하지 않은 것.
 DRY_RUN_CHECKED = ["RESTORED_FROM_OLD_TABLE", "OLD_TABLE_TTL_DISABLED", "RESTORED_TABLE_PITR_AND_TTL_ON",
-                   "LEDGER_MATCHES_ACCOUNT_STATUS", "OLD_MARKS_READ_TO_THE_END"]
+                   "LEDGER_MATCHES_ACCOUNT_STATUS", "ACCOUNT_STATUS_OF_HUB_OWNERS_OUTSIDE_LEDGER", "OLD_MARKS_READ_TO_THE_END"]
 EXECUTE_CHECKED = [*DRY_RUN_CHECKED, "LEDGER_ACCOUNTS_HAVE_NO_ROWS", "MARKED_DOCUMENTS_AND_BODIES_ABSENT", "MARKS_WRITTEN",
                    "USAGE_MATCHES_ROWS_IN_MARKED_ACCOUNTS", "UNTARGETED_DOCUMENTS_AND_BODIES_UNCHANGED"]
-# LEDGER_MATCHES_ACCOUNT_STATUS는 대장에 적힌 계정의 상태만 본다. 대장 밖의 탈퇴 계정과 열린 계정은 보지 않는다.
+# LEDGER_MATCHES_ACCOUNT_STATUS는 대장에 적힌 계정의 상태만 본다. 대장 밖 계정은 문서 허브 자료만 본다.
 NOT_CHECKED = ["USAGE_OF_ACCOUNTS_WITHOUT_MARKS", "BODIES_WITHOUT_DOCUMENT_OR_MARK", "RESTORED_CATEGORY_NAMES_AND_OLD_CONTENT",
-               "WITHDRAWN_ACCOUNTS_NOT_IN_LEDGER", "LEDGER_MATCHES_ACCOUNT_STATUS_SCOPE_LEDGER_ACCOUNTS_ONLY"]
+               "OTHER_RECORDS_OF_ACCOUNTS_OUTSIDE_LEDGER", "LEDGER_MATCHES_ACCOUNT_STATUS_SCOPE_LEDGER_ACCOUNTS_ONLY"]
 
 
 def S(value):
@@ -139,7 +144,7 @@ def account_ledger(args, target):
 
 
 def read_ledger(stream):
-    """계정마다 마지막 (대상, 단계). 비었거나 형식이 다르거나 진행 중인 계정이 있으면 멈춘다. 계정 번호는 출력하지 않는다.
+    """계정마다 마지막 (대상, 단계). 비었거나 형식이 다르면 멈춘다. 계정 번호는 출력하지 않는다.
 
     accountId가 null인 줄(만료 기록 정리, 폐기 시각 올리기)은 계정과 무관하다. 기존 도구의 last_steps처럼 건너뛴다.
     """
@@ -160,9 +165,65 @@ def read_ledger(stream):
         raise tool.Stop("LEDGER_UNREADABLE", tool.REFUSED) from None
     if lines == 0:
         raise tool.Stop("LEDGER_EMPTY", tool.REFUSED)
-    if any(entry not in SETTLED and entry[1] not in tool.Ledger.CLOSED for entry in last.values()):
-        raise tool.Stop("LEDGER_IN_PROGRESS", tool.REFUSED)
     return last
+
+
+def in_progress(entry):
+    return entry not in SETTLED and entry[1] not in tool.Ledger.CLOSED
+
+
+def hub_state(target, account):
+    """상태 표를 강한 일관 읽기로 본다. 반환: WITHDRAWN, OTHER(탈퇴가 아님), MISSING(행 없음), UNREADABLE(읽지 못했거나 값이 이상함)."""
+    try:
+        status = tool.read_status(target, account)
+        if status is None:
+            return "MISSING"
+        if status["state"] == tool.WITHDRAWN:
+            tool.require_closed(status)
+            return "WITHDRAWN"
+    except Exception:  # 원문에는 행 값이 섞일 수 있어 남기지 않는다. 개수만 센다.
+        return "UNREADABLE"
+    return "OTHER" if status["state"] in KNOWN_STATES and status["withdrawn_at"] is None else "UNREADABLE"
+
+
+def require_readable(unreadable):
+    if unreadable:
+        say(step="account_status", unreadable=unreadable, document_hub="KEEP_CLOSED")
+        raise tool.Stop("ACCOUNT_STATUS_UNREADABLE", tool.REFUSED)
+
+
+def unfinished_accounts(target, last):
+    """대장에서 진행 중인 계정. 상태가 WITHDRAWN이면 허브 자료를 다시 지운다. 그 밖의 상태면 지우지 않고 멈춘다."""
+    states = {account: hub_state(target, account) for account, entry in sorted(last.items()) if in_progress(entry)}
+    require_readable(sum(state == "UNREADABLE" for state in states.values()))
+    if any(state != "WITHDRAWN" for state in states.values()):
+        raise tool.Stop("LEDGER_IN_PROGRESS", tool.REFUSED)
+    return {account: "tombstone" for account in states}
+
+
+def accounts_outside_ledger(target, new, last, marks):
+    """대장에 없는 계정 가운데 다시 지울 계정. 허브 표에 남은 소유자를 모아 상태 표에서 하나씩 확인한다.
+
+    복원 표의 모든 소유자, 옛 표에서 닫힌 소유자, 옛 표의 지움 표시가 있는 소유자를 본다. WITHDRAWN만 지운다.
+    닫힌 계정이 WITHDRAWN이 아니면 모순이고, 상태를 확인하지 못했거나 상태 행이 없으면 불명이다. 둘 다 쓰기 전에 멈춘다.
+    """
+    _, old_closed = hub_owners(target.client, target.tables["hub"])
+    owners, new_closed = hub_owners(target.client, new)
+    closed = (old_closed | new_closed) - set(last)
+    outside = (owners | closed | {account for account, _ in marks}) - set(last)
+    states = {account: hub_state(target, account) for account in sorted(outside)}
+    if any(states[account] in ("OTHER", "MISSING") for account in closed):
+        # 닫힌 계정을 조용히 건너뛰지 않는다(§10.3 갈래 A).
+        raise tool.Stop("CLOSED_ACCOUNT_NOT_IN_LEDGER", tool.REFUSED)
+    require_readable(sum(state in ("UNREADABLE", "MISSING") for state in states.values()))
+    return {account: "tombstone" for account, state in states.items() if state == "WITHDRAWN"}
+
+
+def require_withdrawn(target, account):
+    """쓰기 직전에 상태를 다시 읽는다. WITHDRAWN이 아니면 멈춘다."""
+    status = tool.read_status(target, account)
+    tool.require_closed(status)
+    return status
 
 
 def classify(target, last):
@@ -173,11 +234,14 @@ def classify(target, last):
     | 탈퇴·미인증 계정: completed | 없음 | no_status: 사용량까지 지운다(나) |
     | 미인증 계정 | INACTIVE | 사람 확인. 멈춘다 |
     | 미인증 계정: closed_unchanged(그 사이 인증해 지우지 않은 계정) | ACTIVE 등 | 지우지 않는다. 표시가 가리키는 문서만 다시 지운다 |
+    | 진행 중 | WITHDRAWN | tombstone. 그 밖의 상태면 멈춘다(unfinished_accounts) |
     | 그 밖의 조합 | | 대장과 모순이다. 멈춘다 |
     반환: (지울 계정과 방법, 지우지 않는 계정 수, 사람 확인 수)
     """
-    modes, kept, review = {}, 0, 0
+    modes, kept, review = unfinished_accounts(target, last), 0, 0
     for account, (kind, step) in sorted(last.items()):
+        if account in modes:
+            continue
         if (kind, step) not in SETTLED:
             review += 1
             continue
@@ -358,21 +422,24 @@ def recount(client, table, acct):
     return {"actual": actual, "cats": cat_counts, "stored": stored, "stored_cats": stored_cats}
 
 
-def closed_outside_ledger(client, table, ledger_accounts):
-    """대장에 없는 닫힌 계정이 새 표에 있으면 멈춘다. 표 전체를 강한 일관 읽기로 끝까지 읽는다(복원 전용 역할).
-    계정 번호와 행 내용은 출력하지 않는다. 닫힌 계정을 조용히 건너뛰지 않는다(§10.3 갈래 A)."""
-    start = {}
+def hub_owners(client, table):
+    """표에 행이 있는 계정과 그중 닫힌 계정. 표 전체를 강한 일관 읽기로 끝까지 읽는다(복원 전용 역할).
+    소유자를 알 수 없는 행이 있으면 멈춘다. 계정 번호와 행 내용은 출력하지 않는다."""
+    owners, closed, start = set(), set(), {}
     names = {"#p": "pk", "#k": "sk", "#s": "status"}
     while True:
         page = client.scan(TableName=table, ConsistentRead=True, Select="SPECIFIC_ATTRIBUTES",
                            ProjectionExpression="#p, #k, #s", ExpressionAttributeNames=names, **start)
         for item in page.get("Items", []):
+            pk = sv(item, "pk") or ""
+            owner = ACCT_RE.fullmatch(pk) or RL_RE.fullmatch(pk)
+            if not owner:
+                raise tool.Stop("DOCUMENT_HUB_UNKNOWN_ROWS", tool.REFUSED)
+            owners.add(owner.group("acct"))
             if sv(item, "sk") == "USAGE" and sv(item, "status") == "CLOSED":
-                owner = ACCT_RE.fullmatch(sv(item, "pk") or "")
-                if not owner or owner.group("acct") not in ledger_accounts:
-                    raise tool.Stop("CLOSED_ACCOUNT_NOT_IN_LEDGER", tool.REFUSED)
+                closed.add(owner.group("acct"))
         if "LastEvaluatedKey" not in page:
-            return
+            return owners, closed
         start = {"ExclusiveStartKey": page["LastEvaluatedKey"]}
 
 
@@ -505,12 +572,13 @@ def redelete(target, args, accounts, book, now):
     if review:
         say(step="review", unverified_or_other=review, human_check="UNVERIFIED_ACCOUNTS_BY_HUMAN")
         raise tool.Stop("LEDGER_ENTRY_NEEDS_REVIEW", tool.REFUSED)
-    # 옛 표와 복원 표 모두에서 닫힌 계정을 찾는다. 옛 표에서만 닫힌 계정도 대장에 없으면 멈춘다. 드라이런도 쓰기 전에 멈춘다.
-    closed_outside_ledger(client, old, set(last))
-    closed_outside_ledger(client, args.restored_table, set(last))
+    marks = read_marks(client, old)
+    # 옛 표와 복원 표 모두에서 대장에 없는 계정을 찾아 상태 표로 확인한다. 드라이런도 쓰기 전에 멈춘다.
+    outside = accounts_outside_ledger(target, args.restored_table, last, marks)
+    by_status = {"in_progress": sum(in_progress(entry) for entry in last.values()), "outside_ledger": len(outside)}
+    modes = dict(sorted({**modes, **outside}.items()))
     # 대장에 있어도 지우지 않은 계정은 살아 있을 수 있다. 일반 계정처럼 표시가 가리키는 문서만 다시 지운다.
     kept_report = {"accounts": kept, "handling": "ACCOUNT_NOT_ERASED_MARKED_DOCUMENTS_ONLY"}
-    marks = read_marks(client, old)
     account_marks = [(a, d) for a, d in marks if a not in modes]
     excluded = len(marks) - len(account_marks)
     touched = sorted({account for account, _ in account_marks})
@@ -518,7 +586,8 @@ def redelete(target, args, accounts, book, now):
         recount(client, args.restored_table, account)
     confirm = f"REDELETE {args.ticket} {len(modes)} {len(account_marks)}"
     if not args.execute:
-        say(step="redelete", mode="dry-run", accounts=len(modes), marks=len(account_marks), excluded_by_ledger=excluded,
+        say(step="redelete", mode="dry-run", accounts=len(modes), withdrawn_by_status=by_status,
+            marks=len(account_marks), excluded_by_ledger=excluded,
             closed_unchanged=kept_report, confirm=confirm,
             tool_checks="PASSED" if checks["pitr_on"] and checks["ttl_on"] else "NOT_PASSED", checked=DRY_RUN_CHECKED,
             not_checked=NOT_CHECKED, pitr_on=checks["pitr_on"], ttl_on=checks["ttl_on"], human_checks=HUMAN_CHECKS)
@@ -529,13 +598,14 @@ def redelete(target, args, accounts, book, now):
         raise tool.Stop("RESTORED_PITR_OR_TTL_OFF", tool.REFUSED)
     skip_docs = set(account_marks)
     before = digest(client, args.restored_table, set(modes), skip_docs)
-    book.write("start", {"accounts": len(modes), "marks": len(account_marks)}, ticket=args.ticket,
+    book.write("start", {"accounts": len(modes), "marks": len(account_marks), "withdrawn_by_status": by_status}, ticket=args.ticket,
                restored_table=args.restored_table)
-    # 1) 대장 기준 탈퇴 계정 정리 (갈래 A 2번 가·나). 기존 삭제 도구 함수를 그대로 쓴다.
+    # 1) 대장과 상태 표 기준 탈퇴 계정 정리 (갈래 A 2번 가·나). 기존 삭제 도구 함수를 그대로 쓴다.
     target_new = tool.Target(client, {"hub": args.restored_table, "status": status_table}, target.aws_account, target.executor)
     for account, mode in modes.items():
         if mode == "tombstone":
-            tool.close_document_hub(target_new, account, tool.read_status(target_new, account))
+            tool.close_document_hub(target_new, account, require_withdrawn(target_new, account))
+            require_withdrawn(target_new, account)
         _, error = tool.erase_document_hub(target_new, account, book, f"account_{mode}", account_gone=mode == "no_status")
         if error:
             raise error
@@ -564,7 +634,8 @@ def redelete(target, args, accounts, book, now):
         raise tool.Stop("UNTARGETED_ROWS_CHANGED", tool.CHANGED)
     book.write("done", {"accounts": len(modes), "marks": len(account_marks), "results": dict(sorted(results.items())),
                         "usage_fixed": fixed}, "OK")
-    say(step="redelete", mode="execute", run=book.run_id, closed_unchanged=kept_report, accounts=len(modes), marks=len(account_marks),
+    say(step="redelete", mode="execute", run=book.run_id, closed_unchanged=kept_report, accounts=len(modes),
+        withdrawn_by_status=by_status, marks=len(account_marks),
         results=dict(sorted(results.items())), usage_fixed=fixed, excluded_by_ledger=excluded,
         untargeted=after["count"], tool_checks="PASSED", checked=EXECUTE_CHECKED,
         not_checked=NOT_CHECKED, human_checks=HUMAN_CHECKS)
