@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 탈퇴 문서 삭제 기한 확인 Lambda 패키지(ZIP)를 결정적으로 만들고 해시·manifest를 쓴다 (RPL-633, build 단계 전용).
+# 탈퇴 문서 삭제 기한 확인·자동 삭제 Lambda 패키지(ZIP)를 결정적으로 만들고 해시·manifest를 쓴다 (RPL-633, build 단계 전용).
 # 배포하지 않는다. 업로드·Lambda 갱신·일정 켜기는 이 스크립트 밖의 승인된 단계가 맡는다.
 #
 # 사용법: scripts/dev_ai_withdrawal_package.sh --out <zip 경로> --manifest <txt 경로>
@@ -9,9 +9,10 @@
 #
 # 계약
 # - AWS 호출·토큰·비밀값을 쓰지 않는다. 계정 번호·버킷 이름·ARN도 manifest에 넣지 않는다.
-# - 입력은 git HEAD에 추적되는 두 파일뿐이다(git show HEAD:<path>). 입력에 커밋되지 않은 변경이나
+# - 입력은 git HEAD에 추적되는 세 파일뿐이다(git show HEAD:<path>). 입력에 커밋되지 않은 변경이나
 #   추적되지 않은 파일이 있으면 중단한다. ZIP은 커밋된 HEAD에만 묶는다.
-# - ZIP 루트에 두 파일을 평면으로 둔다. 검사 도구가 dev_ai_account_erasure를 같은 디렉터리에서 import한다.
+# - ZIP 루트에 세 파일을 평면으로 둔다. 두 처리기가 dev_ai_account_erasure를 같은 디렉터리에서 import한다.
+#   처리기: dev_ai_withdrawal_deadline_check.handler(읽기만), dev_ai_withdrawal_hub_erase.handler(기본은 점검만).
 # - 같은 HEAD면 같은 ZIP(같은 SHA-256)이 나온다. 고정 값: TZ=UTC, LC_ALL=C, mtime epoch 0,
 #   파일 644, 항목 이름 C locale 정렬, 디렉터리 항목 없음(-D), 추가 속성 없음(-X).
 # - manifest 키(각각 한 번씩):
@@ -31,7 +32,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # 패키지에 들어가는 파일(저장소 경로). 바꾸면 Terraform 모듈의 zip 구성 설명도 함께 고친다.
-PACKAGE_FILES=(dev_ai_account_erasure.py dev_ai_withdrawal_deadline_check.py)
+PACKAGE_FILES=(dev_ai_account_erasure.py dev_ai_withdrawal_deadline_check.py dev_ai_withdrawal_hub_erase.py)
 
 OUT=""
 MANIFEST=""
@@ -104,7 +105,7 @@ find "$STAGE" -type f -exec chmod 644 {} +
 SORTED_NAMES="$(printf '%s\n' "${PACKAGE_FILES[@]}" | LC_ALL=C sort)"
 ( cd "$STAGE" && printf '%s\n' "$SORTED_NAMES" | zip -X -D -0 -q -@ "$OUT" ) || die "zip 생성에 실패했습니다."
 
-# 만든 ZIP 검사: 무결성, 항목이 정확히 두 파일인지. 실패하면 만든 ZIP을 지운다.
+# 만든 ZIP 검사: 무결성, 항목이 정확히 세 파일인지. 실패하면 만든 ZIP을 지운다.
 if ! unzip -tqq "$OUT" >/dev/null 2>&1; then
   rm -f "$OUT"
   die "ZIP 무결성 검사에 실패했습니다(zip은 삭제했습니다)."
@@ -112,7 +113,7 @@ fi
 LIST="$(unzip -Z1 "$OUT")" || { rm -f "$OUT"; die "ZIP 목록을 읽지 못했습니다(zip은 삭제했습니다)."; }
 if [ "$LIST" != "$SORTED_NAMES" ]; then
   rm -f "$OUT"
-  die "ZIP 항목이 기대한 두 파일과 다릅니다(zip은 삭제했습니다): $LIST"
+  die "ZIP 항목이 기대한 세 파일과 다릅니다(zip은 삭제했습니다): $LIST"
 fi
 
 PACKAGE_SHA256="$(sha256sum "$OUT" | awk '{print $1}')"
