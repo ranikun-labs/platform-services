@@ -325,6 +325,16 @@ class DocumentHubAiEntryTest {
     }
 
     @Test
+    void anotherAccountSearchFindsNothingEvenWithTheOwnersCategory() {
+        String category = category(ALICE);
+        document(ALICE, category, "비밀 보고서", "본문");
+        assertThat(result(send(request(BOB, "document.search", Map.of("q", "비밀", "categoryId", category))))
+                .get("items").size()).isZero();
+        assertThat(result(send(request(BOB, "document.search", Map.of("q", "비밀")))).get("items").size()).isZero();
+        assertThat(documentsOf(ALICE)).isEqualTo(1);
+    }
+
+    @Test
     void overTheRequestLimitNothingRuns() {
         String category = category(ALICE);
         limiterFailure = new RequestLimitExceededException(7);
