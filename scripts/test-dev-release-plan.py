@@ -4,10 +4,12 @@
 Pure decision cases, a fixture of the GitHub jobs API shape, and a temporary git repository for the ancestor check.
 Run from the repository root: python3 scripts/test-dev-release-plan.py
 """
+import io
 import os
 import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -106,6 +108,71 @@ def ancestry_cases():
             failures.append("ancestor baseline must list the two-dot changes")
         if changed_files(None, head, cwd=repo) is not None:
             failures.append("missing baseline must give None")
+
+
+def revert_cases():
+    """A Core change that is reverted inside the range must still count (RPL-249 review M1).
+
+    The baseline is the last recorded deploy. Core changed and then restored, so the range's start and end hold the same
+    Core files. A start-to-end diff sees only the docs commit and would skip a deploy that must happen.
+    """
+    os.environ.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                      GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+    core_file = "platform-core/app/Core.kt"
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = str(Path(tmp) / "repo")
+        Path(repo).mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "dev", repo], check=True)
+        baseline = commit(repo, core_file, "v1")
+        docs_head = commit(repo, "docs/x.md", "docs only")
+        docs_changed = changed_files(baseline, docs_head, cwd=repo)
+        expect("core: docs-only range still skips", decide("core", "push", baseline, docs_head, docs_changed), False)
+        commit(repo, core_file, "v2")
+        head = commit(repo, core_file, "v1")
+        changed = changed_files(baseline, head, cwd=repo)
+        if core_file not in (changed or []):
+            failures.append(f"change then revert must list {core_file} in the range, got {changed}")
+        expect("core: change then revert deploys", decide("core", "push", baseline, head, changed), True)
+        # Same function for Gateway: a reverted gateway-app change in the range must still deploy the Gateway.
+        gateway_file = "gateway-app/src/main/A.kt"
+        commit(repo, gateway_file, "g1")
+        commit(repo, gateway_file, "g2")
+        gateway_head = commit(repo, gateway_file, "g1")
+        gateway_changed = changed_files(baseline, gateway_head, cwd=repo)
+        if gateway_file not in (gateway_changed or []):
+            failures.append(f"gateway change then revert must list {gateway_file}, got {gateway_changed}")
+        expect("gateway: change then revert deploys", decide("gateway", "push", baseline, gateway_head, gateway_changed), True)
+
+
+def gateway_only_record_main_case():
+    """With only a Gateway record on dev, main() must still decide Core = true (Core has no baseline)."""
+    saved_api = dev_release_plan.gh_json
+
+    def fake(path):
+        if "/actions/workflows/" in path:
+            return {"workflow_runs": [{"id": 1, "head_sha": OLD, "conclusion": "success"}]}
+        return {"jobs": [job(RECORD, "success")]}
+
+    saved_env = {key: os.environ.get(key) for key in ("GITHUB_REPOSITORY", "EVENT_NAME", "HEAD_SHA", "GITHUB_OUTPUT")}
+    os.environ.update(GITHUB_REPOSITORY="ranikun-labs/platform-services", EVENT_NAME="push", HEAD_SHA=NEW)
+    os.environ.pop("GITHUB_OUTPUT", None)
+    dev_release_plan.gh_json = fake
+    buffer = io.StringIO()
+    try:
+        with redirect_stdout(buffer):
+            dev_release_plan.main()
+    finally:
+        dev_release_plan.gh_json = saved_api
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    output = buffer.getvalue()
+    if not any(line.startswith("core=true") for line in output.splitlines()):
+        failures.append(f"Gateway-only record must give core=true, got: {output!r}")
+    if "core=false" in output:
+        failures.append(f"Gateway-only record must not skip Core, got: {output!r}")
 
 
 def main():
@@ -219,6 +286,8 @@ def main():
     expect("core: workflow_dispatch deploys", decide("core", "workflow_dispatch", OLD, NEW, ["docs/a.md"]), True)
 
     ancestry_cases()
+    revert_cases()
+    gateway_only_record_main_case()
 
     if failures:
         for message in failures:
