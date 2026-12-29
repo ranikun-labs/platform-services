@@ -210,6 +210,29 @@ class DevAiLoginFailureUniformityTest {
         });
     }
 
+    /** 정지되었거나 탈퇴한 계정도 틀린 비밀번호는 계정 실패 횟수에 센다. 상태는 비밀번호 판정 뒤에만 본다. */
+    @Test
+    void wrongPasswordsOnASuspendedOrWithdrawnAccountCountOnTheAccount() {
+        with((services, mvc) -> {
+            env.signupAndVerify(services, "halted.dev", "halted@example.com");
+            env.signupAndVerify(services, "withdrawn.dev", "withdrawn@example.com");
+            setStatus("halted.dev", "accountStatus", "SUSPENDED");
+            setStatus("withdrawn.dev", "accountStatus", "WITHDRAWN");
+            for (String loginId : List.of("halted.dev", "withdrawn.dev")) {
+                for (int attempt = 1; attempt <= 3; attempt++) {
+                    assertCommonFailure(login(mvc, loginId, "wrong-password"));
+                }
+                UUID account = env.accountOf(loginId);
+                assertThat(env.db.items(IDENTITY).stream()
+                        .filter(i -> i.get("pk").s().equals("ACCT#" + account) && i.get("sk").s().equals("LOGINFAIL"))
+                        .toList()).singleElement().satisfies(counter -> {
+                    assertThat(counter.get("failCount").n()).isEqualTo("3");
+                    assertThat(counter.get("lockedUntil").n()).isEqualTo("0");
+                });
+            }
+        });
+    }
+
     private static final String AGREED = ",\"ageConfirmed\":true,\"termsAgreed\":true,\"termsVersion\":\"1.0\"";
 
     @Test
