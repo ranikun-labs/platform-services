@@ -275,6 +275,84 @@ class DevAiDefaultAuthFeaturesTest {
         assertThat(output.getAll()).doesNotContain("PASSWORD_RESET_CLOSED");
     }
 
+    // ---- Google 중단 -----------------------------------------------------------------
+
+    /** 시작 주소는 웹의 완료 화면으로 돌아간다. 주소는 설정에서만 오고, 요청 값은 하나도 실리지 않는다. */
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"false"})
+    void googleStartReturnsToTheWebWhileGoogleIsOff(String google) {
+        Map<String, String> variables = leftover(null);
+        if (google != null) {
+            variables.put("GOOGLE_ENABLED", google);
+        }
+        with(variables, app -> {
+            for (var request : List.of(
+                    get(DevAiGoogleController.START),
+                    get(DevAiGoogleController.START).param("clientId", "client-42").param("interactionUid", "uid-1")
+                            .param("bindingHash", "a".repeat(64)).param("scope", "read"),
+                    get(DevAiGoogleController.START).param("redirect_uri", "https://evil.example.test")
+                            .header("Referer", "https://evil.example.test/")
+                            .header("X-Forwarded-Host", "evil.example.test"))) {
+                var response = app.send(request);
+                assertThat(response.getStatus()).isEqualTo(302);
+                assertThat(response.getHeader("Location")).isEqualTo(ORIGIN + "/login/google/complete?error=general_error");
+                assertThat(response.getHeaders("Set-Cookie")).isEmpty();
+                assertThat(response.getHeader("Cache-Control")).contains("no-store");
+                assertThat(response.getHeader("Referrer-Policy")).isEqualTo("no-referrer");
+            }
+            // 다른 Origin을 밝힌 요청은 지금처럼 CORS 검사가 먼저 거부한다. 최상위 이동에는 Origin이 없다.
+            var foreign = app.send(get(DevAiGoogleController.START).header("Origin", "https://evil.example.test"));
+            assertThat(foreign.getStatus()).isEqualTo(403);
+            assertThat(foreign.getHeader("Location")).isNull();
+            assertThat(env.db.itemCount(IDENTITY) + env.db.itemCount(STATUS)).isZero();
+        }, FE_ORIGIN + ORIGIN);
+    }
+
+    @Test
+    void theOtherGooglePathsStayClosedAndWriteNothingWhileGoogleIsOff() {
+        with(leftover(null), app -> {
+            for (var request : List.of(
+                    get(DevAiGoogleController.CALLBACK).param("code", "c").param("state", "s"),
+                    get(DevAiGoogleController.CALLBACK).param("error", "access_denied"),
+                    get(DevAiGoogleSignupController.VIEW).header("Origin", ORIGIN),
+                    post(DevAiGoogleSignupController.CONFIRM).header("Origin", ORIGIN).contentType(MediaType.APPLICATION_JSON).content("{}"),
+                    post(DevAiGoogleSignupController.DISCONNECT_ACCESS).header("Origin", ORIGIN)
+                            .contentType(MediaType.APPLICATION_JSON).content("{}"))) {
+                var response = app.send(request);
+                assertThat(response.getStatus()).isEqualTo(404);
+                assertThat(response.getHeaders("Set-Cookie")).isEmpty();
+            }
+            assertThat(env.db.itemCount(IDENTITY) + env.db.itemCount(STATUS)).isZero();
+        }, FE_ORIGIN + ORIGIN);
+    }
+
+    /** 돌아갈 웹 주소가 정해지지 않았으면 이동시키지 않는다. 기동과 나머지 기능은 그대로다. */
+    @ParameterizedTest
+    @ValueSource(strings = {"", "*", "https://*.example.test"})
+    void withoutAnApprovedWebAddressGoogleStartIsNotFound(String feOrigin) {
+        with(leftover(null), app -> {
+            var response = app.send(get(DevAiGoogleController.START));
+            assertThat(response.getStatus()).isEqualTo(404);
+            assertThat(response.getHeader("Location")).isNull();
+            app.signupAndVerify(EMAIL);
+            app.assertRefreshes(app.login(EMAIL, OLD));
+        }, FE_ORIGIN + feOrigin);
+    }
+
+    /** Google을 켜면 시작 주소는 지금처럼 Google로 간다(중단용 응답과 겹치지 않는다). */
+    @Test
+    void googleStartGoesToGoogleWhileGoogleIsOn() {
+        Map<String, String> variables = leftover(null);
+        variables.putAll(Map.of("GOOGLE_ENABLED", "true", "GOOGLE_CLIENTID", "google-client", "GOOGLE_CLIENTSECRETID", "secret/google",
+                "GOOGLE_REDIRECTURI", "https://api.example.test/callback", "DISCONNECTAUDIENCE", "devai-identity-disconnect"));
+        with(variables, app -> {
+            var response = app.send(get(DevAiGoogleController.START));
+            assertThat(response.getStatus()).isEqualTo(302);
+            assertThat(response.getHeader("Location")).startsWith("https://accounts.google.com/");
+        }, FE_ORIGIN + ORIGIN);
+    }
+
     // ---- Dev AI 인증을 쓰지 않는 구성 ----------------------------------------------------
 
     /** 전체 스위치가 꺼져 있으면 예전 스위치가 남아 있어도 아무것도 생기지 않는다. */
