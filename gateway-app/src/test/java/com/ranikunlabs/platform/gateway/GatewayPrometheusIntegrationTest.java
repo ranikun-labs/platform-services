@@ -66,6 +66,8 @@ class GatewayPrometheusIntegrationTest {
     private static final Pattern LABEL = Pattern.compile("([^,=]+)=\"([^\"]*)\"");
     private static final Duration HTTP_REQUEST_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration GC_OBSERVATION_TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration COUNTER_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration COUNTER_SETTLE = Duration.ofMillis(200);
     private static final Duration GC_POLL_INTERVAL = Duration.ofMillis(100);
     private static final Duration GC_REQUEST_SAFETY_MARGIN = Duration.ofMillis(25);
     // Allow 750 ms for JVM scheduling and test-thread wake-up around the 5 second deadline.
@@ -130,9 +132,9 @@ class GatewayPrometheusIntegrationTest {
         scrape = get(managementPort, "/actuator/prometheus");
         assertThat(scrape.body()).contains("jvm_gc_pause_seconds_count");
         assertThat(hasPositiveGcPauseCount(scrape.body())).isTrue();
-        assertCounter(scrape.body(), "platform_http_server_errors_total", 2,
+        awaitCounter(managementPort, "platform_http_server_errors_total", 2,
                 "service=\"gateway\"", "environment=\"test\"");
-        assertCounter(scrape.body(), "platform_http_server_timeouts_total", 3,
+        awaitCounter(managementPort, "platform_http_server_timeouts_total", 3,
                 "service=\"gateway\"", "environment=\"test\"");
     }
 
@@ -168,12 +170,74 @@ class GatewayPrometheusIntegrationTest {
 
     private static void assertCounts(int managementPort, double expectedErrors, double expectedTimeouts)
             throws Exception {
-        HttpResponse<String> scrape = get(managementPort, "/actuator/prometheus");
-        assertThat(scrape.statusCode()).isEqualTo(200);
-        assertCounter(scrape.body(), "platform_http_server_errors_total", expectedErrors,
+        awaitCounter(managementPort, "platform_http_server_errors_total", expectedErrors,
                 "service=\"gateway\"", "environment=\"test\"");
-        assertCounter(scrape.body(), "platform_http_server_timeouts_total", expectedTimeouts,
+        awaitCounter(managementPort, "platform_http_server_timeouts_total", expectedTimeouts,
                 "service=\"gateway\"", "environment=\"test\"");
+    }
+
+    /**
+     * The failure counters are incremented after the response has been written (HttpFailureMetricsWebFilter
+     * doFinally), so a scrape right after the response can run before the increment. Poll until the value
+     * reaches the expected count, fail at once if it goes above it, and re-read after a short settle to make
+     * sure it did not move past the expected count.
+     */
+    private static void awaitCounter(int managementPort, String name, double expectedValue, String... labels)
+            throws Exception {
+        long deadline = System.nanoTime() + COUNTER_TIMEOUT.toNanos();
+        String lastSample = "(no matching sample)";
+        double actual = Double.NaN;
+        while (true) {
+            HttpResponse<String> scrape = get(managementPort, "/actuator/prometheus");
+            assertThat(scrape.statusCode()).as(scrape.body()).isEqualTo(200);
+            String sample = findSample(scrape.body(), name, labels);
+            if (sample != null) {
+                lastSample = sample;
+                actual = parseSampleValue(sample);
+            }
+            if (actual > expectedValue) {
+                throw new AssertionError(counterMessage(name, labels, expectedValue, actual, lastSample)
+                        + " (counter exceeded the expected count)");
+            }
+            if (actual == expectedValue) {
+                Thread.sleep(COUNTER_SETTLE.toMillis());
+                HttpResponse<String> settled = get(managementPort, "/actuator/prometheus");
+                String settledSample = findSample(settled.body(), name, labels);
+                if (settledSample != null) {
+                    lastSample = settledSample;
+                    actual = parseSampleValue(settledSample);
+                }
+                if (actual == expectedValue) {
+                    return;
+                }
+                if (actual > expectedValue) {
+                    throw new AssertionError(counterMessage(name, labels, expectedValue, actual, lastSample)
+                            + " (counter moved past the expected count after settling)");
+                }
+            }
+            if (System.nanoTime() >= deadline) {
+                throw new AssertionError(counterMessage(name, labels, expectedValue, actual, lastSample)
+                        + " (not reached within " + COUNTER_TIMEOUT.toMillis() + " ms)");
+            }
+            Thread.sleep(25);
+        }
+    }
+
+    private static String counterMessage(String name, String[] labels, double expected, double actual, String sample) {
+        return "Counter " + name + " with labels " + java.util.Arrays.toString(labels)
+                + ": expected " + expected + " but was " + actual + "; last sample: " + sample;
+    }
+
+    private static String findSample(String scrape, String name, String... labels) {
+        return scrape.lines()
+                .filter(line -> line.startsWith(name + "{"))
+                .filter(line -> java.util.Arrays.stream(labels).allMatch(line::contains))
+                .findFirst()
+                .orElse(null);
+    }
+
+    private static double parseSampleValue(String sample) {
+        return Double.parseDouble(sample.substring(sample.lastIndexOf(' ') + 1));
     }
 
     private static void awaitObservedGcMetric(int managementPort) throws Exception {
@@ -498,14 +562,6 @@ class GatewayPrometheusIntegrationTest {
                 .anyMatch(value -> value > 0);
     }
 
-    private static void assertCounter(String scrape, String name, double expectedValue, String... labels) {
-        String sample = scrape.lines()
-                .filter(line -> line.startsWith(name + "{"))
-                .filter(line -> java.util.Arrays.stream(labels).allMatch(line::contains))
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("Missing counter sample " + name));
-        assertThat(sample).endsWith(" " + expectedValue);
-    }
 
     @TestConfiguration(proxyBeanMethods = false)
     static class MetricsProbeConfiguration {
