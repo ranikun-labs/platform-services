@@ -29,6 +29,9 @@ on:
       # RPL-633: the withdrawal check package builder and its test (run in the account-erasure-tool job).
       - scripts/dev_ai_withdrawal_package.sh
       - scripts/test-dev-ai-withdrawal-package.py
+      # RPL-633: the document-hub erase handler and its test (run in the account-erasure-tool job).
+      - scripts/dev_ai_withdrawal_hub_erase.py
+      - scripts/test-dev-ai-withdrawal-hub-erase.py
       - gateway-app/**
       - platform-core/**
       - gradle/**
@@ -168,5 +171,7 @@ jobs:
         env:
           DYNAMODB_LOCAL_ENDPOINT: http://127.0.0.1:8000
         run: $RUNNER_TEMP/erasure-venv/bin/python scripts/test-dev-ai-restore-markers.py
+      - name: Test withdrawal hub erase handler (no AWS, fake clients)
+        run: $RUNNER_TEMP/erasure-venv/bin/python scripts/test-dev-ai-withdrawal-hub-erase.py
       - name: Test withdrawal check package (zip and git on the runner)
         run: python3 scripts/test-dev-ai-withdrawal-package.py
