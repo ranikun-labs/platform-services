@@ -7,7 +7,7 @@ Used by the `plan` job of .github/workflows/dev-ecs-release.yml (RPL-651, RPL-24
 Rules (any doubt means deploy):
 - Not a push, first push, no baseline, baseline not an ancestor of head, diff failure, or baseline == head: deploy.
 - A service is skipped only when every changed file is under a known-unrelated path for that service.
-  Shared build config, the release workflow and scripts/ always deploy. Unknown paths deploy.
+  Shared build config, the release workflow and scripts/ always deploy. Unknown paths deploy. (Gateway has the narrow exceptions below)
   - Gateway: unrelated = platform-core/, docs/, any *.md. Also, the document-hub and dev_ai files listed in
     GATEWAY_NOT_FORCED_FILES / GATEWAY_NOT_FORCED_PREFIXES do not force a Gateway deploy (RPL-647): the Gateway image
     (gateway-app/Dockerfile copies only gradle files and src), the gateway tests and this workflow's plan and deploy
@@ -88,7 +88,7 @@ def gateway_decision(changed):
         if path.startswith(GATEWAY_UNRELATED_PREFIXES) or path.endswith(GATEWAY_UNRELATED_SUFFIXES):
             continue
         return True, f"unknown or unrelated-to-skip path {path}"
-    return False, "only platform-core/ and docs/ changed since the last recorded Gateway deploy"
+    return False, "only Gateway-unrelated files changed since the last recorded Gateway deploy"
 
 
 def core_decision(changed):
