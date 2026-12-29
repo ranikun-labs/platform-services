@@ -58,8 +58,9 @@ class DocumentHubReleaseContract(unittest.TestCase):
     def test_release_triggers_only_on_dev_push_with_hub_paths(self):
         self.assertEqual(set(self.rel_on.keys()), {"push"})
         self.assertEqual(self.rel_on["push"]["branches"], ["dev"])
-        paths = self.rel_on["push"]["paths"]
-        self.assertIn("platform-core/document-hub/**", paths)
+        # RPL-633 PR 251 M1: no path filter. The shared zip includes other modules, so a doc-only path filter drops deploys.
+        self.assertNotIn("paths", self.rel_on["push"])
+        self.assertNotIn("paths-ignore", self.rel_on["push"])
 
     def test_rollback_is_manual_only(self):
         self.assertEqual(set(self.rb_on.keys()), {"workflow_dispatch"})
@@ -74,6 +75,23 @@ class DocumentHubReleaseContract(unittest.TestCase):
         self.assertEqual(w["migration_path_regex"], "")
         self.assertEqual(w["db_applied_sha"], "")
         self.assertEqual(w["db_applied_sha_ssm_parameter"], "")
+
+    def test_rollback_and_release_use_separate_concurrency_groups(self):
+        self.assertEqual(self.rel["concurrency"]["group"], "caller-dev-document-hub-release")
+        self.assertEqual(self.rb["concurrency"]["group"], "caller-dev-document-hub-rollback")
+
+    def test_test_job_runs_the_document_hub_module_tests(self):
+        commands = " ".join(step.get("run", "") for step in self.rel["jobs"]["test"]["steps"])
+        self.assertIn(":document-hub:test", commands)
+
+    def test_summaries_check_the_switch_result(self):
+        for data in (self.rel, self.rb):
+            summary = data["jobs"]["summary"]
+            self.assertIn("switch", str(summary["needs"]))
+        self.assertIn("SWITCH_RESULT", self.rel_text)
+        self.assertIn("SWITCH_RESULT", self.rb_text)
+        self.assertIn("스위치 확인 실패", self.rel_text)
+        self.assertIn("스위치 확인 실패", self.rb_text)
 
     def test_rollback_call_is_document_hub_rollback(self):
         rollback = self.rb["jobs"]["rollback"]
@@ -90,11 +108,14 @@ class DocumentHubReleaseContract(unittest.TestCase):
                 self.assertNotEqual(perms.get("id-token"), "write", name)
         self.assertEqual(self.rb["jobs"]["rollback"]["permissions"].get("id-token"), "write")
 
-    def test_both_switches_are_required_and_gate_the_jobs(self):
+    def test_both_switches_gate_the_release_and_only_the_shared_one_gates_the_rollback(self):
         self.assertIn("vars.DEV_LAMBDA_RELEASE_ENABLED", self.rel_text)
         self.assertIn("vars.DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED", self.rel_text)
+        # m3: the rollback reads only the shared switch and fails (exit 1) when it is off.
         self.assertIn("vars.DEV_LAMBDA_RELEASE_ENABLED", self.rb_text)
-        self.assertIn("vars.DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED", self.rb_text)
+        self.assertNotIn("vars.DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED", self.rb_text)
+        self.assertIn("ROLLBACK_RESULT", self.rb_text)
+        self.assertIn("exit 1", self.rb_text)
         for name in ("test", "build", "release"):
             self.assertIn("needs.switch.outputs.enabled == 'true'", self.rel["jobs"][name]["if"])
         self.assertIn("needs.switch.outputs.enabled == 'true'", self.rb["jobs"]["rollback"]["if"])
@@ -109,7 +130,7 @@ class DocumentHubReleaseContract(unittest.TestCase):
         cases = [
             ("success", "deployed", "SUCCESS"),
             ("success", "rolled_back", "SUCCESS"),
-            ("success", "already_deployed", "SKIPPED"),
+            ("success", "already_deployed", "SUCCESS"),
             ("success", "already_at_target", "SKIPPED"),
             ("success", "superseded", "SKIPPED"),
             ("success", "deployed_unverified", "FAILED"),
@@ -117,7 +138,7 @@ class DocumentHubReleaseContract(unittest.TestCase):
             ("failure", "reverted", "FAILED"),
             ("failure", "failed_manual_required", "FAILED"),
             ("failure", "blocked_db_migration", "BLOCKED"),
-            ("failure", "", "BLOCKED"),
+            ("failure", "", "FAILED"),
             ("success", "", "FAILED"),
             ("cancelled", "", "FAILED"),
             ("success", "something_new", "FAILED"),

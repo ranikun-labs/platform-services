@@ -6,6 +6,11 @@ on:
     paths:
       - .github/workflows/dev-ecs-release.yml
       - .github/workflows/dev-ecs-release-pr-ci.yml
+      # RPL-633 m2: the document hub caller workflows, its classifier and its contract test.
+      - .github/workflows/dev-document-hub-release.yml
+      - .github/workflows/dev-document-hub-rollback.yml
+      - scripts/deploy/dev-document-hub-classify.sh
+      - scripts/test-dev-document-hub-release-contract.py
       - scripts/test-dev-ecs-release-contract.py
       - scripts/dev_release_plan.py
       - scripts/test-dev-release-plan.py
@@ -121,6 +126,8 @@ jobs:
           "$RUNNER_TEMP/contract-venv/bin/pip" install --quiet pyyaml==6.0.3
       - name: Check release caller workflow contract
         run: $RUNNER_TEMP/contract-venv/bin/python scripts/test-dev-ecs-release-contract.py
+      - name: Check document hub release caller contract (RPL-633)
+        run: $RUNNER_TEMP/contract-venv/bin/python scripts/test-dev-document-hub-release-contract.py
       - name: Check DEV release plan decisions
         run: python3 scripts/test-dev-release-plan.py
       - name: Check DEV release status decisions
