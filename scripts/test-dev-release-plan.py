@@ -18,6 +18,7 @@ from dev_release_plan import changed_files, decide, last_success_sha  # noqa: E4
 OLD = "a" * 40
 NEW = "b" * 40
 RECORD = "Record Gateway DEV deploy"
+RECORD_CORE = "Record Core DEV deploy"
 RELEASE_PUBLISH = "Release Gateway to DEV / publish"
 RELEASE_DEPLOY = "Release Gateway to DEV / deploy"
 
@@ -53,11 +54,11 @@ def fake_api(runs, jobs_by_run):
     return gh_json
 
 
-def baseline_for(runs, jobs_by_run):
+def baseline_for(runs, jobs_by_run, record_name=RECORD):
     original = dev_release_plan.gh_json
     dev_release_plan.gh_json = fake_api(runs, jobs_by_run)
     try:
-        return last_success_sha("ranikun-labs/platform-services")
+        return last_success_sha("ranikun-labs/platform-services", record_name)
     finally:
         dev_release_plan.gh_json = original
 
@@ -129,9 +130,21 @@ def main():
     expect("gateway: unknown path deploys", push("gateway", ["tools/new/thing.txt"]), True)
     expect("gateway: mixed gateway and docs deploys", push("gateway", ["docs/a.md", "gateway-app/A.kt"]), True)
 
-    # Core always deploys (a successful Core run does not prove the code was deployed).
-    expect("core: docs only still deploys", push("core", ["docs/a.md"]), True)
-    expect("core: test-only still deploys", push("core", ["platform-core/identity/src/test/A.java"]), True)
+    # Core skip only for known-unrelated paths (docs/, gateway-app/, markdown outside platform-core/).
+    expect("core: docs only skips", push("core", ["docs/runbooks/x.md"]), False)
+    expect("core: root markdown skips", push("core", ["README.md"]), False)
+    expect("core: gateway-app only skips", push("core", ["gateway-app/src/main/A.kt"]), False)
+    expect("core: mixed docs and gateway-app skips", push("core", ["docs/a.md", "gateway-app/B.kt"]), False)
+    expect("core: markdown inside platform-core deploys", push("core", ["platform-core/app/README.md"]), True)
+    expect("core: platform-core source deploys", push("core", ["platform-core/app/src/main/A.java"]), True)
+    expect("core: test-only deploys", push("core", ["platform-core/identity/src/test/A.java"]), True)
+    expect("core: mixed docs and core deploys", push("core", ["docs/a.md", "platform-core/x/B.kt"]), True)
+    expect("core: shared gradle deploys", push("core", ["gradle/libs.versions.toml"]), True)
+    expect("core: root gradlew deploys", push("core", ["gradlew"]), True)
+    expect("core: platform-core settings deploys", push("core", ["platform-core/settings.gradle.kts"]), True)
+    expect("core: workflow deploys", push("core", [".github/workflows/dev-ecs-release.yml"]), True)
+    expect("core: release script deploys", push("core", ["scripts/dev_release_plan.py"]), True)
+    expect("core: unknown path deploys", push("core", ["tools/new/thing.txt"]), True)
 
     # Baseline: only the record job's success counts, and the GitHub API job names are matched exactly.
     # Release job success with deploy_mode=skipped is not a deploy (the record job is then skipped).
@@ -183,6 +196,27 @@ def main():
     not_recorded = [{"id": 5, "head_sha": NEW, "conclusion": "failure"}]
     if baseline_for(not_recorded, {5: [job(RECORD, "skipped")]}) is not None:
         failures.append("a failed run without a successful record job must not be a baseline")
+
+    # Core baseline: only the Core record job counts. A Gateway record does not make a Core baseline.
+    core_deployed = [{"id": 6, "head_sha": OLD, "conclusion": "success"}]
+    if baseline_for(core_deployed, {6: [job(RECORD_CORE, "success")]}, RECORD_CORE) != OLD:
+        failures.append("a successful Core record job must be the Core baseline")
+    if baseline_for(core_deployed, {6: [job(RECORD, "success")]}, RECORD_CORE) is not None:
+        failures.append("a Gateway record must not be the Core baseline")
+    # Previous run succeeded but Core was not really deployed (record skipped, e.g. migration gate or superseded).
+    core_not_deployed = [{"id": 7, "head_sha": OLD, "conclusion": "success"}]
+    not_deployed_jobs = {7: [job("Release Core to DEV / deploy", "success"), job(RECORD_CORE, "skipped")]}
+    if baseline_for(core_not_deployed, not_deployed_jobs, RECORD_CORE) is not None:
+        failures.append("a Core run whose record job was skipped must not be a Core baseline")
+    # Core blocked run fails overall, but an earlier real deploy stays the baseline.
+    core_blocked = [{"id": 8, "head_sha": NEW, "conclusion": "failure"}, {"id": 9, "head_sha": OLD, "conclusion": "success"}]
+    core_blocked_jobs = {8: [job(RECORD_CORE, "skipped")], 9: [job(RECORD_CORE, "success")]}
+    if baseline_for(core_blocked, core_blocked_jobs, RECORD_CORE) != OLD:
+        failures.append("a blocked Core run must not replace the last real Core deploy as baseline")
+
+    # Core decisions need a real baseline and a push; anything else deploys.
+    expect("core: no baseline deploys", push("core", ["docs/a.md"], baseline=None), True)
+    expect("core: workflow_dispatch deploys", decide("core", "workflow_dispatch", OLD, NEW, ["docs/a.md"]), True)
 
     ancestry_cases()
 

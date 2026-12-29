@@ -18,6 +18,16 @@ is safe because every push releases both services from the newest commit.
 Rollback: revert the bad commit through a PR into `dev` and let the push release
 it. Do not roll back by hand-editing ECS as the normal path.
 
+Skip rule (RPL-249): a push skips a service only when every file changed since
+that service's last recorded deploy is unrelated to it. Each service has a
+`Record ... DEV deploy` job that runs only after a real deploy (`deploy_mode`
+live, dormant or woken); a skipped, blocked or superseded run is never a
+baseline. Gateway skips for `platform-core/`, `docs/` and markdown. Core skips
+for `docs/`, `gateway-app/` and markdown outside `platform-core/`. Shared build
+files, `.github/`, `scripts/` and any unknown path always deploy. A manual
+rollback outside this workflow leaves no record, so the baseline can stop
+matching the running revision; Gateway has the same limit.
+
 Core carries a database migration gate (`migration_path_regex` covers
 `platform-core/identity/src/main/resources/db/migration/`). It is fed by the
 repository variable `DB_APPLIED_SHA_CORE`. While that variable is empty, a Core
