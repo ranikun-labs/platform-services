@@ -168,6 +168,10 @@ Google off: `GET .../google/start` answers `302` to `<fe-origin>/login/google/co
 
 The previous server version reads the three old variables again. Do not delete or change them with this deployment: if they are missing, a rollback closes email login, email signup and password reset, and users who signed up without a login ID cannot log in. A blank value stops the previous version from starting. Before deploying, check that their values are the ones the previous version should use. Delete them only after the new version is stable and rolling back to the previous version is no longer needed.
 
+If password reset was closed by blanking `PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_DAILYMAILLIMIT`, then before rolling back either restore a valid limit or set `PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_ENABLED=false`. Otherwise the previous version does not start while that switch is `true`, and login stops too.
+
+These variable checks apply when the previous code is published again with the current settings. A Lambda version that is already published keeps the environment variables it was published with, so moving the alias back to it is not affected by later changes to the settings.
+
 To stop new accounts without a rollback, set `PLATFORM_IDENTITY_DEVAIAUTH_SIGNUPENABLED=false`. Existing users keep logging in.
 
 ## Changing the notice version (RPL-673)
