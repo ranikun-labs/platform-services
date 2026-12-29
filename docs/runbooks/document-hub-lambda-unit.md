@@ -79,3 +79,23 @@
 - `already_at_target`(되돌리기 대상이 이미 현재 버전)과 `superseded`(dev에 더 새 커밋이 있어 이 실행은 별칭을 옮기지 않음)는 건너뜀이다. 성공으로 적지 않는다.
 - 되돌리기: 되돌릴 게시 버전 번호와 사유를 적고 dev 브랜치에서 `dev-document-hub-rollback.yml`을 수동 실행한다. 스위치는 `DEV_LAMBDA_RELEASE_ENABLED`만 보며, 꺼져 있으면 되돌리지 않고 실패(exit 1)로 끝난다. 저장 형식이 바뀐 배포는 되돌리기 전에 옛 코드가 새 데이터를 읽어도 되는지 먼저 확인한다.
 - 아직 켜지 않았다. 켜는 결정은 Owner가 한다.
+
+## 되돌리기 제약과 비상 복구 (RPL-647)
+
+- 제약: 공용 스위치 `DEV_LAMBDA_RELEASE_ENABLED`를 끄면 배포뿐 아니라 되돌리기도 멈춘다. 되돌리기 workflow는 실행할 때마다 이 스위치를 읽고, 정확히 `true`가 아니면 되돌리지 않고 실패(exit 1)로 끝난다. 배포만 따로 멈추는 수단은 없다.
+- 동시 실행: 배포 그룹(`caller-dev-document-hub-release`)과 되돌리기 그룹(`caller-dev-document-hub-rollback`)은 서로 막지 않는다. 되돌리기 중에 dev push가 있으면 배포가 같은 시각에 돌 수 있다. 그래서 되돌리기 동안에는 dev 병합을 멈춘다. 마지막 방어선은 공용 도구의 RevisionId 충돌 확인이다.
+- 비상 복구 절차 (스위치가 꺼진 상태에서 되돌려야 할 때):
+  1. 진행 중이거나 대기 중인 실행을 확인한다. `dev-document-hub-release.yml`과 `dev-document-hub-rollback.yml` 둘 다 진행·대기 실행이 없어야 한다. 있으면 끝날 때까지 기다린다.
+  2. 스위치 `DEV_LAMBDA_RELEASE_ENABLED`를 정확히 `true`로 다시 켠다(Owner 결정). 이 순간부터 dev push는 배포를 시작할 수 있으므로, 되돌리기가 끝날 때까지 dev 병합을 멈춘다.
+  3. `dev-document-hub-rollback.yml`을 dev 브랜치에서 수동 실행한다. 입력은 세 개다.
+     - `rollback_version`: 되돌릴 게시 버전 번호(숫자만, `$LATEST` 불가). 두 별칭(`web`, `mcp`)이 이 버전으로 옮겨진다.
+     - `reason`: 되돌리는 사유(한 줄, 200바이트 이하).
+     - `confirm_config_diff`: 대상 버전과 현재 설정이 다를 때 사람이 확인했는지. 기본 `false`, 확인했으면 `true`.
+     - 시작 버전이 다르면 공용 도구가 멈춘다. 결과가 `already_at_target`(이미 그 버전)이나 `superseded`(dev에 더 새 커밋이 있어 별칭을 옮기지 않음)면 되돌리기가 끝난 것이 아니므로 성공으로 적지 않는다.
+  4. 별칭을 확인한다. `web`과 `mcp` 별칭이 같은 게시 버전을 가리키는지 본다. 로그인 없는 요청이 401로 거절되는지도 본다(12.3.1절). 자동 401 확인은 기본 꺼짐이라 이 확인은 사람이 한다. 401 통과는 저장·조회와 mcp를 증명하지 않는다.
+  5. 배포를 계속 막아야 하면 스위치 `DEV_LAMBDA_RELEASE_ENABLED`를 다시 끈다. 끄면 배포와 되돌리기가 함께 멈춘다. 되돌린 뒤에도 배포를 허용할지는 Owner가 정한다.
+
+## 변경 이력
+
+- RPL-647 (PR 260): 문서 허브 전용 스위치 `DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED`를 배포·되돌리기 workflow에서 뺐다. 배포 제어는 `DEV_LAMBDA_RELEASE_ENABLED` 하나다. 계약 시험은 두 workflow 안에서 이 이름이 없는지만 확인한다.
+- 저장소 변수 `DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED`는 PR 260 병합과 그 배포 실행이 끝나고, 대기 중인 실행이 없음을 확인한 뒤 지운다. 되돌려야 하면 변수를 먼저 다시 만든다.
