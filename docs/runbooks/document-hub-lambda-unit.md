@@ -60,3 +60,15 @@
 - 단위 시험: `./gradlew -p platform-core :app:test --tests '*ExecutionUnit*' --tests '*DocumentHub*'`
 - Lambda 시험: `./gradlew -p platform-core :app:lambdaTestTask`
 - 통합 시험(실제 DynamoDB Local)은 Docker가 필요하다. Docker가 없는 환경에서는 실행하지 않는다.
+
+## DEV 자동 배포 호출 (RPL-633, 기본 꺼짐)
+
+- 호출 워크플로: `.github/workflows/dev-document-hub-release.yml`(dev push, 문서 허브 경로가 바뀔 때만). 되돌리기: `.github/workflows/dev-document-hub-rollback.yml`(사람이 수동 실행).
+- 공용 배포 본체는 `ranikun-labs/platform-infra`의 `dev-lambda-release.yml`을 커밋 `f3c043a3f8197b699bd0b89b198c5e2096ffd171`에 고정해 부른다. 이 커밋이 `document-hub`를 지원한다(`scripts/dev-lambda-release/lib.sh`). 고정 커밋을 바꾸면 그 커밋의 `docs/dev-lambda-release.md` 12절을 다시 읽는다.
+- 켜기 전에 필요한 것(사람이 만든다. 이 변경은 아무것도 만들지 않았다):
+  1. AWS(DEV 계정): 릴리스 역할(`DEV_LAMBDA_RELEASER_ROLE_ARN`), 아티팩트 버킷(`DEV_LAMBDA_ARTIFACT_BUCKET`, 버저닝 켜짐, 접두사 `dev-lambda/document-hub/`). 신뢰 정책의 `sub`는 `repo:ranikun-labs/platform-services:environment:dev-lambda-document-hub`, `job_workflow_ref`는 위 고정 커밋으로 맞춘다. 권한과 조건은 platform-infra `docs/dev-lambda-release.md` 8.2절.
+  2. GitHub environment `dev-lambda-document-hub`: 필수 검토자 지정, 배포 브랜치 `dev`만 허용. 호출 전에 먼저 만든다(없으면 보호 규칙 없이 생길 수 있다).
+  3. platform-services 저장소 변수: `DEV_LAMBDA_RELEASE_ENABLED`(공용 스위치, 로그인 배포와 공유), `DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED`(문서 허브만 켜는 스위치), `DEV_LAMBDA_RELEASER_ROLE_ARN`, `DEV_LAMBDA_ARTIFACT_BUCKET`, `DEV_AWS_ACCOUNT_ID`, `AWS_REGION`. 두 스위치는 켤 때만 `true`로 둔다.
+- 결과 해석: 성공은 `deployed` 또는 `already_deployed`뿐이다. 문서 허브는 공개 확인 주소가 없어 성공 배포도 `deployed_unverified`(실패)로 끝난다. 의도된 동작이다(12.3절). 요약의 "배포 안 함"은 성공도 실패도 아니다.
+- 되돌리기: 되돌릴 게시 버전 번호와 사유를 적고 dev 브랜치에서 `dev-document-hub-rollback.yml`을 수동 실행한다. 저장 형식이 바뀐 배포는 되돌리기 전에 옛 코드가 새 데이터를 읽어도 되는지 먼저 확인한다.
+- 아직 켜지 않았다. 켜는 결정은 Owner가 한다.
