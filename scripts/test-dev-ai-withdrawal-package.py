@@ -60,10 +60,18 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def build(repo, out, manifest):
-    """Run the builder inside `repo` (it reads that repo's HEAD). Returns (returncode, stdout, stderr)."""
+def build(repo, out, manifest, extra_env=None, path=None):
+    """Run the builder inside `repo` (it reads that repo's HEAD). Returns (returncode, stdout, stderr).
+
+    `extra_env` overrides variables for this run only; `path` replaces PATH (used to fake a failing unzip).
+    """
+    run_env = env()
+    if extra_env:
+        run_env.update(extra_env)
+    if path is not None:
+        run_env["PATH"] = path
     result = subprocess.run(["bash", str(Path(repo) / BUILDER), "--out", str(out), "--manifest", str(manifest)],
-                            capture_output=True, text=True, check=False, env=env(), cwd=str(repo))
+                            capture_output=True, text=True, check=False, env=run_env, cwd=str(repo))
     return result.returncode, result.stdout, result.stderr
 
 
@@ -115,15 +123,22 @@ def main():
         rc_c, _, stderr_c = build(repo, out_c, man_c)
         check(rc_c == 0, f"third build (touched mtimes) must succeed, stderr={stderr_c.strip()}")
 
-        digests = {sha256(p) for p in (out_a, out_b, out_c) if p.exists()}
+        # Fourth build: the caller's ZIPOPT must not change the output (the builder unsets it).
+        out_z, man_z = Path(tmp, "z.zip"), Path(tmp, "z.txt")
+        rc_z, _, stderr_z = build(repo, out_z, man_z, extra_env={"ZIPOPT": "-9"})
+        check(rc_z == 0, f"build with ZIPOPT=-9 must succeed, stderr={stderr_z.strip()}")
+
+        digests = {sha256(p) for p in (out_a, out_b, out_c, out_z) if p.exists()}
         check(len(digests) == 1, f"the same commit must give one SHA-256, got {sorted(digests)}")
-        check(out_a.stat().st_size == out_b.stat().st_size == out_c.stat().st_size,
+        check(out_a.stat().st_size == out_b.stat().st_size == out_c.stat().st_size == out_z.stat().st_size,
               "the same commit must give the same ZIP size")
 
-        # ZIP contents: exactly the two files, flat, equal to the committed blobs.
+        # ZIP contents: exactly the two files, flat, stored (no compression), equal to the committed blobs.
         with zipfile.ZipFile(out_a) as archive:
             names = [info.filename for info in archive.infolist()]
             check(names == sorted(FILES), f"ZIP must hold exactly the two files, got {names}")
+            for info in archive.infolist():
+                check(info.compress_type == zipfile.ZIP_STORED, f"{info.filename} must be stored without compression")
             for name in FILES:
                 check(archive.read(name) == git_blob(repo, name), f"{name} in ZIP must equal the committed file")
                 check(archive.getinfo(name).date_time == (1980, 1, 1, 0, 0, 0),
@@ -168,6 +183,38 @@ def main():
         # Refusal: existing output file is never overwritten.
         rc_e, _, _ = build(repo, out_a, Path(tmp, "e.txt"))
         check(rc_e != 0, "an existing --out file must stop the build")
+
+        # Refusal: the output name must end in .zip.
+        out_g, man_g = Path(tmp, "g.bin"), Path(tmp, "g.txt")
+        rc_g, _, _ = build(repo, out_g, man_g)
+        check(rc_g != 0 and not out_g.exists() and not man_g.exists(),
+              "an --out name without .zip must stop the build and write nothing")
+
+        # Refusal: a failed integrity check deletes the ZIP it just made (fake unzip that always fails -tqq).
+        fake_bin = Path(tmp, "fakebin")
+        fake_bin.mkdir()
+        fake_unzip = fake_bin / "unzip"
+        fake_unzip.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake_unzip.chmod(0o755)
+        out_h, man_h = Path(tmp, "h.zip"), Path(tmp, "h.txt")
+        rc_h, _, stderr_h = build(repo, out_h, man_h, path=f"{fake_bin}:{os.environ.get('PATH', '')}")
+        check(rc_h != 0 and "무결성" in stderr_h, f"a failed integrity check must stop the build, stderr={stderr_h.strip()}")
+        check(not out_h.exists(), "a failed integrity check must delete the ZIP it made")
+        check(not man_h.exists(), "a failed integrity check must write no manifest")
+
+        # Refusal: a package input that is a symbolic link (mode 120000) stops the build.
+        links = Path(tmp, "links")
+        links.mkdir()
+        link_repo = make_source_repo(links)
+        link_path = link_repo / "scripts" / FILES[0]
+        link_path.unlink()
+        os.symlink(FILES[1], link_path)
+        git(link_repo, "add", "-A")
+        git(link_repo, "commit", "-q", "-m", "symlink input")
+        out_s, man_s = Path(tmp, "s.zip"), Path(tmp, "s.txt")
+        rc_s, _, stderr_s = build(link_repo, out_s, man_s)
+        check(rc_s != 0 and "모드" in stderr_s, f"a symlink package input must stop the build, stderr={stderr_s.strip()}")
+        check(not out_s.exists() and not man_s.exists(), "a symlink refusal must write no ZIP and no manifest")
 
     return report()
 
