@@ -47,6 +47,18 @@ class TermsCatalogTest {
     }
 
     @Test
+    void aSignupAlsoNeedsTheShownNoticeVersionToMatchTheConfiguredOne() {
+        Instant now = kst("2026-02-10");
+        assertThat(TERMS.checkSignup(true, true, "1.1", "1.0", now)).isEqualTo(Check.ACCEPTED);
+        assertThat(TERMS.checkSignup(true, true, "1.1", "1.1", now)).isEqualTo(Check.TERMS_CHANGED);
+        assertThat(TERMS.checkSignup(true, true, "1.0", "1.0", now)).isEqualTo(Check.TERMS_CHANGED);
+        assertThat(TERMS.checkSignup(false, true, "1.1", "1.1", now)).isEqualTo(Check.CONSENT_REQUIRED);
+        assertThat(TERMS.checkSignup(true, true, "1.1", "1.0", kst("2025-12-31"))).isEqualTo(Check.UNAVAILABLE);
+        // 재동의 경로의 판정은 고지 버전을 보지 않는다.
+        assertThat(TERMS.check(true, true, "1.1", now)).isEqualTo(Check.ACCEPTED);
+    }
+
+    @Test
     void malformedSettingsAreRefusedAtStartup() {
         assertThat(TermsCatalog.parse(null, " ").isEmpty()).isTrue();
         for (String bad : new String[] {"1.0", "1.0|2026-01-01", "1.0|2026-02-30|reagree", "1.0|2026-01-01|yes", "|2026-01-01|reagree",

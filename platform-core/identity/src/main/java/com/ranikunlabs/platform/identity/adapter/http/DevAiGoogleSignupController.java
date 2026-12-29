@@ -80,7 +80,7 @@ public class DevAiGoogleSignupController {
             return error(HttpStatus.FORBIDDEN, "CSRF_INVALID");
         }
         DevAiAgreementBody body = DevAiAgreementBody.from(parse(raw, DevAiAgreementBody.FIELDS));
-        return switch (service.confirm(cookie, body.ageConfirmed(), body.termsAgreed(), body.termsVersion())) {
+        return switch (service.confirm(cookie, body.ageConfirmed(), body.termsAgreed(), body.termsVersion(), body.privacyNoticeVersion())) {
             case GoogleSignupService.Confirmed ok -> {
                 Map<String, Object> out = accessBody(ok.access());
                 putEntry(out, ok.entry());

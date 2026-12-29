@@ -97,7 +97,8 @@ public class DevAiAuthController {
         DevAiAgreementBody agreement = DevAiAgreementBody.from(body);
         java.util.HashMap<String, Object> rest = new java.util.HashMap<>(body);
         rest.keySet().removeAll(DevAiAgreementBody.FIELDS);
-        var agreed = new DevAiSignupService.Agreement(agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion());
+        var agreed = new DevAiSignupService.Agreement(agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion(),
+                agreement.privacyNoticeVersion());
         DevAiSignupService.Result result;
         if (emailSignupEnabled && !rest.containsKey("loginId")) {
             Map<String, String> in = strict(rest, Set.of("email", "password"));

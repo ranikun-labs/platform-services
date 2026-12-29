@@ -77,8 +77,16 @@ public class DevAiSignupService {
     public record Unavailable() implements Result {
     }
 
-    /** 가입자가 이 요청에서 한 확인. 동의한 버전은 화면이 보여 준 값이고 서버의 현재 버전과 같아야 한다. */
-    public record Agreement(boolean ageConfirmed, boolean termsAgreed, String termsVersion) {
+    /**
+     * 가입자가 이 요청에서 한 확인. 동의한 약관 버전과 화면이 보여 준 고지 버전은 서버의 현재 값과 같아야 한다(RPL-673).
+     * 고지 버전은 동의 기록에 그대로 적는다.
+     */
+    public record Agreement(boolean ageConfirmed, boolean termsAgreed, String termsVersion, String privacyNoticeVersion) {
+
+        /** 고지 버전을 받지 않던 이전 호출 형태. 1.0을 본 것으로 본다. */
+        public Agreement(boolean ageConfirmed, boolean termsAgreed, String termsVersion) {
+            this(ageConfirmed, termsAgreed, termsVersion, TermsCatalog.LEGACY_SHOWN_NOTICE_VERSION);
+        }
     }
 
     /** 서버가 만든 로그인 ID가 겹쳤을 때 새 값으로 다시 시도하는 횟수. */
@@ -185,7 +193,8 @@ public class DevAiSignupService {
     }
 
     private Optional<Result> refusedByTerms(Agreement agreement, Instant now) {
-        return switch (terms.check(agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion(), now)) {
+        return switch (terms.checkSignup(agreement.ageConfirmed(), agreement.termsAgreed(), agreement.termsVersion(),
+                agreement.privacyNoticeVersion(), now)) {
             case ACCEPTED -> Optional.empty();
             case CONSENT_REQUIRED -> Optional.of(new ConsentRequired());
             case TERMS_CHANGED -> Optional.of(new TermsChanged());
@@ -194,7 +203,7 @@ public class DevAiSignupService {
     }
 
     private TermsConsent consent(Agreement agreement, Instant now) {
-        return new TermsConsent(agreement.termsVersion(), terms.privacyNoticeVersion(), TermsConsent.EMAIL, true, now.getEpochSecond());
+        return new TermsConsent(agreement.termsVersion(), agreement.privacyNoticeVersion(), TermsConsent.EMAIL, true, now.getEpochSecond());
     }
 
     /** 결과가 갈리기 전에 메일 준비를 끝낸다. 준비가 실패해도 가입 결과는 바뀌지 않는다. */
