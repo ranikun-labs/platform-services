@@ -13,7 +13,7 @@ name: DEV document hub release (caller)
 #   새 AWS 역할과 공용 환경을 적용하기 전에는 이 변경을 병합하지 않는다.
 # - secrets 전달 없음(secrets: inherit 없음). id-token: write는 배포 호출 작업에만 준다.
 # - 성공 판정: web 별칭의 401 확인(12.3.1절)을 통과하면 deployed로 끝난다. 확인을 할 수 없으면(호출 권한 없음,
-#   동시 실행 상한 0이라 429, 전달 오류 등) deployed_unverified(실패)로 끝난다. 이 확인은 기본 꺼짐이다(Owner 승인 뒤 켠다).
+#   동시 실행 상한 0이라 429, 전달 오류 등) deployed_unverified(실패)로 끝난다. 이 확인은 2026-12-29부터 켜져 있다.
 #   401 통과는 저장·조회와 mcp를 증명하지 않는다(web 별칭의 인증 거절 경로만 확인한다).
 # - 되돌리기는 사람이 실행하는 dev-document-hub-rollback.yml이 맡는다.
 

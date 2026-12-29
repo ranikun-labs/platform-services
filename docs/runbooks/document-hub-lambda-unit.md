@@ -72,7 +72,7 @@
   새 AWS 역할과 공용 환경을 적용하기 전에는 이 변경을 병합하지 않는다.
   3. platform-services 저장소 변수: `DEV_LAMBDA_RELEASE_ENABLED`(공용 스위치, 로그인 배포와 공유, 켤 때만 `true`), `DEV_LAMBDA_ARTIFACT_BUCKET`(공유 가능), `DEV_AWS_ACCOUNT_ID`, `AWS_REGION`.
   4. 역할 ARN 환경 변수(`DEV_LAMBDA_RELEASER_ROLE_ARN`)는 이 고정 커밋에서 쓰지 않는다. 공용 워크플로가 `dev-lambda-release-document-hub`를 계산하므로 따로 설정하지 않는다. 되돌리기도 같은 역할과 공용 환경 `dev-lambda`를 쓴다.
-  5. 동시 실행과 웹 별칭 확인(12.3.1절, 2026-12-29부터 켜짐): 호출 워크플로는 `caller-dev-document-hub-release` 그룹으로 한 번에 한 실행만 한다(다른 제품 저장소의 같은 함수 변경은 막지 못하며, RevisionId 충돌이 마지막 방어선이다). 웹 확인을 켜려면 Owner가 문서 허브 동시 실행 상한(`reserved_concurrency`, 1 이상)을 정하고, `release-iam`과 `release-boundaries`의 `document_hub_invoke_web_alias`를 함께 `true`로 둔다. 권한은 `web` 별칭 ARN의 `lambda:InvokeFunction` 하나뿐이다. 이 문서 변경은 스위치를 켜지 않는다.
+  5. 동시 실행과 웹 별칭 확인(12.3.1절, 2026-12-29부터 켜짐): 호출 워크플로는 `caller-dev-document-hub-release` 그룹으로 한 번에 한 실행만 한다(다른 제품 저장소의 같은 함수 변경은 막지 못하며, RevisionId 충돌이 마지막 방어선이다). 웹 확인은 문서 허브 동시 실행 상한(`reserved_concurrency`)이 1 이상이고 `release-iam`과 `release-boundaries`의 `document_hub_invoke_web_alias`가 모두 `true`일 때 동작한다. 셋 중 하나라도 되돌리면 배포가 `deployed_unverified`(실패)로 끝난다. 이 값은 Owner가 정한다. 권한은 `web` 별칭 ARN의 `lambda:InvokeFunction` 하나뿐이다. 이 문서 변경은 스위치를 켜지 않는다.
 - 결과 해석: 성공은 `deployed`(새 버전을 별칭에 옮기고 공개 확인 통과)와 `already_deployed`(같은 파일이 이미 배포돼 있고 별칭을 옮기지 않았으며 공개 확인 통과)뿐이다. 문서 허브의 성공 판정은 `web` 별칭의 401 확인(12.3.1절)이다. 통과하면 `deployed`로 끝난다. 확인 권한이나 동시 실행 상한이 없으면(호출 거부, 429 등) 성공 배포도 `deployed_unverified`(실패)로 끝난다. 2026-12-29부터 켜져 있고 배포에서 통과했다(run 52542470896). 401 통과는 저장·조회와 mcp를 증명하지 않는다. 요약의 "배포 안 함"은 성공도 실패도 아니다.
 - 상태 없이 실패하면 요약에 "쓰기 여부 확인 필요"가 붙는다. 중간에 멈췄을 수 있으므로 함수와 별칭을 먼저 확인한다.
 - 옛 역할 변수 `DEV_LAMBDA_RELEASER_ROLE_ARN`의 값과 옛 환경은 이 변경으로 지우지 않는다. 되돌리기에 필요할 수 있으므로 남긴다.
@@ -88,7 +88,7 @@
   1. 두 workflow(`DEV document hub release (caller)`, `DEV document hub rollback (manual)`)의 진행·대기 실행을 확인한다. 시험·빌드 단계이거나 대기 중인 배포 실행은 아직 별칭을 옮기지 않았으므로 취소한다. `release` 작업이나 `rollback` 작업이 이미 시작됐으면 취소하지 않고 끝날 때까지 기다린다(최대 30분, 15분). 중간에 끊으면 별칭 상태를 알 수 없다. 남은 실행이 없음을 확인한 뒤 2단계로 간다.
   2. 스위치 `DEV_LAMBDA_RELEASE_ENABLED`를 정확히 `true`로 다시 켠다(Owner 결정). 이 순간부터 dev push는 배포를 시작할 수 있으므로, 되돌리기가 끝날 때까지 dev 병합을 멈춘다.
   3. `dev-document-hub-rollback.yml`을 dev 브랜치에서 수동 실행한다. 입력은 세 개다.
-     - `rollback_version`: 되돌릴 게시 버전 번호(숫자만, `$LATEST` 불가). 직전 버전은 마지막 배포 실행의 요약에서 확인한다. 저장 형식이 바뀐 배포였다면 옛 코드가 새 데이터를 읽어도 되는지 먼저 확인한다. 두 별칭(`web`, `mcp`)이 이 버전으로 옮겨진다.
+     - `rollback_version`: 되돌릴 게시 버전 번호(숫자만, `$LATEST` 불가). 직전 버전은 별칭을 마지막으로 옮긴 배포 실행에서 찾는다. 성공한 배포는 요약의 `(previous N)`에 있다. 실패했거나 확인되지 않은 배포는 요약에 없으므로 `release` 작업 로그의 `previous alias version recorded: N`을 본다. `already_deployed`나 `superseded`로 끝난 실행은 별칭을 옮기지 않았으므로 그 앞의 실행을 본다. 저장 형식이 바뀐 배포였다면 옛 코드가 새 데이터를 읽어도 되는지 먼저 확인한다. 두 별칭(`web`, `mcp`)이 이 버전으로 옮겨진다.
      - `reason`: 되돌리는 사유(한 줄, 200바이트 이하).
      - `confirm_config_diff`: 대상 버전과 현재 설정이 다를 때 사람이 확인했는지. 기본 `false`, 확인했으면 `true`.
      - 결과: 성공은 `rolled_back`이다. `already_at_target`은 두 별칭이 이미 그 버전이라 옮기지 않았다는 뜻이므로, 고른 버전이 맞는지 다시 본다. `superseded`는 배포에만 있는 결과다. 두 별칭의 시작 버전이 서로 다르면 공용 도구가 아무것도 바꾸지 않고 멈춘다. 이때는 이 절차로 되돌릴 수 없으므로 Owner에게 알린다.
