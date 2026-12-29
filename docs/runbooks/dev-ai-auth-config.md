@@ -159,7 +159,7 @@ The previous server version reads the three old variables again. Do not delete o
 
 If password reset was closed by blanking `PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_DAILYMAILLIMIT`, then before rolling back either restore a valid limit or set `PLATFORM_IDENTITY_DEVAIAUTH_PASSWORDRESET_ENABLED=false`. Otherwise the previous version does not start while that switch is `true`, and login stops too.
 
-These variable checks apply when the previous code is published again with the current settings. A Lambda version that is already published keeps the environment variables it was published with, so moving the alias back to it is not affected by later changes to the settings.
+These variable checks apply when the previous code is published again with the current settings. A Lambda version that is already published keeps the environment variables it was published with, so moving the alias back to it is not affected by later changes to the settings. Before moving the alias to a published version, check the settings of that version. If a feature that is closed now (new signup, password reset) was open in that version, do not move the alias. Publish again with the settings that close it.
 
 To stop new accounts without a rollback, set `PLATFORM_IDENTITY_DEVAIAUTH_SIGNUPENABLED=false`. Existing users keep logging in.
 
