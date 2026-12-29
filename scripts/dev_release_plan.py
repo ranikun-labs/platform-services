@@ -8,7 +8,10 @@ Rules (any doubt means deploy):
 - Not a push, first push, no baseline, baseline not an ancestor of head, diff failure, or baseline == head: deploy.
 - A service is skipped only when every changed file is under a known-unrelated path for that service.
   Shared build config, the release workflow and scripts/ always deploy. Unknown paths deploy.
-  - Gateway: unrelated = platform-core/, docs/, any *.md.
+  - Gateway: unrelated = platform-core/, docs/, any *.md. Also, the document-hub and dev_ai files listed in
+    GATEWAY_NOT_FORCED_FILES / GATEWAY_NOT_FORCED_PREFIXES do not force a Gateway deploy (RPL-647): the Gateway image
+    (gateway-app/Dockerfile copies only gradle files and src), the gateway tests and this workflow's plan and deploy
+    steps never read them. Any other path under a forced prefix still deploys.
   - Core: unrelated = docs/, gateway-app/, any *.md outside platform-core/. Core's own module and markdown
     inside platform-core/ deploy.
 
@@ -49,6 +52,20 @@ SHARED_FORCE_DEPLOY = (
     "platform-core/settings.gradle.kts",
     "scripts/",
 )
+# Gateway-only exceptions to SHARED_FORCE_DEPLOY (RPL-647). Checked against the tracked files at 549e6e96:
+#   - .github/workflows/dev-ecs-release-pr-ci.yml (pull_request only; not read by the Gateway image or deploy)
+#   - .github/workflows/dev-document-hub-release.yml, dev-document-hub-rollback.yml
+#   - scripts/dev_ai_*.py, scripts/dev_ai_withdrawal_package.sh, scripts/test-dev-ai-*.py
+#   - scripts/deploy/dev-document-hub-classify.sh, scripts/test-dev-document-hub-release-contract.py
+# Any new file under these prefixes is skipped too; move a file out of them if the Gateway ever reads it.
+GATEWAY_NOT_FORCED_FILES = (".github/workflows/dev-ecs-release-pr-ci.yml",)
+GATEWAY_NOT_FORCED_PREFIXES = (
+    ".github/workflows/dev-document-hub-",
+    "scripts/dev_ai_",
+    "scripts/test-dev-ai-",
+    "scripts/deploy/dev-document-hub-",
+    "scripts/test-dev-document-hub-",
+)
 # Core never skips for shared inputs. gateway-app/ is a separate module, so it is not forced for Core.
 CORE_FORCE_DEPLOY = tuple(prefix for prefix in SHARED_FORCE_DEPLOY if prefix != "gateway-app/")
 
@@ -64,6 +81,8 @@ def is_markdown_outside_core(path):
 
 def gateway_decision(changed):
     for path in changed:
+        if path in GATEWAY_NOT_FORCED_FILES or path.startswith(GATEWAY_NOT_FORCED_PREFIXES):
+            continue
         if path.startswith(SHARED_FORCE_DEPLOY):
             return True, f"gateway affected by {path}"
         if path.startswith(GATEWAY_UNRELATED_PREFIXES) or path.endswith(GATEWAY_UNRELATED_SUFFIXES):
