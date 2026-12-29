@@ -20,7 +20,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILDER = "scripts/dev_ai_withdrawal_package.sh"
-FILES = ["dev_ai_account_erasure.py", "dev_ai_withdrawal_deadline_check.py"]
+FILES = ["dev_ai_account_erasure.py", "dev_ai_withdrawal_deadline_check.py", "dev_ai_withdrawal_hub_erase.py"]
+HANDLERS = ["dev_ai_withdrawal_deadline_check", "dev_ai_withdrawal_hub_erase"]
 MANIFEST_KEYS = {"head_sha", "package_zip", "package_sha256", "package_source_code_hash", "package_bytes"}
 SOURCE_KEYS = {f"source_sha256_{name}" for name in FILES}
 
@@ -73,6 +74,28 @@ def build(repo, out, manifest, extra_env=None, path=None):
     result = subprocess.run(["bash", str(Path(repo) / BUILDER), "--out", str(out), "--manifest", str(manifest)],
                             capture_output=True, text=True, check=False, env=run_env, cwd=str(repo))
     return result.returncode, result.stdout, result.stderr
+
+
+# Empty stand-ins for the AWS SDK: the runner that builds the package may not have it, and an import must not need AWS.
+IMPORT_CHECK = """
+import importlib, sys, types
+for name in ("boto3", "botocore", "botocore.config", "botocore.exceptions"):
+    sys.modules[name] = types.ModuleType(name)
+sys.modules["botocore.config"].Config = type("Config", (), {})
+for name in ("BotoCoreError", "ClientError"):
+    setattr(sys.modules["botocore.exceptions"], name, type(name, (Exception,), {}))
+archive, handler = sys.argv[1:]
+sys.path.insert(0, archive)
+module = importlib.import_module(handler)
+if not callable(module.handler) or not module.__file__.startswith(archive + "/"):
+    sys.exit("handler was not loaded from the package")
+"""
+
+
+def import_handler(archive, name):
+    """Import one Lambda handler from the ZIP only, in a fresh isolated interpreter."""
+    return subprocess.run([sys.executable, "-I", "-B", "-c", IMPORT_CHECK, str(archive), name],
+                          capture_output=True, text=True, check=False)
 
 
 def make_source_repo(tmp):
@@ -133,16 +156,21 @@ def main():
         check(out_a.stat().st_size == out_b.stat().st_size == out_c.stat().st_size == out_z.stat().st_size,
               "the same commit must give the same ZIP size")
 
-        # ZIP contents: exactly the two files, flat, stored (no compression), equal to the committed blobs.
+        # ZIP contents: exactly the three files, flat, stored (no compression), equal to the committed blobs.
         with zipfile.ZipFile(out_a) as archive:
             names = [info.filename for info in archive.infolist()]
-            check(names == sorted(FILES), f"ZIP must hold exactly the two files, got {names}")
+            check(names == sorted(FILES), f"ZIP must hold exactly the three files, got {names}")
             for info in archive.infolist():
                 check(info.compress_type == zipfile.ZIP_STORED, f"{info.filename} must be stored without compression")
             for name in FILES:
                 check(archive.read(name) == git_blob(repo, name), f"{name} in ZIP must equal the committed file")
                 check(archive.getinfo(name).date_time == (1980, 1, 1, 0, 0, 0),
                       f"{name} must have the fixed zip timestamp")
+
+        # Both Lambda handlers import from the ZIP alone.
+        for name in HANDLERS:
+            loaded = import_handler(out_a, name)
+            check(loaded.returncode == 0, f"{name}.handler must import from the ZIP, stderr={loaded.stderr.strip()}")
 
         # Manifest: each key once, values match the ZIP and the commit.
         entries, counts = parse_manifest(man_a)
