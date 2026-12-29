@@ -1,33 +1,22 @@
 name: DEV document hub release (caller)
 
 # RPL-633: 문서 허브 Lambda(dev-platform-document-hub)를 dev push에서 배포하는 호출 워크플로.
-# - 문서 허브 관련 경로가 바뀐 dev push에서만 시작한다. 시험 → ZIP 한 번 빌드 → 재빌드 해시 비교 → 아티팩트 → 공용 배포 호출.
-# - 기본 꺼짐: 저장소 변수 DEV_LAMBDA_RELEASE_ENABLED와 DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED가 둘 다 정확히 'true'일 때만 배포 작업이 돈다.
-#   꺼져 있으면 AWS·OIDC·승인 요청 없이 요약에 "배포 안 함(스위치 꺼짐, 배포 성공 아님)"만 남긴다.
-#   문서 허브 변수는 로그인(identity) 배포가 같은 DEV_LAMBDA_RELEASE_ENABLED를 쓰더라도 이 제품만 따로 끄고 켤 수 있게 한다.
+# - dev push마다 시작한다(paths 필터 없음). 이유: 공용 ZIP에는 identity·shared-ai 등 다른 모듈의 코드도 들어가므로,
+#   문서 허브 경로만 보면 실제 배포 입력이 바뀌었는데도 배포가 빠진다. 승인 대기 중 문서만 병합된 뒤에는 superseded로 끝난다.
+#   그래서 켜면 dev push마다 시험·빌드·환경 승인 요청이 생긴다(런북에 명시).
+# - 기본 꺼짐: 저장소 변수 DEV_LAMBDA_RELEASE_ENABLED와 DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED가 둘 다 정확히 'true'일 때만
+#   시험·빌드·배포 작업이 돈다. 꺼져 있으면 AWS·OIDC·승인 요청 없이 요약에 "배포 안 함(스위치 꺼짐, 배포 성공 아님)"만 남긴다.
 # - 공용 배포 본체: ranikun-labs/platform-infra 고정 커밋 f3c043a3f8197b699bd0b89b198c5e2096ffd171 (docs/dev-lambda-release.md 12절).
 #   이 커밋은 document-hub를 지원한다(scripts/dev-lambda-release/lib.sh). 다른 커밋으로 바꾸려면 그 커밋의 문서를 다시 읽는다.
+# - 릴리스 역할 ARN은 환경 dev-lambda-document-hub의 환경 변수다(저장소 변수 아님, identity와 분리). 호출자는 그 값을 읽지 않는다.
 # - secrets 전달 없음(secrets: inherit 없음). id-token: write는 배포 호출 작업에만 준다.
-# - 문서 허브는 공개 확인 주소가 없어 성공 배포도 deployed_unverified(실패)로 끝난다. 의도된 동작이다(12.3절). 배포 성공은 deployed 또는 already_deployed뿐이다.
+# - 문서 허브는 공개 확인 주소가 없어 성공 배포도 deployed_unverified(실패)로 끝난다. 의도된 동작이다(12.3절).
 # - 되돌리기는 사람이 실행하는 dev-document-hub-rollback.yml이 맡는다.
 
 on:
   push:
     branches:
       - dev
-    paths:
-      - 'platform-core/document-hub/**'
-      - 'platform-core/app/**'
-      - 'platform-core/foundation-*/**'
-      - 'platform-core/build.gradle.kts'
-      - 'platform-core/settings.gradle.kts'
-      - 'gradle/**'
-      - 'gradlew'
-      - 'gradlew.bat'
-      - 'scripts/deploy/dev-document-hub-classify.sh'
-      - '.github/workflows/dev-document-hub-release.yml'
-      - '.github/workflows/dev-document-hub-rollback.yml'
-      - 'scripts/test-dev-document-hub-release-contract.py'
 
 permissions: {}
 
@@ -60,7 +49,7 @@ jobs:
           fi
 
   test:
-    name: Tests for the document hub (Lambda and unit)
+    name: Tests for the document hub (Lambda, unit, module, Testcontainers)
     needs: switch
     if: ${{ needs.switch.outputs.enabled == 'true' }}
     runs-on: ubuntu-latest
@@ -80,11 +69,21 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Configure Testcontainers API version (same as dev-ecs-release-pr-ci)
+        run: |
+          set -euo pipefail
+          mkdir -p platform-core/document-hub/src/test/resources platform-core/app/src/test/resources
+          printf 'api.version=1.44\n' > platform-core/document-hub/src/test/resources/docker-java.properties
+          printf 'api.version=1.44\n' > platform-core/app/src/test/resources/docker-java.properties
+
       - name: Lambda test task (same as document-hub-lambda-unit runbook)
         run: ./gradlew -p platform-core :app:lambdaTestTask --no-daemon --stacktrace --console=plain
 
       - name: Document hub unit tests
         run: ./gradlew -p platform-core :app:test --tests '*ExecutionUnit*' --tests '*DocumentHub*' --no-daemon --stacktrace --console=plain
+
+      - name: Document hub module tests (Docker is available on the hosted runner)
+        run: ./gradlew -p platform-core :document-hub:test --no-daemon --stacktrace --console=plain
 
   build:
     name: Build the zip once and check it reproduces
@@ -172,6 +171,7 @@ jobs:
     permissions:
       contents: read
     env:
+      SWITCH_RESULT: ${{ needs.switch.result }}
       ENABLED: ${{ needs.switch.outputs.enabled }}
       TEST_RESULT: ${{ needs.test.result }}
       BUILD_RESULT: ${{ needs.build.result }}
@@ -187,6 +187,10 @@ jobs:
         run: |
           set -uo pipefail
           summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+          if [[ "$SWITCH_RESULT" != "success" ]]; then
+            echo "### 문서 허브 DEV 배포: 스위치 확인 실패(배포하지 않음)" >> "$summary"
+            exit 1
+          fi
           if [[ "$ENABLED" != "true" ]]; then
             echo "### 문서 허브 DEV 배포: 배포 안 함(스위치 꺼짐, 배포 성공 아님)" >> "$summary"
             exit 0
@@ -196,7 +200,9 @@ jobs:
             exit 1
           fi
           label="$(bash scripts/deploy/dev-document-hub-classify.sh "$RELEASE_RESULT" "$DEPLOY_STATE")"
-          echo "### 문서 허브 DEV 배포: $label (작업 결과 $RELEASE_RESULT, 상태 ${DEPLOY_STATE:-없음})" >> "$summary"
+          note=""
+          if [[ -z "$DEPLOY_STATE" && "$label" == "FAILED" ]]; then note=" (쓰기 여부 확인 필요: 상태 없음)"; fi
+          echo "### 문서 허브 DEV 배포: $label (작업 결과 $RELEASE_RESULT, 상태 ${DEPLOY_STATE:-없음})$note" >> "$summary"
           case "$label" in
             SUCCESS|SKIPPED) exit 0 ;;
             *) exit 1 ;;
