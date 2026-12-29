@@ -1,0 +1,203 @@
+name: DEV document hub release (caller)
+
+# RPL-633: 문서 허브 Lambda(dev-platform-document-hub)를 dev push에서 배포하는 호출 워크플로.
+# - 문서 허브 관련 경로가 바뀐 dev push에서만 시작한다. 시험 → ZIP 한 번 빌드 → 재빌드 해시 비교 → 아티팩트 → 공용 배포 호출.
+# - 기본 꺼짐: 저장소 변수 DEV_LAMBDA_RELEASE_ENABLED와 DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED가 둘 다 정확히 'true'일 때만 배포 작업이 돈다.
+#   꺼져 있으면 AWS·OIDC·승인 요청 없이 요약에 "배포 안 함(스위치 꺼짐, 배포 성공 아님)"만 남긴다.
+#   문서 허브 변수는 로그인(identity) 배포가 같은 DEV_LAMBDA_RELEASE_ENABLED를 쓰더라도 이 제품만 따로 끄고 켤 수 있게 한다.
+# - 공용 배포 본체: ranikun-labs/platform-infra 고정 커밋 f3c043a3f8197b699bd0b89b198c5e2096ffd171 (docs/dev-lambda-release.md 12절).
+#   이 커밋은 document-hub를 지원한다(scripts/dev-lambda-release/lib.sh). 다른 커밋으로 바꾸려면 그 커밋의 문서를 다시 읽는다.
+# - secrets 전달 없음(secrets: inherit 없음). id-token: write는 배포 호출 작업에만 준다.
+# - 문서 허브는 공개 확인 주소가 없어 성공 배포도 deployed_unverified(실패)로 끝난다. 의도된 동작이다(12.3절). 배포 성공은 deployed 또는 already_deployed뿐이다.
+# - 되돌리기는 사람이 실행하는 dev-document-hub-rollback.yml이 맡는다.
+
+on:
+  push:
+    branches:
+      - dev
+    paths:
+      - 'platform-core/document-hub/**'
+      - 'platform-core/app/**'
+      - 'platform-core/foundation-*/**'
+      - 'platform-core/build.gradle.kts'
+      - 'platform-core/settings.gradle.kts'
+      - 'gradle/**'
+      - 'gradlew'
+      - 'gradlew.bat'
+      - 'scripts/deploy/dev-document-hub-classify.sh'
+      - '.github/workflows/dev-document-hub-release.yml'
+      - '.github/workflows/dev-document-hub-rollback.yml'
+      - 'scripts/test-dev-document-hub-release-contract.py'
+
+permissions: {}
+
+# 공용 워크플로와 같은 그룹 이름을 쓰지 않는다(호출자와 호출 대상이 같은 그룹이면 서로 기다릴 수 있다). 취소하지 않는다.
+concurrency:
+  group: caller-dev-document-hub-release
+  cancel-in-progress: false
+
+jobs:
+  switch:
+    name: Switch (repository variables only, no AWS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      enabled: ${{ steps.switch.outputs.enabled }}
+    steps:
+      - name: Read the two switches (values are not printed)
+        id: switch
+        env:
+          SHARED_SWITCH: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED }}
+          HUB_SWITCH: ${{ vars.DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED }}
+        run: |
+          set -euo pipefail
+          if [[ "$SHARED_SWITCH" == "true" && "$HUB_SWITCH" == "true" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    name: Tests for the document hub (Lambda and unit)
+    needs: switch
+    if: ${{ needs.switch.outputs.enabled == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the exact commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Java 21
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Lambda test task (same as document-hub-lambda-unit runbook)
+        run: ./gradlew -p platform-core :app:lambdaTestTask --no-daemon --stacktrace --console=plain
+
+      - name: Document hub unit tests
+        run: ./gradlew -p platform-core :app:test --tests '*ExecutionUnit*' --tests '*DocumentHub*' --no-daemon --stacktrace --console=plain
+
+  build:
+    name: Build the zip once and check it reproduces
+    needs: [switch, test]
+    if: ${{ needs.switch.outputs.enabled == 'true' && needs.test.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      artifact_sha256: ${{ steps.build.outputs.artifact_sha256 }}
+    steps:
+      - name: Check out the exact commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Java 21
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build the zip, rebuild it, and require the same SHA-256
+        id: build
+        run: |
+          set -euo pipefail
+          find_zip() {
+            local found
+            found="$(find platform-core/app/build -type f -path '*/distributions/*' -name '*.zip')"
+            [[ -n "$found" && "$(printf '%s\n' "$found" | wc -l)" == "1" ]] || { echo "FAIL: expected exactly one lambda zip" >&2; exit 1; }
+            printf '%s' "$found"
+          }
+          ./gradlew -p platform-core :app:lambdaZip --no-daemon --console=plain
+          first="$(find_zip)"
+          first_sha="$(sha256sum "$first" | cut -d' ' -f1)"
+          out="$RUNNER_TEMP/lambda-out"
+          mkdir -p "$out"
+          cp "$first" "$out/dev-lambda-document-hub.zip"
+          # Second build of the same input. The zip task is rebuilt (--rerun); the outputs must be byte-identical.
+          ./gradlew -p platform-core :app:lambdaZip --rerun --no-daemon --console=plain
+          second_sha="$(sha256sum "$(find_zip)" | cut -d' ' -f1)"
+          [[ "$first_sha" == "$second_sha" ]] || { echo "FAIL: zip is not reproducible (two builds differ)" >&2; exit 1; }
+          [[ "$first_sha" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: bad sha256" >&2; exit 1; }
+          echo "artifact_sha256=$first_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the zip (same run only, one file)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dev-lambda-document-hub
+          path: ${{ runner.temp }}/lambda-out/dev-lambda-document-hub.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: DEV release document-hub (shared workflow, pinned)
+    needs: [switch, build]
+    if: ${{ needs.switch.outputs.enabled == 'true' && needs.build.result == 'success' }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@f3c043a3f8197b699bd0b89b198c5e2096ffd171
+    with:
+      product: document-hub
+      mode: release
+      test_sha: ${{ github.sha }}
+      artifact_name: dev-lambda-document-hub
+      artifact_sha256: ${{ needs.build.outputs.artifact_sha256 }}
+      # 문서 허브에는 데이터베이스 마이그레이션이 없다. 이 입력은 비워야 한다(lib.sh PRODUCT_HAS_DB=no).
+      migration_path_regex: ''
+      db_applied_sha: ''
+      db_applied_sha_ssm_parameter: ''
+      # 저장 형식(DynamoDB 항목 모양)은 경로로 알 수 없어 보수적으로 true. 실패해도 자동 되돌리기를 끈다(사람이 확인).
+      db_or_format_change: 'true'
+      release_confirm_config_diff: 'false'
+
+  summary:
+    name: DEV document hub release summary
+    needs: [switch, test, build, release]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      ENABLED: ${{ needs.switch.outputs.enabled }}
+      TEST_RESULT: ${{ needs.test.result }}
+      BUILD_RESULT: ${{ needs.build.result }}
+      RELEASE_RESULT: ${{ needs.release.result }}
+      DEPLOY_STATE: ${{ needs.release.outputs.deploy_state }}
+    steps:
+      - name: Check out the classifier (this commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Write the outcome (off is neither success nor failure)
+        run: |
+          set -uo pipefail
+          summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+          if [[ "$ENABLED" != "true" ]]; then
+            echo "### 문서 허브 DEV 배포: 배포 안 함(스위치 꺼짐, 배포 성공 아님)" >> "$summary"
+            exit 0
+          fi
+          if [[ "$TEST_RESULT" != "success" || "$BUILD_RESULT" != "success" ]]; then
+            echo "### 문서 허브 DEV 배포: 실패(시험 또는 빌드 실패, 배포하지 않음)" >> "$summary"
+            exit 1
+          fi
+          label="$(bash scripts/deploy/dev-document-hub-classify.sh "$RELEASE_RESULT" "$DEPLOY_STATE")"
+          echo "### 문서 허브 DEV 배포: $label (작업 결과 $RELEASE_RESULT, 상태 ${DEPLOY_STATE:-없음})" >> "$summary"
+          case "$label" in
+            SUCCESS|SKIPPED) exit 0 ;;
+            *) exit 1 ;;
+          esac

@@ -1,0 +1,146 @@
+name: DEV document hub rollback (manual)
+
+# RPL-633: 사람이 직접 실행하는 문서 허브 DEV 되돌리기. push로는 돌지 않는다.
+# - 실행: Actions에서 이 workflow를 dev 브랜치로 Run workflow. 되돌릴 게시 버전 번호와 사유를 적는다.
+# - 두 별칭 web과 mcp를 같은 게시 버전으로 옮긴다. 코드는 바꾸지 않는다. 시작 버전이 다르면 공용 도구가 멈춘다.
+# - 되돌리는 것이 DB가 없는 문서 허브의 저장 형식과 맞는지는 실행하는 사람이 먼저 확인한다(12.10절, docs/dev-lambda-release.md 4절).
+# - 공용 워크플로 고정 커밋: f3c043a3f8197b699bd0b89b198c5e2096ffd171 (배포 호출자와 같은 값).
+# - 기본 꺼짐: 스위치 두 개가 모두 'true'가 아니면 되돌리기 작업이 돌지 않고 요약에 "되돌리지 않음(스위치 꺼짐)"만 남긴다.
+# - 환경 dev-lambda-document-hub의 필수 검토자 승인을 거친다(공용 워크플로가 environment를 건다).
+# - secrets 전달 없음. id-token: write는 되돌리기 호출 작업에만 준다.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rollback_version:
+        description: 되돌릴 게시 버전 번호(숫자만, $LATEST 불가). 두 별칭이 이 버전으로 옮겨진다
+        type: string
+        required: true
+      reason:
+        description: 되돌리는 사유(한 줄, 200바이트 이하)
+        type: string
+        required: true
+      confirm_config_diff:
+        description: 대상 버전과 현재 설정이 다를 때 사람이 확인했는지(true면 확인 표시)
+        type: choice
+        required: true
+        default: 'false'
+        options:
+          - 'false'
+          - 'true'
+
+permissions: {}
+
+# 배포 호출자와 같은 그룹을 써서 배포와 되돌리기가 서로 겹치지 않게 한다. 취소하지 않는다.
+concurrency:
+  group: caller-dev-document-hub-release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate rollback inputs (no AWS)
+    if: ${{ github.repository == 'ranikun-labs/platform-services' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      rollback_version: ${{ steps.check.outputs.rollback_version }}
+    steps:
+      - name: Check the input format (env only, no expression in the script)
+        id: check
+        env:
+          ROLLBACK_VERSION: ${{ inputs.rollback_version }}
+          REASON: ${{ inputs.reason }}
+          CONFIRM: ${{ inputs.confirm_config_diff }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C  # 길이는 바이트 기준(200바이트 이하)
+          [[ "$ROLLBACK_VERSION" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "rollback_version은 1 이상의 숫자 버전이어야 한다(\$LATEST 불가)" >&2; exit 1; }
+          [[ "$REASON" =~ ^[^[:cntrl:]]{1,200}$ ]] && [[ -n "${REASON//[[:space:]]/}" ]] || { echo "reason은 한 줄, 1~200바이트여야 한다" >&2; exit 1; }
+          case "$CONFIRM" in
+            true|false) ;;
+            *) echo "confirm_config_diff는 true 또는 false여야 한다" >&2; exit 1 ;;
+          esac
+          echo "rollback_version=$ROLLBACK_VERSION" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 문서 허브 DEV 되돌리기 요청"
+            printf -- '- 되돌릴 버전: %s\n' "$ROLLBACK_VERSION"
+            printf -- '- 사유: %s\n' "$REASON"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  switch:
+    name: Switch (repository variables only, no AWS)
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      enabled: ${{ steps.switch.outputs.enabled }}
+    steps:
+      - name: Read the two switches (values are not printed)
+        id: switch
+        env:
+          SHARED_SWITCH: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED }}
+          HUB_SWITCH: ${{ vars.DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED }}
+        run: |
+          set -euo pipefail
+          if [[ "$SHARED_SWITCH" == "true" && "$HUB_SWITCH" == "true" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  rollback:
+    name: DEV rollback document-hub (shared workflow, pinned)
+    needs: [validate, switch]
+    if: ${{ needs.switch.outputs.enabled == 'true' && needs.validate.result == 'success' }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@f3c043a3f8197b699bd0b89b198c5e2096ffd171
+    with:
+      product: document-hub
+      mode: rollback
+      rollback_version: ${{ needs.validate.outputs.rollback_version }}
+      rollback_confirm_config_diff: ${{ inputs.confirm_config_diff }}
+
+  summary:
+    name: DEV document hub rollback summary
+    needs: [validate, switch, rollback]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      ENABLED: ${{ needs.switch.outputs.enabled }}
+      VALIDATE_RESULT: ${{ needs.validate.result }}
+      ROLLBACK_RESULT: ${{ needs.rollback.result }}
+      ROLLBACK_STATE: ${{ needs.rollback.outputs.deploy_state }}
+    steps:
+      - name: Check out the classifier (this commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Write the outcome
+        run: |
+          set -uo pipefail
+          summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+          if [[ "$VALIDATE_RESULT" != "success" ]]; then
+            echo "### 문서 허브 DEV 되돌리기: 입력 오류(되돌리지 않음)" >> "$summary"
+            exit 1
+          fi
+          if [[ "$ENABLED" != "true" ]]; then
+            echo "### 문서 허브 DEV 되돌리기: 되돌리지 않음(스위치 꺼짐)" >> "$summary"
+            exit 0
+          fi
+          label="$(bash scripts/deploy/dev-document-hub-classify.sh "$ROLLBACK_RESULT" "$ROLLBACK_STATE")"
+          echo "### 문서 허브 DEV 되돌리기: $label (작업 결과 $ROLLBACK_RESULT, 상태 ${ROLLBACK_STATE:-없음})" >> "$summary"
+          case "$label" in
+            SUCCESS|SKIPPED) exit 0 ;;
+            *) exit 1 ;;
+          esac
