@@ -19,7 +19,7 @@ ROLLBACK = ROOT / ".github/workflows/dev-document-hub-rollback.yml"
 CLASSIFY = ROOT / "scripts/deploy/dev-document-hub-classify.sh"
 SHARED = "ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@"
 # Pinned to the platform-infra dev commit that supports document-hub (lib.sh). Changing it means re-reading the doc.
-PINNED = "f3c043a3f8197b699bd0b89b198c5e2096ffd171"
+PINNED = "d1f7deaba2417686d6562c5b3f979a6a4f0af19e"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 
 
