@@ -6,7 +6,8 @@
 - 기한: 탈퇴 시각 + DEADLINE_HOURS(기본 120시간). 기한이 120시간보다 길거나, 시작 뒤 매일 1회 실행 3번이
   기한 안에 들어가지 않는 설정이면 실행을 거부하고 CONFIG_REJECTED 지표를 낸다.
 - 기한이 지난 계정도 건너뛰지 않고 계속 지우되, DEADLINE_EXCEEDED로 따로 센다.
-- 한 번 실행에서 처리하는 계정 수는 DEV_AI_HUB_ERASE_BATCH_SIZE(기본 10, 1~10)로 제한하고, 남은 계정은 BACKLOG로 센다.
+- 한 번 실행에서 지우기를 끝내는 계정 수는 DEV_AI_HUB_ERASE_BATCH_SIZE(기본 10, 1~10)로 제한하고, 남은 계정은 BACKLOG로 센다.
+  이미 끝난 계정과 실패한 계정은 이 수에 넣지 않는다. 그런 계정이 많아도 다른 계정은 계속 지운다.
   남은 실행 시간이 계정 하나를 끝낼 만큼 없으면 새 계정을 시작하지 않는다.
 
 쓰기는 DEV_AI_WITHDRAWAL_HUB_ERASE_MODE 값이 정확히 EXECUTE_V1일 때만 한다. 그 밖의 값, 없는 값, 이벤트 입력은
@@ -15,6 +16,8 @@
 
 계정마다 (1) 상태 표 강한 일관 읽기 (2) WITHDRAWN 조건 확인과 닫힘 표시(CLOSED)를 한 거래로 (3) 행 삭제 (4) 0건 재확인.
 실패한 계정은 그 계정만 실패로 세고 다음 계정으로 넘어간다. 다시 실행하면 상태 표에서 다시 읽으므로 이어서 처리된다.
+실패가 이어져도 스스로 멈추지 않고 0건이 될 때까지 매일 계속한다.
+상태가 맞지 않거나 모르는 종류의 행이 있는 계정은 지우지 않는다. 매일 다시 확인하고 실패로 센다. 기한이 지났으면 기한 초과로도 센다.
 
 로그와 지표에는 계정 번호, 문서 제목, 본문을 쓰지 않는다. 개수만 남긴다.
 Lambda 진입점은 handler(event, context)다. event는 읽지도 기록하지도 않는다.
@@ -37,7 +40,7 @@ START_ENV, DEADLINE_ENV, CAP_ENV = "DEV_AI_HUB_ERASE_START_HOURS", "DEV_AI_HUB_E
 DEFAULT_START_HOURS, DEFAULT_DEADLINE_HOURS, DEFAULT_CAP = 24, 120, 10
 MAX_DEADLINE_HOURS = 120  # 계약 §10: 기한은 120시간을 넘을 수 없다
 DAILY_RUNS_NEEDED = 3  # 시작, 시작+24시간, 시작+48시간 세 번이 기한 안에 들어가야 한다
-MAX_CAP = 10  # 한 번 실행의 계정 수. 운영 설정은 1~10만 허용한다
+MAX_CAP = 10  # 한 번 실행에서 지우기를 끝내는 계정 수. 운영 설정은 1~10만 허용한다
 NEAR_SECONDS = erase.DAY  # 기한까지 24시간 이하 남으면 기한 임박
 ACCOUNT_RESERVE_MS = 120000  # 계정 하나를 끝내는 데 남겨 둘 시간(보수적 상한)
 HOUR = 3600
@@ -114,7 +117,7 @@ def read_state(target, account, withdrawn_at):
 
 
 def erase_one(target, account, withdrawn_at, execute):
-    """계정 하나. 반환: DONE, WOULD_ERASE, SKIPPED, UNREADABLE, FAILED. 계정 번호는 돌려주지 않는다."""
+    """계정 하나. 반환: DONE(이번에 지움), ALREADY_DONE, WOULD_ERASE, SKIPPED(상태 불일치), UNREADABLE, FAILED. 계정 번호는 돌려주지 않는다."""
     status = read_state(target, account, withdrawn_at)
     if status is None:
         return "SKIPPED"
@@ -122,10 +125,10 @@ def erase_one(target, account, withdrawn_at, execute):
     if found.unknown:
         return "UNREADABLE"
     finished = found.usage_status == "CLOSED" and not found.rows
-    if not execute:
-        return "DONE" if finished else "WOULD_ERASE"
     if finished:
-        return "DONE"  # 이미 끝난 계정도 아래 0건 확인을 다시 한다
+        return "ALREADY_DONE"  # 닫힘 표시와 0건을 방금 다시 확인했다
+    if not execute:
+        return "WOULD_ERASE"
     # 닫힘 표시 쓰기와 상태 조건 확인은 기존 도구의 한 거래다(status_guard는 ConditionCheck만 쓴다).
     # 닫힘 표시가 이미 있으면 상태 조건만 확인하는 거래를 따로 낸다.
     if found.usage_status == "CLOSED":
@@ -179,34 +182,32 @@ def run(client, status_table, hub_table, config, execute, now=None, remaining_ms
     counts["unreadable"] = broken
     order, unreadable = due_accounts(accounts, now)
     counts["unreadable"] += unreadable
+    counts["failed"] = counts["unreadable"]  # 확인하지 못해 지우지 않는 계정은 실패다
     target = erase_target(client, status_table, hub_table)
     start, deadline = config["start"], config["deadline"]
     pending = [(w, a) for w, a in order if now - w >= start]
     counts["not_due"] = len(order) - len(pending)
-    done_now, attempted, index = set(), 0, 0
+    done_now, used, index = set(), 0, 0
     counts["result"] = "COMPLETE"
     for index, (withdrawn_at, account) in enumerate(pending):
-        if attempted >= config["cap"]:
+        if used >= config["cap"]:
             counts["result"] = "CAP_REACHED"
             break
         if remaining_ms is not None and remaining_ms() < ACCOUNT_RESERVE_MS:
             counts["result"] = "TIME_SHORT"
             break
-        attempted += 1
         counts["attempts"] += 1
         try:
             outcome = erase_one(target, account, withdrawn_at, execute)
         except Exception:  # 예외 원문은 남기지 않는다. 이 계정만 실패로 세고 다음 계정으로 간다.
             outcome = "FAILED"
-        if outcome == "DONE":
+        used += outcome in ("DONE", "WOULD_ERASE")
+        if outcome in ("DONE", "ALREADY_DONE"):
             done_now.add(account)
             counts["completed"] += 1
-        elif outcome == "WOULD_ERASE":
-            pass  # 점검만 했다. 아직 끝나지 않았다.
-        elif outcome == "FAILED":
+        elif outcome != "WOULD_ERASE":  # 점검만 한 계정은 아직 끝나지 않았을 뿐 실패가 아니다
             counts["failed"] += 1
-        elif outcome == "UNREADABLE":
-            counts["unreadable"] += 1
+            counts["unreadable"] += outcome == "UNREADABLE"
     else:
         index = len(pending)
     # 이번에 끝내지 못한 계정: 실패·확인 불가 계정과 처리하지 못하고 남은 계정(밀림).
@@ -249,6 +250,11 @@ def publish_rejected(timestamp_ms):
     print(json.dumps(body, sort_keys=True))
 
 
+def is_clean(counts):
+    return counts["result"] in SUCCESS_RESULTS and not counts["failed"] and not counts["deadline_exceeded"] \
+        and not counts["unreadable"]
+
+
 def remaining_of(context):
     return None if context is None else (lambda: context.get_remaining_time_in_millis())
 
@@ -285,10 +291,8 @@ def handler(event, context, client=None, ssm=None, local=None):
     except Exception:
         say(result="CHECK_FAILED")
         raise RuntimeError("CHECK_FAILED") from None
-    clean = counts["result"] in SUCCESS_RESULTS and not counts["failed"] and not counts["deadline_exceeded"] \
-        and not counts["unreadable"]
     publish(counts, int(time.time() * 1000), heartbeat=True)
-    if not clean:
+    if not is_clean(counts):
         raise RuntimeError("WITHDRAWAL_HUB_ERASE_NEEDS_ATTENTION")
     return {key: counts[key] for key in COUNT_KEYS + ("result", "mode")}
 
@@ -306,7 +310,7 @@ def main(argv=None):
         say(result="CHECK_FAILED")
         return 11
     publish(counts, int(time.time() * 1000), heartbeat=counts["result"] in SUCCESS_RESULTS)
-    return 0 if counts["result"] in SUCCESS_RESULTS else 11
+    return 0 if is_clean(counts) else 11
 
 
 if __name__ == "__main__":
