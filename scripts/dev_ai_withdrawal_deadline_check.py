@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""탈퇴 계정의 문서 삭제 기한(7일) 매일 확인 도구 (RPL-633). 읽기만 한다. 사용법: docs/runbooks/dev-ai-account-erasure.md §9
+"""탈퇴 계정의 문서 삭제 기한(120시간) 매일 확인 도구 (RPL-633). 읽기만 한다. 사용법: docs/runbooks/dev-ai-account-erasure.md §9
 
 계정 상태 표를 끝까지 읽어 WITHDRAWN 계정을 찾고, 각 계정의 문서 허브 자료를 강한 일관 읽기로 확인해 분류한다.
 - DONE: 닫힘 표시(사용량 CLOSED)가 있고 남은 자료 0건
 - PENDING: 닫힘 표시가 없거나 자료가 남았고 기한 전. 기한까지 하루 이하면 due_soon에도 든다
-- OVERDUE: 닫힘 표시가 없거나 자료가 남았고 기한이 지났다. now >= withdrawnAt + 7일이면 넘긴 것이다
+- OVERDUE: 닫힘 표시가 없거나 자료가 남았고 기한이 지났다. now >= withdrawnAt + 5일(120시간)이면 넘긴 것이다
 - UNREADABLE: 확인하지 못했다(시각 없음·읽을 수 없음·미래로 크게 찍힘, 모르는 행, 상태 값이 이상함, 조회 실패, 시간 부족).
   0건으로 세지 않는다.
 닫힘 표시가 없는 계정은 not_closed로 따로 센다. 닫힘 표시와 상태 행은 91일 뒤 정리(W6)에서 한 거래로 함께 지워지므로,
@@ -42,8 +42,10 @@ PROD_HUB_TABLE = erase.DOCUMENT_HUB_TABLE
 TRUSTED_STATUS_PARAMETER = erase.SSM_PREFIX + "account-status-table"
 # 시험용 로컬 이름(erasure 도구의 LOCAL_* 상수). 클라이언트를 주입한 실행에서만 허용한다.
 LOCAL_STATUS_TABLE, LOCAL_HUB_TABLE = erase.LOCAL_TABLES["status"], erase.LOCAL_DOCUMENT_HUB
-# 문서 삭제 기한. 문서 허브 계약 §10.0·§10.2의 7일이며 법률 확인 전 잠정값이다.
-DEADLINE_SECONDS = 7 * erase.DAY
+# 문서 삭제 기한: DEV_AI_HUB_ERASE_DEADLINE_HOURS(기본 120시간, 120 초과와 잘못된 값은 거부). 문서 허브 전용이다.
+DEADLINE_ENV = "DEV_AI_HUB_ERASE_DEADLINE_HOURS"
+DEFAULT_DEADLINE_HOURS, MAX_DEADLINE_HOURS = 120, 120
+DEADLINE_SECONDS = DEFAULT_DEADLINE_HOURS * 3600
 SOON_SECONDS = erase.DAY
 # withdrawnAt은 epoch 초다(erase.parse_status와 같다). 이보다 미래로 크게 찍힌 값은 읽을 수 없는 값으로 본다.
 CLOCK_SKEW_SECONDS = 3600
@@ -171,7 +173,7 @@ def scan_status(client, table):
         arguments["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
-def check_account(client, hub, account, withdrawn_at, now):
+def check_account(client, hub, account, withdrawn_at, now, deadline_seconds=DEADLINE_SECONDS):
     """계정 하나를 분류한다. 반환: (상태, 하루 안 기한인지, 닫힘 표시가 없는지). 계정 번호와 행 내용은 돌려주지 않는다."""
     if withdrawn_at is None or withdrawn_at > now + CLOCK_SKEW_SECONDS:
         return UNREADABLE, False, False
@@ -186,7 +188,7 @@ def check_account(client, hub, account, withdrawn_at, now):
     closed = found.usage_status == "CLOSED"
     if closed and not found.rows:
         return DONE, False, False
-    deadline = withdrawn_at + DEADLINE_SECONDS
+    deadline = withdrawn_at + deadline_seconds
     if now >= deadline:
         return OVERDUE, False, not closed
     return PENDING, deadline - now <= SOON_SECONDS, not closed
@@ -207,7 +209,7 @@ def empty_summary():
     return summary
 
 
-def run_check(client, status_table, hub_table, now=None, remaining_ms=None):
+def run_check(client, status_table, hub_table, now=None, remaining_ms=None, deadline_seconds=DEADLINE_SECONDS):
     """판정 한 번. 건수와 상태만 담은 요약을 돌려준다. remaining_ms는 남은 밀리초를 돌려주는 함수다(없으면 시간 제한 없음)."""
     now = time.time() if now is None else now
     budget = BudgetedClient(client, remaining_ms)
@@ -236,7 +238,7 @@ def run_check(client, status_table, hub_table, now=None, remaining_ms=None):
     result = "COMPLETE"
     for index, (account, withdrawn_at) in enumerate(accounts):
         try:
-            state, soon, not_closed = check_account(budget, hub_table, account, withdrawn_at, now)
+            state, soon, not_closed = check_account(budget, hub_table, account, withdrawn_at, now, deadline_seconds)
         except Budget:
             # 확인하지 못한 계정은 모두 확인 불가로 센다. 일부만 보고 성공으로 끝내지 않는다.
             summary["unreadable"] += len(accounts) - index
@@ -290,13 +292,23 @@ def remaining_of(context):
     return None if context is None else context.get_remaining_time_in_millis
 
 
+def deadline_seconds_of(environ):
+    """문서 허브 삭제 기한(초). 없으면 120시간. 숫자가 아니거나 0 이하이거나 120시간을 넘으면 멈춘다."""
+    raw = environ.get(DEADLINE_ENV, "")
+    if raw == "":
+        return DEFAULT_DEADLINE_HOURS * 3600
+    if not re.fullmatch(r"[0-9]{1,4}", raw) or not 0 < int(raw) <= MAX_DEADLINE_HOURS:
+        raise erase.Stop("DEADLINE_HOURS_INVALID", USAGE)
+    return int(raw) * 3600
+
+
 def run_from_environment(client, local, ssm, remaining_ms=None):
     reject_endpoint_override(os.environ)
     try:
         status, hub = resolve_tables(os.environ, local, BudgetedSsm(ssm, remaining_ms) if ssm is not None else None)
     except Budget:
         return finish(empty_summary(), "TIME_BUDGET_EXCEEDED")
-    return run_check(client, status, hub, remaining_ms=remaining_ms)
+    return run_check(client, status, hub, remaining_ms=remaining_ms, deadline_seconds=deadline_seconds_of(os.environ))
 
 
 class QuietParser(argparse.ArgumentParser):

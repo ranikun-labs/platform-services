@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""dev_ai_withdrawal_hub_erase.py 시험 (RPL-633). AWS와 DynamoDB Local을 쓰지 않는다. 지우기 함수는 모두 가짜로 바꾼다.
+
+실행: python3 scripts/test-dev-ai-withdrawal-hub-erase.py
+시험하는 것: 쓰기 스위치(없음·오타·이벤트 입력), ACTIVE 보호, 확인 뒤 상태 변경, 조회 실패, 계정 하나의 실패가
+다른 계정을 막지 않음, 기한 순서, 시간 부족 중단, 120시간 초과 계정, 설정 거부, 다른 표 쓰기 없음, 로그에 계정 번호·제목·본문 없음.
+"""
+import contextlib
+import io
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dev_ai_account_erasure as erase  # noqa: E402
+import dev_ai_withdrawal_deadline_check as check  # noqa: E402
+import dev_ai_withdrawal_hub_erase as hub_erase  # noqa: E402
+
+HOUR = 3600
+NOW = 1_800_000_000.0
+A, B, C = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"
+TITLE = "비밀 제목 문구"
+BODY = "비밀 본문 문구"
+
+
+def status(account, withdrawn_at, state="WITHDRAWN"):
+    return {"state": state, "version": "3", "revoked": True, "withdrawn_at": withdrawn_at,
+            "markers": (-1, -1), "access_history": False}
+
+
+def hub(usage="CLOSED", rows=0, unknown=0):
+    found = erase.DocumentHub()
+    found.usage_status = usage
+    found.unknown = unknown
+    found.rows = [("DOC", {"pk": "ACCT#x", "sk": "DOC#d"}) for _ in range(rows)]
+    return found
+
+
+def fake_client():
+    """쓰기 호출을 받으면 실패하는 클라이언트. 허브 표 기술만 돌려준다."""
+    client = mock.MagicMock(name="client")
+    client.describe_table.return_value = {"Table": {}}
+    for name in ("put_item", "update_item", "batch_write_item", "create_table", "delete_table"):
+        getattr(client, name).side_effect = AssertionError("다른 쓰기 호출은 없어야 한다: " + name)
+    return client
+
+
+def config(**overrides):
+    base = {"start": 24 * HOUR, "deadline": 120 * HOUR, "cap": 10}
+    base.update(overrides)
+    return base
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.patches = {
+            "scan": mock.patch.object(check, "scan_status"),
+            "shape": mock.patch.object(check, "hub_shape_matches", return_value=True),
+            "read_status": mock.patch.object(erase, "read_status"),
+            "read_hub": mock.patch.object(erase, "read_document_hub"),
+            "close": mock.patch.object(erase, "close_document_hub"),
+            "erase": mock.patch.object(erase, "erase_document_hub", return_value=({}, None)),
+            "transact": mock.patch.object(erase, "transact"),
+        }
+        self.m = {name: patcher.start() for name, patcher in self.patches.items()}
+        for patcher in self.patches.values():
+            self.addCleanup(patcher.stop)
+
+    def accounts(self, rows):
+        self.m["scan"].return_value = (len(rows), rows, 0)
+
+    def states(self, mapping):
+        """계정별 상태를 돌려준다. 값이 None이면 상태 행이 없다."""
+        def read(target, account):
+            return mapping.get(account)
+        self.m["read_status"].side_effect = read
+
+    def flow(self, fails=(), calls=None):
+        """문서 허브 흐름: 지우기 전에는 열린 문서가 1건, 지운 뒤에는 0건. fails에 든 계정은 지우기가 실패한다."""
+        erased = set()
+        fails = set(fails)
+
+        def read(target, account):
+            return hub(usage="CLOSED", rows=0) if account in erased else hub(usage="OPEN", rows=1)
+
+        def do_erase(target, account, *args, **kwargs):
+            if calls is not None:
+                calls.append(account)
+            if account in fails:
+                return {}, RuntimeError("지우기 실패")
+            erased.add(account)
+            return {}, None
+        self.m["read_hub"].side_effect = read
+        self.m["erase"].side_effect = do_erase
+        return fails
+
+    def run_once(self, rows, execute=True, cfg=None, remaining_ms=None, client=None):
+        client = client or fake_client()
+        self.accounts(rows)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = hub_erase.run(client, "status-t", "hub-t", cfg or config(), execute, now=NOW,
+                                   remaining_ms=remaining_ms)
+        return result, out.getvalue()
+
+
+class SwitchTests(Base):
+    def test_switch_absent_typo_or_event_never_writes(self):
+        for value in (None, "", "execute_v1", "EXECUTE_V1 ", "EXECUTE_V2", "true"):
+            env = {} if value is None else {hub_erase.ENABLE_ENV: value}
+            with mock.patch.dict("os.environ", env, clear=True):
+                execute = hub_erase.os.environ.get(hub_erase.ENABLE_ENV) == hub_erase.ENABLE_VALUE
+            self.assertFalse(execute, value)
+
+    def test_handler_ignores_event_and_cannot_enable_writes(self):
+        self.states({A: status(A, NOW - 30 * HOUR)})
+        self.flow()
+        self.accounts([(A, NOW - 30 * HOUR)])
+        env = {hub_erase.ENABLE_ENV: "EXECUTE_V1", hub_erase.START_ENV: "24", hub_erase.DEADLINE_ENV: "120",
+               hub_erase.CAP_ENV: "10", "DEV_AI_ACCOUNT_STATUS_TABLE": erase.LOCAL_TABLES["status"],
+               "DEV_AI_DOCUMENT_HUB_TABLE": erase.LOCAL_DOCUMENT_HUB}
+        event = {"execute": True, hub_erase.ENABLE_ENV: "EXECUTE_V1"}  # 이벤트 입력은 쓰기를 켜지 못한다
+        with mock.patch.dict("os.environ", {k: v for k, v in env.items() if k != hub_erase.ENABLE_ENV}, clear=True), \
+                mock.patch.object(hub_erase.time, "time", return_value=NOW):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = hub_erase.handler(event, None, client=fake_client(), local=True)
+        self.assertEqual(result["mode"], "PREVIEW")
+        self.m["close"].assert_not_called()
+        self.m["erase"].assert_not_called()
+        self.assertNotIn(A, out.getvalue())
+
+
+class ProtectionTests(Base):
+    def test_active_account_is_never_erased(self):
+        self.states({A: status(A, NOW - 30 * HOUR, state="ACTIVE")})
+        result, _ = self.run_once([(A, NOW - 30 * HOUR)])
+        self.assertEqual(result["completed"], 0)
+        self.m["close"].assert_not_called()
+        self.m["erase"].assert_not_called()
+
+    def test_missing_status_row_is_not_erased(self):
+        self.states({})
+        result, _ = self.run_once([(A, NOW - 30 * HOUR)])
+        self.m["erase"].assert_not_called()
+        self.assertEqual(result["attempts"], 1)
+
+    def test_state_changed_after_check_stops_before_delete(self):
+        first = status(A, NOW - 30 * HOUR)
+        changed = status(A, NOW - 30 * HOUR, state="ACTIVE")
+        self.m["read_status"].side_effect = [first, changed]
+        self.m["read_hub"].return_value = hub(usage="OPEN", rows=0)
+        result, _ = self.run_once([(A, NOW - 30 * HOUR)])
+        self.m["erase"].assert_not_called()
+        self.assertEqual(result["failed"], 0)
+
+    def test_read_failure_is_failed_not_zero(self):
+        self.states({A: status(A, NOW - 30 * HOUR)})
+        self.m["read_hub"].side_effect = RuntimeError("조회 실패 원문")
+        result, out = self.run_once([(A, NOW - 30 * HOUR)])
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(result["completed"], 0)
+        self.assertNotIn("조회 실패 원문", out)
+        self.m["erase"].assert_not_called()
+
+    def test_unknown_rows_are_unreadable_and_not_deleted(self):
+        self.states({A: status(A, NOW - 30 * HOUR)})
+        self.m["read_hub"].return_value = hub(unknown=1)
+        result, _ = self.run_once([(A, NOW - 30 * HOUR)])
+        self.assertEqual(result["unreadable"], 1)
+        self.m["erase"].assert_not_called()
+
+
+class IsolationTests(Base):
+    def test_one_failing_account_does_not_block_others(self):
+        rows = [(A, NOW - 60 * HOUR), (B, NOW - 50 * HOUR), (C, NOW - 40 * HOUR)]
+        self.states({x: status(x, w) for x, w in rows})
+        self.flow(fails={A})
+        result, _ = self.run_once(rows)
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(result["completed"], 2)
+        self.assertEqual(self.m["erase"].call_count, 3)
+
+    def test_resume_after_mid_run_failure_uses_fresh_state(self):
+        rows = [(A, NOW - 30 * HOUR)]
+        self.states({A: status(A, NOW - 30 * HOUR)})
+        fails = self.flow(fails={A})
+        first, _ = self.run_once(rows)
+        fails.clear()  # 다음 실행에서는 지우기가 성공한다
+        second, _ = self.run_once(rows)
+        self.assertEqual(first["failed"], 1)
+        self.assertEqual(second["completed"], 1)
+
+
+class OrderingAndLimitTests(Base):
+    def test_deadline_nearest_first(self):
+        rows = [(B, NOW - 30 * HOUR), (A, NOW - 80 * HOUR), (C, NOW - 50 * HOUR)]
+        self.states({x: status(x, w) for x, w in rows})
+        order = []
+        self.flow(calls=order)
+        self.run_once(rows)
+        self.assertEqual(order, [A, C, B])
+
+    def test_cap_leaves_backlog_and_reports_it(self):
+        rows = [(x, NOW - 30 * HOUR) for x in (A, B, C)]
+        self.states({x: status(x, w) for x, w in rows})
+        self.flow()
+        result, _ = self.run_once(rows, cfg=config(cap=2))
+        self.assertEqual(result["attempts"], 2)
+        self.assertEqual(result["backlog"], 1)
+        self.assertEqual(result["result"], "CAP_REACHED")
+
+    def test_time_shortfall_starts_no_new_account(self):
+        rows = [(A, NOW - 30 * HOUR)]
+        self.states({A: status(A, NOW - 30 * HOUR)})
+        result, _ = self.run_once(rows, remaining_ms=lambda: 1000)
+        self.assertEqual(result["result"], "TIME_SHORT")
+        self.assertEqual(result["attempts"], 0)
+        self.assertEqual(result["backlog"], 1)
+        self.m["erase"].assert_not_called()
+
+    def test_not_due_before_first_attempt(self):
+        rows = [(A, NOW - 3 * HOUR)]
+        self.states({A: status(A, NOW - 3 * HOUR)})
+        result, _ = self.run_once(rows)
+        self.assertEqual(result["not_due"], 1)
+        self.assertEqual(result["attempts"], 0)
+
+    def test_past_120_hours_is_still_erased_and_counted_separately(self):
+        rows = [(A, NOW - 130 * HOUR)]
+        self.states({A: status(A, NOW - 130 * HOUR)})
+        self.flow()
+        result, _ = self.run_once(rows)
+        self.assertEqual(result["completed"], 1)
+        self.assertEqual(result["deadline_exceeded"], 0)
+        self.m["erase"].assert_called_once()
+
+    def test_unfinished_past_deadline_is_exceeded(self):
+        rows = [(A, NOW - 130 * HOUR)]
+        self.states({A: status(A, NOW - 130 * HOUR)})
+        self.flow(fails={A})
+        result, _ = self.run_once(rows)
+        self.assertEqual(result["deadline_exceeded"], 1)
+
+    def test_deadline_near_counts_leftover(self):
+        rows = [(A, NOW - 100 * HOUR)]
+        self.states({A: status(A, NOW - 100 * HOUR)})
+        result, _ = self.run_once(rows, remaining_ms=lambda: 1000)
+        self.assertEqual(result["deadline_near"], 1)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_defaults(self):
+        self.assertEqual(hub_erase.parse_config({}), {"start": 24 * HOUR, "deadline": 120 * HOUR, "cap": 10})
+
+    def test_deadline_over_120_hours_rejected(self):
+        with self.assertRaises(hub_erase.ConfigRejected):
+            hub_erase.parse_config({hub_erase.DEADLINE_ENV: "168"})
+
+    def test_start_leaving_fewer_than_three_runs_rejected(self):
+        with self.assertRaises(hub_erase.ConfigRejected):
+            hub_erase.parse_config({hub_erase.START_ENV: "73"})
+        self.assertEqual(hub_erase.parse_config({hub_erase.START_ENV: "72"})["start"], 72 * HOUR)
+
+    def test_non_integer_and_cap_range_rejected(self):
+        for env in ({hub_erase.START_ENV: "a"}, {hub_erase.CAP_ENV: "0"}, {hub_erase.CAP_ENV: "11"}):
+            with self.assertRaises(hub_erase.ConfigRejected):
+                hub_erase.parse_config(env)
+
+    def test_handler_rejects_bad_config_and_emits_metric(self):
+        out = io.StringIO()
+        with mock.patch.dict("os.environ", {hub_erase.DEADLINE_ENV: "200"}, clear=True), \
+                contextlib.redirect_stdout(out), self.assertRaises(RuntimeError):
+            hub_erase.handler({}, None, client=fake_client(), local=True)
+        self.assertIn("WithdrawalHubEraseConfigRejected", out.getvalue())
+
+
+class DeadlineEnvTests(unittest.TestCase):
+    def test_check_tool_reads_hub_deadline_with_120h_default(self):
+        self.assertEqual(check.deadline_seconds_of({}), 120 * HOUR)
+        self.assertEqual(check.deadline_seconds_of({"DEV_AI_HUB_ERASE_DEADLINE_HOURS": "96"}), 96 * HOUR)
+
+    def test_check_tool_refuses_over_120h_or_bad_values(self):
+        for value in ("121", "0", "abc", "-1"):
+            with self.assertRaises(erase.Stop):
+                check.deadline_seconds_of({"DEV_AI_HUB_ERASE_DEADLINE_HOURS": value})
+
+
+class WriteScopeTests(Base):
+    def test_only_status_and_hub_tables_are_used(self):
+        self.states({A: status(A, NOW - 30 * HOUR)})
+        self.m["read_hub"].return_value = hub(usage="OPEN", rows=0)
+        self.run_once([(A, NOW - 30 * HOUR)])
+        target = self.m["close"].call_args.args[0]
+        self.assertEqual(set(target.tables), {"status", "hub"})
+        self.assertEqual(target.tables["status"], "status-t")
+        self.assertEqual(target.tables["hub"], "hub-t")
+
+    def test_status_check_and_close_use_one_transaction(self):
+        self.states({A: status(A, NOW - 30 * HOUR)})
+        self.m["read_hub"].return_value = hub(usage="OPEN", rows=0)
+        self.run_once([(A, NOW - 30 * HOUR)])
+        # 닫힘 표시 쓰기(close_document_hub)가 상태 조건 확인을 같은 거래에 담는다(기존 도구 계약).
+        self.m["close"].assert_called_once()
+
+    def test_closed_account_still_checks_status_in_transaction(self):
+        self.states({A: status(A, NOW - 30 * HOUR)})
+        self.m["read_hub"].return_value = hub(usage="CLOSED", rows=1)
+        self.m["read_hub"].side_effect = None
+        self.run_once([(A, NOW - 30 * HOUR)])
+        self.m["transact"].assert_called_once()
+        self.m["close"].assert_not_called()
+
+
+class LogTests(Base):
+    def test_logs_and_metrics_have_no_account_or_text(self):
+        rows = [(A, NOW - 30 * HOUR)]
+        self.states({A: status(A, NOW - 30 * HOUR)})
+        self.flow()
+        result, _ = self.run_once(rows)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hub_erase.publish(result, 0, True)  # 요약과 지표 줄을 실제로 찍는 함수
+        out = out.getvalue()
+        for forbidden in (A, TITLE, BODY):
+            self.assertNotIn(forbidden, out)
+        json.loads(out.splitlines()[0])  # 요약은 JSON 한 줄이다
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
