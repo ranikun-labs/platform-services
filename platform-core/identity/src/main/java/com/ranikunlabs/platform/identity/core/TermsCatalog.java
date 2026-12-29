@@ -34,6 +34,11 @@ public final class TermsCatalog {
         UNAVAILABLE
     }
 
+    /**
+     * 가입 요청에 고지 버전 필드가 없으면 이 값을 본 것으로 본다(RPL-673). 필드를 모르는 이전 화면은 1.0만 보여 줬다.
+     */
+    public static final String LEGACY_SHOWN_NOTICE_VERSION = "1.0";
+
     public static final TermsCatalog EMPTY = new TermsCatalog(List.of(), "");
 
     private static final ZoneId ZONE = ZoneId.of("Asia/Seoul");
@@ -110,7 +115,20 @@ public final class TermsCatalog {
         return effective.subList(from, effective.size());
     }
 
+    /** 재동의 등 가입이 아닌 경로의 판정. 고지 버전은 보지 않는다. */
     public Check check(boolean ageConfirmed, boolean termsAgreed, String termsVersion, Instant now) {
+        return judge(ageConfirmed, termsAgreed, termsVersion, null, now);
+    }
+
+    /**
+     * 가입 요청의 판정(RPL-673). 약관 버전 검사와 같은 자리에서, 화면이 보여 준 개인정보 고지 버전이 서버 설정과 같은지도 본다.
+     * 불일치는 약관 불일치와 같은 {@link Check#TERMS_CHANGED}다. 호출자는 계정·메일·동의 기록을 만들기 전에 이 결과로 멈춘다.
+     */
+    public Check checkSignup(boolean ageConfirmed, boolean termsAgreed, String termsVersion, String shownNoticeVersion, Instant now) {
+        return judge(ageConfirmed, termsAgreed, termsVersion, Objects.requireNonNull(shownNoticeVersion), now);
+    }
+
+    private Check judge(boolean ageConfirmed, boolean termsAgreed, String termsVersion, String shownNoticeVersion, Instant now) {
         if (!ageConfirmed || !termsAgreed) {
             return Check.CONSENT_REQUIRED;
         }
@@ -118,7 +136,13 @@ public final class TermsCatalog {
         if (current.isEmpty()) {
             return Check.UNAVAILABLE;
         }
-        return current.get().version().equals(termsVersion) ? Check.ACCEPTED : Check.TERMS_CHANGED;
+        if (!current.get().version().equals(termsVersion)) {
+            return Check.TERMS_CHANGED;
+        }
+        if (shownNoticeVersion != null && !shownNoticeVersion.equals(privacyNoticeVersion)) {
+            return Check.TERMS_CHANGED;
+        }
+        return Check.ACCEPTED;
     }
 
     private static IllegalStateException invalid(String message) {
