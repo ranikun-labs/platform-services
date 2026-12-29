@@ -175,6 +175,44 @@ def gateway_only_record_main_case():
         failures.append(f"Gateway-only record must not skip Core, got: {output!r}")
 
 
+PR256_FILES = [
+    ".github/workflows/dev-ecs-release-pr-ci.yml",
+    "docs/runbooks/dev-ai-account-erasure.md",
+    "scripts/dev_ai_account_restore_redelete.py",
+    "scripts/dev_ai_withdrawal_deadline_check.py",
+    "scripts/dev_ai_withdrawal_hub_erase.py",
+    "scripts/dev_ai_withdrawal_package.sh",
+    "scripts/test-dev-ai-account-erasure.py",
+    "scripts/test-dev-ai-account-restore-redelete.py",
+    "scripts/test-dev-ai-withdrawal-deadline-check.py",
+    "scripts/test-dev-ai-withdrawal-hub-erase.py",
+    "scripts/test-dev-ai-withdrawal-package.py",
+]
+PR254_FILES = [
+    ".github/workflows/dev-document-hub-release.yml",
+    ".github/workflows/dev-document-hub-rollback.yml",
+    "docs/runbooks/document-hub-lambda-unit.md",
+    "scripts/deploy/dev-document-hub-classify.sh",
+    "scripts/test-dev-document-hub-release-contract.py",
+]
+
+
+def document_hub_skip_cases():
+    # RPL-647: these files are read only by the Gateway-unrelated pipelines (document hub, dev_ai tools, PR CI).
+    expect("gateway: PR 256 file list skips", push("gateway", PR256_FILES), False)
+    expect("gateway: PR 254 file list skips", push("gateway", PR254_FILES), False)
+    expect("gateway: pr-ci workflow alone skips", push("gateway", [".github/workflows/dev-ecs-release-pr-ci.yml"]), False)
+    expect("gateway: release workflow deploys", push("gateway", [".github/workflows/dev-ecs-release.yml"]), True)
+    expect("gateway: release plan script deploys", push("gateway", ["scripts/dev_release_plan.py"]), True)
+    expect("gateway: e2e script deploys", push("gateway", ["scripts/e2e/gateway_identity_e2e.py"]), True)
+    expect("gateway: unclassified scripts file deploys", push("gateway", ["scripts/new_tool.py"]), True)
+    expect("gateway: gateway-app deploys", push("gateway", ["gateway-app/src/main/kotlin/A.kt"]), True)
+    expect("gateway: PR 256 list plus gateway-app deploys", push("gateway", PR256_FILES + ["gateway-app/A.kt"]), True)
+    expect("gateway: PR 254 list plus unclassified script deploys", push("gateway", PR254_FILES + ["scripts/new_tool.py"]), True)
+    # Core rule is unchanged: Core still forces scripts/ and .github/.
+    expect("core: PR 256 list still deploys core", push("core", PR256_FILES), True)
+
+
 def main():
     # Fail-safe: anything uncertain deploys.
     expect("first push has no baseline", push("gateway", ["docs/a.md"], baseline=None), True)
@@ -285,6 +323,7 @@ def main():
     expect("core: no baseline deploys", push("core", ["docs/a.md"], baseline=None), True)
     expect("core: workflow_dispatch deploys", decide("core", "workflow_dispatch", OLD, NEW, ["docs/a.md"]), True)
 
+    document_hub_skip_cases()
     ancestry_cases()
     revert_cases()
     gateway_only_record_main_case()

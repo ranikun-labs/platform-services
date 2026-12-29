@@ -24,7 +24,7 @@ that service's last recorded deploy is unrelated to it. Each service has a
 live, dormant or woken); a skipped, blocked or superseded run is never a
 baseline. Gateway skips for `platform-core/`, `docs/` and markdown. Core skips
 for `docs/`, `gateway-app/` and markdown outside `platform-core/`. Shared build
-files, `.github/`, `scripts/` and any unknown path always deploy. A manual
+files, `.github/`, `scripts/` and any unknown path always deploy for Gateway, except the document-hub and dev_ai files and `dev-ecs-release-pr-ci.yml` listed in `GATEWAY_NOT_FORCED_*` in `scripts/dev_release_plan.py` (RPL-647). A manual
 rollback outside this workflow leaves no record, so the baseline can stop
 matching the running revision; Gateway has the same limit.
 The skip rule sees only this repository. After Terraform changes a service's baseline task definition (environment,
