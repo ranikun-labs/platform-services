@@ -155,7 +155,7 @@ class ProtectionTests(Base):
         self.m["read_hub"].return_value = hub(usage="OPEN", rows=0)
         result, _ = self.run_once([(A, NOW - 30 * HOUR)])
         self.m["erase"].assert_not_called()
-        self.assertEqual(result["failed"], 0)
+        self.assertEqual((result["failed"], result["completed"]), (1, 0))
 
     def test_read_failure_is_failed_not_zero(self):
         self.states({A: status(A, NOW - 30 * HOUR)})
@@ -193,6 +193,79 @@ class IsolationTests(Base):
         second, _ = self.run_once(rows)
         self.assertEqual(first["failed"], 1)
         self.assertEqual(second["completed"], 1)
+
+
+class StoppedAccountTests(Base):
+    """지우지 않고 멈춘 계정: 매일 확인하고 실패로 센다. 다른 계정은 계속 지운다."""
+
+    def handle(self, rows):
+        """실제 진입점으로 쓰기를 켜고 실행한다. 반환: (예외 이름 또는 None, 지표)."""
+        self.accounts(rows)
+        env = {hub_erase.ENABLE_ENV: hub_erase.ENABLE_VALUE, "DEV_AI_ACCOUNT_STATUS_TABLE": erase.LOCAL_TABLES["status"],
+               "DEV_AI_DOCUMENT_HUB_TABLE": erase.LOCAL_DOCUMENT_HUB}
+        out, stopped = io.StringIO(), None
+        with mock.patch.dict("os.environ", env, clear=True), mock.patch.object(hub_erase.time, "time", return_value=NOW), \
+                contextlib.redirect_stdout(out):
+            try:
+                hub_erase.handler({}, None, client=fake_client(), local=True)
+            except RuntimeError as error:
+                stopped = str(error)
+        self.assertNotIn(A, out.getvalue())
+        return stopped, json.loads(out.getvalue().splitlines()[-1])
+
+    def test_unknown_rows_past_deadline_fail_every_day_while_others_finish(self):
+        rows = [(A, NOW - 130 * HOUR), (B, NOW - 50 * HOUR), (C, NOW - 40 * HOUR)]
+        self.states({x: status(x, w) for x, w in rows})
+        calls = []
+        self.flow(calls=calls)
+        normal = self.m["read_hub"].side_effect
+        self.m["read_hub"].side_effect = lambda target, account: \
+            hub(usage="OPEN", rows=1, unknown=1) if account == A else normal(target, account)
+        for _ in range(3):  # 실패가 이어져도 다음 실행이 같은 확인을 다시 한다
+            stopped, metrics = self.handle(rows)
+            self.assertEqual(stopped, "WITHDRAWAL_HUB_ERASE_NEEDS_ATTENTION")
+            self.assertEqual({name: metrics["WithdrawalHubErase" + name] for name in
+                              ("Failed", "DeadlineExceeded", "Completed", "Unreadable", "Backlog")},
+                             {"Failed": 1, "DeadlineExceeded": 1, "Completed": 2, "Unreadable": 1, "Backlog": 1})
+        self.assertEqual(calls, [B, C], "멈춘 계정은 지우지 않고, 다른 계정은 한 번에 끝난다")
+        self.assertNotIn(A, [call.args[1] for call in self.m["close"].call_args_list])
+
+    def test_status_mismatch_past_deadline_is_failed_and_exceeded(self):
+        rows = [(A, NOW - 130 * HOUR), (B, NOW - 50 * HOUR)]
+        self.states({A: status(A, NOW - 130 * HOUR, state="ACTIVE"), B: status(B, NOW - 50 * HOUR)})
+        calls = []
+        self.flow(calls=calls)
+        stopped, metrics = self.handle(rows)
+        self.assertIsNotNone(stopped)
+        self.assertEqual((metrics["WithdrawalHubEraseFailed"], metrics["WithdrawalHubEraseDeadlineExceeded"],
+                          metrics["WithdrawalHubEraseCompleted"]), (1, 1, 1))
+        self.assertEqual(calls, [B])
+
+    def test_account_without_a_readable_withdrawal_time_is_failed(self):
+        self.states({B: status(B, NOW - 50 * HOUR)})
+        self.flow()
+        stopped, metrics = self.handle([(A, None), (B, NOW - 50 * HOUR)])
+        self.assertIsNotNone(stopped)
+        self.assertEqual((metrics["WithdrawalHubEraseFailed"], metrics["WithdrawalHubEraseCompleted"]), (1, 1))
+
+    def test_finished_and_stopped_accounts_do_not_use_up_the_batch(self):
+        """이미 끝난 계정, 모르는 행이 있는 계정, 지우기에 실패한 계정이 앞에 있어도 뒤의 계정을 지운다."""
+        broken = "44444444-4444-4444-8444-444444444444"
+        rows = [(A, NOW - 90 * HOUR), (B, NOW - 80 * HOUR), (broken, NOW - 70 * HOUR), (C, NOW - 60 * HOUR)]
+        self.states({x: status(x, w) for x, w in rows})
+        self.flow(fails={broken})
+        normal = self.m["read_hub"].side_effect
+        special = {A: hub(usage="CLOSED", rows=0), B: hub(usage="OPEN", unknown=1)}
+        self.m["read_hub"].side_effect = lambda target, account: special.get(account) or normal(target, account)
+        result, _ = self.run_once(rows, cfg=config(cap=1))
+        self.assertEqual((result["completed"], result["failed"], result["backlog"], result["result"]), (2, 2, 2, "COMPLETE"))
+
+    def test_command_line_exit_code_is_a_failure_too(self):
+        counts = {**hub_erase.empty_counts(), "result": "COMPLETE", "failed": 1}
+        with mock.patch.object(hub_erase, "dynamo_client"), mock.patch.object(hub_erase, "ssm_client"), \
+                mock.patch.object(hub_erase, "run_from_environment", return_value=counts), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hub_erase.main([]), 11)
 
 
 class OrderingAndLimitTests(Base):
