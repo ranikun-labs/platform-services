@@ -12,6 +12,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * G5 고정 client 표(계약 §10.2 #116 통합 블록): {@code clientId → {name, scopesCap}}. 값은 코드에 두지 않고 설정 목록으로만 받는다
@@ -23,6 +24,17 @@ import java.util.Set;
 final class DevAiConsentClients {
 
     static final String PREFIX = "platform.identity.dev-ai.consent-clients";
+
+    /** 공식 디렉터리 앱이 client_id로 보내는 자기 주소(RPL-605, 계약 §4.6, 발효 전). OAuth 서버의 고정 등록과 글자까지 같아야 한다. */
+    static final String CLAUDE_OFFICIAL = "https://claude.ai/oauth/mcp-oauth-client-metadata";
+    static final String CHATGPT_OFFICIAL = "https://chatgpt.com/oauth/client.json";
+
+    /**
+     * 요청에 실린 clientId의 형식: 기존 형식이거나 위 두 주소와 정확히 같은 값이다. 다른 주소는 형식에서 거부한다.
+     * 형식을 통과해도 표(설정)에 없으면 거부하므로, 두 주소는 설정에 행을 넣기 전에는 쓰이지 않는다.
+     */
+    static final Pattern CLIENT_ID = Pattern.compile(
+            "[A-Za-z0-9_-]{1,64}|" + Pattern.quote(CLAUDE_OFFICIAL) + "|" + Pattern.quote(CHATGPT_OFFICIAL));
 
     /** 설정 한 줄. */
     record Entry(String clientId, String name, String scopesCap) {

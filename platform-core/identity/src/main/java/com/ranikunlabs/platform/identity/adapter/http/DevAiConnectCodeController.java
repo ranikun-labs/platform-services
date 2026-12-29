@@ -39,7 +39,7 @@ final class DevAiConnectCodeController {
     static final String REQUEST = "/api/v1/auth/dev-ai/consent/email-code/request";
     static final String CONFIRM = "/api/v1/auth/dev-ai/consent/email-code/confirm";
 
-    private static final Pattern CLIENT_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
+    private static final Pattern CLIENT_ID = DevAiConsentClients.CLIENT_ID;
     private static final Pattern OPAQUE = Pattern.compile("^[\\x21-\\x7e]{1,128}$");
     private static final Pattern CODE = Pattern.compile("^[0-9]{6}$");
 

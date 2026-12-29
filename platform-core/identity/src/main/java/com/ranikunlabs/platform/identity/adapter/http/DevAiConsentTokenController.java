@@ -41,7 +41,7 @@ final class DevAiConsentTokenController {
     static final String PATH = "/api/v1/auth/dev-ai/consent/token";
 
     private static final Set<String> REQUEST_FIELDS = Set.of("clientId", "interactionUid", "scope");
-    private static final Pattern CLIENT_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
+    private static final Pattern CLIENT_ID = DevAiConsentClients.CLIENT_ID;
     private static final Pattern OPAQUE = Pattern.compile("^[\\x21-\\x7e]{1,128}$");
 
     private final IdentityBridgeHandoffService handoffService;

@@ -59,7 +59,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "platform.identity.dev-ai.fe-origin=https://devai.example",
         "platform.identity.dev-ai.consent-clients[0].client-id=client-42",
         "platform.identity.dev-ai.consent-clients[0].name=Test App",
-        "platform.identity.dev-ai.consent-clients[0].scopes-cap=read write"
+        "platform.identity.dev-ai.consent-clients[0].scopes-cap=read write",
+        "platform.identity.dev-ai.consent-clients[1].client-id=https://chatgpt.com/oauth/client.json",
+        "platform.identity.dev-ai.consent-clients[1].name=ChatGPT",
+        "platform.identity.dev-ai.consent-clients[1].scopes-cap=read"
 })
 class DevAiConsentTokenControllerTest {
 
@@ -119,6 +122,21 @@ class DevAiConsentTokenControllerTest {
         mvc.perform(issue(BODY).header("Authorization", "Bearer " + TOKEN).header(HttpHeaders.ORIGIN, "null"))
                 .andExpect(status().isForbidden());
         verifyNoInteractions(issuer);
+    }
+
+    /** 공식 앱 주소(RPL-605): 표에 있는 주소만 동의를 받는다. 표에 없는 공식 주소와 비슷한 주소는 400이다. */
+    @Test
+    void anOfficialAddressIsAcceptedOnlyWhenTheTableHasIt() throws Exception {
+        String body = "{\"clientId\":\"%s\",\"interactionUid\":\"interaction-uid-0001\",\"scope\":\"%s\"}";
+        for (String refused : new String[] {"https://claude.ai/oauth/mcp-oauth-client-metadata", "https://chatgpt.com/oauth/client.json/",
+                "http://chatgpt.com/oauth/client.json"}) {
+            mvc.perform(authenticated(body.formatted(refused, "read"))).andExpect(status().isBadRequest());
+        }
+        mvc.perform(authenticated(body.formatted("https://chatgpt.com/oauth/client.json", "read write"))).andExpect(status().isBadRequest());
+        verifyNoInteractions(issuer);
+        mvc.perform(authenticated(body.formatted("https://chatgpt.com/oauth/client.json", "read")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.client.name").value("ChatGPT")).andExpect(jsonPath("$.client.scopes").value("read"));
+        verify(issuer).issue(eq(account), eq("https://chatgpt.com/oauth/client.json"), any(), any(), any());
     }
 
     @Test

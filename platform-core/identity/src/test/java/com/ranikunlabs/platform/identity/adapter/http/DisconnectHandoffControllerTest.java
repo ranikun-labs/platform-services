@@ -112,6 +112,15 @@ class DisconnectHandoffControllerTest {
         assertThat(record.consentedAt()).isZero();
     }
 
+    /** 공식 앱 주소(RPL-605)도 같은 경로로 해제한다. 값은 글자 그대로 저장돼 OAuth 서버의 소비 조건과 맞는다. */
+    @Test
+    void anOfficialAddressIsStoredUnchanged() throws Exception {
+        mvc.perform(authenticated(BODY.replace("client-42", DevAiConsentClients.CHATGPT_OFFICIAL))).andExpect(status().isOk());
+        ArgumentCaptor<HandoffRecord> captor = ArgumentCaptor.forClass(HandoffRecord.class);
+        verify(store).putIfAbsent(captor.capture());
+        assertThat(captor.getValue().clientId()).isEqualTo("https://chatgpt.com/oauth/client.json");
+    }
+
     @Test
     void anAccountIdInTheBodyIsIgnoredBecauseTheBearerTokenDecides() throws Exception {
         UUID other = UUID.randomUUID();
