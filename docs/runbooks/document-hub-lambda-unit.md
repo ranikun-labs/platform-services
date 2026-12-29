@@ -64,10 +64,10 @@
 ## DEV 자동 배포 호출 (RPL-633, 기본 꺼짐)
 
 - 호출 워크플로: `.github/workflows/dev-document-hub-release.yml`. 되돌리기: `.github/workflows/dev-document-hub-rollback.yml`(사람이 수동 실행).
-- **켜면 dev push마다 시험·빌드가 돈다. 배포마다 검토자 승인은 없다.** 경로 필터를 두지 않는다. 공용 ZIP에는 identity·shared-ai 등 다른 모듈도 들어가므로, 문서 경로만 보면 실제 배포 입력이 바뀐 커밋이 빠진다. 승인 대기 중 문서만 병합되면 `superseded`로 끝난다.
+- **켜면 dev push마다 시험·빌드가 돈다. 배포마다 검토자 승인은 없다.** 경로 필터를 두지 않는다. 공용 ZIP에는 identity·shared-ai 등 다른 모듈도 들어가므로, 문서 경로만 보면 실제 배포 입력이 바뀐 커밋이 빠진다. 시험·빌드 중에 더 새 커밋이 병합되면 `superseded`로 끝난다.
 - 공용 배포 본체는 `ranikun-labs/platform-infra`의 `dev-lambda-release.yml`을 커밋 `412c089e18b2f91de3cac9dcca904140fddd0448`에 고정해 부른다. 이 커밋이 `document-hub`를 지원한다(`scripts/dev-lambda-release/lib.sh`). 고정 커밋을 바꾸면 그 커밋의 `docs/dev-lambda-release.md` 12절을 다시 읽는다.
 - 켜기 전에 필요한 것(사람이 만든다. 이 변경은 아무것도 만들지 않았다):
-  1. AWS(DEV 계정): 제품별 릴리스 역할 `dev-lambda-release-document-hub`, 아티팩트 버킷(버저닝 켜짐, 접두사 `dev-lambda/document-hub/`). 신뢰 정책의 `sub`는 `repo:ranikun-labs/platform-services:environment:dev-lambda`, `job_workflow_ref`는 위 고정 커밋으로 맞춘다. 권한과 조건은 platform-infra `docs/dev-lambda-release.md` 8.2절.
+  1. AWS(DEV 계정): 제품별 릴리스 역할 `dev-lambda-release-document-hub`, 아티팩트 버킷(버저닝 켜짐, 접두사 `dev-lambda/document-hub/`). 신뢰 정책의 `sub`는 `repo:ranikun-labs@<소유자 ID>/platform-services@<저장소 ID>:environment:dev-lambda`(숫자 ID는 GitHub 저장소 정보에서 확인해 넣는다), `job_workflow_ref`는 위 고정 커밋으로 맞춘다. 권한과 조건은 platform-infra `docs/dev-lambda-release.md` 8.2절.
   2. GitHub environment `dev-lambda`(공용, 저장소당 1개): 배포 브랜치 `dev`만 허용, 배포마다 검토자 승인 없음. 없으면 보호 규칙 없이 생길 수 있으므로 호출 전에 먼저 만든다. 이미 있으면 보호 규칙을 덮어쓰지 않는다.
   새 AWS 역할과 공용 환경을 적용하기 전에는 이 변경을 병합하지 않는다.
   3. platform-services 저장소 변수: `DEV_LAMBDA_RELEASE_ENABLED`(공용 스위치, 로그인 배포와 공유, 켤 때만 `true`), `DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED`(문서 허브만 켜는 스위치), `DEV_LAMBDA_ARTIFACT_BUCKET`(공유 가능), `DEV_AWS_ACCOUNT_ID`, `AWS_REGION`.
@@ -75,6 +75,7 @@
   5. 동시 실행과 웹 별칭 확인(12.3.1절, 꺼짐): 호출 워크플로는 `caller-dev-document-hub-release` 그룹으로 한 번에 한 실행만 한다(다른 제품 저장소의 같은 함수 변경은 막지 못하며, RevisionId 충돌이 마지막 방어선이다). 웹 확인을 켜려면 Owner가 문서 허브 동시 실행 상한(`reserved_concurrency`, 1 이상)을 정하고, `release-iam`과 `release-boundaries`의 `document_hub_invoke_web_alias`를 함께 `true`로 둔다. 권한은 `web` 별칭 ARN의 `lambda:InvokeFunction` 하나뿐이다. 이 문서 변경은 스위치를 켜지 않는다.
 - 결과 해석: 성공은 `deployed`(새 버전을 별칭에 옮기고 공개 확인 통과)와 `already_deployed`(같은 파일이 이미 배포돼 있고 별칭을 옮기지 않았으며 공개 확인 통과)뿐이다. 문서 허브의 성공 판정은 `web` 별칭의 401 확인(12.3.1절)이다. 통과하면 `deployed`로 끝난다. 확인 권한이나 동시 실행 상한이 없으면(호출 거부, 429 등) 성공 배포도 `deployed_unverified`(실패)로 끝난다. 이 확인은 기본 꺼짐이다. 401 통과는 저장·조회와 mcp를 증명하지 않는다. 요약의 "배포 안 함"은 성공도 실패도 아니다.
 - 상태 없이 실패하면 요약에 "쓰기 여부 확인 필요"가 붙는다. 중간에 멈췄을 수 있으므로 함수와 별칭을 먼저 확인한다.
+- 옛 역할 변수 `DEV_LAMBDA_RELEASER_ROLE_ARN`의 값과 옛 환경은 이 변경으로 지우지 않는다. 되돌리기에 필요할 수 있으므로 남긴다.
 - `already_at_target`(되돌리기 대상이 이미 현재 버전)과 `superseded`(dev에 더 새 커밋이 있어 이 실행은 별칭을 옮기지 않음)는 건너뜀이다. 성공으로 적지 않는다.
 - 되돌리기: 되돌릴 게시 버전 번호와 사유를 적고 dev 브랜치에서 `dev-document-hub-rollback.yml`을 수동 실행한다. 스위치는 `DEV_LAMBDA_RELEASE_ENABLED`만 보며, 꺼져 있으면 되돌리지 않고 실패(exit 1)로 끝난다. 저장 형식이 바뀐 배포는 되돌리기 전에 옛 코드가 새 데이터를 읽어도 되는지 먼저 확인한다.
 - 아직 켜지 않았다. 켜는 결정은 Owner가 한다.
