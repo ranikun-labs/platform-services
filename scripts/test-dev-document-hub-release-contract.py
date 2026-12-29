@@ -108,17 +108,29 @@ class DocumentHubReleaseContract(unittest.TestCase):
                 self.assertNotEqual(perms.get("id-token"), "write", name)
         self.assertEqual(self.rb["jobs"]["rollback"]["permissions"].get("id-token"), "write")
 
-    def test_both_switches_gate_the_release_and_only_the_shared_one_gates_the_rollback(self):
+    def test_only_the_shared_switch_gates_the_release_and_the_rollback(self):
+        # RPL-647: the document-hub-only switch is removed; its first-introduction role is done.
         self.assertIn("vars.DEV_LAMBDA_RELEASE_ENABLED", self.rel_text)
-        self.assertIn("vars.DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED", self.rel_text)
+        self.assertNotIn("DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED", self.rel_text)
         # m3: the rollback reads only the shared switch and fails (exit 1) when it is off.
         self.assertIn("vars.DEV_LAMBDA_RELEASE_ENABLED", self.rb_text)
-        self.assertNotIn("vars.DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED", self.rb_text)
+        self.assertNotIn("DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED", self.rb_text)
         self.assertIn("ROLLBACK_RESULT", self.rb_text)
         self.assertIn("exit 1", self.rb_text)
         for name in ("test", "build", "release"):
             self.assertIn("needs.switch.outputs.enabled == 'true'", self.rel["jobs"][name]["if"])
         self.assertIn("needs.switch.outputs.enabled == 'true'", self.rb["jobs"]["rollback"]["if"])
+
+    def test_switch_value_must_be_exactly_true(self):
+        # Runs the same condition as the workflow's switch step: off, empty, case and spacing typos all stay off.
+        line = '[[ "$SHARED_SWITCH" == "true" ]]'
+        self.assertIn(line, self.rel_text)
+        script = f'SHARED_SWITCH="$1"; if {line}; then echo on; else echo off; fi'
+        for value, want in (("true", "on"), ("", "off"), ("false", "off"), ("True", "off"),
+                            (" true", "off"), ("truee", "off"), ("1", "off")):
+            got = subprocess.run(["bash", "-c", script, "bash", value], capture_output=True, text=True,
+                                 check=True).stdout.strip()
+            self.assertEqual(got, want, repr(value))
 
     def test_no_job_uses_the_shared_concurrency_group_name(self):
         for data in (self.rel, self.rb):

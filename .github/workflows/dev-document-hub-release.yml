@@ -4,7 +4,7 @@ name: DEV document hub release (caller)
 # - dev push마다 시작한다(paths 필터 없음). 이유: 공용 ZIP에는 identity·shared-ai 등 다른 모듈의 코드도 들어가므로,
 #   문서 허브 경로만 보면 실제 배포 입력이 바뀌었는데도 배포가 빠진다. 시험·빌드 중에 더 새 커밋이 병합되면 superseded로 끝난다.
 #   그래서 켜면 dev push마다 시험·빌드가 돈다(런북에 명시). 배포마다 검토자 승인은 없다.
-# - 기본 꺼짐: 저장소 변수 DEV_LAMBDA_RELEASE_ENABLED와 DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED가 둘 다 정확히 'true'일 때만
+# - 기본 꺼짐: 저장소 변수 DEV_LAMBDA_RELEASE_ENABLED가 정확히 'true'일 때만 (RPL-647: 문서 허브 전용 스위치는 제거했다. 첫 도입용이었다)
 #   시험·빌드·배포 작업이 돈다. 꺼져 있으면 AWS·OIDC 호출 없이 요약에 "배포 안 함(스위치 꺼짐, 배포 성공 아님)"만 남긴다.
 # - 공용 배포 본체: ranikun-labs/platform-infra 고정 커밋 412c089e18b2f91de3cac9dcca904140fddd0448 (docs/dev-lambda-release.md 12절).
 #   이 커밋은 document-hub를 지원한다(scripts/dev-lambda-release/lib.sh). 다른 커밋으로 바꾸려면 그 커밋의 문서를 다시 읽는다.
@@ -39,14 +39,13 @@ jobs:
     outputs:
       enabled: ${{ steps.switch.outputs.enabled }}
     steps:
-      - name: Read the two switches (values are not printed)
+      - name: Read the switch (value is not printed)
         id: switch
         env:
           SHARED_SWITCH: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED }}
-          HUB_SWITCH: ${{ vars.DEV_LAMBDA_RELEASE_DOCUMENT_HUB_ENABLED }}
         run: |
           set -euo pipefail
-          if [[ "$SHARED_SWITCH" == "true" && "$HUB_SWITCH" == "true" ]]; then
+          if [[ "$SHARED_SWITCH" == "true" ]]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
