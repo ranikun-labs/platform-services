@@ -42,9 +42,10 @@ PROD_HUB_TABLE = erase.DOCUMENT_HUB_TABLE
 TRUSTED_STATUS_PARAMETER = erase.SSM_PREFIX + "account-status-table"
 # 시험용 로컬 이름(erasure 도구의 LOCAL_* 상수). 클라이언트를 주입한 실행에서만 허용한다.
 LOCAL_STATUS_TABLE, LOCAL_HUB_TABLE = erase.LOCAL_TABLES["status"], erase.LOCAL_DOCUMENT_HUB
-# 문서 삭제 기한: DEV_AI_HUB_ERASE_DEADLINE_HOURS(기본 120시간, 120 초과와 잘못된 값은 거부). 문서 허브 전용이다.
+# 문서 삭제 기한: DEV_AI_HUB_ERASE_DEADLINE_HOURS(기본 120시간, 96~120만 받는다). 문서 허브 전용이다.
+# 하한 96시간: 첫 실행은 탈퇴 뒤 24~48시간 사이다. 하루 한 번 실행으로 기한 안에 세 번이 들어가야 한다(계약 §10.2).
 DEADLINE_ENV = "DEV_AI_HUB_ERASE_DEADLINE_HOURS"
-DEFAULT_DEADLINE_HOURS, MAX_DEADLINE_HOURS = 120, 120
+DEFAULT_DEADLINE_HOURS, MIN_DEADLINE_HOURS, MAX_DEADLINE_HOURS = 120, 96, 120
 DEADLINE_SECONDS = DEFAULT_DEADLINE_HOURS * 3600
 SOON_SECONDS = erase.DAY
 # withdrawnAt은 epoch 초다(erase.parse_status와 같다). 이보다 미래로 크게 찍힌 값은 읽을 수 없는 값으로 본다.
@@ -293,11 +294,11 @@ def remaining_of(context):
 
 
 def deadline_seconds_of(environ):
-    """문서 허브 삭제 기한(초). 없으면 120시간. 숫자가 아니거나 0 이하이거나 120시간을 넘으면 멈춘다."""
+    """문서 허브 삭제 기한(초). 없으면 120시간. 숫자가 아니거나 96~120시간 밖이면 멈춘다."""
     raw = environ.get(DEADLINE_ENV, "")
     if raw == "":
         return DEFAULT_DEADLINE_HOURS * 3600
-    if not re.fullmatch(r"[0-9]{1,4}", raw) or not 0 < int(raw) <= MAX_DEADLINE_HOURS:
+    if not re.fullmatch(r"[0-9]{1,4}", raw) or not MIN_DEADLINE_HOURS <= int(raw) <= MAX_DEADLINE_HOURS:
         raise erase.Stop("DEADLINE_HOURS_INVALID", USAGE)
     return int(raw) * 3600
 

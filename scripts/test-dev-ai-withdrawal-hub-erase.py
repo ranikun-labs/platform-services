@@ -357,8 +357,33 @@ class OrderingAndLimitTests(Base):
         self.flow()
         result, _ = self.run_once(rows)
         self.assertEqual(result["completed"], 1)
-        self.assertEqual(result["deadline_exceeded"], 0)
+        self.assertEqual(result["deadline_exceeded"], 1)  # 이번에 지웠어도 기한은 넘겼다
+        self.assertEqual(result["backlog"], 0)
         self.m["erase"].assert_called_once()
+
+    def test_late_finish_is_exceeded_once_and_not_the_day_after(self):
+        """119시간째 실패, 143시간째 삭제 성공, 167시간째 다시 확인. 기한 초과는 끝낸 날 한 번만 센다."""
+        withdrawn_at = NOW - 119 * HOUR
+        self.states({A: status(A, withdrawn_at)})
+        self.accounts([(A, withdrawn_at)])
+        fails = self.flow(fails={A})
+        env = {hub_erase.ENABLE_ENV: "EXECUTE_V1", "DEV_AI_ACCOUNT_STATUS_TABLE": STATUS_TABLE,
+               "DEV_AI_DOCUMENT_HUB_TABLE": HUB_TABLE}
+        seen = []
+        for day in range(3):
+            if day == 1:
+                fails.clear()
+            out, failed = io.StringIO(), False
+            with mock.patch.dict("os.environ", env, clear=True), contextlib.redirect_stdout(out), \
+                    mock.patch.object(hub_erase.time, "time", return_value=NOW + day * 24 * HOUR):
+                try:
+                    hub_erase.handler({}, None, client=fake_client(), local=True)
+                except RuntimeError:
+                    failed = True
+            metrics = json.loads(out.getvalue().splitlines()[-1])
+            seen.append((failed, *(metrics["WithdrawalHubErase" + name] for name in
+                                   ("Completed", "DeadlineNear", "DeadlineExceeded", "Backlog"))))
+        self.assertEqual(seen, [(True, 0, 1, 0, 1), (True, 1, 0, 1, 0), (False, 1, 0, 0, 0)])
 
     def test_unfinished_past_deadline_is_exceeded(self):
         rows = [(A, NOW - 130 * HOUR)]
@@ -372,6 +397,15 @@ class OrderingAndLimitTests(Base):
         self.states({A: status(A, NOW - 100 * HOUR)})
         result, _ = self.run_once(rows, remaining_ms=lambda: 1000)
         self.assertEqual(result["deadline_near"], 1)
+
+    def test_deadline_near_starts_48_hours_before_the_deadline(self):
+        for left, near in ((48 * HOUR + 1, 0), (48 * HOUR, 1), (1, 1), (0, 0)):
+            with self.subTest(left=left):
+                withdrawn_at = NOW - 120 * HOUR + left
+                self.states({A: status(A, withdrawn_at)})
+                self.flow(fails={A})
+                result, _ = self.run_once([(A, withdrawn_at)])
+                self.assertEqual((result["deadline_near"], result["deadline_exceeded"]), (near, int(left == 0)))
 
 
 class ConfigTests(unittest.TestCase):
@@ -389,9 +423,11 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(hub_erase.parse_config({hub_erase.START_ENV: "24"})["start"], 24 * HOUR)
 
     def test_deadline_leaving_fewer_than_three_runs_rejected(self):
-        with self.assertRaises(hub_erase.ConfigRejected):
-            hub_erase.parse_config({hub_erase.DEADLINE_ENV: "71"})
-        self.assertEqual(hub_erase.parse_config({hub_erase.DEADLINE_ENV: "72"})["deadline"], 72 * HOUR)
+        """첫 실행이 탈퇴 뒤 48시간에 가까워도 하루 한 번 실행으로 세 번이 들어가려면 96시간이 필요하다."""
+        for value in ("0", "72", "95"):
+            with self.subTest(value=value), self.assertRaises(hub_erase.ConfigRejected):
+                hub_erase.parse_config({hub_erase.DEADLINE_ENV: value})
+        self.assertEqual(hub_erase.parse_config({hub_erase.DEADLINE_ENV: "96"})["deadline"], 96 * HOUR)
 
     def test_non_integer_and_cap_range_rejected(self):
         for env in ({hub_erase.START_ENV: "a"}, {hub_erase.CAP_ENV: "0"}, {hub_erase.CAP_ENV: "11"}):
@@ -411,8 +447,8 @@ class DeadlineEnvTests(unittest.TestCase):
         self.assertEqual(check.deadline_seconds_of({}), 120 * HOUR)
         self.assertEqual(check.deadline_seconds_of({"DEV_AI_HUB_ERASE_DEADLINE_HOURS": "96"}), 96 * HOUR)
 
-    def test_check_tool_refuses_over_120h_or_bad_values(self):
-        for value in ("121", "0", "abc", "-1"):
+    def test_check_tool_refuses_values_outside_96_to_120h(self):
+        for value in ("121", "95", "0", "abc", "-1"):
             with self.assertRaises(erase.Stop):
                 check.deadline_seconds_of({"DEV_AI_HUB_ERASE_DEADLINE_HOURS": value})
 
