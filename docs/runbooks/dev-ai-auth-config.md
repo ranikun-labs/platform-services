@@ -103,7 +103,18 @@ Consent confirmation (G4 issue and G2 confirm) on store=dynamodb, off by default
 |---|---|---|
 | `PLATFORM_IDENTITY_DEVAI_CONSENTCONFIRM_ENABLED` | no (default off) | Registers the two consent routes, the Dev AI JWT verification chain, and CORS for them |
 | `PLATFORM_IDENTITY_DEVAI_FEORIGIN` | yes when on | The one FE origin the consent routes accept (exact match, no wildcard) |
-| `PLATFORM_IDENTITY_DEVAI_CONSENTCLIENTS_0_CLIENTID`, `_NAME`, `_SCOPESCAP` (and `_1_...`) | **required** when on (empty means every request gets 400) | G5 client table. Empty by default, so every request gets 400. `SCOPESCAP` must be a canonical scope string. Values are Owner-decided (UNKNOWN); none are in code |
+| `PLATFORM_IDENTITY_DEVAI_CONSENTCLIENTS_0_CLIENTID`, `_NAME`, `_SCOPESCAP` (and `_1_...`) | **required** when on (empty means every request gets 400) | G5 client table. Empty by default, so every request gets 400. `SCOPESCAP` must be a canonical scope string. Values are Owner-decided (UNKNOWN); none are in code. For the official directory apps see below |
+
+Official directory apps (RPL-605, contract §4.6, proposal, not in force). The Claude and ChatGPT directory apps send their own document address as `clientId`. The code accepts exactly two addresses besides the usual format, and only when the table has a row for them. Add these rows after the existing ones (do not change the existing index numbers):
+
+| `CLIENTID` | `NAME` | `SCOPESCAP`, document scopes off | `SCOPESCAP`, document scopes on |
+|---|---|---|---|
+| `https://claude.ai/oauth/mcp-oauth-client-metadata` | `Claude (claude.ai)` | `mcp:read` | `documents:create documents:read mcp:read` |
+| `https://chatgpt.com/oauth/client.json` | `ChatGPT` | `mcp:read` | `documents:create documents:read mcp:read` |
+
+- The existing `devai-chatgpt` row gets the same cap as `devai-claude` when document scopes are on (Owner decision 2026-12-29).
+- Order: this server's code, then the rows, then the FE that accepts the two addresses, then `OAUTH_OFFICIAL_CLIENT_IDS=on` on the OAuth server. Until that last step the OAuth server refuses both addresses, so the rows start nothing by themselves. An older version of this server answers 400 to both addresses.
+- Roll back in the reverse order: the OAuth switch first, then the FE, then this server. Existing `devai-claude` and `devai-chatgpt` connections are not affected.
 
 Clock check on consent confirm (RPL-557, contract G2 steps 2-a and 3-a, DEC-150). The confirm route checks the server clock before and after the consent token is consumed. It refuses with `500 GENERAL_FAILURE` and writes no handoff when the wall clock goes behind the latest value this instance has seen, when wall and monotonic time differ by more than 10 seconds (O-2) within one request, when a clock cannot be read, or when more than 5 seconds have passed since the request started reading the account status (contract §5.5). After a refusal in the second check the user needs a new consent token. The baseline is taken in each request, so idle time and a SnapStart restore are not compared. The check does not prove clock synchronization. The log has one fixed event, `dev ai request refused: reason=clock_regressed`, `clock_discontinuous`, `clock_unreadable` or `status_read_too_old`, with no account, request or time value.
 

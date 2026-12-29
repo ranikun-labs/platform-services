@@ -41,7 +41,7 @@ final class DevAiConsentConfirmController {
     static final String PATH = "/api/v1/auth/dev-ai/consent/confirm";
 
     private static final Set<String> REQUEST_FIELDS = Set.of("clientId", "interactionUid", "bindingHash", "consentToken", "scope");
-    private static final Pattern CLIENT_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
+    private static final Pattern CLIENT_ID = DevAiConsentClients.CLIENT_ID;
     private static final Pattern OPAQUE = Pattern.compile("^[\\x21-\\x7e]{1,128}$");
     private static final Pattern BINDING_HASH = Pattern.compile("^[0-9a-f]{64}$");
 

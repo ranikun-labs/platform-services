@@ -54,7 +54,7 @@ public class DevAiGoogleController {
     static final long STATE_COOKIE_MAX_AGE_SECONDS = GoogleOidcLoginService.STATE_TTL_SECONDS;
 
     private static final Set<String> ENTRY_FIELDS = Set.of("clientId", "interactionUid", "bindingHash", "scope");
-    private static final Pattern CLIENT_ID = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
+    private static final Pattern CLIENT_ID = DevAiConsentClients.CLIENT_ID;
     private static final Pattern OPAQUE = Pattern.compile("^[\\x21-\\x7e]{1,128}$");
     private static final Pattern BINDING_HASH = Pattern.compile("^[0-9a-f]{64}$");
 

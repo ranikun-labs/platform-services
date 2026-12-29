@@ -31,6 +31,7 @@ NOW = int(time.time())
 DAY = 86400
 OLD = NOW - 8 * DAY  # 정리 기준(7일)이 지난 가입 시각
 T = tool.LOCAL_TABLES
+CLIENT = "https://chatgpt.com/oauth/client.json"  # 공식 앱은 주소를 client_id로 쓴다(RPL-605). 키에 "/"와 ":"가 들어간다
 BASE = ["--region", tool.REGION, "--identity-table", T["identity"], "--account-status-table", T["status"],
         "--handoff-table", T["handoff"], "--oauth-table", T["oauth"], "--local-endpoint", ENDPOINT]
 
@@ -86,7 +87,7 @@ class Person:
             self.connect(name, acct, tokens)
 
     def connect(self, name, acct, tokens):
-        ref, me = sha("ref" + name), {"accountId": self.id, "clientId": "claude"}
+        ref, me = sha("ref" + name), {"accountId": self.id, "clientId": CLIENT}
         chain = "RefreshToken#" + sha("rt" + name)
         self.identity += [
             {"pk": acct, "sk": "RFAM#fam-" + name, "createdAt": NOW, "schemaVersion": 1},
@@ -99,8 +100,8 @@ class Person:
         ]
         self.handoff = [{"nonceHash": self.nonce, **me, "interactionUid": self.uid, "expiresAt": NOW, "ttl": NOW}]
         self.oauth = [
-            {"pk": f"Consent#{self.id}#claude", **me, "consentRef": ref, "changedBy": self.cid, "grantIds": {self.grant}},
-            {"pk": f"GrantHistory#{self.id}#claude", "model": "GrantHistory", **me, "version": "v",
+            {"pk": f"Consent#{self.id}#{CLIENT}", **me, "consentRef": ref, "changedBy": self.cid, "grantIds": {self.grant}},
+            {"pk": f"GrantHistory#{self.id}#{CLIENT}", "model": "GrantHistory", **me, "version": "v",
              "grants": {self.grant: NOW + 99, "old-" + self.grant: NOW + 9}, "ttl": NOW + 99},
             {"pk": "Grant#" + self.grant, "model": "Grant", **me, "payload": {**me, "openid": {"scope": "x"}}},
             {"pk": chain, "model": "RefreshToken", **me, "grantId": self.grant, "chain": chain, "payload": {**me}},
