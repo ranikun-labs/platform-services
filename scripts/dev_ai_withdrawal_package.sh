@@ -24,6 +24,8 @@
 set -euo pipefail
 export TZ=UTC LC_ALL=C
 umask 022
+# zip은 ZIPOPT 환경변수로 옵션을 더 받는다. 호출자 환경이 결과를 바꾸지 못하게 지운다.
+unset ZIPOPT
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -50,6 +52,7 @@ done
 [ -n "$MANIFEST" ] || die "--manifest가 없습니다."
 case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
 case "$MANIFEST" in /*) ;; *) MANIFEST="$PWD/$MANIFEST" ;; esac
+case "$OUT" in *.zip) ;; *) die "--out 파일 이름은 .zip으로 끝나야 합니다: $OUT" ;; esac
 for target in "$OUT" "$MANIFEST"; do
   if [ -e "$target" ] || [ -L "$target" ]; then
     die "$target 파일이 이미 있어 중단합니다. 기존 파일은 덮어쓰지 않습니다."
@@ -78,20 +81,35 @@ trap 'rm -rf "$WORK"' EXIT
 STAGE="$WORK/stage"
 mkdir -p "$STAGE" "$(dirname "$OUT")" "$(dirname "$MANIFEST")"
 
-# 추적 중인 blob을 HEAD에서 그대로 꺼낸다(작업 트리 파일의 시각·권한과 무관).
+# 추적 중인 blob을 HEAD의 트리 항목에서 직접 꺼낸다(작업 트리 파일의 시각·권한과 무관).
+# 모드는 일반 파일(100644·100755)만 받는다. 심볼릭 링크(120000)·서브모듈(160000)이면 중단한다.
 for name in "${PACKAGE_FILES[@]}"; do
-  git -C "$REPO_DIR" show "HEAD:scripts/$name" > "$STAGE/$name" || die "HEAD에서 $name을 읽지 못했습니다."
+  entry="$(git -C "$REPO_DIR" ls-tree HEAD -- "scripts/$name")" || die "HEAD 트리를 읽지 못했습니다."
+  mode="$(printf '%s\n' "$entry" | awk '{print $1}')"
+  type="$(printf '%s\n' "$entry" | awk '{print $2}')"
+  blob="$(printf '%s\n' "$entry" | awk '{print $3}')"
+  case "$mode" in
+    100644|100755) ;;
+    *) die "scripts/$name 의 모드가 일반 파일이 아닙니다(${mode:-없음}). 심볼릭 링크·서브모듈은 패키지에 넣지 않습니다." ;;
+  esac
+  [ "$type" = blob ] || die "scripts/$name 이 파일(blob)이 아닙니다."
+  git -C "$REPO_DIR" cat-file blob "$blob" > "$STAGE/$name" || die "HEAD에서 $name 내용을 읽지 못했습니다."
 done
 find "$STAGE" -exec touch -h -d @0 {} +
 find "$STAGE" -type f -exec chmod 644 {} +
 
 # 결정적 ZIP: 항목 이름을 C locale로 정렬하고, 디렉터리 항목(-D)과 추가 속성(-X)을 뺀다.
+# 무압축(-0)이라 압축 구현의 영향을 받지 않는다. Info-ZIP 3.0에서 확인했다.
+# 다른 zip 버전은 헤더가 달라 해시가 다를 수 있다. 이 스크립트의 해시는 zip 3.0 기준이다.
 SORTED_NAMES="$(printf '%s\n' "${PACKAGE_FILES[@]}" | LC_ALL=C sort)"
-( cd "$STAGE" && printf '%s\n' "$SORTED_NAMES" | zip -X -D -q -@ "$OUT" ) || die "zip 생성에 실패했습니다."
+( cd "$STAGE" && printf '%s\n' "$SORTED_NAMES" | zip -X -D -0 -q -@ "$OUT" ) || die "zip 생성에 실패했습니다."
 
-# 만든 ZIP 검사: 무결성, 항목이 정확히 두 파일인지, 시험·비밀 파일이 없는지.
-unzip -tqq "$OUT" >/dev/null 2>&1 || die "ZIP 무결성 검사에 실패했습니다(zip은 삭제했습니다)."
-LIST="$(unzip -Z1 "$OUT")" || die "ZIP 목록을 읽지 못했습니다."
+# 만든 ZIP 검사: 무결성, 항목이 정확히 두 파일인지. 실패하면 만든 ZIP을 지운다.
+if ! unzip -tqq "$OUT" >/dev/null 2>&1; then
+  rm -f "$OUT"
+  die "ZIP 무결성 검사에 실패했습니다(zip은 삭제했습니다)."
+fi
+LIST="$(unzip -Z1 "$OUT")" || { rm -f "$OUT"; die "ZIP 목록을 읽지 못했습니다(zip은 삭제했습니다)."; }
 if [ "$LIST" != "$SORTED_NAMES" ]; then
   rm -f "$OUT"
   die "ZIP 항목이 기대한 두 파일과 다릅니다(zip은 삭제했습니다): $LIST"
