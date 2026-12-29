@@ -2,13 +2,13 @@
 """탈퇴 계정의 문서 허브 자료를 기한 안에 자동으로 지우는 처리기 (RPL-633). 기본은 점검만 한다(쓰기 0건).
 
 흐름: 계정 상태 표를 끝까지 읽어 WITHDRAWN 계정을 찾고, 탈퇴 시각이 오래된 순서로 처리한다.
-- 시작: 탈퇴 시각 + START_HOURS(기본 24시간)가 지난 계정만 지운다.
+- 시작: 탈퇴 시각 + 24시간이 지난 계정만 지운다. START_HOURS 설정은 계약값 24만 받고, 다른 값이면 실행을 거부한다.
 - 기한: 탈퇴 시각 + DEADLINE_HOURS(기본 120시간). 기한이 120시간보다 길거나, 시작 뒤 매일 1회 실행 3번이
   기한 안에 들어가지 않는 설정이면 실행을 거부하고 CONFIG_REJECTED 지표를 낸다.
 - 기한이 지난 계정도 건너뛰지 않고 계속 지우되, DEADLINE_EXCEEDED로 따로 센다.
 - 한 번 실행에서 지우기를 끝내는 계정 수는 DEV_AI_HUB_ERASE_BATCH_SIZE(기본 10, 1~10)로 제한하고, 남은 계정은 BACKLOG로 센다.
   이미 끝난 계정과 실패한 계정은 이 수에 넣지 않는다. 그런 계정이 많아도 다른 계정은 계속 지운다.
-  남은 실행 시간이 계정 하나를 끝낼 만큼 없으면 새 계정을 시작하지 않는다.
+  남은 실행 시간이 계정 하나를 끝낼 만큼 없으면 새 계정을 시작하지 않는다. 대상이 있는데 한 계정도 시도하지 못했으면 실패로 끝낸다.
 
 쓰기는 DEV_AI_WITHDRAWAL_HUB_ERASE_MODE 값이 정확히 EXECUTE_V1일 때만 한다. 그 밖의 값, 없는 값, 이벤트 입력은
 쓰기를 켤 수 없다. 쓰기 대상은 문서 허브 표의 이 계정 파티션뿐이다. 상태 표는 조건 확인(ConditionCheck)으로만 읽고,
@@ -79,13 +79,15 @@ def hours_value(environ, name, default):
 
 
 def parse_config(environ):
-    """시작 시각, 기한, 한 번에 처리할 계정 수를 읽는다. 기본값은 24시간·120시간·10계정이다."""
+    """시작 시각, 기한, 한 번에 처리할 계정 수를 읽는다. 기본값은 24시간·120시간·10계정이다. 시작 시각은 24시간만 받는다."""
     start = hours_value(environ, START_ENV, DEFAULT_START_HOURS)
     deadline = hours_value(environ, DEADLINE_ENV, DEFAULT_DEADLINE_HOURS)
     cap = hours_value(environ, CAP_ENV, DEFAULT_CAP)
     if deadline <= 0 or deadline > MAX_DEADLINE_HOURS:
         raise ConfigRejected("DEADLINE_OUT_OF_RANGE")
-    if start < 0 or start + (DAILY_RUNS_NEEDED - 1) * 24 > deadline:
+    if start != DEFAULT_START_HOURS:  # 계약 §10의 첫 시도 시각. 다른 값으로 바꾸지 못한다
+        raise ConfigRejected("START_NOT_CONTRACT_VALUE")
+    if start + (DAILY_RUNS_NEEDED - 1) * 24 > deadline:
         raise ConfigRejected("START_LEAVES_FEWER_THAN_3_RUNS")
     if cap < 1 or cap > MAX_CAP:
         raise ConfigRejected("CAP_OUT_OF_RANGE")
@@ -251,6 +253,8 @@ def publish_rejected(timestamp_ms):
 
 
 def is_clean(counts):
+    if counts["result"] == "TIME_SHORT" and not counts["attempts"]:  # 대상이 있는데 한 계정도 시도하지 못했다
+        return False
     return counts["result"] in SUCCESS_RESULTS and not counts["failed"] and not counts["deadline_exceeded"] \
         and not counts["unreadable"]
 

@@ -2086,8 +2086,8 @@ class ThrottleTest(unittest.TestCase):
 if __name__ == "__main__":
     if not ENDPOINT:
         sys.exit("DYNAMODB_LOCAL_ENDPOINT가 필요하다. 시험은 DynamoDB Local에만 연결한다.")
-    # CI는 이 파일만 실행한다. 복원 뒤 재삭제 도구의 시험과 탈퇴 문서 삭제 기한 확인 도구의 시험도 같은 실행에 넣어,
-    # 그 시험이 실패하면 전체가 실패하게 한다(RPL-633).
+    # DynamoDB Local이 필요한 복원 뒤 재삭제 도구의 시험, 탈퇴 문서 삭제 기한 확인 도구의 시험, 자동 삭제 처리기의
+    # 실제 경로 시험도 같은 실행에 넣어, 그 시험이 실패하면 전체가 실패하게 한다(RPL-633).
     import importlib.util
 
     def load(name, file):
@@ -2098,8 +2098,10 @@ if __name__ == "__main__":
 
     restore_tests = load("test_dev_ai_account_restore_redelete", "test-dev-ai-account-restore-redelete.py")
     deadline_tests = load("test_dev_ai_withdrawal_deadline_check", "test-dev-ai-withdrawal-deadline-check.py")
+    hub_erase_tests = load("test_dev_ai_withdrawal_hub_erase", "test-dev-ai-withdrawal-hub-erase.py")
     suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ErasureTest),
                                 unittest.defaultTestLoader.loadTestsFromTestCase(ThrottleTest),
                                 unittest.defaultTestLoader.loadTestsFromTestCase(restore_tests.RedeleteTest),
-                                unittest.defaultTestLoader.loadTestsFromTestCase(deadline_tests.DeadlineTest)])
+                                unittest.defaultTestLoader.loadTestsFromTestCase(deadline_tests.DeadlineTest),
+                                unittest.defaultTestLoader.loadTestsFromTestCase(hub_erase_tests.LocalPathTests)])
     sys.exit(0 if unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful() else 1)
