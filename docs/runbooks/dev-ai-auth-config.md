@@ -101,7 +101,17 @@ Consent confirmation (G4 issue and G2 confirm) on store=dynamodb, off by default
 |---|---|---|
 | `PLATFORM_IDENTITY_DEVAI_CONSENTCONFIRM_ENABLED` | no (default off) | Registers the two consent routes, the Dev AI JWT verification chain, and CORS for them |
 | `PLATFORM_IDENTITY_DEVAI_FEORIGIN` | yes when on | The one FE origin the consent routes accept (exact match, no wildcard) |
-| `PLATFORM_IDENTITY_DEVAI_CONSENTCLIENTS_0_CLIENTID`, `_NAME`, `_SCOPESCAP` (and `_1_...`) | **required** when on (empty means every request gets 400) | G5 client table. Empty by default, so every request gets 400. `SCOPESCAP` must be a canonical scope string. Values are Owner-decided (UNKNOWN); none are in code. For the official directory apps see below |
+| `PLATFORM_IDENTITY_DEVAI_CONSENTCLIENTS_0_CLIENTID`, `_NAME`, `_SCOPESCAP` (and `_1_...`) | **required** when on, unless the file source is set (empty means every request gets 400) | G5 client table, env-value source (default). Empty by default, so every request gets 400. `SCOPESCAP` must be a canonical scope string. `devai-claude` is fixed by DEC-177 (`Claude (claude.ai)`, `mcp:read`); the production values were not checked from this repository. For the official directory apps see below |
+| `PLATFORM_IDENTITY_DEVAI_CONSENTCLIENTSSOURCE` | no (default `env`) | `env` keeps the env-value table above. `file` reads `dev-ai-auth/consent-clients.json` once at startup instead. Any other value, or `file` together with table entries in the env, refuses startup (RPL-393) |
+
+G5 client file (RPL-393, `consent-clients-source=file`). The file is in the build, so a value change is a PR, not an env edit. Unknown client IDs keep getting 400. Permission names are limited to the ones the code knows (`mcp:read`) and must be in canonical order. A missing or malformed file refuses startup. The path contains `auth`, so a PR that changes the file is an Owner-confirmation item at merge. Do not switch to `file` until the file's rows match the env table in force.
+
+Change procedure for a G5 client value (5 steps):
+1. Contract approval: the new client or permission is recorded in the G5 table and in a DEC (Owner).
+2. File PR: change `consent-clients.json` and the expected values in `DevAiConsentClientsFileTest` in the same PR.
+3. Merge: Owner confirmation (the path has `auth`), then merge.
+4. Deploy: the shared deploy carries the file. Do not edit production env values by hand.
+5. Rollback: a PR that restores the previous file, merged and deployed the same way.
 
 Official directory apps (RPL-605, contract §4.6, proposal, not in force). The Claude and ChatGPT directory apps send their own document address as `clientId`. The code accepts exactly two addresses besides the usual format, and only when the table has a row for them. Add these rows after the existing ones (do not change the existing index numbers):
 

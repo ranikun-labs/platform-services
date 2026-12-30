@@ -12,6 +12,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -44,10 +45,36 @@ final class DevAiConsentClients {
     record Client(String name, Set<String> scopeCap) {
     }
 
+    /**
+     * 표의 출처 설정(RPL-393). 값이 없거나 {@code env}면 기존처럼 {@link #PREFIX} 환경 값을 쓴다(기본, 하위 호환).
+     * {@code file}이면 파일 {@code dev-ai-auth/consent-clients.json}만 쓰며, 환경 값 목록이 함께 있으면 기동을 거부한다.
+     * 그 밖의 값은 기동을 거부한다.
+     */
+    static final String SOURCE = PREFIX + "-source";
+    static final String SOURCE_ENV = "env";
+    static final String SOURCE_FILE = "file";
+
     private final java.util.Map<String, Client> byId = new java.util.HashMap<>();
 
     DevAiConsentClients(Environment environment) {
-        List<Entry> entries = Binder.get(environment).bind(PREFIX, Bindable.listOf(Entry.class)).orElse(List.of());
+        this(environment, () -> DevAiConsentClientsFile.load(DevAiConsentClientsFile.RESOURCE));
+    }
+
+    /** {@code fileJson}은 출처가 {@code file}일 때만 호출한다. 시험이 파일 내용을 바꿔 넣을 때 쓴다. */
+    DevAiConsentClients(Environment environment, Supplier<String> fileJson) {
+        String source = Binder.get(environment).bind(SOURCE, Bindable.of(String.class)).map(String::trim).orElse(SOURCE_ENV);
+        List<Entry> envEntries = Binder.get(environment).bind(PREFIX, Bindable.listOf(Entry.class)).orElse(List.of());
+        List<Entry> entries;
+        if (source.isEmpty() || SOURCE_ENV.equals(source)) {
+            entries = envEntries;
+        } else if (SOURCE_FILE.equals(source)) {
+            if (!envEntries.isEmpty()) {
+                throw new IllegalStateException(SOURCE + "=file cannot be used together with " + PREFIX + " entries");
+            }
+            entries = DevAiConsentClientsFile.parse(fileJson.get());
+        } else {
+            throw new IllegalStateException(SOURCE + " must be env or file");
+        }
         for (Entry entry : new ArrayList<>(entries)) {
             if (entry.clientId() == null || entry.clientId().isBlank() || entry.name() == null || entry.name().isBlank()
                     || entry.scopesCap() == null || !DevAiScope.isCanonical(entry.scopesCap())) {
