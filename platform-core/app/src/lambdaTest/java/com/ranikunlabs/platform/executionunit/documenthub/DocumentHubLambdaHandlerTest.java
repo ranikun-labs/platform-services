@@ -55,9 +55,12 @@ class DocumentHubLambdaHandlerTest {
     }
 
     @Test
-    void theMcpAliasRefusesAnOperationOutsideTheSixAndAnUnknownContractVersion() throws Exception {
-        assertThat(invoke(MCP, envelope("document.update"))).contains("\"error\":\"INVALID_REQUEST\"");
-        assertThat(invoke(MCP, envelope("document.delete"))).contains("\"error\":\"INVALID_REQUEST\"");
+    void theMcpAliasRefusesAnOperationOutsideTheEightAndAnUnknownContractVersion() throws Exception {
+        // 고치기·지우기는 아는 동작이다. 이 연결(읽기·생성 권한)에는 해당 권한이 없어 거부된다.
+        assertThat(invoke(MCP, envelope("document.update"))).contains("\"error\":\"RECONNECT_REQUIRED\"");
+        assertThat(invoke(MCP, envelope("document.delete"))).contains("\"error\":\"RECONNECT_REQUIRED\"");
+        // 이동 등 나머지는 모르는 동작이다.
+        assertThat(invoke(MCP, envelope("document.move"))).contains("\"error\":\"INVALID_REQUEST\"");
     }
 
     @Test
