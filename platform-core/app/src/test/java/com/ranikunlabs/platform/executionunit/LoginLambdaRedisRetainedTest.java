@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.ranikunlabs.platform.core.PlatformCoreApplication;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.health.actuate.endpoint.HealthEndpoint;
+import org.springframework.boot.health.contributor.Status;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
@@ -30,8 +32,22 @@ class LoginLambdaRedisRetainedTest {
     @Autowired
     private ApplicationContext context;
 
+    @Autowired
+    private HealthEndpoint healthEndpoint;
+
     @Test
     void loginLambdaStillHasItsRedisConnection() {
         assertThat(context.getBeanNamesForType(RedisConnectionFactory.class)).isNotEmpty();
+    }
+
+    /**
+     * The login Lambda runs with store=dynamodb and no PLATFORM_IDENTITY_REDIS_HOST, so a Redis probe can only fail.
+     * The Redis connection stays, but its health check must not report the unit DOWN (503).
+     */
+    @Test
+    void loginLambdaHealthIsUpWithoutAReachableRedis() {
+        assertThat(healthEndpoint.health().getStatus())
+                .as("health components: %s", healthEndpoint.health())
+                .isEqualTo(Status.UP);
     }
 }

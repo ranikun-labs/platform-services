@@ -28,6 +28,12 @@ management:
   endpoint:
     health:
       show-details: never
+  health:
+    # The login Lambda runs with store=dynamodb and no PLATFORM_IDENTITY_REDIS_HOST. Nothing on this path calls Redis
+    # (IdentityDynamoStoreConfiguration refuses auth.enabled), so a Redis probe can only fail and turns /actuator/health 503.
+    # Only the health check is off. The Redis connection factory stays (LoginLambdaRedisRetainedTest).
+    redis:
+      enabled: false
 
 platform:
   identity:
