@@ -175,6 +175,15 @@ public final class DocumentService {
                 ServiceSupport.now(clock)));
     }
 
+    /**
+     * 닫힌 계정을 먼저 거부한다(계약 §4.7). 고치기·지우기는 글의 존재나 버전을 확인하기 전에 이것을 부른다.
+     * 그래야 닫힌 계정이 글이 있는지, 버전이 맞는지 알 수 없다.
+     */
+    public void requireOpen(AccountId accountId) {
+        Objects.requireNonNull(accountId, "accountId");
+        store.findUsage(accountId).requireOpen();
+    }
+
     public void delete(AccountId accountId, DocumentId documentId, int expectedVersion) {
         Objects.requireNonNull(accountId, "accountId");
         ServiceSupport.require(documentId, "documentId");

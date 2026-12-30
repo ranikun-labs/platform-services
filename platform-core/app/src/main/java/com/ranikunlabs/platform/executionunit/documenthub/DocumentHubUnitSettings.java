@@ -12,7 +12,8 @@ import org.springframework.core.env.Environment;
  * 문서 허브 실행 단위의 필수 설정. 값이 없거나, 형식이 틀리거나, 범위를 벗어나면 기동을 멈춘다(Fail Closed).
  *
  * <p>오류 메시지에는 설정 <b>이름</b>만 넣는다. 값은 넣지 않는다(주소·계정 값이 로그에 남지 않게 하기 위해서다).
- * 한도 값에는 코드 기본값이 없다. 빠진 값을 조용히 대신하지 않는다. 값은 1 이상이고 승인 상한
+ * 기존 한도 값에는 코드 기본값이 없다. 빠진 값을 조용히 대신하지 않는다. 예외는 AI 고치기·지우기 한도 네 개뿐이며,
+ * 비어 있으면 승인 상한(초기 정책 후보)을 쓴다(새 환경 변수 없이 기동하도록 한 설계 결정). 값이 있으면 같은 검사를 한다. 값은 1 이상이고 승인 상한
  * ({@link DocumentHubLimits#APPROVED_CEILING}, {@link RequestLimits#APPROVED_CEILING}) 이하여야 한다.
  *
  * @param table 문서 허브 DynamoDB 표 이름. 횟수 제한 항목도 같은 표에 둔다.

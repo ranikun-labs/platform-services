@@ -123,6 +123,7 @@ public final class DocumentHubAiEntry {
         if (title == null && categoryId == null && content == null && !partial) {
             throw invalid();
         }
+        documents.requireOpen(account);
         var current = documents.get(account, id);
         current.document().requireVersion(expectedVersion);
         String nextContent = content;
@@ -145,6 +146,7 @@ public final class DocumentHubAiEntry {
         DocumentId id = documentId(body);
         int expectedVersion = expectedVersion(body);
         String expectedTitle = body.text("expectedTitle");
+        documents.requireOpen(account);
         var current = documents.get(account, id);
         current.document().requireVersion(expectedVersion);
         if (!current.document().title().value().equals(expectedTitle)) {

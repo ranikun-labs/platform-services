@@ -429,6 +429,32 @@ class DocumentHubAiEntryTest {
     }
 
     @Test
+    void aClosedAccountLearnsNothingAboutItsDocuments() {
+        String id = document(ALICE, category(ALICE), "제목", "본문");
+        String missing = UUID.randomUUID().toString();
+        memory.close(new AccountId(UUID.fromString(ALICE)));
+        // 버전이 맞든 틀리든, 제목이 맞든 틀리든, 글이 있든 없든 같은 답이어야 한다(계약 §4.7).
+        for (String target : List.of(id, missing)) {
+            assertError(send(update(ALICE, target, Map.of("expectedVersion", 1, "content", "x"))),
+                    "DOCUMENT_HUB_CLOSED", null);
+            assertError(send(update(ALICE, target, Map.of("expectedVersion", 9, "content", "x"))),
+                    "DOCUMENT_HUB_CLOSED", null);
+            assertError(send(update(ALICE, target, Map.of("expectedVersion", 1, "oldText", "없는 말", "newText", "x"))),
+                    "DOCUMENT_HUB_CLOSED", null);
+            assertError(send(deleteRequest(ALICE, target, 1, "제목")), "DOCUMENT_HUB_CLOSED", null);
+            assertError(send(deleteRequest(ALICE, target, 9, "다른 제목")), "DOCUMENT_HUB_CLOSED", null);
+        }
+    }
+
+    @Test
+    void aSecondEditWithTheSameVersionIsRefused() {
+        String id = document(ALICE, category(ALICE), "제목", "본문");
+        result(send(update(ALICE, id, Map.of("expectedVersion", 1, "content", "첫 번째"))));
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 1, "content", "두 번째"))), "VERSION_CONFLICT", null);
+        assertThat(content(ALICE, id)).isEqualTo("첫 번째");
+    }
+
+    @Test
     void aChangeMadeAfterTheReadIsCaughtByTheStoreVersion() {
         String id = document(ALICE, category(ALICE), "제목", "본문");
         // 이 요청이 글을 읽은 뒤, 저장하기 직전에 다른 요청이 먼저 글을 고친다.
