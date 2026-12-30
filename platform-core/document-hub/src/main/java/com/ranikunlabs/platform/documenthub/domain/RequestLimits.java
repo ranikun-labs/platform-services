@@ -4,13 +4,20 @@ import java.util.List;
 
 /** 계정 하나가 보낼 수 있는 요청 횟수. 값은 설정에서 받는다. */
 public record RequestLimits(int readsPerMinute, int webWritesPerMinute, int webWritesPerDay, int aiCreatesPerMinute,
-                            int aiCreatesPerDay) {
+                            int aiCreatesPerDay, int aiUpdatesPerMinute, int aiUpdatesPerDay,
+                            int aiDeletesPerMinute, int aiDeletesPerDay) {
 
-    public static final RequestLimits APPROVED_CEILING = new RequestLimits(60, 20, 500, 10, 100);
+    /**
+     * 고치기·지우기 값은 초기 정책 후보다(2026-12-30 설계). 운영 환경에 값이 없어도 이 값으로 시작한다.
+     * 승인 상한이기도 해서, 운영 값은 이 값 이하로만 줄일 수 있다.
+     */
+    public static final RequestLimits APPROVED_CEILING =
+            new RequestLimits(60, 20, 500, 10, 100, 10, 100, 5, 20);
 
     public RequestLimits {
         if (readsPerMinute < 1 || webWritesPerMinute < 1 || webWritesPerDay < 1 || aiCreatesPerMinute < 1
-                || aiCreatesPerDay < 1) {
+                || aiCreatesPerDay < 1 || aiUpdatesPerMinute < 1 || aiUpdatesPerDay < 1
+                || aiDeletesPerMinute < 1 || aiDeletesPerDay < 1) {
             throw new IllegalArgumentException("Request limits must be positive");
         }
     }
@@ -25,6 +32,10 @@ public record RequestLimits(int readsPerMinute, int webWritesPerMinute, int webW
                     new Quota(Period.DAY, webWritesPerDay));
             case AI_CREATE -> List.of(new Quota(Period.MINUTE, aiCreatesPerMinute),
                     new Quota(Period.DAY, aiCreatesPerDay));
+            case AI_UPDATE -> List.of(new Quota(Period.MINUTE, aiUpdatesPerMinute),
+                    new Quota(Period.DAY, aiUpdatesPerDay));
+            case AI_DELETE -> List.of(new Quota(Period.MINUTE, aiDeletesPerMinute),
+                    new Quota(Period.DAY, aiDeletesPerDay));
         };
     }
 

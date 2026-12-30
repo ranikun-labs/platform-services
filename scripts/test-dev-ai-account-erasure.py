@@ -142,7 +142,7 @@ HUB = "local-document-hub"
 
 
 def hub_partitions(account):
-    return ["ACCT#" + account, *(f"RL#{account}#{kind}" for kind in ("READ", "WEB_WRITE", "AI_CREATE"))]
+    return ["ACCT#" + account, *(f"RL#{account}#{kind}" for kind in ("READ", "WEB_WRITE", "AI_CREATE", "AI_UPDATE", "AI_DELETE"))]
 
 
 def hub_items(account, documents=2):
@@ -1389,7 +1389,7 @@ class ErasureTest(unittest.TestCase):
         written = json.dumps(self.hub_steps()) + self.output
         for secret in ("제목", "본문", "카테고리", "doc-", "cat-", "ACCT#"):
             self.assertNotIn(secret, written)
-        self.assertEqual(self.hub_steps()[-1]["counts"], {"RL": 1, "remaining": {"ACCOUNT": 0, "READ": 0, "WEB_WRITE": 0, "AI_CREATE": 0}})
+        self.assertEqual(self.hub_steps()[-1]["counts"], {"RL": 1, "remaining": {"ACCOUNT": 0, "READ": 0, "WEB_WRITE": 0, "AI_CREATE": 0, "AI_UPDATE": 0, "AI_DELETE": 0}})
         self.assert_no_personal_data(me, self.other)
 
     def test_hub_never_used_is_closed_and_later_saves_are_refused(self):

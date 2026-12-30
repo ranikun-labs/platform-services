@@ -42,6 +42,11 @@ record DocumentHubUnitSettings(String table, String identityFunctionName, List<S
     static final String WEB_WRITES_PER_DAY_ENV = "PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_DAY";
     static final String AI_CREATES_PER_MINUTE_ENV = "PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE";
     static final String AI_CREATES_PER_DAY_ENV = "PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY";
+    /** 고치기·지우기 값은 선택이다. 없으면 승인 상한(초기 정책 후보)을 쓰고, 값이 있으면 형식과 범위를 검사한다. */
+    static final String AI_UPDATES_PER_MINUTE_ENV = "PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE";
+    static final String AI_UPDATES_PER_DAY_ENV = "PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_DAY";
+    static final String AI_DELETES_PER_MINUTE_ENV = "PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_MINUTE";
+    static final String AI_DELETES_PER_DAY_ENV = "PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_DAY";
     static final String WRITES_ENV = "PLATFORM_DOCUMENT_HUB_WRITES";
     static final String WRITES_PROPERTY = "platform.document-hub.writes";
     static final String WRITES_ENABLED = "enabled";
@@ -58,6 +63,12 @@ record DocumentHubUnitSettings(String table, String identityFunctionName, List<S
     static final String AI_CREATES_PER_MINUTE_PROPERTY =
             "platform.document-hub.request-limits.ai-creates-per-minute";
     static final String AI_CREATES_PER_DAY_PROPERTY = "platform.document-hub.request-limits.ai-creates-per-day";
+    static final String AI_UPDATES_PER_MINUTE_PROPERTY =
+            "platform.document-hub.request-limits.ai-updates-per-minute";
+    static final String AI_UPDATES_PER_DAY_PROPERTY = "platform.document-hub.request-limits.ai-updates-per-day";
+    static final String AI_DELETES_PER_MINUTE_PROPERTY =
+            "platform.document-hub.request-limits.ai-deletes-per-minute";
+    static final String AI_DELETES_PER_DAY_PROPERTY = "platform.document-hub.request-limits.ai-deletes-per-day";
 
     /** Identity 쪽 {@code DocumentHubAccountCheck.ALIAS}와 같은 값. */
     static final String IDENTITY_ALIAS = "document-hub";
@@ -132,6 +143,14 @@ record DocumentHubUnitSettings(String table, String identityFunctionName, List<S
                 ceiling.aiCreatesPerMinute());
         int aiDay = (int) bounded(environment, AI_CREATES_PER_DAY_PROPERTY, AI_CREATES_PER_DAY_ENV,
                 ceiling.aiCreatesPerDay());
+        int aiUpdateMinute = (int) optionalBounded(environment, AI_UPDATES_PER_MINUTE_PROPERTY,
+                AI_UPDATES_PER_MINUTE_ENV, ceiling.aiUpdatesPerMinute());
+        int aiUpdateDay = (int) optionalBounded(environment, AI_UPDATES_PER_DAY_PROPERTY, AI_UPDATES_PER_DAY_ENV,
+                ceiling.aiUpdatesPerDay());
+        int aiDeleteMinute = (int) optionalBounded(environment, AI_DELETES_PER_MINUTE_PROPERTY,
+                AI_DELETES_PER_MINUTE_ENV, ceiling.aiDeletesPerMinute());
+        int aiDeleteDay = (int) optionalBounded(environment, AI_DELETES_PER_DAY_PROPERTY, AI_DELETES_PER_DAY_ENV,
+                ceiling.aiDeletesPerDay());
         // 하루 한도가 분당 한도보다 작으면 두 구간의 뜻이 어긋난다.
         if (webDay < webMinute) {
             throw invalid(WEB_WRITES_PER_DAY_ENV);
@@ -139,7 +158,25 @@ record DocumentHubUnitSettings(String table, String identityFunctionName, List<S
         if (aiDay < aiMinute) {
             throw invalid(AI_CREATES_PER_DAY_ENV);
         }
-        return new RequestLimits(reads, webMinute, webDay, aiMinute, aiDay);
+        if (aiUpdateDay < aiUpdateMinute) {
+            throw invalid(AI_UPDATES_PER_DAY_ENV);
+        }
+        if (aiDeleteDay < aiDeleteMinute) {
+            throw invalid(AI_DELETES_PER_DAY_ENV);
+        }
+        return new RequestLimits(reads, webMinute, webDay, aiMinute, aiDay, aiUpdateMinute, aiUpdateDay,
+                aiDeleteMinute, aiDeleteDay);
+    }
+
+    /**
+     * 선택 정수 설정. 없거나 빈 값이면 승인 상한을 쓴다(새 환경 변수 없이도 기동한다). 값이 있으면
+     * {@link #bounded}와 같은 형식·범위 검사를 한다. 틀리면 기존 방식대로 기동을 멈춘다.
+     */
+    private static long optionalBounded(Environment environment, String property, String env, long ceiling) {
+        if (environment.getProperty(property, "").isBlank()) {
+            return ceiling;
+        }
+        return bounded(environment, property, env, ceiling);
     }
 
     /** 필수 정수 설정. 없거나 빈 값이면 필수 오류, 형식이 틀리거나 1~승인 상한 밖이면 형식 오류다. */

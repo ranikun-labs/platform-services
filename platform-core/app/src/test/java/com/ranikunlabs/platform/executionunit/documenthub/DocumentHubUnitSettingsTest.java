@@ -79,7 +79,46 @@ class DocumentHubUnitSettingsTest {
         assertThat(settings.identityFunctionName()).isEqualTo("ranikun-platform-dev-identity");
         assertThat(settings.allowedOrigins()).isEmpty();
         assertThat(settings.limits()).isEqualTo(new DocumentHubLimits(10_485_760L, 30, 200, 102_400));
-        assertThat(settings.requestLimits()).isEqualTo(new RequestLimits(60, 20, 500, 10, 100));
+        assertThat(settings.requestLimits()).isEqualTo(new RequestLimits(60, 20, 500, 10, 100, 10, 100, 5, 20));
+    }
+
+    /** 고치기·지우기 값이 없는 기존 운영 환경도 기동하고, 초기 정책 후보 값을 쓴다. */
+    @Test
+    void editAndDeleteLimitsAreOptionalAndDefaultToTheInitialPolicy() {
+        var settings = DocumentHubUnitSettings.from(env(LIMIT_PROPERTIES));
+        assertThat(settings.requestLimits().aiUpdatesPerMinute()).isEqualTo(10);
+        assertThat(settings.requestLimits().aiUpdatesPerDay()).isEqualTo(100);
+        assertThat(settings.requestLimits().aiDeletesPerMinute()).isEqualTo(5);
+        assertThat(settings.requestLimits().aiDeletesPerDay()).isEqualTo(20);
+
+        var blank = new java.util.HashMap<>(LIMIT_PROPERTIES);
+        blank.put(DocumentHubUnitSettings.AI_UPDATES_PER_MINUTE_PROPERTY, " ");
+        assertThat(DocumentHubUnitSettings.from(env(blank)).requestLimits().aiUpdatesPerMinute()).isEqualTo(10);
+
+        var lower = new java.util.HashMap<>(LIMIT_PROPERTIES);
+        lower.put(DocumentHubUnitSettings.AI_DELETES_PER_MINUTE_PROPERTY, "1");
+        lower.put(DocumentHubUnitSettings.AI_DELETES_PER_DAY_PROPERTY, "1");
+        assertThat(DocumentHubUnitSettings.from(env(lower)).requestLimits().aiDeletesPerDay()).isEqualTo(1);
+    }
+
+    /** 값이 있는데 틀리면 기존 방식대로 이름만 알리며 멈춘다. */
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "11", "+5", "05", "1.5", "x", "abc"})
+    void aPresentButWrongEditLimitFailsStartup(String raw) {
+        var properties = new java.util.HashMap<>(LIMIT_PROPERTIES);
+        properties.put(DocumentHubUnitSettings.AI_UPDATES_PER_MINUTE_PROPERTY, raw);
+        assertThatThrownBy(() -> DocumentHubUnitSettings.from(env(properties)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Document hub unit setting has an invalid form: PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE");
+    }
+
+    @Test
+    void aDeleteDayLimitBelowItsMinuteLimitFailsStartup() {
+        var properties = new java.util.HashMap<>(LIMIT_PROPERTIES);
+        properties.put(DocumentHubUnitSettings.AI_DELETES_PER_MINUTE_PROPERTY, "3");
+        properties.put(DocumentHubUnitSettings.AI_DELETES_PER_DAY_PROPERTY, "2");
+        assertThatThrownBy(() -> DocumentHubUnitSettings.from(env(properties)))
+                .hasMessage("Document hub unit setting has an invalid form: PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_DAY");
     }
 
     @Test
