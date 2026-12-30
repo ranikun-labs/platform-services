@@ -8,8 +8,7 @@ public record RequestLimits(int readsPerMinute, int webWritesPerMinute, int webW
                             int aiDeletesPerMinute, int aiDeletesPerDay) {
 
     /**
-     * 고치기·지우기 값은 초기 정책 후보다(2026-12-30 설계). 운영 환경에 값이 없어도 이 값으로 시작한다.
-     * 승인 상한이기도 해서, 운영 값은 이 값 이하로만 줄일 수 있다.
+     * 설정할 수 있는 승인 상한이다. 설정이 없을 때 쓰는 기본값이 아니다. 고치기·지우기 값은 초기 정책 후보다(2026-12-30 설계).
      */
     public static final RequestLimits APPROVED_CEILING =
             new RequestLimits(60, 20, 500, 10, 100, 10, 100, 5, 20);
