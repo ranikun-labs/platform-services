@@ -201,6 +201,10 @@ def document_hub_skip_cases():
     # RPL-647: these files are read only by the Gateway-unrelated pipelines (document hub, dev_ai tools, PR CI).
     expect("gateway: PR 256 file list skips", push("gateway", PR256_FILES), False)
     expect("gateway: PR 254 file list skips", push("gateway", PR254_FILES), False)
+    # RPL-647: identity caller workflows and their contract test do not force a Gateway deploy.
+    expect("gateway: identity release caller skips", push("gateway", [".github/workflows/dev-identity-release.yml"]), False)
+    expect("gateway: identity rollback caller skips", push("gateway", [".github/workflows/dev-identity-rollback.yml"]), False)
+    expect("gateway: identity contract test skips", push("gateway", ["scripts/test-dev-identity-release-contract.py"]), False)
     expect("gateway: pr-ci workflow alone skips", push("gateway", [".github/workflows/dev-ecs-release-pr-ci.yml"]), False)
     expect("gateway: release workflow deploys", push("gateway", [".github/workflows/dev-ecs-release.yml"]), True)
     expect("gateway: release plan script deploys", push("gateway", ["scripts/dev_release_plan.py"]), True)

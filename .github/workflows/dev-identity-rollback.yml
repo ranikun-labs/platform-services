@@ -1,0 +1,182 @@
+name: DEV identity rollback (manual)
+
+# RPL-647: 사람이 직접 실행하는 로그인 서버 DEV 되돌리기. push로는 돌지 않는다.
+# - 실행: Actions에서 이 workflow를 dev 브랜치로 Run workflow. 되돌릴 게시 버전 번호와 사유를 적는다.
+# - 대상 별칭은 live 하나다. 코드는 바꾸지 않고 별칭만 대상 버전으로 옮긴다.
+# - 되돌리기 전에 사람이 확인한다: 대상 버전이 지금 DB·저장 형식(DynamoDB 항목 모양, 토큰·계정 기록)과 맞는지.
+#   공용 되돌리기에는 DB 게이트가 없고, 자동 되돌리기가 꺼지는 조건(db_or_format_change)은 배포 쪽에만 있다(docs 12.10절).
+# - 공용 워크플로 고정 커밋: 412c089e18b2f91de3cac9dcca904140fddd0448 (배포 호출자와 같은 값).
+# - 스위치는 배포와 같은 DEV_LAMBDA_RELEASE_ENABLED 하나다. 끄면 되돌리기도 멈춘다. 꺼져 있거나 공용 도구가 identity 호출 파일을
+#   허용하지 않으면 되돌리지 않고 실패(exit 1)로 끝난다. 되돌리기 요청을 조용히 건너뛰지 않는다.
+# - 환경은 공용 dev-lambda다(공용 워크플로가 건다). 경계는 dev 병합, 스위치, 제품별 역할 dev-lambda-release-identity다.
+# - secrets 전달 없음. id-token: write는 되돌리기 호출 작업에만 준다.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rollback_version:
+        description: 되돌릴 게시 버전 번호(숫자만, $LATEST 불가). live 별칭이 이 버전으로 옮겨진다
+        type: string
+        required: true
+      reason:
+        description: 되돌리는 사유(한 줄, 200바이트 이하)
+        type: string
+        required: true
+      confirm_config_diff:
+        description: 대상 버전과 현재 설정이 다를 때 사람이 확인했는지(true면 확인 표시)
+        type: choice
+        required: true
+        default: 'false'
+        options:
+          - 'false'
+          - 'true'
+
+permissions: {}
+
+# 배포 호출자와 다른 그룹(되돌리기끼리만 줄을 세운다). 공용 워크플로가 제품 그룹으로 배포·되돌리기를 다시 줄 세운다. 취소하지 않는다.
+concurrency:
+  group: caller-dev-identity-rollback
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate rollback inputs (no AWS)
+    if: ${{ github.repository == 'ranikun-labs/platform-services' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      rollback_version: ${{ steps.check.outputs.rollback_version }}
+    steps:
+      - name: Check the input format (env only, no expression in the script)
+        id: check
+        env:
+          ROLLBACK_VERSION: ${{ inputs.rollback_version }}
+          REASON: ${{ inputs.reason }}
+          CONFIRM: ${{ inputs.confirm_config_diff }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C  # 길이는 바이트 기준(200바이트 이하)
+          [[ "$ROLLBACK_VERSION" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "rollback_version은 1 이상의 숫자 버전이어야 한다(\$LATEST 불가)" >&2; exit 1; }
+          [[ "$REASON" =~ ^[^[:cntrl:]]{1,200}$ ]] && [[ -n "${REASON//[[:space:]]/}" ]] || { echo "reason은 한 줄, 1~200바이트여야 한다" >&2; exit 1; }
+          case "$CONFIRM" in
+            true|false) ;;
+            *) echo "confirm_config_diff는 true 또는 false여야 한다" >&2; exit 1 ;;
+          esac
+          echo "rollback_version=$ROLLBACK_VERSION" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 로그인 서버 DEV 되돌리기 요청"
+            printf -- '- 되돌릴 버전: %s\n' "$ROLLBACK_VERSION"
+            printf -- '- 사유: %s\n' "$REASON"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  switch:
+    name: Switch and shared allowlist (repository variable and a pinned file, no AWS)
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      switch_on: ${{ steps.switch.outputs.switch_on }}
+      shared_allowed: ${{ steps.switch.outputs.shared_allowed }}
+      enabled: ${{ steps.switch.outputs.enabled }}
+    steps:
+      - name: Check out the shared product list (pinned commit, public repository, config only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ranikun-labs/platform-infra
+          ref: 412c089e18b2f91de3cac9dcca904140fddd0448
+          sparse-checkout: config
+          path: shared
+          persist-credentials: false
+
+      - name: Read the switch and check that the shared list allows the rollback file (values are not printed)
+        id: switch
+        env:
+          SHARED_SWITCH: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED }}
+        run: |
+          set -euo pipefail
+          CALLER_FILE="ranikun-labs/platform-services/.github/workflows/dev-identity-rollback.yml"
+          LIST="shared/config/dev-lambda-products.json"
+          jq -e . "$LIST" >/dev/null || { echo "FAIL: shared product list is not valid JSON" >&2; exit 1; }
+          switch_on=false
+          if [[ "$SHARED_SWITCH" == "true" ]]; then switch_on=true; fi
+          shared_allowed=false
+          if jq -e --arg f "$CALLER_FILE" '.products.identity.caller_workflows.rollback | index($f) != null' "$LIST" >/dev/null; then
+            shared_allowed=true
+          fi
+          enabled=false
+          if [[ "$switch_on" == "true" && "$shared_allowed" == "true" ]]; then enabled=true; fi
+          {
+            echo "switch_on=$switch_on"
+            echo "shared_allowed=$shared_allowed"
+            echo "enabled=$enabled"
+          } >> "$GITHUB_OUTPUT"
+
+  rollback:
+    name: DEV rollback identity (shared workflow, pinned)
+    needs: [validate, switch]
+    if: ${{ needs.switch.outputs.enabled == 'true' && needs.validate.result == 'success' }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@412c089e18b2f91de3cac9dcca904140fddd0448
+    with:
+      product: identity
+      mode: rollback
+      rollback_version: ${{ needs.validate.outputs.rollback_version }}
+      rollback_confirm_config_diff: ${{ inputs.confirm_config_diff }}
+
+  summary:
+    name: DEV identity rollback summary
+    needs: [validate, switch, rollback]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      VALIDATE_RESULT: ${{ needs.validate.result }}
+      SWITCH_RESULT: ${{ needs.switch.result }}
+      SWITCH_ON: ${{ needs.switch.outputs.switch_on }}
+      SHARED_ALLOWED: ${{ needs.switch.outputs.shared_allowed }}
+      ENABLED: ${{ needs.switch.outputs.enabled }}
+      ROLLBACK_RESULT: ${{ needs.rollback.result }}
+      ROLLBACK_STATE: ${{ needs.rollback.outputs.deploy_state }}
+    steps:
+      - name: Check out the classifier (this commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Write the outcome
+        run: |
+          set -uo pipefail
+          summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+          if [[ "$VALIDATE_RESULT" != "success" ]]; then
+            echo "### 로그인 서버 DEV 되돌리기: 입력 오류(되돌리지 않음)" >> "$summary"
+            exit 1
+          fi
+          if [[ "$SWITCH_RESULT" != "success" ]]; then
+            echo "### 로그인 서버 DEV 되돌리기: 스위치 확인 실패(되돌리지 않음)" >> "$summary"
+            exit 1
+          fi
+          if [[ "$ENABLED" != "true" ]]; then
+            if [[ "$SWITCH_ON" == "true" && "$SHARED_ALLOWED" != "true" ]]; then
+              echo "### 로그인 서버 DEV 되돌리기: 되돌리지 않음(공용 도구가 identity 되돌리기 호출 파일을 아직 허용하지 않음, 실패로 표시)" >> "$summary"
+            else
+              echo "### 로그인 서버 DEV 되돌리기: 되돌리지 않음(스위치 꺼짐, 실패로 표시)" >> "$summary"
+            fi
+            exit 1
+          fi
+          label="$(bash scripts/deploy/dev-document-hub-classify.sh "$ROLLBACK_RESULT" "$ROLLBACK_STATE")"
+          note=""
+          if [[ -z "$ROLLBACK_STATE" && "$label" == "FAILED" ]]; then note=" (쓰기 여부 확인 필요: 상태 없음)"; fi
+          echo "### 로그인 서버 DEV 되돌리기: $label (작업 결과 $ROLLBACK_RESULT, 상태 ${ROLLBACK_STATE:-없음})$note" >> "$summary"
+          case "$label" in
+            SUCCESS|SKIPPED) exit 0 ;;
+            *) exit 1 ;;
+          esac

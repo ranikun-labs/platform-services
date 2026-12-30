@@ -11,6 +11,10 @@ on:
       - .github/workflows/dev-document-hub-rollback.yml
       - scripts/deploy/dev-document-hub-classify.sh
       - scripts/test-dev-document-hub-release-contract.py
+      # RPL-647: the identity (login server) caller workflows and their contract test (same classifier as the document hub).
+      - .github/workflows/dev-identity-release.yml
+      - .github/workflows/dev-identity-rollback.yml
+      - scripts/test-dev-identity-release-contract.py
       - scripts/test-dev-ecs-release-contract.py
       - scripts/dev_release_plan.py
       - scripts/test-dev-release-plan.py
@@ -134,6 +138,8 @@ jobs:
         run: $RUNNER_TEMP/contract-venv/bin/python scripts/test-dev-ecs-release-contract.py
       - name: Check document hub release caller contract (RPL-633)
         run: $RUNNER_TEMP/contract-venv/bin/python scripts/test-dev-document-hub-release-contract.py
+      - name: Check identity release caller contract (RPL-647)
+        run: $RUNNER_TEMP/contract-venv/bin/python scripts/test-dev-identity-release-contract.py
       - name: Check DEV release plan decisions
         run: python3 scripts/test-dev-release-plan.py
       - name: Check DEV release status decisions

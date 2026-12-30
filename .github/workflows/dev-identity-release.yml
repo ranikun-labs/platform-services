@@ -1,0 +1,247 @@
+name: DEV identity release (caller)
+
+# RPL-647: 로그인 서버 Lambda(ranikun-platform-dev-identity)를 dev push에서 배포하는 호출 워크플로.
+# - 호출 대상 공용 도구는 문서 허브와 같은 고정 커밋을 쓴다(412c089e, docs/dev-lambda-release.md 12절).
+#   identity 항목의 호출 파일 허용(config/dev-lambda-products.json의 caller_workflows.release)은 platform-infra 변경이 병합돼
+#   고정 커밋을 그 커밋으로 올려야 생긴다. 그 전에는 이 파일이 배포하지 않고 요약에 "공용 도구가 아직 허용하지 않음"을 남긴다.
+# - 트리거: dev push 중 platform-core/** 가 바뀐 경우만 시작한다(문서만 바뀐 push는 건너뜀).
+#   identity ZIP은 platform-core의 :app:lambdaZip에서 만들어지므로 platform-core/** 가 배포 입력의 전부다.
+#   주의: 이 필터 때문에 platform-core가 안 바뀐 push에는 이 워크플로가 돌지 않는다. 그러면 그 전 코드 커밋의 실행이
+#   공용 도구의 superseded 규칙(dev 끝이 더 새 커밋의 후손이면 건너뜀)으로 건너뛰어질 수 있다. 이 한계는 PR 본문에 적고,
+#   켜기 전에 platform-infra에서 고쳐야 한다(알려진 한계).
+# - 기본 꺼짐: 저장소 변수 DEV_LAMBDA_RELEASE_ENABLED가 정확히 'true'일 때만 시험·빌드·배포가 돈다.
+#   새 스위치는 만들지 않는다. 꺼져 있으면 AWS·OIDC 호출 없이 요약에 "배포 안 함(스위치 꺼짐, 배포 성공 아님)"만 남긴다.
+#   스위치가 켜져 있어도 공용 도구의 identity 허용이 없으면 같은 방식으로 건너뛴다(실패로 만들지 않는다).
+# - DB·저장 형식 표시: migration_path_regex는 dev-ecs-release와 같은 identity Flyway 경로, db_applied_sha는 기존 저장소 변수
+#   DB_APPLIED_SHA_CORE(비어 있으면 공용 도구가 쓰기 전 차단한다). db_or_format_change는 항상 'true'
+#   (DynamoDB 항목 모양과 토큰·계정 기록 형식 변경은 경로로 알 수 없고, 'true'면 실패해도 자동 되돌리기를 끈다).
+# - 배포 뒤 확인은 공용 도구의 identity 확인(토큰 없는 consent/token 요청이 401 UNAUTHENTICATED)만 쓴다.
+#   이 호출 파일은 확인을 추가하지 않는다. 이 확인은 로그인 성공을 증명하지 않는다.
+# - 성공 판정: deployed 또는 already_deployed만 성공이다. 그 밖의 결과는 요약 단계가 분류한다(분류기는 문서 허브와 같은 파일).
+# - 되돌리기는 사람이 실행하는 dev-identity-rollback.yml이 맡는다.
+# - 릴리스 역할은 공용 워크플로가 제품 이름으로 계산한다. 호출자는 역할 ARN과 AWS 값을 읽지 않는다.
+#   새 AWS 역할과 공용 환경을 적용하기 전에는 이 변경을 병합하지 않는다(platform-infra 변경과 순서는 PR 본문).
+# - secrets 전달 없음(secrets: inherit 없음). id-token: write는 배포 호출 작업에만 준다.
+
+on:
+  push:
+    branches:
+      - dev
+    paths:
+      - 'platform-core/**'
+
+permissions: {}
+
+# 공용 워크플로와 같은 그룹 이름을 쓰지 않는다. 문서 허브 그룹과도 다르다. 취소하지 않는다.
+concurrency:
+  group: caller-dev-identity-release
+  cancel-in-progress: false
+
+jobs:
+  switch:
+    name: Switch and shared allowlist (repository variable and a pinned file, no AWS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      switch_on: ${{ steps.switch.outputs.switch_on }}
+      shared_allowed: ${{ steps.switch.outputs.shared_allowed }}
+      enabled: ${{ steps.switch.outputs.enabled }}
+    steps:
+      - name: Check out the shared product list (pinned commit, public repository, config only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ranikun-labs/platform-infra
+          ref: 412c089e18b2f91de3cac9dcca904140fddd0448
+          sparse-checkout: config
+          path: shared
+          persist-credentials: false
+
+      - name: Read the switch and check that the shared list allows identity (values are not printed)
+        id: switch
+        env:
+          SHARED_SWITCH: ${{ vars.DEV_LAMBDA_RELEASE_ENABLED }}
+        run: |
+          set -euo pipefail
+          CALLER_FILE="ranikun-labs/platform-services/.github/workflows/dev-identity-release.yml"
+          LIST="shared/config/dev-lambda-products.json"
+          # A broken list is a failure (visible), not a silent skip.
+          jq -e . "$LIST" >/dev/null || { echo "FAIL: shared product list is not valid JSON" >&2; exit 1; }
+          switch_on=false
+          if [[ "$SHARED_SWITCH" == "true" ]]; then switch_on=true; fi
+          shared_allowed=false
+          if jq -e --arg f "$CALLER_FILE" '.products.identity.caller_workflows.release | index($f) != null' "$LIST" >/dev/null; then
+            shared_allowed=true
+          fi
+          enabled=false
+          if [[ "$switch_on" == "true" && "$shared_allowed" == "true" ]]; then enabled=true; fi
+          {
+            echo "switch_on=$switch_on"
+            echo "shared_allowed=$shared_allowed"
+            echo "enabled=$enabled"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Tests for identity (Lambda, Testcontainers)
+    needs: switch
+    if: ${{ needs.switch.outputs.enabled == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the exact commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Java 21
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Configure Testcontainers API version (same as dev-ecs-release-pr-ci)
+        run: |
+          set -euo pipefail
+          mkdir -p platform-core/identity/src/test/resources platform-core/app/src/test/resources
+          printf 'api.version=1.44\n' > platform-core/identity/src/test/resources/docker-java.properties
+          printf 'api.version=1.44\n' > platform-core/app/src/test/resources/docker-java.properties
+
+      - name: Lambda test task (includes the forged client address test for consent/token)
+        run: ./gradlew -p platform-core :app:lambdaTestTask --no-daemon --stacktrace --console=plain
+
+      - name: Identity module tests (Docker is available on the hosted runner)
+        run: ./gradlew -p platform-core :identity:test --no-daemon --stacktrace --console=plain
+
+  build:
+    name: Build the zip once and check it reproduces
+    needs: [switch, test]
+    if: ${{ needs.switch.outputs.enabled == 'true' && needs.test.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      artifact_sha256: ${{ steps.build.outputs.artifact_sha256 }}
+    steps:
+      - name: Check out the exact commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Java 21
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build the zip, rebuild it, and require the same SHA-256
+        id: build
+        run: |
+          set -euo pipefail
+          find_zip() {
+            local found
+            found="$(find platform-core/app/build -type f -path '*/distributions/*' -name '*.zip')"
+            [[ -n "$found" && "$(printf '%s\n' "$found" | wc -l)" == "1" ]] || { echo "FAIL: expected exactly one lambda zip" >&2; exit 1; }
+            printf '%s' "$found"
+          }
+          ./gradlew -p platform-core :app:lambdaZip --no-daemon --console=plain
+          first="$(find_zip)"
+          first_sha="$(sha256sum "$first" | cut -d' ' -f1)"
+          out="$RUNNER_TEMP/lambda-out"
+          mkdir -p "$out"
+          cp "$first" "$out/dev-lambda-identity.zip"
+          # Second build of the same input. The zip task is rebuilt (--rerun); the outputs must be byte-identical.
+          ./gradlew -p platform-core :app:lambdaZip --rerun --no-daemon --console=plain
+          second_sha="$(sha256sum "$(find_zip)" | cut -d' ' -f1)"
+          [[ "$first_sha" == "$second_sha" ]] || { echo "FAIL: zip is not reproducible (two builds differ)" >&2; exit 1; }
+          [[ "$first_sha" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL: bad sha256" >&2; exit 1; }
+          echo "artifact_sha256=$first_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the zip (same run only, one file)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dev-lambda-identity
+          path: ${{ runner.temp }}/lambda-out/dev-lambda-identity.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: DEV release identity (shared workflow, pinned)
+    needs: [switch, build]
+    if: ${{ needs.switch.outputs.enabled == 'true' && needs.build.result == 'success' }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ranikun-labs/platform-infra/.github/workflows/dev-lambda-release.yml@412c089e18b2f91de3cac9dcca904140fddd0448
+    with:
+      product: identity
+      mode: release
+      test_sha: ${{ github.sha }}
+      artifact_name: dev-lambda-identity
+      artifact_sha256: ${{ needs.build.outputs.artifact_sha256 }}
+      # Flyway migrations of identity (same path as dev-ecs-release). The Lambda profile turns Flyway off, but the zip carries the code.
+      migration_path_regex: '^platform-core/identity/src/main/resources/db/migration/'
+      # Existing repository variable (same applied SHA as the Core release). Empty = the shared tool refuses before any write.
+      db_applied_sha: ${{ vars.DB_APPLIED_SHA_CORE }}
+      db_applied_sha_ssm_parameter: ''
+      # Always true: a DynamoDB item shape or token/account record change cannot be seen from paths. A failed check then stops for a person.
+      db_or_format_change: 'true'
+      release_confirm_config_diff: 'false'
+
+  summary:
+    name: DEV identity release summary
+    needs: [switch, test, build, release]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      SWITCH_RESULT: ${{ needs.switch.result }}
+      SWITCH_ON: ${{ needs.switch.outputs.switch_on }}
+      SHARED_ALLOWED: ${{ needs.switch.outputs.shared_allowed }}
+      ENABLED: ${{ needs.switch.outputs.enabled }}
+      TEST_RESULT: ${{ needs.test.result }}
+      BUILD_RESULT: ${{ needs.build.result }}
+      RELEASE_RESULT: ${{ needs.release.result }}
+      DEPLOY_STATE: ${{ needs.release.outputs.deploy_state }}
+    steps:
+      - name: Check out the classifier (this commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Write the outcome (off or not allowed is neither success nor failure)
+        run: |
+          set -uo pipefail
+          summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+          if [[ "$SWITCH_RESULT" != "success" ]]; then
+            echo "### 로그인 서버 DEV 배포: 스위치 확인 실패(배포하지 않음)" >> "$summary"
+            exit 1
+          fi
+          if [[ "$ENABLED" != "true" ]]; then
+            if [[ "$SWITCH_ON" == "true" && "$SHARED_ALLOWED" != "true" ]]; then
+              echo "### 로그인 서버 DEV 배포: 배포 안 함(공용 도구가 identity 호출 파일을 아직 허용하지 않음, 배포 성공 아님)" >> "$summary"
+            else
+              echo "### 로그인 서버 DEV 배포: 배포 안 함(스위치 꺼짐, 배포 성공 아님)" >> "$summary"
+            fi
+            exit 0
+          fi
+          if [[ "$TEST_RESULT" != "success" || "$BUILD_RESULT" != "success" ]]; then
+            echo "### 로그인 서버 DEV 배포: 실패(시험 또는 빌드 실패, 배포하지 않음)" >> "$summary"
+            exit 1
+          fi
+          label="$(bash scripts/deploy/dev-document-hub-classify.sh "$RELEASE_RESULT" "$DEPLOY_STATE")"
+          note=""
+          if [[ -z "$DEPLOY_STATE" && "$label" == "FAILED" ]]; then note=" (쓰기 여부 확인 필요: 상태 없음)"; fi
+          echo "### 로그인 서버 DEV 배포: $label (작업 결과 $RELEASE_RESULT, 상태 ${DEPLOY_STATE:-없음})$note" >> "$summary"
+          case "$label" in
+            SUCCESS|SKIPPED) exit 0 ;;
+            *) exit 1 ;;
+          esac

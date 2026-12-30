@@ -60,6 +60,9 @@ SHARED_FORCE_DEPLOY = (
 # Any new file under these prefixes is skipped too; move a file out of them if the Gateway ever reads it.
 GATEWAY_NOT_FORCED_FILES = (".github/workflows/dev-ecs-release-pr-ci.yml",)
 GATEWAY_NOT_FORCED_PREFIXES = (
+    # RPL-647: the identity caller workflows are read by the identity release only (not by the Gateway image).
+    ".github/workflows/dev-identity-",
+    "scripts/test-dev-identity-",
     ".github/workflows/dev-document-hub-",
     "scripts/dev_ai_",
     "scripts/test-dev-ai-",
