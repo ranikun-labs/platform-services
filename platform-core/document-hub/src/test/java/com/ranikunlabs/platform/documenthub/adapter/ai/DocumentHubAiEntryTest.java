@@ -36,6 +36,7 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -63,11 +64,20 @@ class DocumentHubAiEntryTest {
     /** 저장소를 부른 뒤에 끼어드는 고장. */
     private RuntimeException afterStore;
     private RuntimeException limiterFailure;
+    /** 이 종류만 횟수 제한으로 거절한다. null이면 모든 종류. */
+    private RequestKind limitedKind;
+    /** 고치기 저장 직전에 한 번 끼어드는 일(읽은 뒤 다른 요청이 글을 바꾼 상황). */
+    private Runnable beforeUpdate;
 
     private final DocumentHubStore store = (DocumentHubStore) Proxy.newProxyInstance(
             DocumentHubStore.class.getClassLoader(), new Class<?>[] {DocumentHubStore.class},
             (proxy, method, arguments) -> {
                 try {
+                    if (beforeUpdate != null && method.getName().equals("updateDocument")) {
+                        var hook = beforeUpdate;
+                        beforeUpdate = null;
+                        hook.run();
+                    }
                     Object result = method.invoke(memory, arguments);
                     if (afterStore != null) {
                         throw afterStore;
@@ -80,12 +90,17 @@ class DocumentHubAiEntryTest {
     private final DocumentHubLimits limits = new DocumentHubLimits(250_000, 3, 5, MAX_CONTENT);
     private final DocumentHubAiEntry entry = new DocumentHubAiEntry((account, kind) -> {
         counted.add(kind);
-        if (limiterFailure != null) {
+        if (limiterFailure != null && (limitedKind == null || limitedKind == kind)) {
             throw limiterFailure;
         }
     }, new CategoryService(store, UUID::randomUUID, Clock.systemUTC(), limits),
             new DocumentService(store, UUID::randomUUID, Clock.systemUTC(), limits), new SearchService(store),
-            new UsageService(store, limits));
+            new UsageService(store, limits), true);
+    /** 고치기·지우기 한도가 없는 설정. 두 동작은 모르는 동작과 같아야 한다. */
+    private final DocumentHubAiEntry editsOff = new DocumentHubAiEntry((account, kind) -> counted.add(kind),
+            new CategoryService(store, UUID::randomUUID, Clock.systemUTC(), limits),
+            new DocumentService(store, UUID::randomUUID, Clock.systemUTC(), limits), new SearchService(store),
+            new UsageService(store, limits), false);
 
     @BeforeEach
     void captureLogs() {
@@ -185,10 +200,11 @@ class DocumentHubAiEntryTest {
 
     // ---- 거부 ----
 
+    /** 고치기·지우기는 이제 아는 동작이다(권한은 별도 시험). 이동과 나머지는 여전히 모르는 동작이다. */
     @ParameterizedTest
-    @ValueSource(strings = {"document.update", "document.delete", "document.move", "category.rename", "category.delete",
+    @ValueSource(strings = {"document.move", "category.rename", "category.delete",
             "document.download", "Document.get", "document.get ", "", "account.delete"})
-    void changesAndUnknownOperationsAreRefusedAlike(String operation) {
+    void movesAndUnknownOperationsAreRefusedAlike(String operation) {
         String category = category(ALICE);
         String id = document(ALICE, category, "제목", "본문");
         counted.clear();
@@ -384,6 +400,223 @@ class DocumentHubAiEntryTest {
         });
     }
 
+    // ---- 고치기·지우기 ----
+
+    @Test
+    void editingNeedsItsOwnScopeAndDeletingNeedsItsOwn() {
+        String id = document(ALICE, category(ALICE), "제목", "본문");
+        counted.clear();
+        // 번호를 일부러 틀려 두었다. 권한이 있으면 버전 거부, 없으면 권한 거부가 나오므로 글은 바뀌지 않는다.
+        for (String scope : List.of("", "documents:create", "documents:read", "documents:update", "documents:delete",
+                "documents:create documents:delete", "documents:update documents:create")) {
+            boolean canUpdate = scope.contains("documents:update");
+            boolean canDelete = scope.contains("documents:delete");
+            assertError(send(scoped(update(ALICE, id, Map.of("expectedVersion", 99, "content", "x")), scope)),
+                    canUpdate ? "VERSION_CONFLICT" : "RECONNECT_REQUIRED", null);
+            assertError(send(scoped(deleteRequest(ALICE, id, 99, "제목"), scope)),
+                    canDelete ? "VERSION_CONFLICT" : "RECONNECT_REQUIRED", null);
+        }
+        assertThat(content(ALICE, id)).isEqualTo("본문");
+        assertThat(documentsOf(ALICE)).isEqualTo(1);
+    }
+
+    @Test
+    void aStaleVersionIsRefusedAndNothingChanges() {
+        String id = document(ALICE, category(ALICE), "제목", "본문");
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 2, "content", "새 글"))), "VERSION_CONFLICT", null);
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 0, "content", "새 글"))), "INVALID_REQUEST",
+                "expectedVersion");
+        assertThat(content(ALICE, id)).isEqualTo("본문");
+        var edited = result(send(update(ALICE, id, Map.of("expectedVersion", 1, "content", "새 글"))));
+        assertThat(keys(edited)).containsExactly("document");
+        assertThat(edited.get("document").get("version").intValue()).isEqualTo(2);
+        assertThat(content(ALICE, id)).isEqualTo("새 글");
+    }
+
+    /** 네 한도가 없으면 고치기·지우기는 INVALID_REQUEST다. 횟수를 세지 않고 글도 건드리지 않는다. */
+    @Test
+    void editsTurnedOffAreUnknownOperationsThatCountNothingAndWriteNothing() {
+        String id = document(ALICE, category(ALICE), "제목", "본문");
+        counted.clear();
+        var update = request(ALICE, "document.update", Map.of("documentId", id, "expectedVersion", 1, "content", "x"));
+        var delete = request(ALICE, "document.delete",
+                Map.of("documentId", id, "expectedVersion", 1, "expectedTitle", "제목"));
+        assertError(sendTo(editsOff, update), "INVALID_REQUEST", null);
+        assertError(sendTo(editsOff, delete), "INVALID_REQUEST", null);
+        assertThat(counted).isEmpty();
+        assertThat(content(ALICE, id)).isEqualTo("본문");
+    }
+
+    @Test
+    void aClosedAccountLearnsNothingAboutItsDocuments() {
+        String id = document(ALICE, category(ALICE), "제목", "본문");
+        String missing = UUID.randomUUID().toString();
+        memory.close(new AccountId(UUID.fromString(ALICE)));
+        // 버전이 맞든 틀리든, 제목이 맞든 틀리든, 글이 있든 없든 같은 답이어야 한다(계약 §4.7).
+        for (String target : List.of(id, missing)) {
+            assertError(send(update(ALICE, target, Map.of("expectedVersion", 1, "content", "x"))),
+                    "DOCUMENT_HUB_CLOSED", null);
+            assertError(send(update(ALICE, target, Map.of("expectedVersion", 9, "content", "x"))),
+                    "DOCUMENT_HUB_CLOSED", null);
+            assertError(send(update(ALICE, target, Map.of("expectedVersion", 1, "oldText", "없는 말", "newText", "x"))),
+                    "DOCUMENT_HUB_CLOSED", null);
+            assertError(send(deleteRequest(ALICE, target, 1, "제목")), "DOCUMENT_HUB_CLOSED", null);
+            assertError(send(deleteRequest(ALICE, target, 9, "다른 제목")), "DOCUMENT_HUB_CLOSED", null);
+        }
+    }
+
+    @Test
+    void aSecondEditWithTheSameVersionIsRefused() {
+        String id = document(ALICE, category(ALICE), "제목", "본문");
+        result(send(update(ALICE, id, Map.of("expectedVersion", 1, "content", "첫 번째"))));
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 1, "content", "두 번째"))), "VERSION_CONFLICT", null);
+        assertThat(content(ALICE, id)).isEqualTo("첫 번째");
+    }
+
+    @Test
+    void aChangeMadeAfterTheReadIsCaughtByTheStoreVersion() {
+        String id = document(ALICE, category(ALICE), "제목", "본문");
+        // 이 요청이 글을 읽은 뒤, 저장하기 직전에 다른 요청이 먼저 글을 고친다.
+        beforeUpdate = () -> send(update(ALICE, id, Map.of("expectedVersion", 1, "content", "먼저 고친 글")));
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 1, "oldText", "본문", "newText", "고친 글"))),
+                "VERSION_CONFLICT", null);
+        assertThat(content(ALICE, id)).isEqualTo("먼저 고친 글");
+    }
+
+    @Test
+    void partialEditsChangeOnlyOneExactMatch() {
+        String id = document(ALICE, category(ALICE), "제목", "가나다 라마 가나다 aaaa 👍 -지움- 끝");
+        // 두 번 나오면 거부하고 글은 그대로다.
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 1, "oldText", "가나다", "newText", "x"))),
+                "INVALID_REQUEST", "oldText");
+        // 겹쳐 나오는 경우(aa가 aaaa에 세 번)도 두 번 이상이다.
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 1, "oldText", "aa", "newText", "x"))),
+                "INVALID_REQUEST", "oldText");
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 1, "oldText", "없는 말", "newText", "x"))),
+                "INVALID_REQUEST", "oldText");
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 1, "oldText", "", "newText", "x"))),
+                "INVALID_REQUEST", "oldText");
+        // 짝 없는 대리 문자는 JSON 이스케이프로만 보낼 수 있다(라이브러리가 직접 쓰면 U+FFFD로 바뀐다).
+        String loneSurrogate = "{\"contractVersion\":1,\"operation\":\"document.update\",\"caller\":{\"accountId\":\""
+                + ALICE + "\",\"clientId\":\"client-a\",\"grantId\":\"grant-a\",\"scope\":\"" + FULL + "\"},"
+                + "\"body\":{\"documentId\":\"" + id + "\",\"expectedVersion\":1,\"oldText\":\"끝\","
+                + "\"newText\":\"\\ud800\"}}";
+        assertError(send(loneSurrogate.getBytes(StandardCharsets.UTF_8)), "INVALID_REQUEST", "newText");
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 1, "oldText", "끝"))), "INVALID_REQUEST", "newText");
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 1, "newText", "끝"))), "INVALID_REQUEST", "oldText");
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 1, "content", "새 글", "oldText", "끝",
+                "newText", "x"))), "INVALID_REQUEST", null);
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 1))), "INVALID_REQUEST", null);
+        assertThat(content(ALICE, id)).isEqualTo("가나다 라마 가나다 aaaa 👍 -지움- 끝");
+
+        assertThat(result(send(update(ALICE, id, Map.of("expectedVersion", 1, "oldText", "라마", "newText", "바사"))))
+                .get("document").get("version").intValue()).isEqualTo(2);
+        assertThat(result(send(update(ALICE, id, Map.of("expectedVersion", 2, "oldText", "👍", "newText", "🎉"))))
+                .get("document").get("version").intValue()).isEqualTo(3);
+        // 빈 newText는 그 부분을 지운다.
+        assertThat(result(send(update(ALICE, id, Map.of("expectedVersion", 3, "oldText", "-지움-", "newText", ""))))
+                .get("document").get("version").intValue()).isEqualTo(4);
+        assertThat(content(ALICE, id)).isEqualTo("가나다 바사 가나다 aaaa 🎉  끝");
+        // 제목만 바꾸는 것도 되고, 부분 수정과 함께 할 수도 있다.
+        result(send(update(ALICE, id, Map.of("expectedVersion", 4, "title", "새 제목", "oldText", "끝", "newText", "end"))));
+        assertThat(content(ALICE, id)).isEqualTo("가나다 바사 가나다 aaaa 🎉  end");
+    }
+
+    @Test
+    void fullReplacementStopsAtTheReadLimitOfCodePoints() {
+        String category = category(ALICE);
+        // 20,000 코드 포인트는 UTF-16으로 20,001 단위다. 글자 수가 아니라 코드 포인트로 센다.
+        String atLimit = "a".repeat(19_999) + "😀";
+        String id = document(ALICE, category, "경계", atLimit);
+        assertThat(result(send(update(ALICE, id, Map.of("expectedVersion", 1, "content", "짧은 글"))))
+                .get("document").get("version").intValue()).isEqualTo(2);
+        String overLimit = "a".repeat(20_000) + "😀";
+        String over = document(ALICE, category, "넘김", overLimit);
+        assertError(send(update(ALICE, over, Map.of("expectedVersion", 1, "content", "짧은 글"))), "INVALID_REQUEST",
+                "content");
+        assertThat(content(ALICE, over)).isEqualTo(overLimit);
+        // 부분 수정은 이 제한을 받지 않는다.
+        assertThat(result(send(update(ALICE, over, Map.of("expectedVersion", 1, "oldText", "😀", "newText", "🙂"))))
+                .get("document").get("version").intValue()).isEqualTo(2);
+    }
+
+    @Test
+    void deletingNeedsTheTitleAndTheVersion() {
+        String category = category(ALICE);
+        String id = document(ALICE, category, "제목", "본문");
+        assertError(send(deleteRequest(ALICE, id, 1, "다른 제목")), "INVALID_REQUEST", "expectedTitle");
+        assertError(send(deleteRequest(ALICE, id, 1, "제목 ")), "INVALID_REQUEST", "expectedTitle");
+        assertError(send(deleteRequest(ALICE, id, 2, "제목")), "VERSION_CONFLICT", null);
+        assertThat(documentsOf(ALICE)).isEqualTo(1);
+        var deleted = result(send(deleteRequest(ALICE, id, 1, "제목")));
+        assertThat(keys(deleted)).containsExactlyInAnyOrder("documentId", "deleted");
+        assertThat(deleted.get("deleted").booleanValue()).isTrue();
+        assertError(send(deleteRequest(ALICE, id, 1, "제목")), "DOCUMENT_NOT_FOUND", null);
+        assertThat(result(send(request(ALICE, "usage.get", Map.of()))).get("documentCount").intValue()).isZero();
+    }
+
+    @Test
+    void anotherAccountGetsTheSameAnswerAsAMissingDocument() {
+        String id = document(ALICE, category(ALICE), "제목", "본문");
+        String missing = UUID.randomUUID().toString();
+        assertThat(send(update(BOB, id, Map.of("expectedVersion", 1, "content", "x"))))
+                .isEqualTo(send(update(BOB, missing, Map.of("expectedVersion", 1, "content", "x"))));
+        assertThat(send(deleteRequest(BOB, id, 1, "제목")))
+                .isEqualTo(send(deleteRequest(BOB, missing, 1, "제목")));
+        assertError(send(update(BOB, id, Map.of("expectedVersion", 1, "content", "x"))), "DOCUMENT_NOT_FOUND", null);
+        assertThat(content(ALICE, id)).isEqualTo("본문");
+        assertThat(documentsOf(ALICE)).isEqualTo(1);
+    }
+
+    @Test
+    void editsAndDeletesHaveTheirOwnRequestLimits() {
+        String category = category(ALICE);
+        String id = document(ALICE, category, "제목", "본문");
+        limiterFailure = new RequestLimitExceededException(7);
+        limitedKind = RequestKind.AI_UPDATE;
+        assertError(send(update(ALICE, id, Map.of("expectedVersion", 1, "content", "x"))), "RATE_LIMITED", null);
+        assertThat(result(send(create(ALICE, category, "다른 글", "본문", "k"))).get("replayed").booleanValue()).isFalse();
+        String other = document(ALICE, category, "또 다른 글", "본문");
+        assertThat(result(send(deleteRequest(ALICE, id, 1, "제목"))).get("deleted").booleanValue()).isTrue();
+        limitedKind = RequestKind.AI_DELETE;
+        assertError(send(deleteRequest(ALICE, other, 1, "또 다른 글")), "RATE_LIMITED", null);
+        assertThat(result(send(update(ALICE, other, Map.of("expectedVersion", 1, "content", "고침")))).get("document")
+                .get("version").intValue()).isEqualTo(2);
+        limitedKind = null;
+        limiterFailure = null;
+        assertThat(counted).contains(RequestKind.AI_UPDATE, RequestKind.AI_DELETE, RequestKind.AI_CREATE);
+    }
+
+    @Test
+    void errorsForEditsAndDeletesNeverContainTheTitleOrBody() {
+        String id = document(ALICE, category(ALICE), "제목", "본문");
+        byte[] wrongTitle = send(deleteRequest(ALICE, id, 1, SECRET));
+        byte[] wrongOldText = send(update(ALICE, id, Map.of("expectedVersion", 1, "oldText", SECRET, "newText", "x")));
+        afterStore = new IllegalStateException(SECRET);
+        byte[] unknown = send(update(ALICE, id, Map.of("expectedVersion", 1, "content", SECRET)));
+        afterStore = null;
+        assertThat(List.of(wrongTitle, wrongOldText, unknown)).allSatisfy(reply ->
+                assertThat(new String(reply, StandardCharsets.UTF_8)).doesNotContain("zxq", "제목", "본문"));
+        assertThat(logs.list).allSatisfy(event -> assertThat(event.getFormattedMessage()).doesNotContain("zxq"));
+    }
+
+    private static final String FULL = "mcp:read documents:read documents:create documents:update documents:delete";
+
+    private static ObjectNode update(String account, String id, Map<String, ?> fields) {
+        var body = new LinkedHashMap<String, Object>(fields);
+        body.put("documentId", id);
+        return scoped(request(account, "document.update", body), FULL);
+    }
+
+    private static ObjectNode deleteRequest(String account, String id, int version, String title) {
+        return scoped(request(account, "document.delete",
+                Map.of("documentId", id, "expectedVersion", version, "expectedTitle", title)), FULL);
+    }
+
+    private String content(String account, String id) {
+        return result(send(request(account, "document.get", Map.of("documentId", id)))).get("content").stringValue();
+    }
+
     // ---- 도우미 ----
 
     private static ObjectNode request(String account, String operation, Map<String, ?> body) {
@@ -432,6 +665,16 @@ class DocumentHubAiEntryTest {
 
     private byte[] send(ObjectNode request) {
         return send(request.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private byte[] sendTo(DocumentHubAiEntry target, ObjectNode request) {
+        var reply = new ByteArrayOutputStream();
+        try {
+            target.answer(MCP, new ByteArrayInputStream(request.toString().getBytes(StandardCharsets.UTF_8)), reply);
+        } catch (IOException impossible) {
+            throw new AssertionError(impossible);
+        }
+        return reply.toByteArray();
     }
 
     private byte[] send(byte[] request) {

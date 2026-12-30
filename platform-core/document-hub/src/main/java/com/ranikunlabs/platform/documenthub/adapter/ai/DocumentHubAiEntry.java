@@ -14,6 +14,8 @@ import com.ranikunlabs.platform.documenthub.application.UsageService;
 import com.ranikunlabs.platform.documenthub.application.port.RequestLimitExceededException;
 import com.ranikunlabs.platform.documenthub.application.port.RequestLimiter;
 import com.ranikunlabs.platform.documenthub.domain.AccountId;
+import com.ranikunlabs.platform.documenthub.domain.ByteCounter;
+import com.ranikunlabs.platform.documenthub.domain.CategoryId;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubErrorCode;
 import com.ranikunlabs.platform.documenthub.domain.DocumentHubException;
 import com.ranikunlabs.platform.documenthub.domain.DocumentId;
@@ -26,6 +28,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -36,7 +39,9 @@ import java.util.regex.Pattern;
 /**
  * MCP 서버가 부르는 입구(문서 허브 계약 §9.2). <b>아직 어떤 앱에도 등록하지 않았다.</b>
  *
- * <p>조회와 생성 여섯 동작만 안다. 수정, 삭제, 이동은 모르는 동작과 똑같이 거부한다.
+ * <p>조회·생성 여섯 동작에 더해 고치기({@code document.update})와 지우기({@code document.delete})를 안다.
+ * 이동 등 나머지는 모르는 동작과 똑같이 거부한다. 고치기·지우기는 해당 권한({@code documents:update},
+ * {@code documents:delete})이 있는 연결에서만 실행되고, 없으면 {@code RECONNECT_REQUIRED}다.
  * 답은 {@code {"ok":true,"result":…}} 또는 {@code {"ok":false,"error":…}}이고, 업무 오류를 예외로 던지지 않는다.
  */
 public final class DocumentHubAiEntry {
@@ -47,19 +52,28 @@ public final class DocumentHubAiEntry {
     private static final Pattern MCP_ALIAS_ARN = Pattern.compile(
             "arn:aws[a-z-]*:lambda:[a-z0-9-]+:[0-9]{12}:function:[A-Za-z0-9_-]{1,64}:mcp");
     private static final int CONTRACT_VERSION = 1;
+    /**
+     * 전체 교체({@code content})는 현재 글이 이 길이 이하일 때만 한다. 이 길이를 넘는 글은 MCP가 한 번에 다 읽을 수 없어
+     * 일부만 보고 덮어쓰는 일을 막는다. 부분 수정({@code oldText}/{@code newText})은 제한하지 않는다.
+     */
+    static final int MAX_REPLACE_CODE_POINTS = 20_000;
     private static final JsonMapper JSON = JsonMapper.builder().build();
 
     private final RequestLimiter limiter;
     private final Map<String, Operation> operations;
 
+    /**
+     * @param editsEnabled 고치기·지우기를 연다. false면 두 동작은 모르는 동작과 똑같이 {@code INVALID_REQUEST}다
+     *                     (설정 판정: 네 한도가 모두 없을 때. 계약 §5, 2026-12-28 Owner 확정).
+     */
     public DocumentHubAiEntry(RequestLimiter limiter, CategoryService categories, DocumentService documents,
-                              SearchService search, UsageService usage) {
+                              SearchService search, UsageService usage, boolean editsEnabled) {
         this.limiter = Objects.requireNonNull(limiter, "limiter");
         Objects.requireNonNull(categories, "categories");
         Objects.requireNonNull(documents, "documents");
         Objects.requireNonNull(search, "search");
         Objects.requireNonNull(usage, "usage");
-        this.operations = Map.of(
+        var table = new HashMap<String, Operation>(Map.of(
                 "category.list", read(Set.of(), Set.of(), (account, body) ->
                         CategoryListResponse.from(categories.list(account))),
                 "document.search", read(Set.of(), Set.of("q", "categoryId", "limit", "cursor"), (account, body) ->
@@ -78,7 +92,101 @@ public final class DocumentHubAiEntry {
                             body.categoryId("categoryId"), body.text("content"), DocumentSource.MCP), requestId);
                     return Map.of("document", DocumentSummaryResponse.from(created.value()),
                             "replayed", created.replayed());
-                }));
+                })));
+        if (editsEnabled) {
+            table.put("document.update", mutate("documents:update", RequestKind.AI_UPDATE,
+                    Set.of("documentId", "expectedVersion"),
+                    Set.of("title", "categoryId", "content", "oldText", "newText"),
+                    (account, body) -> updateDocument(documents, account, body)));
+            table.put("document.delete", mutate("documents:delete", RequestKind.AI_DELETE,
+                    Set.of("documentId", "expectedVersion", "expectedTitle"), Set.of(),
+                    (account, body) -> deleteDocument(documents, account, body)));
+        }
+        this.operations = Map.copyOf(table);
+    }
+
+    /**
+     * 고치기. 현재 글을 읽어 판을 확인하고, 부분 수정이면 한 번만 나오는 {@code oldText}를 바꾼 전체 글을
+     * 같은 {@code expectedVersion}으로 저장소에 보낸다. 그 사이 글이 바뀌었으면 저장소가 {@code VERSION_CONFLICT}로 거부한다.
+     * 저장 로직은 {@link DocumentService#update}가 맡는다.
+     */
+    private static Object updateDocument(DocumentService documents, AccountId account, JsonInput body) {
+        DocumentId id = documentId(body);
+        int expectedVersion = expectedVersion(body);
+        String title = body.text("title");
+        CategoryId categoryId = body.categoryId("categoryId");
+        String content = body.text("content");
+        String oldText = body.text("oldText");
+        String newText = body.text("newText");
+        boolean partial = oldText != null || newText != null;
+        if (partial && content != null) {
+            throw invalid();
+        }
+        if (oldText != null && newText == null) {
+            throw DocumentHubException.invalid("newText");
+        }
+        if (newText != null && oldText == null) {
+            throw DocumentHubException.invalid("oldText");
+        }
+        if (title == null && categoryId == null && content == null && !partial) {
+            throw invalid();
+        }
+        documents.requireWritable(account);
+        var current = documents.get(account, id);
+        current.document().requireVersion(expectedVersion);
+        String nextContent = content;
+        if (partial) {
+            nextContent = replaceOnce(current.content(), oldText, newText);
+        } else if (content != null && current.content().codePointCount(0, current.content().length())
+                > MAX_REPLACE_CODE_POINTS) {
+            throw DocumentHubException.invalid("content");
+        }
+        var updated = documents.update(account, id,
+                new DocumentService.DocumentEdit(title, categoryId, nextContent), expectedVersion);
+        return Map.of("document", DocumentSummaryResponse.from(updated));
+    }
+
+    /**
+     * 지우기. 제목까지 맞아야 지운다. 번호만 맞고 제목이 다르면 엉뚱한 글일 수 있으므로 거부한다.
+     * 지우기 자체는 {@link DocumentService#delete}가 같은 {@code expectedVersion}으로 한다.
+     */
+    private static Object deleteDocument(DocumentService documents, AccountId account, JsonInput body) {
+        DocumentId id = documentId(body);
+        int expectedVersion = expectedVersion(body);
+        String expectedTitle = body.text("expectedTitle");
+        documents.requireWritable(account);
+        var current = documents.get(account, id);
+        current.document().requireVersion(expectedVersion);
+        if (!current.document().title().value().equals(expectedTitle)) {
+            throw DocumentHubException.invalid("expectedTitle");
+        }
+        documents.delete(account, id, expectedVersion);
+        return Map.of("documentId", id.value().toString(), "deleted", true);
+    }
+
+    /**
+     * 바꿀 글자 묶음이 정확히 한 번 나올 때만 바꾼다. 겹쳐 나오는 경우도 두 번으로 센다. 빈 {@code oldText}는
+     * 어디에나 맞아 한 번이 될 수 없으므로 거부한다. 짝이 없는 대리 문자는 저장할 수 없어 거부한다.
+     */
+    static String replaceOnce(String text, String oldText, String newText) {
+        ByteCounter.utf8Bytes(oldText, "oldText");
+        ByteCounter.utf8Bytes(newText, "newText");
+        if (oldText.isEmpty()) {
+            throw DocumentHubException.invalid("oldText");
+        }
+        int first = text.indexOf(oldText);
+        if (first < 0 || text.indexOf(oldText, first + 1) >= 0) {
+            throw DocumentHubException.invalid("oldText");
+        }
+        return text.substring(0, first) + newText + text.substring(first + oldText.length());
+    }
+
+    private static int expectedVersion(JsonInput body) {
+        int version = body.integer("expectedVersion");
+        if (version < 1) {
+            throw DocumentHubException.invalid("expectedVersion");
+        }
+        return version;
     }
 
     /** @param invokedFunctionArn 요청 내용이 아니라 Lambda 실행 정보에서 읽은, 호출된 함수의 ARN */
@@ -181,6 +289,20 @@ public final class DocumentHubAiEntry {
 
     private static Operation read(Set<String> required, Set<String> optional, Read action) {
         return new Operation("documents:read", RequestKind.READ, (account, envelope) -> {
+            if (envelope.has("requestId")) {
+                throw invalid();
+            }
+            return action.run(account, envelope.object("body", required, optional));
+        });
+    }
+
+    /**
+     * 고치기·지우기. 멱등 키를 받지 않는다. 같은 요청을 다시 보내면 {@code expectedVersion}이 맞지 않아 거부된다.
+     * 이 연결에 해당 권한이 없으면 {@code RECONNECT_REQUIRED}다.
+     */
+    private static Operation mutate(String scope, RequestKind kind, Set<String> required, Set<String> optional,
+                                    Read action) {
+        return new Operation(scope, kind, (account, envelope) -> {
             if (envelope.has("requestId")) {
                 throw invalid();
             }

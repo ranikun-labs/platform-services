@@ -337,8 +337,10 @@ class DeadlineTest(unittest.TestCase):
     def test_time_budget_stops_and_never_reports_unchecked_as_done(self):
         for _ in range(3):
             self.add(rows_for=leftover, withdrawn_at=NOW - DEADLINE - DAY)
-        # 처음 여섯 번(표 확인, 상태 읽기, 첫 계정의 네 조회)만 시간이 남는다.
-        summary = self.check(remaining=budget_after(6))
+        # 처음 호출만 시간이 남는다: 표 확인 1, 상태 읽기 1, 첫 계정의 조회(계정 항목 1 + 종류마다 1).
+        # 종류가 늘면 계정당 조회도 늘어 시간 안에 끝나는 계정 수가 줄어든다. 그래서 이 숫자는 종류 수에서 계산한다.
+        first_account_queries = 1 + len(erase.HUB_REQUEST_KINDS)
+        summary = self.check(remaining=budget_after(2 + first_account_queries))
         self.assertEqual(summary["result"], "TIME_BUDGET_EXCEEDED")
         self.assertEqual((summary["overdue"], summary["unreadable"], summary["done"], summary["pending"]), (1, 2, 0, 0))
         self.assertEqual(summary["exit_code"], check.INCOMPLETE)

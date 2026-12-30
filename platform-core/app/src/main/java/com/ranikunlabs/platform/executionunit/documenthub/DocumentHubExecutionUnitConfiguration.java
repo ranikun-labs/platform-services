@@ -138,8 +138,9 @@ public class DocumentHubExecutionUnitConfiguration {
 
     @Bean
     DocumentHubAiEntry documentHubAiEntry(RequestLimiter limiter, CategoryService categories,
-                                          DocumentService documents, SearchService search, UsageService usage) {
-        return new DocumentHubAiEntry(limiter, categories, documents, search, usage);
+                                          DocumentService documents, SearchService search, UsageService usage,
+                                          DocumentHubUnitSettings settings) {
+        return new DocumentHubAiEntry(limiter, categories, documents, search, usage, settings.aiEditsEnabled());
     }
 
     @Bean

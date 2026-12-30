@@ -96,7 +96,7 @@ ACTIVE_ONLY = frozenset({"handoff", "login_token", "login_family", *SHORT_LIVED_
 HUB_ROWS = {"USAGE": r"USAGE", "CAT": r"CAT#.+", "CATNAME": r"CATNAME#.+", "DOC": r"DOC#.+", "BODY": r"BODY#.+",
             "IDEM": r"IDEM#(category|document)\.create#.+", "MCP_FP": r"IDEM#mcp-fp#.+", "RL": r"(MINUTE|DAY)#[0-9]+",
             "DEL": r"DEL#[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"}
-HUB_REQUEST_KINDS = ("READ", "WEB_WRITE", "AI_CREATE")
+HUB_REQUEST_KINDS = ("READ", "WEB_WRITE", "AI_CREATE", "AI_UPDATE", "AI_DELETE")  # RequestKind와 같은 순서
 HUB_SCHEMA_VERSION = 1
 HUB_ERASE_ROUNDS = 3  # 지우는 사이 늦은 요청이 횟수 기록을 다시 만들 수 있다. 이만큼 되풀이해도 남으면 멈춘다.
 

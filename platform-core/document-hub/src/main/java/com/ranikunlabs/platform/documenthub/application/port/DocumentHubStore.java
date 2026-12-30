@@ -30,6 +30,13 @@ import java.util.Optional;
  */
 public interface DocumentHubStore {
 
+    /**
+     * 쓰기 중단이면 {@code WRITES_PAUSED}로 거부한다(계약 §4.7, §12.1). 글을 읽어 판단하는 쓰기(고치기, 지우기)는
+     * 읽기 결과를 보기 전에 이것을 먼저 부른다. 기본은 아무 일도 하지 않는다. 쓰기 중단 감싸개만 거부한다.
+     */
+    default void requireWritesOpen(AccountId accountId) {
+    }
+
     /** 순서는 정하지 않는다. */
     List<Category> findCategories(AccountId accountId);
 

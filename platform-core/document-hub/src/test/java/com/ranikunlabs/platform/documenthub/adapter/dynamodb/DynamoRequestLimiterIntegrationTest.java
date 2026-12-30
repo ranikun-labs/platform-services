@@ -37,7 +37,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Tag("real-engine")
 class DynamoRequestLimiterIntegrationTest {
 
-    private static final RequestLimits LIMITS = new RequestLimits(3, 2, 5, 1, 2);
+    private static final RequestLimits LIMITS = new RequestLimits(3, 2, 5, 1, 2, 1, 2, 1, 2);
     private static final Instant START = Instant.parse("2026-01-02T03:04:00Z");
     private static final long MINUTE = START.getEpochSecond();
     private static final long DAY = Instant.parse("2026-01-02T00:00:00Z").getEpochSecond();
@@ -196,8 +196,9 @@ class DynamoRequestLimiterIntegrationTest {
 
     @Test
     void defaultsMatchTheContract() {
-        assertThat(RequestLimits.APPROVED_CEILING).isEqualTo(new RequestLimits(60, 20, 500, 10, 100));
-        assertThatThrownBy(() -> new RequestLimits(60, 20, 0, 10, 100)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(RequestLimits.APPROVED_CEILING).isEqualTo(new RequestLimits(60, 20, 500, 10, 100, 10, 100, 5, 20));
+        assertThatThrownBy(() -> new RequestLimits(60, 20, 0, 10, 100, 10, 100, 5, 20))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     // ---- 도우미 ----
