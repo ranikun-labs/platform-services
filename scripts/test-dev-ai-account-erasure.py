@@ -1366,7 +1366,9 @@ class ErasureTest(unittest.TestCase):
 
         code, lines = self.erase(me)
         self.assertEqual((code, lines[-1]["remaining"]), (tool.OK, 0), lines)
-        self.assertEqual(lines[0]["document_hub"], {"DOC": 30, "BODY": 30, "CAT": 1, "CATNAME": 1, "IDEM": 2, "MCP_FP": 1, "RL": 6})
+        # 종류마다 분·일 두 행이므로 RL 행은 종류 수의 두 배다. 새 종류(AI_UPDATE, AI_DELETE)도 여기서 지워진다.
+        self.assertEqual(lines[0]["document_hub"], {"DOC": 30, "BODY": 30, "CAT": 1, "CATNAME": 1, "IDEM": 2, "MCP_FP": 1,
+                                                    "RL": 2 * len(tool.HUB_REQUEST_KINDS)})
         self.closed_only(me.id)
         late = {"pk": f"RL#{me.id}#READ", "sk": "DAY#1", "type": "RL", "schemaVersion": 1, "count": 1, "ttl": NOW}
         self.hub_put(late)
@@ -1478,7 +1480,8 @@ class ErasureTest(unittest.TestCase):
             oauth_table=T["oauth"], document_hub_table=HUB, local_endpoint=ENDPOINT, aws_account_id=None))
         with mock.patch.object(target.client, "query", wraps=target.client.query) as query:
             found = tool.read_document_hub(target, me.id)
-        self.assertEqual(len(query.call_args_list), 4)
+        # 계정 항목 한 번과 종류마다 한 번씩 조회한다.
+        self.assertEqual(len(query.call_args_list), 1 + len(tool.HUB_REQUEST_KINDS))
         for call in query.call_args_list:
             self.assertEqual(call.kwargs["Select"], "SPECIFIC_ATTRIBUTES")
             self.assertEqual(call.kwargs["ProjectionExpression"], "#p, #k, #t, #v, #s")
@@ -1774,7 +1777,7 @@ class ErasureTest(unittest.TestCase):
         code, lines = self.erase(me)
         self.assertEqual((code, lines[-1]["remaining"]), (tool.OK, 0), lines)
         self.assertEqual(lines[0]["document_hub"], {"DOC": 2, "BODY": 2, "CAT": 1, "CATNAME": 1, "IDEM": 2, "MCP_FP": 1,
-                                                    "RL": 6, "DEL": 3}, lines[0])
+                                                    "RL": 2 * len(tool.HUB_REQUEST_KINDS), "DEL": 3}, lines[0])
         for mark in marks:
             self.assertNotIn(mark["sk"][4:], json.dumps(lines, ensure_ascii=False))
         self.closed_only(me.id)
