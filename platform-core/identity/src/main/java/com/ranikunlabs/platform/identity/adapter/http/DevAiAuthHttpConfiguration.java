@@ -6,6 +6,9 @@ import com.ranikunlabs.platform.identity.DevAiIpRateLimitProperties;
 import com.ranikunlabs.platform.identity.application.port.devai.DevAiIpRateLimiter;
 import com.ranikunlabs.platform.identity.application.devai.GoogleOidcLoginService;
 import com.ranikunlabs.platform.identity.application.devai.GoogleSignupService;
+import com.ranikunlabs.platform.identity.core.TermsCatalog;
+import org.springframework.beans.factory.ObjectProvider;
+import java.time.Clock;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
@@ -41,7 +44,8 @@ public class DevAiAuthHttpConfiguration {
             DevAiAuthController.SIGNUP, DevAiAuthController.VERIFY_REQUEST, DevAiAuthController.VERIFY_CONFIRM,
             DevAiAuthController.LOGIN, DevAiAuthController.REFRESH, DevAiAuthController.LOGOUT,
             DevAiGoogleController.START, DevAiGoogleController.CALLBACK,
-            DevAiGoogleSignupController.VIEW, DevAiGoogleSignupController.CONFIRM, DevAiGoogleSignupController.DISCONNECT_ACCESS);
+            DevAiGoogleSignupController.VIEW, DevAiGoogleSignupController.CONFIRM, DevAiGoogleSignupController.DISCONNECT_ACCESS,
+            DevAiLegalController.CURRENT);
 
     /** refresh 쿠키를 주고받는 session 3경로만 credentials를 허용한다(계약 J.1, RPL-450). */
     private static final Set<String> CREDENTIAL_PATHS = Set.of(
@@ -57,6 +61,12 @@ public class DevAiAuthHttpConfiguration {
         return new DevAiAuthController(services.signup(), services.verification(), services.session(),
                 new DevAiOriginPolicy(properties.allowedOrigins()), new DevAiRefreshCookie(properties.sameSite()),
                 properties.signupEnabled());
+    }
+
+    /** 공개 법률 조회(RPL-393). 카탈로그 방식이 아니면 이 Bean은 404만 돌려준다. */
+    @Bean
+    DevAiLegalController devAiLegalController(TermsCatalog terms, ObjectProvider<Clock> clockProvider) {
+        return new DevAiLegalController(terms, clockProvider.getIfAvailable(Clock::systemUTC));
     }
 
     /** Google 로그인 경로(RPL-557). 플래그가 꺼져 있으면 Bean이 없고 {@link DevAiGoogleClosedController}가 시작 경로만 맡는다. */
@@ -95,6 +105,8 @@ public class DevAiAuthHttpConfiguration {
         // 부록 O의 세 경로: 대기 쿠키를 쓰므로 credentials를 열고, Origin은 FE Origin 하나만 허용한다. 조회만 GET이다.
         java.util.List<String> feOnly = feOrigin.isBlank() ? java.util.List.of() : java.util.List.of(feOrigin);
         registerCors(corsSource, feOnly, Set.of(DevAiGoogleSignupController.VIEW), true, "GET");
+        // 공개 법률 조회는 쿠키를 쓰지 않으므로 credentials를 열지 않고, 같은 승인 Origin 목록을 쓴다(RPL-393).
+        registerCors(corsSource, properties.allowedOrigins(), Set.of(DevAiLegalController.CURRENT), false, "GET");
         registerCors(corsSource, feOnly, Set.of(DevAiGoogleSignupController.CONFIRM, DevAiGoogleSignupController.DISCONNECT_ACCESS), true, "POST");
         http
                 // 6개 경로는 메서드와 무관하게 이 체인이 잡는다(브라우저 preflight OPTIONS가 인증 없이 통과해야 한다).
@@ -126,7 +138,9 @@ public class DevAiAuthHttpConfiguration {
                 // 가입 확인 세 경로는 시작 경로와 같은 한도를 각자의 버킷으로 쓴다(새 설정 없음).
                 DevAiGoogleSignupController.VIEW, bucket("google-signup-view", rateLimit.googleStart()),
                 DevAiGoogleSignupController.CONFIRM, bucket("google-signup-confirm", rateLimit.googleStart()),
-                DevAiGoogleSignupController.DISCONNECT_ACCESS, bucket("google-signup-disconnect", rateLimit.googleStart()));
+                DevAiGoogleSignupController.DISCONNECT_ACCESS, bucket("google-signup-disconnect", rateLimit.googleStart()),
+                // 공개 법률 조회는 시작 경로와 같은 한도를 자기 버킷으로 쓴다(새 설정 없음, RPL-393).
+                DevAiLegalController.CURRENT, bucket("legal-current", rateLimit.googleStart()));
     }
 
     static DevAiIpRateLimitFilter.Bucket bucket(String name, DevAiIpRateLimitProperties.Limit limit) {
