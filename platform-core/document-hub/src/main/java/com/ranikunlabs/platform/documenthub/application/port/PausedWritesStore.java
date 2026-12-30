@@ -91,6 +91,11 @@ public final class PausedWritesStore implements DocumentHubStore {
         throw paused();
     }
 
+    @Override
+    public void requireWritesOpen(AccountId accountId) {
+        throw paused();
+    }
+
     private static DocumentHubException paused() {
         return new DocumentHubException(DocumentHubErrorCode.WRITES_PAUSED);
     }

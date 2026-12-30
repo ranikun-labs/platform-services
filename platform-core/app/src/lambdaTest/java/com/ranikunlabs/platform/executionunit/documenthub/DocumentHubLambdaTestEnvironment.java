@@ -33,6 +33,11 @@ final class DocumentHubLambdaTestEnvironment {
         System.setProperty("PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_DAY", "500");
         System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE", "10");
         System.setProperty("PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY", "100");
+        // 고치기·지우기 네 값은 전부 있어야 두 동작이 켜진다(전부-또는-없음 규칙). 이 시험은 켠 상태를 본다.
+        System.setProperty("PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE", "10");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_DAY", "100");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_MINUTE", "5");
+        System.setProperty("PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_DAY", "20");
         System.setProperty("PLATFORM_DOCUMENT_HUB_WRITES", "enabled");
         System.setProperty("PLATFORM_DOCUMENT_HUB_CORS_ALLOWED_ORIGINS", ALLOWED_ORIGIN);
         // 핸들러 첫 초기화(Spring 문맥 시작) 때 Boot가 로그 설정을 다시 잡는다. 로그 시험이 수집기를 붙이기 전에 미리 초기화한다.

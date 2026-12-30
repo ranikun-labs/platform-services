@@ -66,7 +66,7 @@ class PausedWritesStoreTest {
                 .map(Method::getName).sorted().toList();
         assertThat(names).containsExactly("createCategory", "createDefaultCategory", "createDocument",
                 "deleteCategory", "deleteDocument", "findCategories", "findDocument", "findDocuments", "findUsage",
-                "renameCategory", "replayDocument", "updateDocument");
+                "renameCategory", "replayDocument", "requireWritesOpen", "updateDocument");
     }
 
     private static Object[] argumentsOf(Method method) {

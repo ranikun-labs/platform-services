@@ -39,10 +39,15 @@
 | `PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_DAY` | 필수 | 웹 쓰기 하루 횟수. 1~500, 분당 값 이상 |
 | `PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE` | 필수 | MCP 생성 분당 횟수. 1~10 |
 | `PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY` | 필수 | MCP 생성 하루 횟수. 1~100, 분당 값 이상 |
-| `PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE` | 선택 | MCP 고치기 분당 횟수. 비우면 10. 값이 있으면 1~10 |
-| `PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_DAY` | 선택 | MCP 고치기 하루 횟수. 비우면 100. 값이 있으면 1~100, 분당 값 이상 |
-| `PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_MINUTE` | 선택 | MCP 지우기 분당 횟수. 비우면 5. 값이 있으면 1~5 |
-| `PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_DAY` | 선택 | MCP 지우기 하루 횟수. 비우면 20. 값이 있으면 1~20, 분당 값 이상 |
+| `PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE` | 전부 있거나 전부 없음 | MCP 고치기 분당 횟수. 1~10 |
+| `PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_DAY` | 전부 있거나 전부 없음 | MCP 고치기 하루 횟수. 1~100, 분당 값 이상 |
+| `PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_MINUTE` | 전부 있거나 전부 없음 | MCP 지우기 분당 횟수. 1~5 |
+| `PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_DAY` | 전부 있거나 전부 없음 | MCP 지우기 하루 횟수. 1~20, 분당 값 이상 |
+
+네 값은 전부 없거나 전부 있어야 한다. 코드 기본값으로 대신하지 않는다(2026-12-28 Owner 결정).
+- 네 값이 모두 없으면: 서버는 기동하고 `document.update`·`document.delete`는 모르는 동작과 똑같이 `INVALID_REQUEST`로 거부한다. 횟수를 세지 않고 기록도 쓰지 않는다.
+- 일부만 있거나, 형식·범위가 틀리거나, 하루 값이 분당 값보다 작으면: 기동이 멈춘다.
+- 네 값이 모두 맞으면: 두 동작이 켜진다.
 | `PLATFORM_DOCUMENT_HUB_WRITES` | 필수 | 쓰기 설정. `enabled` 또는 `paused`만 받는다(대소문자 구분). `paused`면 웹과 MCP의 모든 쓰기를 DynamoDB에 닿기 전에 `WRITES_PAUSED`(HTTP 503, Retry-After 없음)로 거부하고 조회·다운로드는 그대로다. 없거나 다른 값이면 기동이 멈춘다. 설정값을 바꾼 것만으로는 중단이 아니다(계약 §12.1) |
 | `PLATFORM_DOCUMENT_HUB_CORS_ALLOWED_ORIGINS` | 선택 | 웹 허용 출처를 쉼표로 나눈 목록. 정확한 주소만 받는다. 비우면 어떤 출처도 허용하지 않는다 |
 

@@ -95,7 +95,12 @@ class DocumentHubAiEntryTest {
         }
     }, new CategoryService(store, UUID::randomUUID, Clock.systemUTC(), limits),
             new DocumentService(store, UUID::randomUUID, Clock.systemUTC(), limits), new SearchService(store),
-            new UsageService(store, limits));
+            new UsageService(store, limits), true);
+    /** 고치기·지우기 한도가 없는 설정. 두 동작은 모르는 동작과 같아야 한다. */
+    private final DocumentHubAiEntry editsOff = new DocumentHubAiEntry((account, kind) -> counted.add(kind),
+            new CategoryService(store, UUID::randomUUID, Clock.systemUTC(), limits),
+            new DocumentService(store, UUID::randomUUID, Clock.systemUTC(), limits), new SearchService(store),
+            new UsageService(store, limits), false);
 
     @BeforeEach
     void captureLogs() {
@@ -428,6 +433,20 @@ class DocumentHubAiEntryTest {
         assertThat(content(ALICE, id)).isEqualTo("새 글");
     }
 
+    /** 네 한도가 없으면 고치기·지우기는 INVALID_REQUEST다. 횟수를 세지 않고 글도 건드리지 않는다. */
+    @Test
+    void editsTurnedOffAreUnknownOperationsThatCountNothingAndWriteNothing() {
+        String id = document(ALICE, category(ALICE), "제목", "본문");
+        counted.clear();
+        var update = request(ALICE, "document.update", Map.of("documentId", id, "expectedVersion", 1, "content", "x"));
+        var delete = request(ALICE, "document.delete",
+                Map.of("documentId", id, "expectedVersion", 1, "expectedTitle", "제목"));
+        assertError(sendTo(editsOff, update), "INVALID_REQUEST", null);
+        assertError(sendTo(editsOff, delete), "INVALID_REQUEST", null);
+        assertThat(counted).isEmpty();
+        assertThat(content(ALICE, id)).isEqualTo("본문");
+    }
+
     @Test
     void aClosedAccountLearnsNothingAboutItsDocuments() {
         String id = document(ALICE, category(ALICE), "제목", "본문");
@@ -646,6 +665,16 @@ class DocumentHubAiEntryTest {
 
     private byte[] send(ObjectNode request) {
         return send(request.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private byte[] sendTo(DocumentHubAiEntry target, ObjectNode request) {
+        var reply = new ByteArrayOutputStream();
+        try {
+            target.answer(MCP, new ByteArrayInputStream(request.toString().getBytes(StandardCharsets.UTF_8)), reply);
+        } catch (IOException impossible) {
+            throw new AssertionError(impossible);
+        }
+        return reply.toByteArray();
     }
 
     private byte[] send(byte[] request) {

@@ -28,6 +28,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -61,14 +62,18 @@ public final class DocumentHubAiEntry {
     private final RequestLimiter limiter;
     private final Map<String, Operation> operations;
 
+    /**
+     * @param editsEnabled 고치기·지우기를 연다. false면 두 동작은 모르는 동작과 똑같이 {@code INVALID_REQUEST}다
+     *                     (설정 판정: 네 한도가 모두 없을 때. 계약 §5, 2026-12-28 Owner 확정).
+     */
     public DocumentHubAiEntry(RequestLimiter limiter, CategoryService categories, DocumentService documents,
-                              SearchService search, UsageService usage) {
+                              SearchService search, UsageService usage, boolean editsEnabled) {
         this.limiter = Objects.requireNonNull(limiter, "limiter");
         Objects.requireNonNull(categories, "categories");
         Objects.requireNonNull(documents, "documents");
         Objects.requireNonNull(search, "search");
         Objects.requireNonNull(usage, "usage");
-        this.operations = Map.of(
+        var table = new HashMap<String, Operation>(Map.of(
                 "category.list", read(Set.of(), Set.of(), (account, body) ->
                         CategoryListResponse.from(categories.list(account))),
                 "document.search", read(Set.of(), Set.of("q", "categoryId", "limit", "cursor"), (account, body) ->
@@ -87,14 +92,17 @@ public final class DocumentHubAiEntry {
                             body.categoryId("categoryId"), body.text("content"), DocumentSource.MCP), requestId);
                     return Map.of("document", DocumentSummaryResponse.from(created.value()),
                             "replayed", created.replayed());
-                }),
-                "document.update", mutate("documents:update", RequestKind.AI_UPDATE,
-                        Set.of("documentId", "expectedVersion"),
-                        Set.of("title", "categoryId", "content", "oldText", "newText"),
-                        (account, body) -> updateDocument(documents, account, body)),
-                "document.delete", mutate("documents:delete", RequestKind.AI_DELETE,
-                        Set.of("documentId", "expectedVersion", "expectedTitle"), Set.of(),
-                        (account, body) -> deleteDocument(documents, account, body)));
+                })));
+        if (editsEnabled) {
+            table.put("document.update", mutate("documents:update", RequestKind.AI_UPDATE,
+                    Set.of("documentId", "expectedVersion"),
+                    Set.of("title", "categoryId", "content", "oldText", "newText"),
+                    (account, body) -> updateDocument(documents, account, body)));
+            table.put("document.delete", mutate("documents:delete", RequestKind.AI_DELETE,
+                    Set.of("documentId", "expectedVersion", "expectedTitle"), Set.of(),
+                    (account, body) -> deleteDocument(documents, account, body)));
+        }
+        this.operations = Map.copyOf(table);
     }
 
     /**
@@ -123,7 +131,7 @@ public final class DocumentHubAiEntry {
         if (title == null && categoryId == null && content == null && !partial) {
             throw invalid();
         }
-        documents.requireOpen(account);
+        documents.requireWritable(account);
         var current = documents.get(account, id);
         current.document().requireVersion(expectedVersion);
         String nextContent = content;
@@ -146,7 +154,7 @@ public final class DocumentHubAiEntry {
         DocumentId id = documentId(body);
         int expectedVersion = expectedVersion(body);
         String expectedTitle = body.text("expectedTitle");
-        documents.requireOpen(account);
+        documents.requireWritable(account);
         var current = documents.get(account, id);
         current.document().requireVersion(expectedVersion);
         if (!current.document().title().value().equals(expectedTitle)) {

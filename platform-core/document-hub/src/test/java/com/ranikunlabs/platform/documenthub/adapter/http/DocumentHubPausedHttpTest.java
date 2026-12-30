@@ -158,7 +158,30 @@ class DocumentHubPausedHttpTest {
         assertThat(ai(entry, aiDocument(account, ""))).isEqualTo("{\"error\":\"INVALID_REQUEST\",\"field\":\"categoryId\",\"ok\":false}");
     }
 
+    /** 없는 글, 틀린 버전, 틀린 제목, 닫힌 계정은 모두 중단 답이다. 글을 읽기 전에 중단을 먼저 본다(계약 §4.7, §12.1). */
+    @Test
+    void updatesAndDeletesAnswerWritesPausedBeforeAnyDocumentCheck() throws IOException {
+        var account = UUID.randomUUID();
+        var entry = aiEntry(MEMORY);
+        String missing = UUID.randomUUID().toString();
+        String pausedEnvelope = "{\"error\":\"WRITES_PAUSED\",\"ok\":false}";
+        for (int round = 0; round < 2; round++) {
+            assertThat(ai(entry, aiMutation("document.update", "documents:update", account,
+                    "{\"documentId\":\"" + missing + "\",\"expectedVersion\":9,\"content\":\"x\"}")))
+                    .isEqualTo(pausedEnvelope);
+            assertThat(ai(entry, aiMutation("document.delete", "documents:delete", account,
+                    "{\"documentId\":\"" + missing + "\",\"expectedVersion\":9,\"expectedTitle\":\"틀린 제목\"}")))
+                    .isEqualTo(pausedEnvelope);
+            MEMORY.close(new AccountId(account));
+        }
+    }
+
     // --- 도우미 ---
+
+    private static String aiMutation(String operation, String scope, UUID account, String body) {
+        return "{\"contractVersion\":1,\"operation\":\"" + operation + "\",\"caller\":{\"accountId\":\""
+                + account + "\",\"scope\":\"" + scope + "\"},\"body\":" + body + "}";
+    }
 
     private static String aiDocument(UUID account, String categoryPart) {
         return "{\"contractVersion\":1,\"operation\":\"document.create\",\"caller\":{\"accountId\":\""
@@ -171,7 +194,7 @@ class DocumentHubPausedHttpTest {
         return new DocumentHubAiEntry(LIMITER,
                 new CategoryService(store, UUID::randomUUID, Clock.systemUTC(), LIMITS),
                 new DocumentService(store, UUID::randomUUID, Clock.systemUTC(), LIMITS),
-                new SearchService(store), new UsageService(store, LIMITS));
+                new SearchService(store), new UsageService(store, LIMITS), true);
     }
 
     private static String ai(DocumentHubAiEntry entry, String request) throws IOException {

@@ -176,11 +176,13 @@ public final class DocumentService {
     }
 
     /**
-     * 닫힌 계정을 먼저 거부한다(계약 §4.7). 고치기·지우기는 글의 존재나 버전을 확인하기 전에 이것을 부른다.
-     * 그래야 닫힌 계정이 글이 있는지, 버전이 맞는지 알 수 없다.
+     * 글을 읽어 판단하는 쓰기(고치기, 지우기)가 글의 존재나 버전을 확인하기 전에 부른다. 순서: 쓰기 중단(WRITES_PAUSED)
+     * → 닫힌 계정(DOCUMENT_HUB_CLOSED). 계약 §4.7과 §12.1을 따른다. 그래야 중단이나 닫힘 상태에서 글이 있는지,
+     * 버전이 맞는지 알 수 없다.
      */
-    public void requireOpen(AccountId accountId) {
+    public void requireWritable(AccountId accountId) {
         Objects.requireNonNull(accountId, "accountId");
+        store.requireWritesOpen(accountId);
         store.findUsage(accountId).requireOpen();
     }
 

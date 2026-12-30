@@ -45,8 +45,10 @@ platform:
       web-writes-per-day: ${PLATFORM_DOCUMENT_HUB_WEB_WRITES_PER_DAY:}
       ai-creates-per-minute: ${PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_MINUTE:}
       ai-creates-per-day: ${PLATFORM_DOCUMENT_HUB_AI_CREATES_PER_DAY:}
-      # Optional (2026-12-30 design). Blank uses the approved ceiling 10/100 (update) and 5/20 (delete).
-      # A value that is present but not a positive integer within the ceiling, or a day limit below the minute limit, refuses startup.
+      # AI update/delete limits are all-or-none (2026-12-28 Owner rule). No code defaults.
+      # All four blank: server starts and document.update/document.delete are refused as unknown operations (INVALID_REQUEST).
+      # Some blank, or any value not a positive integer within the approved ceiling, or a day limit below the minute limit: refuses startup.
+      # All four valid: both operations are enabled.
       ai-updates-per-minute: ${PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE:}
       ai-updates-per-day: ${PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_DAY:}
       ai-deletes-per-minute: ${PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_MINUTE:}

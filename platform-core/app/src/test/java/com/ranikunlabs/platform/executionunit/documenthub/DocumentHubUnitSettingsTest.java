@@ -31,6 +31,19 @@ class DocumentHubUnitSettingsTest {
             Map.entry(DocumentHubUnitSettings.AI_CREATES_PER_DAY_PROPERTY, "100"),
             Map.entry(DocumentHubUnitSettings.WRITES_PROPERTY, "enabled"));
 
+    /** AI 고치기·지우기 네 값의 승인값. 네 값은 전부 있거나 전부 없어야 한다. */
+    private static final Map<String, String> EDIT_PROPERTIES = Map.of(
+            DocumentHubUnitSettings.AI_UPDATES_PER_MINUTE_PROPERTY, "10",
+            DocumentHubUnitSettings.AI_UPDATES_PER_DAY_PROPERTY, "100",
+            DocumentHubUnitSettings.AI_DELETES_PER_MINUTE_PROPERTY, "5",
+            DocumentHubUnitSettings.AI_DELETES_PER_DAY_PROPERTY, "20");
+
+    private static Map<String, String> withEdits(Map<String, String> base) {
+        var merged = new java.util.HashMap<>(base);
+        merged.putAll(EDIT_PROPERTIES);
+        return merged;
+    }
+
     /** 쓰기 중단 설정. 값이 없거나 정해진 두 값이 아니면 이름만 알리며 멈춘다. */
     @Test
     void writesAcceptsOnlyEnabledOrPausedExactly() {
@@ -73,8 +86,9 @@ class DocumentHubUnitSettingsTest {
 
     @Test
     void approvedValuesStartAndBecomeTheLimitsExactly() {
-        var settings = DocumentHubUnitSettings.from(env(LIMIT_PROPERTIES));
+        var settings = DocumentHubUnitSettings.from(env(withEdits(LIMIT_PROPERTIES)));
 
+        assertThat(settings.aiEditsEnabled()).isTrue();
         assertThat(settings.table()).isEqualTo("test-document-hub");
         assertThat(settings.identityFunctionName()).isEqualTo("ranikun-platform-dev-identity");
         assertThat(settings.allowedOrigins()).isEmpty();
@@ -82,39 +96,77 @@ class DocumentHubUnitSettingsTest {
         assertThat(settings.requestLimits()).isEqualTo(new RequestLimits(60, 20, 500, 10, 100, 10, 100, 5, 20));
     }
 
-    /** 고치기·지우기 값이 없는 기존 운영 환경도 기동하고, 초기 정책 후보 값을 쓴다. */
+    /** 조합 1: 네 값이 모두 없으면 기동하고 고치기·지우기는 꺼진다. 한도 값은 쓰이지 않는다. */
     @Test
-    void editAndDeleteLimitsAreOptionalAndDefaultToTheInitialPolicy() {
+    void allFourEditLimitsAbsentStartsWithEditsDisabled() {
         var settings = DocumentHubUnitSettings.from(env(LIMIT_PROPERTIES));
-        assertThat(settings.requestLimits().aiUpdatesPerMinute()).isEqualTo(10);
-        assertThat(settings.requestLimits().aiUpdatesPerDay()).isEqualTo(100);
-        assertThat(settings.requestLimits().aiDeletesPerMinute()).isEqualTo(5);
-        assertThat(settings.requestLimits().aiDeletesPerDay()).isEqualTo(20);
 
-        var blank = new java.util.HashMap<>(LIMIT_PROPERTIES);
-        blank.put(DocumentHubUnitSettings.AI_UPDATES_PER_MINUTE_PROPERTY, " ");
-        assertThat(DocumentHubUnitSettings.from(env(blank)).requestLimits().aiUpdatesPerMinute()).isEqualTo(10);
-
-        var lower = new java.util.HashMap<>(LIMIT_PROPERTIES);
-        lower.put(DocumentHubUnitSettings.AI_DELETES_PER_MINUTE_PROPERTY, "1");
-        lower.put(DocumentHubUnitSettings.AI_DELETES_PER_DAY_PROPERTY, "1");
-        assertThat(DocumentHubUnitSettings.from(env(lower)).requestLimits().aiDeletesPerDay()).isEqualTo(1);
+        assertThat(settings.aiEditsEnabled()).isFalse();
+        assertThat(settings.requestLimits().aiCreatesPerDay()).isEqualTo(100);
     }
 
-    /** 값이 있는데 틀리면 기존 방식대로 이름만 알리며 멈춘다. */
+    /** 조합 2: 네 값 중 하나라도 없거나 비어 있으면 그 변수 이름만 알리며 기동을 멈춘다. */
     @ParameterizedTest
-    @ValueSource(strings = {"0", "11", "+5", "05", "1.5", "x", "abc"})
-    void aPresentButWrongEditLimitFailsStartup(String raw) {
-        var properties = new java.util.HashMap<>(LIMIT_PROPERTIES);
-        properties.put(DocumentHubUnitSettings.AI_UPDATES_PER_MINUTE_PROPERTY, raw);
+    @CsvSource({
+            "platform.document-hub.request-limits.ai-updates-per-minute,PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE",
+            "platform.document-hub.request-limits.ai-updates-per-day,PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_DAY",
+            "platform.document-hub.request-limits.ai-deletes-per-minute,PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_MINUTE",
+            "platform.document-hub.request-limits.ai-deletes-per-day,PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_DAY"})
+    void aSinglyMissingEditLimitFailsStartupAndNamesOnlyTheVariable(String property, String env) {
+        var missing = withEdits(LIMIT_PROPERTIES);
+        missing.remove(property);
+        assertThatThrownBy(() -> DocumentHubUnitSettings.from(env(missing)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Document hub unit setting is required: " + env);
+
+        var blank = withEdits(LIMIT_PROPERTIES);
+        blank.put(property, "  ");
+        assertThatThrownBy(() -> DocumentHubUnitSettings.from(env(blank)))
+                .hasMessage("Document hub unit setting is required: " + env);
+    }
+
+    /** 조합 3: 네 값이 모두 맞으면 두 동작이 켜지고, 값이 그대로 한도가 된다. 낮은 값도 승인 상한 안이면 받는다. */
+    @Test
+    void allFourEditLimitsValidEnableEditsWithTheirValues() {
+        var properties = withEdits(LIMIT_PROPERTIES);
+        properties.put(DocumentHubUnitSettings.AI_UPDATES_PER_MINUTE_PROPERTY, "3");
+        properties.put(DocumentHubUnitSettings.AI_UPDATES_PER_DAY_PROPERTY, "30");
+        properties.put(DocumentHubUnitSettings.AI_DELETES_PER_MINUTE_PROPERTY, "1");
+        properties.put(DocumentHubUnitSettings.AI_DELETES_PER_DAY_PROPERTY, "1");
+
+        var settings = DocumentHubUnitSettings.from(env(properties));
+
+        assertThat(settings.aiEditsEnabled()).isTrue();
+        assertThat(settings.requestLimits().aiUpdatesPerMinute()).isEqualTo(3);
+        assertThat(settings.requestLimits().aiUpdatesPerDay()).isEqualTo(30);
+        assertThat(settings.requestLimits().aiDeletesPerMinute()).isEqualTo(1);
+        assertThat(settings.requestLimits().aiDeletesPerDay()).isEqualTo(1);
+    }
+
+    /** 조합 4: 네 값이 모두 있어도 형식·범위·하루 값이 틀리면 기동을 멈춘다. */
+    @ParameterizedTest
+    @CsvSource({
+            "platform.document-hub.request-limits.ai-updates-per-minute,0,PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE",
+            "platform.document-hub.request-limits.ai-updates-per-minute,11,PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE",
+            "platform.document-hub.request-limits.ai-updates-per-minute,+5,PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE",
+            "platform.document-hub.request-limits.ai-updates-per-minute,05,PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE",
+            "platform.document-hub.request-limits.ai-updates-per-minute,1.5,PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE",
+            "platform.document-hub.request-limits.ai-updates-per-minute,x,PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE",
+            "platform.document-hub.request-limits.ai-updates-per-day,101,PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_DAY",
+            "platform.document-hub.request-limits.ai-deletes-per-minute,6,PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_MINUTE",
+            "platform.document-hub.request-limits.ai-deletes-per-day,21,PLATFORM_DOCUMENT_HUB_AI_DELETES_PER_DAY"})
+    void aPresentButWrongEditLimitFailsStartupAndNeverEchoesTheValue(String property, String raw, String env) {
+        var properties = withEdits(LIMIT_PROPERTIES);
+        properties.put(property, raw);
         assertThatThrownBy(() -> DocumentHubUnitSettings.from(env(properties)))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessage("Document hub unit setting has an invalid form: PLATFORM_DOCUMENT_HUB_AI_UPDATES_PER_MINUTE");
+                .hasMessage("Document hub unit setting has an invalid form: " + env);
     }
 
+    /** 하루 값이 분당 값보다 작으면 기동을 멈춘다(고치기·지우기 각각). */
     @Test
-    void aDeleteDayLimitBelowItsMinuteLimitFailsStartup() {
-        var properties = new java.util.HashMap<>(LIMIT_PROPERTIES);
+    void anEditDayLimitBelowItsMinuteLimitFailsStartup() {
+        var properties = withEdits(LIMIT_PROPERTIES);
         properties.put(DocumentHubUnitSettings.AI_DELETES_PER_MINUTE_PROPERTY, "3");
         properties.put(DocumentHubUnitSettings.AI_DELETES_PER_DAY_PROPERTY, "2");
         assertThatThrownBy(() -> DocumentHubUnitSettings.from(env(properties)))
