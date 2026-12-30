@@ -1,1 +1,6 @@
-{"documents":[]}
+{"documents":[
+{"type":"terms","version":"1.0","effectiveAt":"2026-12-24T00:00:00+09:00","reagree":true,"sha256":"e9e5bcc5a9ee07cd5dd7802b8918a33db40eb0beb36b19eb344eb604f1983c0f"},
+{"type":"privacy","version":"1.0","effectiveAt":"2026-12-24T00:00:00+09:00","reagree":false,"sha256":"251717739ebc0848acff352ae378baba995d41281abf83e043459ec4029c8f33"},
+{"type":"privacy","version":"1.1","effectiveAt":"2026-12-30T00:00:00+09:00","reagree":false,"sha256":"45693c8aa198ad82eeea5802dd795484cf5ffb2a15e75b61874e3a6b75814cee"},
+{"type":"privacy","version":"1.2","effectiveAt":"2026-12-30T17:00:00+09:00","reagree":false,"sha256":"dae5dbcb25a45d7ec539c00dbc6b2218d400c0531afc5fecfe9966779bc4e8e5"}
+]}
