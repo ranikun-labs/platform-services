@@ -25,6 +25,8 @@ public final class DynamoTermsConsent implements TermsConsentPort {
     /** 계정 삭제 도구와 맞춘 접두. 바꾸면 도구도 함께 바꿔야 한다. */
     static final String SK_PREFIX = "CONSENT_TERMS#";
     static final String AGE_CONFIRMED_AT = "ageConfirmedAt";
+    static final String TERMS_SHA256 = "termsSha256";
+    static final String PRIVACY_SHA256 = "privacyNoticeSha256";
 
     private final DynamoDbClient dynamo;
     private final String identityTable;
@@ -60,6 +62,13 @@ public final class DynamoTermsConsent implements TermsConsentPort {
         item.put("agreedAt", n(consent.at()));
         item.put("privacyNoticeVersion", s(consent.privacyNoticeVersion()));
         item.put("channel", s(consent.channel()));
+        // 카탈로그 방식의 새 행만 해시를 가진다. 기존 행은 고치지 않고, 읽는 쪽은 해시를 보지 않는다(RPL-393).
+        if (consent.termsSha256() != null) {
+            item.put(TERMS_SHA256, s(consent.termsSha256()));
+        }
+        if (consent.privacyNoticeSha256() != null) {
+            item.put(PRIVACY_SHA256, s(consent.privacyNoticeSha256()));
+        }
         if (consent.ageConfirmed()) {
             item.put(AGE_CONFIRMED_AT, n(consent.at()));
         }

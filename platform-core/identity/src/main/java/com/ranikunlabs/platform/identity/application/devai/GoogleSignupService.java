@@ -187,9 +187,11 @@ public class GoogleSignupService {
                 return refused("terms_unavailable", new Unavailable());
             }
         }
-        String recordedNotice = signup ? shownNoticeVersion : terms.privacyNoticeVersion();
+        // 재동의도 기록하는 처리방침은 이 요청의 시각으로 정한다(RPL-393). 판정을 통과했으므로 시행 중인 처리방침이 있다.
+        String recordedNotice = signup ? shownNoticeVersion
+                : terms.privacyCurrent(now).orElseThrow(() -> new IllegalStateException("no privacy notice in effect")).version();
         TermsConsent consent = new TermsConsent(termsVersion, recordedNotice, TermsConsent.GOOGLE, ageRequired,
-                now.getEpochSecond());
+                now.getEpochSecond(), terms.termsSha256(termsVersion).orElse(null), terms.privacySha256(recordedNotice).orElse(null));
         return pending.kind() == Kind.SIGNUP ? signUp(cookie, pending, consent) : reagree(cookie, pending, consent);
     }
 

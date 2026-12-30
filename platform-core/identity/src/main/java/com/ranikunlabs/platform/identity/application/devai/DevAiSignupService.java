@@ -203,7 +203,10 @@ public class DevAiSignupService {
     }
 
     private TermsConsent consent(Agreement agreement, Instant now) {
-        return new TermsConsent(agreement.termsVersion(), agreement.privacyNoticeVersion(), TermsConsent.EMAIL, true, now.getEpochSecond());
+        // 해시는 서버 목록 값이다. 기존 방식이면 비어 있어 기록하지 않는다. 판정을 통과한 값만 여기 온다.
+        return new TermsConsent(agreement.termsVersion(), agreement.privacyNoticeVersion(), TermsConsent.EMAIL, true, now.getEpochSecond(),
+                terms.termsSha256(agreement.termsVersion()).orElse(null),
+                terms.privacySha256(agreement.privacyNoticeVersion()).orElse(null));
     }
 
     /** 결과가 갈리기 전에 메일 준비를 끝낸다. 준비가 실패해도 가입 결과는 바뀌지 않는다. */

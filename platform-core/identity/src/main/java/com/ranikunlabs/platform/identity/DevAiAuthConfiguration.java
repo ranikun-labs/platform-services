@@ -12,6 +12,7 @@ import com.ranikunlabs.platform.identity.adapter.devai.DevAiJwtAccessTokenIssuer
 import com.ranikunlabs.platform.identity.adapter.devai.DevVerificationMailbox;
 import com.ranikunlabs.platform.identity.adapter.devai.HmacEmailIndexKeyer;
 import com.ranikunlabs.platform.identity.adapter.devai.LazySecretKeyProvider;
+import com.ranikunlabs.platform.identity.adapter.devai.LegalPolicyFile;
 import com.ranikunlabs.platform.identity.adapter.devai.SecretsManagerSecretFetcher;
 import com.ranikunlabs.platform.identity.adapter.devai.SesVerificationCodeSender;
 import com.ranikunlabs.platform.identity.adapter.devai.VerificationMailFormat;
@@ -108,6 +109,12 @@ public class DevAiAuthConfiguration {
         }
     }
 
+    /** 약관·처리방침 목록(RPL-393). 기존 설정이면 설정 값으로, 두 설정이 모두 catalog이면 리소스 파일로 만든다. */
+    @Bean
+    TermsCatalog devAiTermsCatalog(DevAiAuthProperties properties) {
+        return TermsCatalog.of(properties.terms(), properties.privacyNoticeVersion(), LegalPolicyFile::readResource);
+    }
+
     @Bean
     DevAiAuthServices devAiAuthServices(
             DevAiAuthProperties properties,
@@ -119,6 +126,7 @@ public class DevAiAuthConfiguration {
             ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
             ObjectProvider<SesV2Client> sesProvider,
             ObjectProvider<com.ranikunlabs.platform.identity.application.devai.ResponseTimeFloor.Timing> timingProvider,
+            TermsCatalog terms,
             @Value("${platform.identity.dev-ai.fe-origin:}") String feOrigin
     ) {
         properties.requireCompleteWhenEnabled();
@@ -129,7 +137,6 @@ public class DevAiAuthConfiguration {
         // 빈 값이나 이름 오타면 기본 true로 남는다. 적용된 값을 기동 로그 한 줄로 남긴다(비밀값 없음).
         LOG.info("dev-ai signup switch applied: signupEnabled={}", properties.signupEnabled());
         Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);
-        TermsCatalog terms = TermsCatalog.parse(properties.terms(), properties.privacyNoticeVersion());
         if (terms.isEmpty()) {
             LOG.warn("dev-ai signup is closed: no terms version is configured");
         }
@@ -213,9 +220,9 @@ public class DevAiAuthConfiguration {
     GoogleSignupService googleSignupService(
             DevAiAuthServices services, DevAiAuthProperties properties, IdentityAccountStatusProperties accountStatus, DynamoDbClient dynamo,
             ObjectProvider<Clock> clockProvider, ObjectProvider<LazySecretKeyProvider.SecretFetcher> fetcherProvider,
+            TermsCatalog terms,
             @Value("${PLATFORM_IDENTITY_DEVAIAUTH_DISCONNECTAUDIENCE:}") String disconnectAudience
     ) {
-        TermsCatalog terms = TermsCatalog.parse(properties.terms(), properties.privacyNoticeVersion());
         if (terms.isEmpty()) {
             throw new IllegalStateException("Google login is enabled but terms and privacy-notice-version are missing");
         }

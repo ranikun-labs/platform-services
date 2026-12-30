@@ -43,6 +43,12 @@ class DevAiAuthSecurityChainTest {
     @Configuration(proxyBeanMethods = false)
     @EnableConfigurationProperties({DevAiAuthProperties.class, DevAiIpRateLimitProperties.class})
     static class FeatureOn {
+        /** 법률 조회 Bean(RPL-393)의 의존. 기존 방식으로 만들어 이 시험의 기존 경로 동작을 바꾸지 않는다. */
+        @Bean
+        com.ranikunlabs.platform.identity.core.TermsCatalog devAiTermsCatalog() {
+            return com.ranikunlabs.platform.identity.core.TermsCatalog.parse("1.0|2020-01-01|reagree", "1.0");
+        }
+
         @Bean
         DevAiAuthServices services() {
             return new DevAiAuthServices(mock(DevAiSignupService.class), mock(DevAiEmailVerificationService.class),
