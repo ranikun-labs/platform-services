@@ -96,6 +96,9 @@ server:
 
 platform:
   gateway:
+    product-upstream:
+      finance: ${PLATFORM_GATEWAY_PRODUCT_UPSTREAM_FINANCE:ecs}
+      carelog: ${PLATFORM_GATEWAY_PRODUCT_UPSTREAM_CARELOG:ecs}
     carelog-registration-enabled: ${PLATFORM_GATEWAY_CARELOG_REGISTRATION_ENABLED:false}
     # Dev AI browser origin (exact, single). Empty = CORS disabled.
     dev-ai-cors-allowed-origin: ${PLATFORM_GATEWAY_DEV_AI_CORS_ALLOWED_ORIGIN:}

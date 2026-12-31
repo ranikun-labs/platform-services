@@ -8,6 +8,7 @@ import org.springframework.cloud.gateway.route.Route
 import org.springframework.cloud.gateway.support.ServerWebExchangeUtils
 import org.springframework.data.redis.RedisConnectionFailureException
 import org.springframework.http.HttpStatus
+import org.springframework.http.HttpMethod
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest
 import org.springframework.mock.web.server.MockServerWebExchange
 import reactor.core.publisher.Mono
@@ -34,6 +35,72 @@ class RouteUpstreamUnavailableFilterTest {
         return filter.filter(exchange, chain).then(Mono.empty<Throwable>())
             .onErrorResume { Mono.just(it) }
             .block()
+    }
+
+    @Test
+    fun `product HTTP errors pass through without a wake marker or retry`() {
+        for (routeId in listOf("finance-be", "carelog-be")) {
+            for (status in listOf(HttpStatus.FORBIDDEN, HttpStatus.TOO_MANY_REQUESTS,
+                HttpStatus.BAD_GATEWAY, HttpStatus.GATEWAY_TIMEOUT)) {
+                val exchange = exchangeOn(routeId)
+                var calls = 0
+                val chain = GatewayFilterChain {
+                    calls++
+                    exchange.response.statusCode = status
+                    exchange.response.headers.set("X-Test-Upstream", "preserved")
+                    val body = exchange.response.bufferFactory().wrap("product-error".toByteArray())
+                    exchange.response.writeWith(Mono.just(body))
+                }
+
+                filter.filter(exchange, chain).block()
+
+                assertThat(calls).isEqualTo(1)
+                assertThat(exchange.response.statusCode).isEqualTo(status)
+                assertThat(exchange.response.headers["X-Test-Upstream"]).containsExactly("preserved")
+                assertThat(exchange.response.headers["X-Ranikun-Upstream-Unavailable"]).isNull()
+                assertThat(exchange.response.headers["Retry-After"]).isNull()
+                assertThat(exchange.response.bodyAsString.block()).isEqualTo("product-error")
+            }
+        }
+    }
+
+    @Test
+    fun `product read timeouts are propagated without wake marker or retry`() {
+        for (routeId in listOf("finance-be", "carelog-be")) {
+            for (method in listOf(HttpMethod.GET, HttpMethod.POST)) {
+                val exchange = MockServerWebExchange.from(MockServerHttpRequest.method(method, "/api/test"))
+                exchange.attributes[ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR] =
+                    Route.async().id(routeId).uri("http://127.0.0.1:1").predicate { true }.build()
+                val failure = SocketTimeoutException("read timed out")
+                var calls = 0
+                val chain = GatewayFilterChain { calls++; Mono.error<Void>(failure) }
+
+                val error = filter.filter(exchange, chain).then(Mono.empty<Throwable>())
+                    .onErrorResume { Mono.just(it) }.block()
+
+                assertThat(error).isSameAs(failure)
+                assertThat(calls).isEqualTo(1)
+                assertThat(exchange.response.statusCode).isNull()
+                assertThat(exchange.response.headers["X-Ranikun-Upstream-Unavailable"]).isNull()
+                assertThat(exchange.response.headers["Retry-After"]).isNull()
+            }
+        }
+    }
+
+    @Test
+    fun `product connection failures get their ECS marker without retry`() {
+        for ((routeId, product) in mapOf("finance-be" to "finance", "carelog-be" to "carelog")) {
+            val exchange = exchangeOn(routeId)
+            var calls = 0
+            val chain = GatewayFilterChain { calls++; Mono.error<Void>(ConnectException("refused")) }
+
+            filter.filter(exchange, chain).block()
+
+            assertThat(calls).isEqualTo(1)
+            assertThat(exchange.response.statusCode).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
+            assertThat(exchange.response.headers["X-Ranikun-Upstream-Unavailable"]).containsExactly(product)
+            assertThat(exchange.response.headers["Retry-After"]).containsExactly("10")
+        }
     }
 
     @Test
