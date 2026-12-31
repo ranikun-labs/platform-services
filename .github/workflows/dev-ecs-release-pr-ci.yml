@@ -18,6 +18,8 @@ on:
       - scripts/test-dev-release-status.py
       - scripts/dev_ai_account_erasure.py
       - scripts/test-dev-ai-account-erasure.py
+      - scripts/dev_ai_single_account_hub_erase.py
+      - scripts/test-dev-ai-single-account-hub-erase.py
       - scripts/dev_ai_restore_markers.py
       - scripts/test-dev-ai-restore-markers.py
       # RPL-633: the re-delete tool after restore (PR 230). Its test runs inside test-dev-ai-account-erasure.py.
@@ -173,5 +175,7 @@ jobs:
         run: $RUNNER_TEMP/erasure-venv/bin/python scripts/test-dev-ai-restore-markers.py
       - name: Test withdrawal hub erase handler (no AWS, fake clients)
         run: $RUNNER_TEMP/erasure-venv/bin/python scripts/test-dev-ai-withdrawal-hub-erase.py
+      - name: Test single-account hub erase (no AWS, fake clients)
+        run: $RUNNER_TEMP/erasure-venv/bin/python scripts/test-dev-ai-single-account-hub-erase.py
       - name: Test withdrawal check package (zip and git on the runner)
         run: python3 scripts/test-dev-ai-withdrawal-package.py

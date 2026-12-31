@@ -649,7 +649,7 @@ def unchanged_delete(target, item):
         "ExpressionAttributeValues": {f":v{i}": item[name] for i, name in enumerate(names)}}}
 
 
-def status_guard(target, account, status, delete=False):
+def status_guard(target, account, status, delete=False, exact_withdrawn_at=False):
     """읽은 상태 그대로일 때만 통과하는 조건. delete면 같은 조건으로 상태 행을 지운다."""
     values = {}
     if status is None:
@@ -666,7 +666,7 @@ def status_guard(target, account, status, delete=False):
             latest = int(time.time()) - FLOOR_SECONDS if delete else status["withdrawn_at"]
             names.update({"#d": "devAiAccess", "#w": "withdrawnAt"})
             values.update({":revoked": {"S": "REVOKED"}, ":latest": {"N": str(latest)}})
-            condition += " AND #d = :revoked AND #w <= :latest"
+            condition += " AND #d = :revoked AND #w " + ("=" if exact_withdrawn_at else "<=") + " :latest"
     return {"Delete" if delete else "ConditionCheck": {
         "TableName": target.tables["status"], "Key": {"accountId": {"S": account}}, "ConditionExpression": condition,
         "ExpressionAttributeNames": names, **({"ExpressionAttributeValues": values} if values else {})}}
@@ -735,10 +735,10 @@ def erase_history(target, account, status):
         erase_later(target, account, status, [row for row in found.history if row[0] in kinds])
 
 
-def close_document_hub(target, account, status):
+def close_document_hub(target, account, status, exact_withdrawn_at=False):
     """문서 허브 1단계. 사용량을 CLOSED로 바꾸거나 만든다. 이때부터 문서 허브의 모든 저장 거래가 실패한다."""
     # 개수와 용량은 0으로 둔다. 문서를 지우는 동안 이 값을 읽는 곳이 없고, 뒤에 남길 이유도 없다.
-    transact(target, status_guard(target, account, status), [{"Update": {
+    transact(target, status_guard(target, account, status, exact_withdrawn_at=exact_withdrawn_at), [{"Update": {
         "TableName": target.tables["hub"], "Key": {"pk": {"S": "ACCT#" + account}, "sk": {"S": "USAGE"}},
         "UpdateExpression": "SET #t = :usage, #v = :schema, #s = :closed, #b = :zero, #d = :zero, #c = :zero REMOVE #l",
         "ConditionExpression": "attribute_not_exists(#p) OR #t = :usage",
