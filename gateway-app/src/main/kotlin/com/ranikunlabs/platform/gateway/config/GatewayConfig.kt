@@ -9,6 +9,7 @@ import org.springframework.validation.annotation.Validated
 @Validated
 @ConfigurationProperties(prefix = "platform.gateway")
 data class GatewayConfig(
+    val productUpstream: ProductUpstreamConfig = ProductUpstreamConfig(),
     val publicPaths: List<String> = emptyList(),
     @field:NotBlank val internalSecret: String = "",
     @field:NotBlank val jwtVerificationSecret: String = "",
@@ -57,3 +58,20 @@ data class RateLimitBucketConfig(
     @field:Min(1) val replenishRate: Int = 1,
     @field:Min(1) val burstCapacity: Int = 1
 )
+
+/** Lambda routing remains unavailable until the signing and trust integration is implemented. */
+data class ProductUpstreamConfig(
+    val finance: String = "ecs",
+    val carelog: String = "ecs"
+) {
+    init {
+        for ((product, upstream) in listOf("finance" to finance, "carelog" to carelog)) {
+            require(upstream == "ecs" || upstream == "lambda") {
+                "platform.gateway.product-upstream.$product must be ecs or lambda"
+            }
+            require(upstream != "lambda") {
+                "platform.gateway.product-upstream.$product cannot use lambda: signing integration is unavailable"
+            }
+        }
+    }
+}
