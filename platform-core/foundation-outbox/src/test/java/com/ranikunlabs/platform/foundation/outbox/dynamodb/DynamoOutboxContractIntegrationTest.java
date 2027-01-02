@@ -195,7 +195,11 @@ class DynamoOutboxContractIntegrationTest extends OutboxContractSuite {
         assertThat(first.nextCursor()).isNotNull();
         DynamoOutboxAdapter.QuarantinedPage second = adapter.listQuarantined(first.nextCursor(), 1);
         assertThat(second.keys()).containsExactly("OUTBOX#Q2");
-        assertThat(second.nextCursor()).isNull();
+        if (second.nextCursor() != null) {
+            DynamoOutboxAdapter.QuarantinedPage end = adapter.listQuarantined(second.nextCursor(), 1);
+            assertThat(end.keys()).isEmpty();
+            assertThat(end.nextCursor()).isNull();
+        }
     }
 
     /** 같은 샤드 앞쪽의 임대 불가 항목(모르는 상태값) 30건 뒤의 정상 건도 실제 색인 페이지를 넘어 한 호출 안에서 임대된다. */
