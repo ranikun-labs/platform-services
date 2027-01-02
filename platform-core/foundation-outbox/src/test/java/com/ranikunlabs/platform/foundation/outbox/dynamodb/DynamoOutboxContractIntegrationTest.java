@@ -181,6 +181,23 @@ class DynamoOutboxContractIntegrationTest extends OutboxContractSuite {
         assertThat(adapter.listQuarantined(null, 10).keys()).containsExactly("OUTBOX#C");
     }
 
+    /** 실제 GSI에서 격리 목록을 한 건씩 순회한다. */
+    @Test
+    void quarantinedListingContinuesAcrossRealIndexPages() {
+        String table = createTable();
+        DynamoOutboxAdapter adapter = adapterOver(table, POLICY);
+        putRaw(table, rawItem("Q1", 1, dueShard("Q1"), false));
+        putRaw(table, rawItem("Q2", 2, dueShard("Q2"), false));
+        assertThat(adapter.claimDue(NOW, 10, "relay-1")).isEmpty();
+
+        DynamoOutboxAdapter.QuarantinedPage first = adapter.listQuarantined(null, 1);
+        assertThat(first.keys()).containsExactly("OUTBOX#Q1");
+        assertThat(first.nextCursor()).isNotNull();
+        DynamoOutboxAdapter.QuarantinedPage second = adapter.listQuarantined(first.nextCursor(), 1);
+        assertThat(second.keys()).containsExactly("OUTBOX#Q2");
+        assertThat(second.nextCursor()).isNull();
+    }
+
     /** 같은 샤드 앞쪽의 임대 불가 항목(모르는 상태값) 30건 뒤의 정상 건도 실제 색인 페이지를 넘어 한 호출 안에서 임대된다. */
     @Test
     void thirtyUnclaimableItemsInFrontOfAHealthyItemDoNotHideItFromTheSameShard() {
